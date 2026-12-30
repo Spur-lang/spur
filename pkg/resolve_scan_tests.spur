@@ -1,0 +1,241 @@
+namespace pkg.resolve_scan_tests
+  use types::span
+
+  use pkg::manifest
+
+  use pkg::resolve
+
+  use pkg::resolve_tests
+
+  use util::text
+
+  use frontend::flat::headers
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  -- pkg.resolve `use`-scan, qualified-reference and stdlib-selection tests over flat syntax.
+  -- What the scan finds in one source text, each list joined by spaces.
+  record ScanText
+    imports: String
+    namespaces: String
+    roots: List<String>
+  end
+
+  function scanText(source: String) returns ScanText effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFile(edit parser, source, 3)
+    assertEq(listLength(parser.diagnostics), 0)
+    let uses = syntaxUses(parser, syntax)
+    return ScanText(
+      imports: joinText(uses.imports, " "),
+      namespaces: joinText(syntaxNamespaces(parser, syntax, uses), " "),
+      roots: syntaxStdlibRoots(parser, syntax),
+    )
+  end
+
+  -- `body` as the only line of a function.
+  function callSource(body: String) returns String effects [alloc]
+  do
+    return "function sample()\ndo\n  " + body + "\nend\n"
+  end
+
+  function dependencyOf(namespaceName: String) returns DependencyEntry
+  do
+    return DependencyEntry(
+      namespace: namespaceName,
+      rawKey: namespaceName,
+      path: "deps/x",
+      contentKey: None,
+      sha256: None,
+      span: dummySpan(),
+    )
+  end
+
+  test "pkg.resolve expandUses drops invalid paths and expands the deepest alias" effects [alloc]
+  do
+    var sites: List<UseSite> = listNew()
+    listPush(edit sites, UseSite("", "a..b", ""))
+    listPush(edit sites, UseSite("", "stdlib::fs", ""))
+    listPush(edit sites, UseSite("app::core", "types::span", ""))
+    listPush(edit sites, UseSite("", "stdlib::json", "j"))
+    listPush(edit sites, UseSite("", "stdlib::fs", ""))
+    listPush(edit sites, UseSite("app::core", "j::pretty", ""))
+    assertEq(joinText(expandUses(sites).imports, " "), "stdlib::fs stdlib::json stdlib::json::pretty types::span")
+    listPush(edit sites, UseSite("app", "lib::text", "j"))
+    listPush(edit sites, UseSite("app::core", "j::wide", ""))
+    listPush(edit sites, UseSite("other", "j::narrow", ""))
+    let uses = expandUses(sites)
+    assertEq(listLength(uses.aliases), 2)
+    assert(listHas(uses.imports, "lib::text::wide"))
+    assert(listHas(uses.imports, "stdlib::json::narrow"))
+    assertEq(listLength(expandUses(listNew()).imports), 0)
+  end
+
+  test "pkg.resolve syntaxUses reads every namespace block of a file" effects [alloc]
+  do
+    let source = "use stdlib.fs\nuse stdlib::json as j\nnamespace app.core\n  use j::pretty\n  use types::span\n  namespace inner\n    use lib::text as j\n    use j::wide\n  end\n  use j::plain\nend\nuse stdlib::fs\n"
+    assertEq(scanText(source).imports, "lib::text lib::text::wide stdlib::fs stdlib::json stdlib::json::plain stdlib::json::pretty types::span")
+    assertEq(scanText("").imports, "")
+    assertEq(scanText("test \"bare\"\nend").imports, "")
+  end
+
+  test "pkg.resolve headerModuleNode names the file and keeps its imports as written" effects [alloc]
+  do
+    var parser = newParser()
+    let source = "use b::two as short\nnamespace app.core\n  use short::inner\n  use a.one\n  function skipped()\n  do\n    lib::call()\n  end\nend\nnamespace later\nend\n"
+    let node = headerModuleNode(edit parser, HeaderSource("app/core.spur", source, 5))
+    assertEq(node.id, 5)
+    assertEq(node.namespacePath, "app::core")
+    assertEq(node.filePath, "app/core.spur")
+    assertEq(joinText(node.imports, " "), "a::one b::two short::inner")
+    assert(not node.isStdlib)
+    let root = headerModuleNode(edit parser, HeaderSource("bare.spur", "use stdlib::fs", 6))
+    assertEq(root.namespacePath, "root")
+    assertEq(joinText(root.imports, " "), "stdlib::fs")
+    assert(headerModuleNode(edit parser, HeaderSource("std.spur", "namespace stdlib.fs\n  unit Size: Int\nend", 7)).isStdlib)
+    assertEq(listLength(parser.diagnostics), 0)
+    let broken = headerModuleNode(edit parser, HeaderSource("broken.spur", "namespace kept\n  use a::one\n  use 5\n  use b::two\nend", 8))
+    assertEq(broken.namespacePath, "kept")
+    assertEq(joinText(broken.imports, " "), "a::one")
+    assertEq(listLength(parser.diagnostics), 1)
+  end
+
+  test "pkg.resolve headers give the references of signatures only" effects [alloc]
+  do
+    let source = "function sample(value: a::Value) returns b::Value\n  requires c::holds(value)\ndo\n  return d::convert(value)\nend\nrecord Pair\n  first: List<e::Item>\nend\n"
+    assertEq(scanText(source).namespaces, "a b c d e")
+    var parser = newParser()
+    let syntax = parseFileHeaders(edit parser, source, 0)
+    assertEq(joinText(syntaxNamespaces(parser, syntax, syntaxUses(parser, syntax)), " "), "a b c e")
+  end
+
+  test "pkg.resolve finds a qualified reference wherever one can stand" effects [alloc]
+  do
+    let types = "unit Size: a1::Base\ntype Port = a2::Base where self > a3::limit()\nchoice Shape\n  Box(width: Array<a4::Item, 4>)\nend\nextern function fetch(call: Fn(edit a5::Item) returns a6::Item) returns Map<String, a7::Item>\nlaw order(left: a8::Item)\n  let next: a9::Item = b1::next(left)\n  ensures b2::less(left, next)\nend\n"
+    assertEq(scanText(types).namespaces, "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2")
+    let flow = "function sample()\ndo\n  let c1::Pair(left, right: c2::Inner(deep)) = take pair\n  c3::load()\n  var total: c4::Count = 0 as c5::Count\n  while c6::more() invariant c7::fine() decreases c8::left()\n    total = -c9::step(edit total)\n  end\n  for index in d1::start()..d2::stop()\n    defer d3::close()\n  end\n  match total\n    case d4::Some(value)\n      d5::keep<d6::Item>([d7::zero; 4])\n    else\n      let act = function(value: d8::Item) returns Int do return d9::size(value) end\n  end\n  print($\"sum {e1::sum(total)}\")\n  if e2::ready() and forall index in 0..4 => e3::holds(index)\n    return\n  end\nend\n"
+    assertEq(scanText(flow).namespaces, "c1 c2 c3 c4 c5 c6 c7 c8 c9 d1 d2 d3 d4 d5 d6 d7 d8 d9 e1 e2 e3")
+    assertEq(scanText(callSource("let cost = 5 money::Cents")).namespaces, "")
+    assertEq(scanText(callSource("let bound = [Int128::MIN, UInt128::MAX]")).namespaces, "")
+    assertEq(scanText(callSource("let bound = [Int64::MIN, a::Int128::MAX]")).namespaces, "Int64 a::Int128")
+  end
+
+  test "pkg.resolve expands an alias in a reference only where it is visible" effects [alloc]
+  do
+    let inner = "namespace app\n  use stdlib::json as j\n  function first()\n  do\n    j::parse()\n    j::parse()\n  end\nend\n"
+    let outer = "namespace other\n  function second()\n  do\n    j::parse()\n  end\nend\n"
+    assertEq(scanText(inner + outer).namespaces, "j stdlib::json")
+    assertEq(scanText(inner).namespaces, "stdlib::json")
+  end
+
+  test "pkg.resolve selectReachableStdlib takes the sorted transitive closure" effects [alloc]
+  do
+    var lib: List<ModuleNode> = listNew()
+    listPush(edit lib, stdNode(1, "stdlib.fs stdlib.bytes"))
+    listPush(edit lib, stdNode(2, "stdlib.bytes"))
+    listPush(edit lib, stdNode(3, "stdlib.json stdlib.text stdlib::bytes"))
+    listPush(edit lib, stdNode(4, "stdlib.text stdlib.json"))
+    listPush(edit lib, stdNode(5, "stdlib.crypto"))
+    listPush(edit lib, stdNode(6, "stdlib.crypto.ffi stdlib.os"))
+    listPush(edit lib, stdNode(7, "stdlib.os"))
+    listPush(edit lib, stdNode(8, "stdlib.cryptox"))
+    var user: List<String> = listNew()
+    listPush(edit user, "app.util")
+    listPush(edit user, "stdlib.json")
+    listPush(edit user, "stdlib::json")
+    listPush(edit user, "bad..path")
+    assertEq(idsText(selectReachableStdlib(user, lib)), "234")
+    var rev: List<ModuleNode> = listNew()
+    for index in 0..listLength(lib)
+      listPush(edit rev, listGet(lib, listLength(lib) - 1 - index))
+    end
+    assertEq(idsText(selectReachableStdlib(user, rev)), "234")
+    var cr: List<String> = listNew()
+    listPush(edit cr, "stdlib::crypto")
+    listPush(edit cr, "stdlib.fs")
+    assertEq(idsText(selectReachableStdlib(cr, lib)), "25617")
+    assertEq(idsText(selectReachableStdlib(cr, rev)), "25617")
+    assertEq(listLength(selectReachableStdlib(listNew(), lib)), 0)
+    let all = resolveModuleGraph(lib)
+    assertEq(listLength(all.diagnostics), 0)
+    assertEq(orderText(all), "25813476")
+    assertEq(orderText(resolveModuleGraph(rev)), "25813476")
+  end
+
+  test "pkg.resolve manifestDepNamespaces canonicalizes manifest dependency roots" effects [alloc]
+  do
+    var dependencies: List<DependencyEntry> = listNew()
+    for namespaceName in ["zeta.io", "acme::util", "acme.util", "../evil"]
+      listPush(edit dependencies, dependencyOf(namespaceName))
+    end
+    let manifest = PackageManifest(
+      name: "app",
+      version: None,
+      sources: listNew(),
+      targets: listNew(),
+      entries: listNew(),
+      linkFlags: listNew(),
+      dependencies: dependencies,
+      web: None,
+      span: dummySpan(),
+    )
+    let roots = manifestDependencyNamespaces(manifest)
+    assertEq(listLength(roots), 2)
+    assertEq(listGet(roots, 0), "acme::util")
+    assertEq(listGet(roots, 1), "zeta::io")
+  end
+
+  test "pkg.resolve stdlib selection sees qualified calls without `use` (audit B6)" effects [alloc]
+  do
+    var lib: List<ModuleNode> = listNew()
+    listPush(edit lib, stdNode(1, "stdlib.n stdlib.bytes"))
+    listPush(edit lib, stdNode(2, "stdlib.bytes"))
+    listPush(edit lib, stdNode(3, "stdlib.time"))
+    listPush(edit lib, stdNode(4, "stdlib.json"))
+    listPush(edit lib, stdNode(5, "stdlib.other"))
+    let called = scanText(callSource("stdlib::n::f()"))
+    assertEq(called.imports, "")
+    assertEq(called.namespaces, "stdlib::n")
+    assertEq(idsText(selectReachableStdlib(called.roots, lib)), "21")
+    let typed = scanText(callSource("CryptoError::AuthFailed()"))
+    assertEq(typed.namespaces, "CryptoError")
+    assertEq(listLength(typed.roots), 0)
+    assertEq(idsText(selectReachableStdlib(called.roots, reversed(lib))), "21")
+    assertEq(idsText(selectAllStdlib(lib)), "24153")
+    assertEq(idsText(selectAllStdlib(reversed(lib))), "24153")
+    let aliased = scanText("use stdlib::json as j\nnamespace app.core\n  function g() returns stdlib::time::Instant\n  do\n    j::parse()\n  end\nend\n")
+    assertEq(aliased.imports, "stdlib::json")
+    assertEq(aliased.namespaces, "stdlib::json stdlib::time")
+    assertEq(idsText(selectReachableStdlib(aliased.roots, lib)), "43")
+    var paths: List<ModuleNode> = listNew()
+    listPush(edit paths, moduleNode(7, "stdlib.ab stdlib/a.b/y.spur"))
+    listPush(edit paths, moduleNode(6, "stdlib.a stdlib/a/x.spur"))
+    listPush(edit paths, moduleNode(8, "stdlib.a2 stdlib/a/x.spur"))
+    assertEq(idsText(selectAllStdlib(paths)), "67")
+  end
+
+  test "pkg.resolve finds qualified references at both ends of wide parser sequences" effects [alloc]
+  do
+    let parameters = "first: stdlib::time::Instant," + repeatText("value: Int,", 1024) + "last: stdlib::io::File"
+    let elements = "stdlib::bytes::readOne()," + repeatText("0,", 1024) + "stdlib::json::parse()"
+    let source = "function wide(" + parameters + ") returns Int\ndo\n  return [" + elements + "]\nend"
+    assertEq(joinText(scanText(source).roots, " "), "stdlib::bytes stdlib::io stdlib::json stdlib::time")
+    var multiParser = newParser()
+    let multiSource = "namespace stdlib.first\n  function one() returns Int\n  do\n    return 1\n  end\nend\nnamespace stdlib.second\n  function two() returns Int\n  do\n    return 2\n  end\nend\n"
+    let multiSyntax = parseFile(edit multiParser, multiSource, 9)
+    assertEq(joinText(syntaxDeclaredNamespaces(multiParser, multiSyntax), " "), "stdlib::first stdlib::second")
+    var lib: List<ModuleNode> = listNew()
+    listPush(edit lib, newModuleNode(ModuleNode(5, "stdlib::first", "stdlib/multi.spur", listNew(), true)))
+    listPush(edit lib, newModuleNode(ModuleNode(5, "stdlib::second", "stdlib/multi.spur", listNew(), true)))
+    var userSecond: List<String> = listNew()
+    listPush(edit userSecond, "stdlib::second")
+    assertEq(idsText(selectReachableStdlib(userSecond, lib)), "5")
+    var userBoth: List<String> = listNew()
+    listPush(edit userBoth, "stdlib::first")
+    listPush(edit userBoth, "stdlib::second")
+    assertEq(idsText(selectReachableStdlib(userBoth, lib)), "5")
+  end
+end

@@ -1,0 +1,178 @@
+namespace shell.native_entry
+  use shell::cache_outline
+
+  use shell::cli_args
+
+  use util::text
+
+  extern function nativeCacheRead(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeCachePublish(path: StrSlice, content: StrSlice) returns Int effects [ffi]
+
+  extern function nativeFileStamp(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeCacheEqual(path: StrSlice, saved: StrSlice) returns Int effects [ffi]
+
+  -- What a cache directory knows of the files of a command. A program whose files are all as they
+  -- were needs no check. After any edit, body-only edits verify only the changed files against cached
+  -- header stubs; signature or multi-file changes check the whole program and publish in parallel.
+  --   stale    = positions of files that are new or not as they were, `texts` what they had in them
+  --              before the check (empty when deferred to parallel publish)
+  --   hints    = the hints for the program when it was accepted, as `native_hints` encodes them
+  --   hasPrior = whether a complete manifest for this exact file list already existed
+  record CacheSnapshot
+    directory: String
+    rows: List<CacheRow>
+    stale: List<Int>
+    texts: List<String>
+    hints: String
+    hasPrior: Bool
+  end
+
+  function cacheText(path: String) returns String effects [alloc, ffi]
+  do
+    let handle = nativeCacheRead(asStrSlice(path))
+    if handle == 0
+      return ""
+    end
+    return nativeText(handle)
+  end
+
+  -- The sign of a stamp only says that the file is too young to trust it.
+  private function stampText(stamp: Int) returns String effects [alloc]
+  do
+    if stamp < 0
+      return integerText(0 - stamp)
+    end
+    return integerText(stamp)
+  end
+
+  private function copyPath(directory: String, index: Int) returns String effects [alloc]
+  do
+    return directory + "/sources/" + integerText(index) + ".source"
+  end
+
+  private function isUnchanged(row: CacheRow, path: String, copy: String) returns Bool effects [alloc, ffi]
+  do
+    let saved = nativeFileStamp(asStrSlice(copy))
+    if saved == 0 or stampText(saved) != row.copyStamp
+      return false
+    end
+    let stamp = nativeFileStamp(asStrSlice(path))
+    if stampText(stamp) != row.stamp
+      return false
+    end
+    return stamp > 0 or nativeCacheEqual(asStrSlice(path), asStrSlice(copy)) == 1
+  end
+
+  -- None if a file can't be read.
+  function openSnapshot(command: ShellCommand) returns Option<CacheSnapshot> effects [alloc, ffi]
+  do
+    let directory = command.cacheDirectory
+    let paths = command.inputPaths
+    let saved = cacheText(directory + "/check.manifest")
+    let known = decodeManifestForKey(saved, paths, nativeManifestStampKey(command.strictImports))
+    let hasPrior = listLength(known.rows) == listLength(paths) and listLength(paths) > 0
+    var rows: List<CacheRow> = listNew()
+    var stale: List<Int> = listNew()
+    var texts: List<String> = listNew()
+    var deferReads = not hasPrior and listLength(paths) >= 8 and nativeJobs() != 1
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      var priorHeader = ""
+      var priorSummary = ""
+      if index < listLength(known.rows)
+        let row = listGet(known.rows, index)
+        priorHeader = row.header
+        priorSummary = row.summary
+        let copy = copyPath(directory, index)
+        if isUnchanged(row, path, copy)
+          listPush(edit rows, row)
+          continue
+        end
+      end
+      let stamp = stampText(nativeFileStamp(asStrSlice(path)))
+      if stamp == "0"
+        return None
+      end
+      if not deferReads and listLength(stale) >= 8 and nativeJobs() != 1
+        deferReads = true
+        texts = listNew()
+      end
+      if not deferReads
+        let handle = nativeReadFile(asStrSlice(path))
+        if handle == 0
+          return None
+        end
+        listPush(edit texts, nativeText(handle))
+      end
+      listPush(edit rows, CacheRow(stamp, "", priorHeader, "", priorSummary))
+      listPush(edit stale, index)
+    end
+    return Some(CacheSnapshot(directory, rows, stale, texts, known.hints, hasPrior))
+  end
+
+  -- Saves a program that was just accepted. A file that changed since `openSnapshot` read it may not
+  -- be the one that was checked; then the cache stays as it is.
+  function publishSnapshot(snapshot: CacheSnapshot, command: ShellCommand) effects [alloc, ffi]
+  do
+    let staleCount = listLength(snapshot.stale)
+    if staleCount >= 8 and nativeJobs() != 1
+      if runParallelPublishSnapshot(snapshot, command)
+        return
+      end
+    end
+    var rows = listClone(snapshot.rows)
+    let priorSeal = headersSeal(rows)
+    var updatedStubs: List<String> = listNew()
+    for position in 0..staleCount
+      let index = listGet(snapshot.stale, position)
+      let path = listGet(command.inputPaths, index)
+      let text = if position < listLength(snapshot.texts)
+        listGet(snapshot.texts, position)
+      else
+        let handle = nativeReadFile(asStrSlice(path))
+        if handle == 0
+          return
+        end
+        nativeText(handle)
+      end
+      let copy = copyPath(snapshot.directory, index)
+      var row = listGet(rows, index)
+      match fileOutline(text)
+        case None
+          return
+        case Some(outline)
+          row.header = cacheDigest(headerText(outline))
+          row.summary = moduleSummary(outline)
+          listPush(edit updatedStubs, headerStubText(outline))
+      end
+      if nativeCachePublish(asStrSlice(copy), asStrSlice(text)) == 0
+        return
+      end
+      if stampText(nativeFileStamp(asStrSlice(path))) != row.stamp or nativeCacheEqual(asStrSlice(path), asStrSlice(copy)) == 0
+        return
+      end
+      row.copyStamp = stampText(nativeFileStamp(asStrSlice(copy)))
+      row.digest = cacheDigest(text)
+      listSet(edit rows, index, row)
+    end
+    let destination = snapshot.directory + "/check.manifest"
+    let sealed = encodeManifestForKey(SavedCheck(rows, snapshot.hints), command.inputPaths, nativeManifestStampKey(command.strictImports))
+    let _ = nativeCachePublish(asStrSlice(destination), asStrSlice(sealed))
+    let newSeal = headersSeal(rows)
+    if newSeal != priorSeal
+      match decodeHeadersCache(cacheText(headersCachePath(snapshot.directory)), priorSeal, listLength(rows))
+        case Some(existing)
+          var stubs = existing
+          for position in 0..staleCount
+            listSet(edit stubs, listGet(snapshot.stale, position), listGet(updatedStubs, position))
+          end
+          let headersPath = headersCachePath(snapshot.directory)
+          let encodedHeaders = encodeHeadersCache(newSeal, stubs)
+          let _ = nativeCachePublish(asStrSlice(headersPath), asStrSlice(encodedHeaders))
+        case None
+      end
+    end
+  end
+end

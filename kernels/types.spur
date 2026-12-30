@@ -1,0 +1,409 @@
+namespace kernels.types
+  -- ROLE: Standalone bounded proof model (Lean 4 type equality, cast legality, and refinement proof model; not imported by compiler).
+  choice BaseKind
+    BaseUnit
+    BaseBool
+    BaseInteger
+    BaseUnsigned
+    BaseFloat
+    BaseDecimal
+    BaseString
+    BaseRecord
+    BaseChoice
+    BaseTypeVariable
+    BaseError
+  end
+
+  choice WrapKind
+    WrapNone
+    WrapSecret
+    WrapOwn
+  end
+
+  record TypeDescriptor
+    base: BaseKind
+    widthBits: Int
+    nominalId: Int
+    unitId: Int
+    refinedId: Int
+    outerWrap: WrapKind
+    innerWrap: WrapKind
+    isMust: Bool
+  end
+
+  choice TypeError
+    NoTypeError
+    BaseMismatch
+    WidthMismatch
+    NominalMismatch
+    UnitMismatch
+    RefinedMismatch
+    SecretMismatch
+    WrapMismatch
+    WrapTooDeep
+    MustMismatch
+    InvalidType
+    UnboundTypeVariable
+  end
+
+  record TypeVerdict
+    isValid: Bool
+    error: TypeError
+  end
+
+  -- Per-base scalar rule: the width is valid, and a unit / refined alias is allowed.
+  record ScalarRule
+    widthValid: Bool
+    unitAllowed: Bool
+    refinedAllowed: Bool
+  end
+
+  record SubstitutionOutcome
+    isValid: Bool
+    error: TypeError
+    descriptor: TypeDescriptor
+  end
+
+  -- A plain base type: `kind`, bit `width` (scalars) and nominal `id` (records, choices, type variables).
+  record BaseShape
+    kind: BaseKind
+    width: Int
+    id: Int
+  end
+
+  -- One `expected <- actual` assignment under `arity` bound type variables.
+  record AssignRequest
+    expected: TypeDescriptor
+    actual: TypeDescriptor
+    arity: Int
+  end
+
+  function bareDescriptor(shape: BaseShape) returns TypeDescriptor
+  do
+    return TypeDescriptor(shape.kind, shape.width, shape.id, 0, 0, WrapNone, WrapNone, false)
+  end
+
+  -- `Secret<T>` / `Own<T>`: push `wrap` outside the descriptor's wrappers (a third level is dropped).
+  function wrapIn(descriptor: TypeDescriptor, wrap: WrapKind) returns TypeDescriptor
+  do
+    var updated = descriptor
+    updated.outerWrap = wrap
+    updated.innerWrap = descriptor.outerWrap
+    return updated
+  end
+
+  function withUnit(descriptor: TypeDescriptor, unitId: Int) returns TypeDescriptor
+  do
+    var updated = descriptor
+    updated.unitId = unitId
+    return updated
+  end
+
+  function withRefined(descriptor: TypeDescriptor, refinedId: Int) returns TypeDescriptor
+  do
+    var updated = descriptor
+    updated.refinedId = refinedId
+    return updated
+  end
+
+  function withMust(descriptor: TypeDescriptor, isMust: Bool) returns TypeDescriptor
+  do
+    var updated = descriptor
+    updated.isMust = isMust
+    return updated
+  end
+
+  function integerWidthValid(width: Int) returns Bool
+    ensures result == (width == 8 or width == 16 or width == 32 or width == 64 or width == 128)
+  do
+    return width == 8 or width == 16 or width == 32 or width == 64 or width == 128
+  end
+
+  function floatWidthValid(width: Int) returns Bool
+    ensures result == (width == 32 or width == 64)
+  do
+    return width == 32 or width == 64
+  end
+
+  function wrapStackValid(outerWrap: WrapKind, innerWrap: WrapKind) returns Bool
+    ensures result == (outerWrap != WrapNone or innerWrap == WrapNone)
+  do
+    return outerWrap != WrapNone or innerWrap == WrapNone
+  end
+
+  function scalarCheck(descriptor: TypeDescriptor, rule: ScalarRule) returns TypeVerdict
+    ensures result.isValid == (result.error == NoTypeError)
+    ensures result.isValid == (rule.widthValid and descriptor.nominalId == 0 and not descriptor.isMust and (descriptor.unitId == 0 or rule.unitAllowed) and (descriptor.refinedId == 0 or rule.refinedAllowed))
+  do
+    if not rule.widthValid or descriptor.nominalId != 0 or descriptor.isMust
+      return TypeVerdict(isValid: false, error: InvalidType)
+    end
+    if descriptor.unitId != 0 and not rule.unitAllowed or descriptor.refinedId != 0 and not rule.refinedAllowed
+      return TypeVerdict(isValid: false, error: InvalidType)
+    end
+    return TypeVerdict(isValid: true, error: NoTypeError)
+  end
+
+  function nominalCheck(nominal: TypeDescriptor, isVariable: Bool, arity: Int) returns TypeVerdict
+    ensures result.isValid == (result.error == NoTypeError)
+    ensures result.isValid == (nominal.widthBits == 0 and nominal.nominalId >= 0 and nominal.unitId == 0 and nominal.refinedId == 0 and (not isVariable or nominal.nominalId < arity))
+  do
+    if nominal.widthBits != 0 or nominal.nominalId < 0 or nominal.unitId != 0 or nominal.refinedId != 0
+      return TypeVerdict(isValid: false, error: InvalidType)
+    end
+    if isVariable and nominal.nominalId >= arity
+      return TypeVerdict(isValid: false, error: UnboundTypeVariable)
+    end
+    return TypeVerdict(isValid: true, error: NoTypeError)
+  end
+
+  function typeCheck(descriptor: TypeDescriptor, arity: Int) returns TypeVerdict
+    ensures result.isValid == (result.error == NoTypeError)
+    ensures result.isValid implies wrapStackValid(descriptor.outerWrap, descriptor.innerWrap)
+    ensures result.isValid implies descriptor.base != BaseError
+    ensures result.isValid implies descriptor.unitId >= 0 and descriptor.refinedId >= 0 and not (descriptor.unitId > 0 and descriptor.refinedId > 0)
+  do
+    if not wrapStackValid(descriptor.outerWrap, descriptor.innerWrap) or descriptor.unitId < 0 or descriptor.refinedId < 0 or descriptor.unitId > 0 and descriptor.refinedId > 0
+      return TypeVerdict(isValid: false, error: InvalidType)
+    end
+    match descriptor.base
+      case BaseInteger
+        return scalarCheck(descriptor, ScalarRule(integerWidthValid(descriptor.widthBits), true, true))
+      case BaseUnsigned
+        return scalarCheck(descriptor, ScalarRule(integerWidthValid(descriptor.widthBits), true, true))
+      case BaseFloat
+        return scalarCheck(descriptor, ScalarRule(floatWidthValid(descriptor.widthBits), true, false))
+      case BaseDecimal
+        return scalarCheck(descriptor, ScalarRule(descriptor.widthBits == 0, true, false))
+      case BaseRecord
+        return nominalCheck(descriptor, false, arity)
+      case BaseChoice
+        return nominalCheck(descriptor, false, arity)
+      case BaseTypeVariable
+        return nominalCheck(descriptor, true, arity)
+      case BaseError
+        return TypeVerdict(isValid: false, error: InvalidType)
+      else
+        return scalarCheck(descriptor, ScalarRule(descriptor.widthBits == 0, false, false))
+    end
+  end
+
+  function typeWellFormed(descriptor: TypeDescriptor, arity: Int) returns Bool
+    ensures result == typeCheck(descriptor, arity).isValid
+  do
+    return typeCheck(descriptor, arity).isValid
+  end
+
+  function typeEqual(leftType: TypeDescriptor, rightType: TypeDescriptor) returns Bool
+  do
+    return leftType.base == rightType.base and leftType.widthBits == rightType.widthBits and leftType.nominalId == rightType.nominalId and leftType.unitId == rightType.unitId and leftType.refinedId == rightType.refinedId and leftType.outerWrap == rightType.outerWrap and leftType.innerWrap == rightType.innerWrap and leftType.isMust == rightType.isMust
+  end
+
+  function typeCompatible(expected: TypeDescriptor, actual: TypeDescriptor) returns TypeVerdict
+    ensures result.isValid == (result.error == NoTypeError)
+    ensures result.isValid == (expected.outerWrap == actual.outerWrap and expected.innerWrap == actual.innerWrap and expected.isMust == actual.isMust and expected.base == actual.base and expected.widthBits == actual.widthBits and expected.nominalId == actual.nominalId and expected.unitId == actual.unitId and (expected.outerWrap == WrapNone or expected.refinedId == actual.refinedId))
+    ensures (expected.outerWrap == WrapSecret or expected.innerWrap == WrapSecret) != (actual.outerWrap == WrapSecret or actual.innerWrap == WrapSecret) implies not result.isValid
+  do
+    if hasSecretTaint(expected) != hasSecretTaint(actual)
+      return TypeVerdict(isValid: false, error: SecretMismatch)
+    end
+    if expected.outerWrap != actual.outerWrap or expected.innerWrap != actual.innerWrap
+      return TypeVerdict(isValid: false, error: WrapMismatch)
+    end
+    if expected.isMust != actual.isMust
+      return TypeVerdict(isValid: false, error: MustMismatch)
+    end
+    if expected.base != actual.base
+      return TypeVerdict(isValid: false, error: BaseMismatch)
+    end
+    if expected.widthBits != actual.widthBits
+      return TypeVerdict(isValid: false, error: WidthMismatch)
+    end
+    if expected.nominalId != actual.nominalId
+      return TypeVerdict(isValid: false, error: NominalMismatch)
+    end
+    if expected.unitId != actual.unitId
+      return TypeVerdict(isValid: false, error: UnitMismatch)
+    end
+    if expected.outerWrap != WrapNone and expected.refinedId != actual.refinedId
+      return TypeVerdict(isValid: false, error: RefinedMismatch)
+    end
+    return TypeVerdict(isValid: true, error: NoTypeError)
+  end
+
+  function typeAssignable(request: AssignRequest) returns TypeVerdict
+    ensures result.isValid == (result.error == NoTypeError)
+    ensures result.isValid == (typeCheck(request.expected, request.arity).isValid and typeCheck(request.actual, request.arity).isValid and typeCompatible(request.expected, request.actual).isValid)
+    ensures result.isValid implies request.expected.unitId == request.actual.unitId
+    ensures (request.expected.outerWrap == WrapSecret or request.expected.innerWrap == WrapSecret) != (request.actual.outerWrap == WrapSecret or request.actual.innerWrap == WrapSecret) implies not result.isValid
+  do
+    let expectedCheck = typeCheck(request.expected, request.arity)
+    if not expectedCheck.isValid
+      return expectedCheck
+    end
+    let actualCheck = typeCheck(request.actual, request.arity)
+    if not actualCheck.isValid
+      return actualCheck
+    end
+    return typeCompatible(request.expected, request.actual)
+  end
+
+  function unwrapUnit(descriptor: TypeDescriptor) returns TypeDescriptor
+  do
+    return withUnit(descriptor, 0)
+  end
+
+  function unwrapRefined(descriptor: TypeDescriptor) returns TypeDescriptor
+  do
+    return withRefined(descriptor, 0)
+  end
+
+  function needsDrop(descriptor: TypeDescriptor) returns Bool
+    ensures result == (descriptor.outerWrap == WrapOwn or descriptor.innerWrap == WrapOwn)
+  do
+    return descriptor.outerWrap == WrapOwn or descriptor.innerWrap == WrapOwn
+  end
+
+  function requiresLinearConsume(descriptor: TypeDescriptor) returns Bool
+    ensures result == descriptor.isMust
+  do
+    return descriptor.isMust
+  end
+
+  function hasSecretTaint(descriptor: TypeDescriptor) returns Bool
+    ensures result == (descriptor.outerWrap == WrapSecret or descriptor.innerWrap == WrapSecret)
+  do
+    return descriptor.outerWrap == WrapSecret or descriptor.innerWrap == WrapSecret
+  end
+
+  function substituteTypeVariable(
+    descriptor: TypeDescriptor,
+    variableId: Int,
+    replacement: TypeDescriptor
+  ) returns SubstitutionOutcome
+    ensures result.isValid == (result.error == NoTypeError)
+  do
+    if descriptor.base != BaseTypeVariable or descriptor.nominalId != variableId
+      return SubstitutionOutcome(true, NoTypeError, descriptor)
+    end
+    if descriptor.outerWrap == WrapNone
+      return SubstitutionOutcome(true, NoTypeError, replacement)
+    end
+    if descriptor.innerWrap == WrapNone and (replacement.outerWrap == WrapNone or replacement.innerWrap == WrapNone)
+      return SubstitutionOutcome(true, NoTypeError, wrapIn(replacement, descriptor.outerWrap))
+    end
+    if descriptor.innerWrap != WrapNone and replacement.outerWrap == WrapNone
+      return SubstitutionOutcome(true, NoTypeError, wrapIn(wrapIn(replacement, descriptor.innerWrap), descriptor.outerWrap))
+    end
+    return SubstitutionOutcome(false, WrapTooDeep, bareDescriptor(BaseShape(BaseError, 0, 0)))
+  end
+
+  law typeEqualEquivalence(firstType: TypeDescriptor, secondType: TypeDescriptor, thirdType: TypeDescriptor)
+    ensures typeEqual(firstType, firstType)
+    ensures typeEqual(firstType, secondType) == typeEqual(secondType, firstType)
+    ensures typeEqual(firstType, secondType) and typeEqual(secondType, thirdType) implies typeEqual(firstType, thirdType)
+  end
+
+  law widthsAndTraitsExact(width: Int, descriptor: TypeDescriptor)
+    ensures integerWidthValid(width) == (width == 8 or width == 16 or width == 32 or width == 64 or width == 128)
+    ensures floatWidthValid(width) == (width == 32 or width == 64)
+    ensures typeWellFormed(bareDescriptor(BaseShape(BaseInteger, width, 0)), 0) == integerWidthValid(width)
+    ensures needsDrop(descriptor) == (descriptor.outerWrap == WrapOwn or descriptor.innerWrap == WrapOwn)
+    ensures hasSecretTaint(descriptor) == (descriptor.outerWrap == WrapSecret or descriptor.innerWrap == WrapSecret)
+    ensures requiresLinearConsume(descriptor) == descriptor.isMust
+  end
+
+  law assignableDomainAndReflexive(expected: TypeDescriptor, actual: TypeDescriptor, arity: Int)
+    ensures not typeCheck(expected, arity).isValid or not typeCheck(actual, arity).isValid implies not typeAssignable(AssignRequest(expected, actual, arity)).isValid
+    ensures typeCheck(expected, arity).isValid implies typeAssignable(AssignRequest(expected, expected, arity)).isValid
+  end
+
+  law distinctUnitsRejected(leftType: TypeDescriptor, rightType: TypeDescriptor, arity: Int)
+    requires leftType.unitId != rightType.unitId
+    ensures not typeEqual(leftType, rightType)
+    ensures not typeAssignable(AssignRequest(leftType, rightType, arity)).isValid
+    ensures not typeAssignable(AssignRequest(rightType, leftType, arity)).isValid
+  end
+
+  law secretMismatchRejected(leftType: TypeDescriptor, rightType: TypeDescriptor, arity: Int)
+    requires (leftType.outerWrap == WrapSecret or leftType.innerWrap == WrapSecret) != (rightType.outerWrap == WrapSecret or rightType.innerWrap == WrapSecret)
+    ensures not typeAssignable(AssignRequest(leftType, rightType, arity)).isValid
+  end
+
+  law refinedRules(refinedId: Int, outerWrap: WrapKind)
+    requires refinedId > 0
+    requires outerWrap != WrapNone
+    ensures typeAssignable(AssignRequest(withRefined(bareDescriptor(BaseShape(BaseInteger, 64, 0)), refinedId), bareDescriptor(BaseShape(BaseInteger, 64, 0)), 0)).isValid
+    ensures typeAssignable(AssignRequest(bareDescriptor(BaseShape(BaseInteger, 64, 0)), withRefined(bareDescriptor(BaseShape(BaseInteger, 64, 0)), refinedId), 0)).isValid
+    ensures typeAssignable(AssignRequest(wrapIn(withRefined(bareDescriptor(BaseShape(BaseInteger, 64, 0)), refinedId), outerWrap), wrapIn(bareDescriptor(BaseShape(BaseInteger, 64, 0)), outerWrap), 0)).error == RefinedMismatch
+  end
+
+  law wrapperDepthAndOrderDistinct(id: Int, isMust: Bool)
+    requires id >= 0
+    ensures not typeEqual(withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, id)), WrapSecret), WrapSecret), isMust), withMust(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, id)), WrapSecret), isMust))
+    ensures not typeEqual(withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, id)), WrapSecret), WrapOwn), isMust), withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, id)), WrapOwn), WrapSecret), isMust))
+    ensures not typeAssignable(AssignRequest(withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, id)), WrapSecret), WrapOwn), isMust), withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, id)), WrapOwn), WrapSecret), isMust), 0)).isValid
+  end
+
+  law unwrapPreservesWrappers(descriptor: TypeDescriptor)
+    ensures typeEqual(unwrapUnit(unwrapUnit(descriptor)), unwrapUnit(descriptor))
+    ensures typeEqual(unwrapRefined(unwrapRefined(descriptor)), unwrapRefined(descriptor))
+    ensures unwrapUnit(descriptor).outerWrap == descriptor.outerWrap and unwrapUnit(descriptor).innerWrap == descriptor.innerWrap and unwrapUnit(descriptor).isMust == descriptor.isMust
+    ensures unwrapRefined(descriptor).outerWrap == descriptor.outerWrap and unwrapRefined(descriptor).innerWrap == descriptor.innerWrap and unwrapRefined(descriptor).unitId == descriptor.unitId
+  end
+
+  law substitutionNonMatchingUnchanged(descriptor: TypeDescriptor, variableId: Int, replacement: TypeDescriptor)
+    requires descriptor.base != BaseTypeVariable or descriptor.nominalId != variableId
+    ensures substituteTypeVariable(descriptor, variableId, replacement).isValid
+    ensures typeEqual(substituteTypeVariable(descriptor, variableId, replacement).descriptor, descriptor)
+  end
+
+  law substitutionOrderAndOverflow(variableId: Int, outerWrap: WrapKind, replacementWrap: WrapKind, isMust: Bool, replacementMust: Bool)
+    requires outerWrap != WrapNone
+    ensures substituteTypeVariable(withMust(wrapIn(bareDescriptor(BaseShape(BaseTypeVariable, 0, variableId)), outerWrap), isMust), variableId, withMust(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, 1)), replacementWrap), replacementMust)).isValid
+    ensures substituteTypeVariable(withMust(wrapIn(bareDescriptor(BaseShape(BaseTypeVariable, 0, variableId)), outerWrap), isMust), variableId, withMust(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, 1)), replacementWrap), replacementMust)).descriptor.outerWrap == outerWrap
+    ensures substituteTypeVariable(withMust(wrapIn(bareDescriptor(BaseShape(BaseTypeVariable, 0, variableId)), outerWrap), isMust), variableId, withMust(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, 1)), replacementWrap), replacementMust)).descriptor.innerWrap == replacementWrap
+    ensures substituteTypeVariable(withMust(wrapIn(bareDescriptor(BaseShape(BaseTypeVariable, 0, variableId)), outerWrap), isMust), variableId, withMust(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, 1)), replacementWrap), replacementMust)).descriptor.isMust == replacementMust
+    ensures replacementWrap != WrapNone implies substituteTypeVariable(withMust(wrapIn(bareDescriptor(BaseShape(BaseTypeVariable, 0, variableId)), outerWrap), isMust), variableId, withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseRecord, 0, 1)), outerWrap), replacementWrap), replacementMust)).error == WrapTooDeep
+  end
+
+  test "well-formedness, invalid widths, wrapper stack and malformed assignment rejection" effects none
+  do
+    let plainInt64 = bareDescriptor(BaseShape(BaseInteger, 64, 0))
+    assert(typeWellFormed(plainInt64, 0) and typeWellFormed(bareDescriptor(BaseShape(BaseUnsigned, 128, 0)), 0) and typeWellFormed(bareDescriptor(BaseShape(BaseFloat, 32, 0)), 0) and typeWellFormed(bareDescriptor(BaseShape(BaseDecimal, 0, 0)), 0))
+    assert(typeWellFormed(bareDescriptor(BaseShape(BaseUnit, 0, 0)), 0) and typeWellFormed(bareDescriptor(BaseShape(BaseBool, 0, 0)), 0) and typeWellFormed(bareDescriptor(BaseShape(BaseString, 0, 0)), 0) and typeWellFormed(bareDescriptor(BaseShape(BaseRecord, 0, 3)), 0))
+    assert(typeWellFormed(bareDescriptor(BaseShape(BaseChoice, 0, 7)), 0) and typeWellFormed(withMust(wrapIn(wrapIn(bareDescriptor(BaseShape(BaseTypeVariable, 0, 1)), WrapOwn), WrapSecret), true), 2))
+    assert(typeCheck(bareDescriptor(BaseShape(BaseTypeVariable, 0, 2)), 2).error == UnboundTypeVariable and typeCheck(bareDescriptor(BaseShape(BaseError, 0, 0)), 0).error == InvalidType and typeCheck(bareDescriptor(BaseShape(BaseInteger, 24, 0)), 0).error == InvalidType and typeCheck(bareDescriptor(BaseShape(BaseInteger, 48, 0)), 0).error == InvalidType)
+    assert(typeCheck(bareDescriptor(BaseShape(BaseFloat, 16, 0)), 0).error == InvalidType and typeCheck(bareDescriptor(BaseShape(BaseRecord, 0, -1)), 0).error == InvalidType and typeCheck(wrapIn(wrapIn(plainInt64, WrapSecret), WrapNone), 0).error == InvalidType)
+    assert(not typeWellFormed(withRefined(withUnit(plainInt64, 1), 1), 0) and not typeWellFormed(withMust(bareDescriptor(BaseShape(BaseBool, 0, 0)), true), 0) and not typeWellFormed(withRefined(bareDescriptor(BaseShape(BaseFloat, 64, 0)), 1), 0) and not typeWellFormed(withUnit(bareDescriptor(BaseShape(BaseString, 0, 0)), 1), 0))
+    assert(typeAssignable(AssignRequest(bareDescriptor(BaseShape(BaseInteger, 24, 0)), bareDescriptor(BaseShape(BaseInteger, 24, 0)), 0)).error == InvalidType and typeAssignable(AssignRequest(plainInt64, withRefined(plainInt64, -1), 0)).error == InvalidType and typeAssignable(AssignRequest(bareDescriptor(BaseShape(BaseTypeVariable, 0, 2)), bareDescriptor(BaseShape(BaseTypeVariable, 0, 2)), 2)).error == UnboundTypeVariable)
+  end
+
+  test "units, refined aliases, wrapper depth/order, drop/taint and substitution" effects none
+  do
+    let plainInt64 = bareDescriptor(BaseShape(BaseInteger, 64, 0))
+    let cents = withUnit(plainInt64, 1)
+    let port = withRefined(plainInt64, 1)
+    let secretInt64 = wrapIn(plainInt64, WrapSecret)
+    let doubleSecretInt64 = wrapIn(secretInt64, WrapSecret)
+    let ownInt64 = wrapIn(plainInt64, WrapOwn)
+    let ownSecretInt64 = wrapIn(secretInt64, WrapOwn)
+    let secretOwnInt64 = wrapIn(ownInt64, WrapSecret)
+    let secretPort = wrapIn(port, WrapSecret)
+    let typeVariable0 = bareDescriptor(BaseShape(BaseTypeVariable, 0, 0))
+    assert(typeEqual(cents, cents) and not typeEqual(cents, plainInt64) and not typeEqual(cents, withUnit(plainInt64, 2)) and typeAssignable(AssignRequest(cents, withUnit(plainInt64, 2), 0)).error == UnitMismatch and typeAssignable(AssignRequest(plainInt64, cents, 0)).error == UnitMismatch)
+    assert(typeAssignable(AssignRequest(port, plainInt64, 0)).isValid and typeAssignable(AssignRequest(plainInt64, port, 0)).isValid and not typeEqual(port, plainInt64) and typeAssignable(AssignRequest(secretPort, secretInt64, 0)).error == RefinedMismatch)
+    assert(typeAssignable(AssignRequest(secretInt64, plainInt64, 0)).error == SecretMismatch and typeAssignable(AssignRequest(plainInt64, secretInt64, 0)).error == SecretMismatch)
+    assert(typeAssignable(AssignRequest(doubleSecretInt64, secretInt64, 0)).error == WrapMismatch and typeAssignable(AssignRequest(wrapIn(ownInt64, WrapOwn), ownInt64, 0)).error == WrapMismatch and typeAssignable(AssignRequest(ownSecretInt64, secretOwnInt64, 0)).error == WrapMismatch)
+    assert(typeAssignable(AssignRequest(doubleSecretInt64, doubleSecretInt64, 0)).isValid and typeAssignable(AssignRequest(ownSecretInt64, ownSecretInt64, 0)).isValid)
+    assert(typeAssignable(AssignRequest(plainInt64, bareDescriptor(BaseShape(BaseUnsigned, 64, 0)), 0)).error == BaseMismatch and typeAssignable(AssignRequest(plainInt64, bareDescriptor(BaseShape(BaseInteger, 32, 0)), 0)).error == WidthMismatch)
+    assert(typeAssignable(AssignRequest(bareDescriptor(BaseShape(BaseRecord, 0, 3)), bareDescriptor(BaseShape(BaseRecord, 0, 4)), 0)).error == NominalMismatch and typeAssignable(AssignRequest(withMust(typeVariable0, true), typeVariable0, 1)).error == MustMismatch and typeEqual(unwrapUnit(cents), plainInt64) and typeEqual(unwrapRefined(secretPort), secretInt64))
+    let mustRecord = withMust(bareDescriptor(BaseShape(BaseRecord, 0, 3)), true)
+    assert(needsDrop(ownSecretInt64) and hasSecretTaint(ownSecretInt64) and not requiresLinearConsume(ownSecretInt64) and requiresLinearConsume(mustRecord) and not needsDrop(secretInt64) and not hasSecretTaint(ownInt64))
+    let substitutedSecret = substituteTypeVariable(wrapIn(typeVariable0, WrapSecret), 0, secretInt64)
+    assert(substitutedSecret.isValid and typeEqual(substitutedSecret.descriptor, doubleSecretInt64) and not typeEqual(substitutedSecret.descriptor, secretInt64))
+    let substitutedOwn = substituteTypeVariable(wrapIn(typeVariable0, WrapOwn), 0, secretInt64)
+    assert(substitutedOwn.isValid and typeEqual(substitutedOwn.descriptor, ownSecretInt64) and not typeEqual(substitutedOwn.descriptor, secretOwnInt64) and substituteTypeVariable(wrapIn(typeVariable0, WrapSecret), 0, doubleSecretInt64).error == WrapTooDeep)
+    assert(typeEqual(substituteTypeVariable(withMust(typeVariable0, true), 0, plainInt64).descriptor, plainInt64) and typeEqual(substituteTypeVariable(ownSecretInt64, 0, mustRecord).descriptor, ownSecretInt64))
+  end
+end

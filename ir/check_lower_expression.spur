@@ -1,0 +1,361 @@
+namespace ir.check_lower_expression
+  use types::mir
+
+  use ir::arith_origin
+
+  use ir::mir_util
+
+  use kernels::mir_verify
+
+  use ir::opt_constants
+
+  use ir::opt_ranges
+
+  use ir::check_lower_state
+
+  use ir::check_lower_guards
+
+  use ir::verify_expression
+
+  use util::text
+
+  function expandOperation(edit state: RewriteState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    let valueType = expression.valueType
+    match expression.kind
+      case MirExpressionCast(operand)
+        let value = unbox(operand)
+        guardCast(edit state, value, valueType)
+        return rawOperation(RawCast, singletonSequence(value), valueType)
+      case MirExpressionArrayGet(array, index)
+        if state.arithmeticOnly
+          return expression
+        end
+        let sequence = unbox(array)
+        let offset = unbox(index)
+        guardIndex(edit state, sequence, offset)
+        return rawOperation(RawArrayGet, operands(sequence, offset), valueType)
+      case MirExpressionView(_, arguments)
+        if state.arithmeticOnly
+          return expression
+        end
+        return lowerView(edit state, expression, arguments)
+      else
+        match valueType
+          case MirTypeInteger(width)
+            match expression.kind
+              case MirExpressionBinary(operator, left, right)
+                return lowerIntegerPair(edit state, ArithmeticPair(width, unbox(left), unbox(right)), operator)
+              case MirExpressionUnary(_, operand)
+                let pair = ArithmeticPair(width, integerOf(valueType, 0), unbox(operand))
+                return lowerWrapping(edit state, pair, MirWrappingSubtract)
+              case MirExpressionRotate(towardLeft, value, count)
+                let intrinsic = if towardLeft
+                  RawRotateLeft
+                else
+                  RawRotateRight
+                end
+                return lowerCount(edit state, ArithmeticPair(width, unbox(value), unbox(count)), intrinsic)
+              else
+                state.error = ErrorUnloweredCheckedOperation
+            end
+          else
+            state.error = ErrorUnloweredCheckedOperation
+        end
+    end
+    return expression
+  end
+
+  private function hasCertifiedOrigin(origins: MirSeq<String>, origin: String) returns Bool effects [alloc]
+  do
+    if origin == ""
+      return false
+    end
+    var cursor = origins
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head) == origin
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function optimizeFoldAndMark(edit state: RewriteState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    let canFold = match expression.kind
+      case MirExpressionBinary(_, _, _)
+        true
+      case MirExpressionUnary(_, _)
+        true
+      case MirExpressionCast(_)
+        true
+      case MirExpressionWrapping(_, _, _)
+        true
+      case MirExpressionRotate(_, _, _)
+        true
+      case MirExpressionBitCount(_, _)
+        true
+      else
+        false
+    end
+    if not canFold
+      return expression
+    end
+    let folded = foldLiteral(expression)
+    let marked = markSafe(state.facts, folded)
+    if marked != expression
+      state.changed = true
+      return marked
+    end
+    return expression
+  end
+
+  function rewriteExpression(edit state: RewriteState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    if state.optimizing
+      match expression.kind
+        case MirExpressionInteger(_)
+          return expression
+        case MirExpressionFloat(_)
+          return expression
+        case MirExpressionBool(_)
+          return expression
+        case MirExpressionString(_)
+          return expression
+        case MirExpressionDecimalLiteral(_)
+          return expression
+        case MirExpressionZero
+          return expression
+        case MirExpressionLocal(_)
+          return expression
+        else
+      end
+      let rewritten = rewriteChildren(edit state, expression)
+      return optimizeFoldAndMark(edit state, rewritten)
+    end
+    requireType(edit state, expression.valueType)
+    let origin = if state.contractDepth > 0 or not expandChecks(state)
+      ""
+    else
+      match expression.kind
+        case MirExpressionCast(_)
+          castOrigin(expression, state.tempOrigins)
+        else
+          arithmeticOrigin(expression, state.tempOrigins)
+      end
+    end
+    let rewritten = rewriteChildren(edit state, expression)
+    if expandChecks(state) and needsExpansion(rewritten)
+      if state.filterOrigins and not hasCertifiedOrigin(state.certifiedOrigins, origin)
+        return rewritten
+      end
+      let savedOrigin = state.currentOrigin
+      state.currentOrigin = origin
+      let expanded = expandOperation(edit state, rewritten)
+      state.currentOrigin = savedOrigin
+      return expanded
+    end
+    return rewritten
+  end
+
+  function rewriteOperand(edit state: RewriteState, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let child = rewriteExpression(edit state, value)
+    return materialize(edit state, child)
+  end
+
+  -- Keep the right preamble on its original edge, including any call or trap.
+  function conditionalOperand(
+    edit state: RewriteState,
+    operator: MirBinaryOperator,
+    operandsPair: MirExpressionKind
+  ) returns MirExpression
+    effects [alloc]
+  do
+    match operandsPair
+      case MirExpressionBinary(_, left, right)
+        let condition = unbox(left)
+        let name = "$checked." + integerText(state.nextLocal)
+        state.nextLocal = state.nextLocal + 1
+        let initial = mirExpressionOf(MirExpressionBool(value: operator != MirOperatorAnd), MirTypeBool)
+        emitStatement(edit state, MirLet(name: name, valueType: MirTypeBool, value: initial))
+        let outer = state.pending
+        state.pending = MirNil
+        let value = rewriteExpression(edit state, unbox(right))
+        emitStatement(edit state, MirAssign(place: PlaceLocal(name: name, valueType: MirTypeBool), value: value))
+        let branch = orderedMir(state.pending)
+        state.pending = outer
+        if operator == MirOperatorOr
+          emitStatement(edit state, MirIf(condition: condition, thenBody: MirNil, elseBody: branch))
+        else
+          emitStatement(edit state, MirIf(condition: condition, thenBody: branch, elseBody: MirNil))
+        end
+        return mirExpressionOf(MirExpressionLocal(name: name), MirTypeBool)
+      else
+        state.error = ErrorTypeMismatch
+        return mirExpressionOf(operandsPair, MirTypeBool)
+    end
+  end
+
+  private function rewriteCompositeChildren(edit state: RewriteState, expression: MirExpression) returns MirExpressionKind
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionArrayLiteral(elements)
+        let rewritten = rewriteElements(edit state, elements)
+        if not state.optimizing or state.changed
+          return MirExpressionArrayLiteral(elements: rewritten)
+        end
+      case MirExpressionFloatMath(operator, arguments)
+        let rewritten = rewriteElements(edit state, arguments)
+        if not state.optimizing or state.changed
+          return MirExpressionFloatMath(operator: operator, arguments: rewritten)
+        end
+      case MirExpressionRecord(name, fields)
+        let rewritten = rewriteFields(edit state, fields)
+        if not state.optimizing or state.changed
+          return MirExpressionRecord(name: name, fields: rewritten)
+        end
+      case MirExpressionVariant(name, tag, fields)
+        let rewritten = rewriteFields(edit state, fields)
+        if not state.optimizing or state.changed
+          return MirExpressionVariant(choiceName: name, tag: tag, fields: rewritten)
+        end
+      case MirExpressionView(operator, arguments)
+        if operator == MirViewAsSlice or operator == MirViewAsStringSlice
+          match arguments
+            case MirCons(head, _)
+              let base = rewriteExpression(edit state, unbox(head))
+              if not state.optimizing or state.changed
+                return MirExpressionView(operator: operator, arguments: singletonSequence(base))
+              end
+            case MirNil
+              state.error = ErrorTypeMismatch
+          end
+        else
+          let rewritten = rewriteElements(edit state, arguments)
+          if not state.optimizing or state.changed
+            return MirExpressionView(operator: operator, arguments: rewritten)
+          end
+        end
+      case MirExpressionCall(callee, arguments)
+        let rewritten = rewriteArguments(edit state, arguments)
+        state.facts = MirNil
+        if not state.optimizing or state.changed
+          return MirExpressionCall(callee: callee, arguments: rewritten)
+        end
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        let rewrittenArguments: MirSeq<MirExpression> = if symbol == ir::memory_operations::memorySwapSymbol() or symbol == ir::memory_slice_operations::memoryReallocateSymbol()
+          match arguments
+            case MirCons(head, tail)
+              let target = rewriteExpression(edit state, unbox(head))
+              let rest = rewriteElements(edit state, unbox(tail))
+              if state.optimizing and not state.changed
+                arguments
+              else
+                MirCons(head: own(target), tail: own(rest))
+              end
+            case MirNil
+              MirNil
+          end
+        else
+          rewriteElements(edit state, arguments)
+        end
+        state.facts = MirNil
+        if not state.optimizing or state.changed
+          return MirExpressionRuntime(symbol: symbol, arguments: rewrittenArguments, checkError: checkError)
+        end
+      case MirExpressionOwnNew(value)
+        let inner = rewriteExpression(edit state, unbox(value))
+        if not state.optimizing or state.changed
+          return MirExpressionOwnNew(value: own(inner))
+        end
+      case MirExpressionUnbox(boxed, consumeBox)
+        let inner = rewriteExpression(edit state, unbox(boxed))
+        if not state.optimizing or state.changed
+          return MirExpressionUnbox(boxed: own(inner), consumeBox: consumeBox)
+        end
+      case MirExpressionDeepClone(value)
+        let inner = rewriteExpression(edit state, unbox(value))
+        if not state.optimizing or state.changed
+          return MirExpressionDeepClone(value: own(inner))
+        end
+      else
+    end
+    return expression.kind
+  end
+
+  function rewriteChildren(edit state: RewriteState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    let priorChanged = state.changed
+    if state.optimizing
+      state.changed = false
+    end
+    var kind = expression.kind
+    match expression.kind
+      case MirExpressionField(base, field)
+        let inner = rewriteExpression(edit state, unbox(base))
+        if not state.optimizing or state.changed
+          kind = MirExpressionField(base: own(inner), field: field)
+        end
+      case MirExpressionUnary(operator, operand)
+        let inner = rewriteOperand(edit state, unbox(operand))
+        if not state.optimizing or state.changed
+          kind = MirExpressionUnary(operator: operator, operand: own(inner))
+        end
+      case MirExpressionBinary(operator, left, right)
+        let first = rewriteOperand(edit state, unbox(left))
+        if expandChecks(state) and (operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies)
+          return conditionalOperand(edit state, operator, MirExpressionBinary(operator: operator, left: own(first), right: right))
+        end
+        let second = rewriteOperand(edit state, unbox(right))
+        if not state.optimizing or state.changed
+          kind = MirExpressionBinary(operator: operator, left: own(first), right: own(second))
+        end
+      case MirExpressionCast(operand)
+        let inner = rewriteOperand(edit state, unbox(operand))
+        if not state.optimizing or state.changed
+          kind = MirExpressionCast(operand: own(inner))
+        end
+      case MirExpressionRotate(towardLeft, value, count)
+        let first = rewriteOperand(edit state, unbox(value))
+        let second = rewriteOperand(edit state, unbox(count))
+        if not state.optimizing or state.changed
+          kind = MirExpressionRotate(rotateLeft: towardLeft, value: own(first), count: own(second))
+        end
+      case MirExpressionBitCount(operation, operand)
+        let inner = rewriteExpression(edit state, unbox(operand))
+        if not state.optimizing or state.changed
+          kind = MirExpressionBitCount(kind: operation, operand: own(inner))
+        end
+      case MirExpressionWrapping(operator, left, right)
+        let first = rewriteOperand(edit state, unbox(left))
+        let second = rewriteOperand(edit state, unbox(right))
+        if not state.optimizing or state.changed
+          kind = MirExpressionWrapping(operator: operator, left: own(first), right: own(second))
+        end
+      case MirExpressionArrayGet(array, index)
+        let first = rewriteOperand(edit state, unbox(array))
+        let second = rewriteOperand(edit state, unbox(index))
+        if not state.optimizing or state.changed
+          kind = MirExpressionArrayGet(array: own(first), index: own(second))
+        end
+      else
+        kind = rewriteCompositeChildren(edit state, expression)
+    end
+    if state.optimizing
+      let localChanged = state.changed
+      state.changed = priorChanged or localChanged
+      if not localChanged
+        return expression
+      end
+    end
+    return mirExpressionOf(kind, expression.valueType)
+  end
+end

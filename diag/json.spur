@@ -1,0 +1,183 @@
+namespace diag.json
+  use util::text
+
+  use types::span
+
+  use types::diag
+
+  -- Stage 0 `--diag-format=json` serializer (`spur-cli/src/source/diag.rs`). Stage 0 builds
+  -- `{"diagnostics":[...]}` with `serde_json::json!` (sorted keys, compact, `null` for `None`),
+  -- so every object here emits keys in byte order with no whitespace. The Stage 0 keys
+  -- `symbol` and `suggestion` (= `hint`) are kept so Stage 0 consumers keep working.
+  -- RFC 8259 escape for byte `byte`, or "" when `byte` is copied verbatim: serde_json's short forms
+  -- `\b \t \n \f \r` (bytes 8..13 except 11, read from `shortForms`), else `\u00XX`.
+  function jsonEscapeByte(byte: Int) returns String effects [alloc]
+  do
+    if byte == 34
+      return "\\\""
+    end
+    if byte == 92
+      return "\\\\"
+    end
+    if byte < 0 or byte >= 32
+      return ""
+    end
+    let shortForms = "btn.fr"
+    if byte >= 8 and byte <= 13 and byte != 11
+      return "\\" + stringSlice(shortForms, byte - 8, byte - 7)
+    end
+    return "\\u00" + hexDigitChar(byte / 16) + hexDigitChar(byte % 16)
+  end
+
+  -- Escapes `text` for a JSON string body; non-ASCII UTF-8 runs are copied unchanged.
+  function escapeJsonString(text: String) returns String effects [alloc]
+  do
+    let length = stringLength(text)
+    var out = ""
+    var runStart = 0
+    for index in 0..length
+      let escaped = jsonEscapeByte(stringByteAt(text, index))
+      if stringLength(escaped) > 0
+        out = out + stringSlice(text, runStart, index) + escaped
+        runStart = index + 1
+      end
+    end
+    return out + stringSlice(text, runStart, length)
+  end
+
+  function jsonString(text: String) returns String effects [alloc]
+  do
+    return "\"" + escapeJsonString(text) + "\""
+  end
+
+  function jsonOptString(value: Option<String>) returns String effects [alloc]
+  do
+    return match value
+      case Some(text)
+        jsonString(text)
+      case None
+        "null"
+    end
+  end
+
+  function jsonField(key: String, value: String) returns String effects [alloc]
+  do
+    return jsonString(key) + ":" + value
+  end
+
+  -- `{"col":..,"endOffset":..,"file":..,"line":..,"startOffset":..}` (sorted keys).
+  function renderSpanJson(fileName: String, span: Span) returns String effects [alloc]
+  do
+    return "{" + jsonField("col", integerText(span.column as Int)) + "," + jsonField("endOffset", integerText(span.endOffset as Int)) + "," + jsonField("file", jsonString(fileName)) + "," + jsonField("line", integerText(span.line as Int)) + "," + jsonField("startOffset", integerText(span.startOffset as Int)) + "}"
+  end
+
+  -- One diagnostic object: span fields flattened, Stage 0 `symbol` / `suggestion` kept, sorted keys.
+  function renderDiagnosticJson(fileName: String, diagnostic: Diagnostic) returns String effects [alloc]
+  do
+    let span = diagnostic.span
+    let head = "{" + jsonField("code", integerText(diagnostic.code as Int)) + "," + jsonField("col", integerText(span.column as Int)) + "," + jsonField("endOffset", integerText(span.endOffset as Int)) + "," + jsonField("file", jsonString(fileName))
+    let mid = "," + jsonField("hint", jsonOptString(diagnostic.hint)) + "," + jsonField("line", integerText(span.line as Int)) + "," + jsonField("message", jsonString(diagnostic.message)) + "," + jsonField("secondary", jsonOptString(diagnostic.secondary))
+    let tail = "," + jsonField("severity", jsonString(severityLabel(diagnostic.severity))) + "," + jsonField("startOffset", integerText(span.startOffset as Int)) + "," + jsonField("suggestion", jsonOptString(diagnostic.hint)) + "," + jsonField("symbol", jsonOptString(diagnostic.symbol)) + "}"
+    return head + mid + tail
+  end
+
+  -- Stage 0 envelope `{"diagnostics":[...]}` (compact, no trailing newline).
+  function renderDiagnosticsJson(fileName: String, diagnostics: List<Diagnostic>) returns String effects [alloc]
+  do
+    var items = ""
+    for index in 0..listLength(diagnostics)
+      if index > 0
+        items = items + ","
+      end
+      items = items + renderDiagnosticJson(fileName, listGet(diagnostics, index))
+    end
+    return "{\"diagnostics\":[" + items + "]}"
+  end
+
+  test "diag.json escapes quotes, backslashes, whitespace and control bytes" effects [alloc]
+  do
+    assertEq(escapeJsonString(""), "")
+    assertEq(escapeJsonString("plain text"), "plain text")
+    assertEq(escapeJsonString("say \"hi\""), "say \\\"hi\\\"")
+    assertEq(escapeJsonString("a\\b"), "a\\\\b")
+    assertEq(escapeJsonString("l1\nl2\r\n\tx"), "l1\\nl2\\r\\n\\tx")
+    var raw = bytesNew()
+    bytesPush(edit raw, 0)
+    bytesPush(edit raw, 1)
+    bytesPush(edit raw, 8)
+    bytesPush(edit raw, 12)
+    bytesPush(edit raw, 27)
+    bytesPush(edit raw, 31)
+    bytesPush(edit raw, 127)
+    assertEq(escapeJsonString(bytesToString(raw)), "\\u0000\\u0001\\b\\f\\u001b\\u001f" + stringSlice(bytesToString(raw), 6, 7))
+    assertEq(escapeJsonString("é—\"ok\""), "é—\\\"ok\\\"")
+    assertEq(jsonString("q\""), "\"q\\\"\"")
+    assertEq(jsonOptString(None), "null")
+    assertEq(jsonOptString(Some("a\tb")), "\"a\\tb\"")
+  end
+
+  test "diag.json renders spans and diagnostics with Some/None hint and secondary" effects [alloc]
+  do
+    let span = Span(file: 1, line: 3, column: 5, startOffset: 10, endOffset: 14)
+    assertEq(renderSpanJson("src/a.spur", span), "{\"col\":5,\"endOffset\":14,\"file\":\"src/a.spur\",\"line\":3,\"startOffset\":10}")
+    let error = makeError(101, span, "unconsumed linear `Result` \"r\"")
+    let bare = "{\"code\":101,\"col\":5,\"endOffset\":14,\"file\":\"a.spur\",\"hint\":null,\"line\":3,\"message\":\"unconsumed linear `Result` \\\"r\\\"\",\"secondary\":null,\"severity\":\"error\",\"startOffset\":10,\"suggestion\":null,\"symbol\":null}"
+    assertEq(renderDiagnosticJson("a.spur", error), bare)
+    let full = withSecondary(withHint(error, "use `match r`\nthen consume"), "created\there")
+    let want = "{\"code\":101,\"col\":5,\"endOffset\":14,\"file\":\"a.spur\",\"hint\":\"use `match r`\\nthen consume\",\"line\":3,\"message\":\"unconsumed linear `Result` \\\"r\\\"\",\"secondary\":\"created\\there\",\"severity\":\"error\",\"startOffset\":10,\"suggestion\":\"use `match r`\\nthen consume\",\"symbol\":null}"
+    assertEq(renderDiagnosticJson("a.spur", full), want)
+    let warning = makeWarning(7, dummySpan(), "w")
+    let named = renderDiagnosticJson("a.spur", withSymbol(error, "foo"))
+    assertEq(named, "{\"code\":101,\"col\":5,\"endOffset\":14,\"file\":\"a.spur\",\"hint\":null,\"line\":3,\"message\":\"unconsumed linear `Result` \\\"r\\\"\",\"secondary\":null,\"severity\":\"error\",\"startOffset\":10,\"suggestion\":null,\"symbol\":\"foo\"}")
+    assert(containsText(renderDiagnosticJson("a.spur", withSymbol(error, "a\"b")), "\"symbol\":\"a\\\"b\"}"))
+    assertEq(renderDiagnosticJson("C:\\x.spur", warning), "{\"code\":7,\"col\":0,\"endOffset\":0,\"file\":\"C:\\\\x.spur\",\"hint\":null,\"line\":0,\"message\":\"w\",\"secondary\":null,\"severity\":\"warning\",\"startOffset\":0,\"suggestion\":null,\"symbol\":null}")
+  end
+
+  test "diag.json renders the Stage 0 diagnostics envelope for zero, one and many diags" effects [alloc]
+  do
+    let empty: List<Diagnostic> = listNew()
+    assertEq(renderDiagnosticsJson("a.spur", empty), "{\"diagnostics\":[]}")
+    let span = Span(file: 0, line: 1, column: 2, startOffset: 1, endOffset: 2)
+    let first = makeError(1, span, "first")
+    let second = withHint(makeNote(2, span, "second"), "h")
+    var one: List<Diagnostic> = listNew()
+    listPush(edit one, first)
+    assertEq(renderDiagnosticsJson("a.spur", one), "{\"diagnostics\":[" + renderDiagnosticJson("a.spur", first) + "]}")
+    var many: List<Diagnostic> = listNew()
+    listPush(edit many, first)
+    listPush(edit many, second)
+    listPush(edit many, first)
+    let firstJson = renderDiagnosticJson("a.spur", first)
+    let secondJson = renderDiagnosticJson("a.spur", second)
+    assertEq(renderDiagnosticsJson("a.spur", many), "{\"diagnostics\":[" + firstJson + "," + secondJson + "," + firstJson + "]}")
+    assertEq(secondJson, "{\"code\":2,\"col\":2,\"endOffset\":2,\"file\":\"a.spur\",\"hint\":\"h\",\"line\":1,\"message\":\"second\",\"secondary\":null,\"severity\":\"note\",\"startOffset\":1,\"suggestion\":\"h\",\"symbol\":null}")
+  end
+
+  test "diag.json escapes every control byte 0x00..0x1F" effects [alloc]
+  do
+    for byte in 0..32
+      var raw = bytesNew()
+      bytesPush(edit raw, byte as UInt8)
+      var want = "\\u00" + hexDigitChar(byte / 16) + hexDigitChar(byte % 16)
+      if byte == 8
+        want = "\\b"
+      end
+      if byte == 9
+        want = "\\t"
+      end
+      if byte == 10
+        want = "\\n"
+      end
+      if byte == 12
+        want = "\\f"
+      end
+      if byte == 13
+        want = "\\r"
+      end
+      assertEq(escapeJsonString(bytesToString(raw)), want)
+      assertEq(jsonEscapeByte(byte), want)
+    end
+    assertEq(jsonEscapeByte(32), "")
+    assertEq(jsonEscapeByte(127), "")
+  end
+end

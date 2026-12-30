@@ -1,0 +1,149 @@
+namespace backends.vm.memory_vm_tests
+  use backends::vm::integer
+
+  use backends::vm::memory_heap
+
+  use backends::vm::memory_operations
+
+  use backends::vm::value
+
+  use backends::vm::vm_test_helpers
+
+  use ir::pipeline
+
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  test "vm positive RawBuffer allocate write read swap move take and free" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(4 as Int64)\n" + "    case None\n" + "      return -1 as Int64\n" + "    case Some(firstMemory)\nvar firstMemory = take firstMemory\n" + "      match memoryAllocate<Int64>(4 as Int64)\n" + "        case None\n" + "          memoryFree(take firstMemory)\n" + "          return -2 as Int64\n" + "        case Some(secondMemory)\nvar secondMemory = take secondMemory\n" + "          let totalCapacity: Int64 = firstMemory.capacity + secondMemory.capacity\n" + "          let firstValue: Int64 = 10 as Int64\n" + "          let secondValue: Int64 = 32 as Int64\n" + "          memoryWrite(edit firstMemory, 0 as Int64, take firstValue)\n" + "          memoryWrite(edit firstMemory, 1 as Int64, take secondValue)\n" + "          let readFirst: Int64 = memoryRead(firstMemory, 0 as Int64)\n" + "          let range = CopyRange(srcStart: 0 as Int64, dstStart: 1 as Int64, count: 2 as Int64)\n" + "          memoryMove(edit firstMemory, edit secondMemory, range)\n" + "          let oldMemory = memorySwap(edit firstMemory, take secondMemory)\n" + "          let movedFirst: Int64 = memoryTake(edit firstMemory, 1 as Int64)\n" + "          let movedSecond: Int64 = memoryTake(edit firstMemory, 2 as Int64)\n" + "          memoryFree(take oldMemory)\n" + "          memoryFree(take firstMemory)\n" + "          return totalCapacity + readFirst + movedFirst + movedSecond\n" + "      end\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmNumber(source, 60)
+  end
+
+  test "vm positive Slab slotLend slotReturn raw pointer and foreign forget" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(3 as Int64)\n" + "    case None\n" + "      return -1 as Int64\n" + "    case Some(slabMemory)\nvar slabMemory = take slabMemory\n" + "      let lentZero = slotLend(edit slabMemory, 0 as Int64)\n" + "      let lentTwo = slotLend(edit slabMemory, 2 as Int64)\n" + "      let middleValue: Int64 = 77 as Int64\n" + "      memoryWrite(edit slabMemory, 1 as Int64, take middleValue)\n" + "      let readMiddle: Int64 = memoryRead(slabMemory, 1 as Int64)\n" + "      slotReturn(take lentTwo, edit slabMemory)\n" + "      slotReturn(take lentZero, edit slabMemory)\n" + "      let rawAddress: UInt64 = unsafe do\n" + "        memoryAsRawPtr(slabMemory)\n" + "      end\n" + "      let foreignMemory: Memory<Int64> = unsafe do\n" + "        memoryFromAddress<Int64>(rawAddress, slabMemory.capacity)\n" + "      end\n" + "      let foreignCapacity: Int64 = foreignMemory.capacity\n" + "      unsafe do\n" + "        memoryForget(take foreignMemory)\n" + "      end\n" + "      let takenMiddle: Int64 = memoryTake(edit slabMemory, 1 as Int64)\n" + "      memoryFree(take slabMemory)\n" + "      return readMiddle + takenMiddle + foreignCapacity\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmNumber(source, 157)
+  end
+
+  test "vm positive overlapping memoryShift preserves order" effects [alloc]
+  do
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 5)
+    assertVmSuccess(vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(0), vmWord(11))))
+    assertVmSuccess(vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(1), vmWord(22))))
+    assertVmSuccess(vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(2), vmWord(33))))
+    let shiftRange = vmCopyRangeValue(VmMemoryRange(sourceStart: 0, destinationStart: 1, elementCount: 3))
+    assertVmSuccess(vmMemoryOperation(edit heap, "$memory.shift", vmTwoArguments(handle, shiftRange)))
+    match vmMemoryOperation(edit heap, "$memory.read", vmTwoArguments(handle, vmWord(1)))
+      case VmSuccess(value)
+        assertEq(vmSignedWord(value), 11)
+      else
+        assert(false)
+    end
+    match vmMemoryOperation(edit heap, "$memory.read", vmTwoArguments(handle, vmWord(3)))
+      case VmSuccess(value)
+        assertEq(vmSignedWord(value), 33)
+      else
+        assert(false)
+    end
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.read", vmTwoArguments(handle, vmWord(0))), Contract, "uninitialized")
+  end
+
+  test "vm neg_01 out of bounds write traps with Bounds" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(4 as Int64)\n" + "    case None\n" + "      return 1 as Int64\n" + "    case Some(memory)\nvar memory = take memory\n" + "      let value: Int64 = 99 as Int64\n" + "      memoryWrite(edit memory, 4 as Int64, take value)\n" + "      memoryFree(take memory)\n" + "      return 0 as Int64\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmTrapText(source, Bounds, "bounds")
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 4)
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(4), vmWord(99))), Bounds, "out of bounds")
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.read", vmTwoArguments(handle, vmWord(4))), Bounds, "out of bounds")
+  end
+
+  test "vm neg_02 uninitialized read and double take trap" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(4 as Int64)\n" + "    case None\n" + "      return 1 as Int64\n" + "    case Some(memory)\n" + "      let leaked: Int64 = memoryRead(memory, 0 as Int64)\n" + "      memoryFree(take memory)\n" + "      return leaked\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmTrapText(source, Contract, "uninitialized")
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 2)
+    let _ = vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(0), vmWord(7)))
+    let _ = vmMemoryOperation(edit heap, "$memory.take", vmTwoArguments(handle, vmWord(0)))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.take", vmTwoArguments(handle, vmWord(0))), Contract, "already taken")
+  end
+
+  test "vm neg_03 double slotLend traps" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(4 as Int64)\n" + "    case None\n" + "      return 1 as Int64\n" + "    case Some(memory)\nvar memory = take memory\n" + "      let firstSlot = slotLend(edit memory, 0 as Int64)\n" + "      let secondSlot = slotLend(edit memory, 0 as Int64)\n" + "      slotReturn(take secondSlot, edit memory)\n" + "      slotReturn(take firstSlot, edit memory)\n" + "      memoryFree(take memory)\n" + "      return 0 as Int64\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmTrapText(source, Contract, "already lent")
+  end
+
+  test "vm neg_04 cross memory slotReturn and non-lent return trap" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(4 as Int64)\n" + "    case None\n" + "      return 1 as Int64\n" + "    case Some(firstMemory)\nvar firstMemory = take firstMemory\n" + "      match memoryAllocate<Int64>(4 as Int64)\n" + "        case None\n" + "          memoryFree(take firstMemory)\n" + "          return 2 as Int64\n" + "        case Some(secondMemory)\nvar secondMemory = take secondMemory\n" + "          let lent = slotLend(edit firstMemory, 0 as Int64)\n" + "          slotReturn(take lent, edit secondMemory)\n" + "          memoryFree(take secondMemory)\n" + "          memoryFree(take firstMemory)\n" + "          return 0 as Int64\n" + "      end\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmTrapText(source, Contract, "does not match lent slot origin")
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 2)
+    let fakeSlot = vmMakeEmptySlotValue(VmSlotLocation(allocationId: 0, slotIndex: 0, slotId: 999))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.slot_return", vmTwoArguments(fakeSlot, handle)), Contract, "not lent")
+  end
+
+  test "vm neg_05 free while slot lent traps" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  match memoryAllocate<Int64>(4 as Int64)\n" + "    case None\n" + "      return 1 as Int64\n" + "    case Some(firstMemory)\nvar firstMemory = take firstMemory\n" + "      match memoryAllocate<Int64>(4 as Int64)\n" + "        case None\n" + "          memoryFree(take firstMemory)\n" + "          return 2 as Int64\n" + "        case Some(secondMemory)\nvar secondMemory = take secondMemory\n" + "          let lent = slotLend(edit firstMemory, 0 as Int64)\n" + "          memoryFree(take firstMemory)\n" + "          slotReturn(take lent, edit secondMemory)\n" + "          memoryFree(take secondMemory)\n" + "          return 0 as Int64\n" + "      end\n" + "  end\n" + "end\n"
+    backends::vm::vm_test_helpers::expectVmTrapText(source, Contract, "while slots are lent")
+  end
+
+  test "vm neg_06 foreign memoryFree traps" effects [alloc]
+  do
+    let source = "function entry() returns Int64 effects [alloc]\ndo\n" + "  let foreignMemory: Memory<Int64> = unsafe do\n" + "    memoryFromAddress<Int64>(4096 as UInt64, 4 as Int64)\n" + "  end\n" + "  memoryFree(take foreignMemory)\n" + "  return 0 as Int64\n" + "end\n"
+    match runSourceOnVm(source, "entry", listNew())
+      case RunCheckFailed(_)
+      case RunPipelineFailed(_, _)
+      case RunTrapped(fault)
+        assert(fault.code == Contract)
+      case RunSuccess(_)
+        assert(false)
+    end
+    var heap = vmMemoryHeapNew()
+    match vmMemoryOperation(edit heap, "$memory.from_address", vmTwoArguments(vmWord(4096), vmWord(4)))
+      case VmSuccess(foreignHandle)
+        expectDirectTrap(vmMemoryOperation(edit heap, "$memory.free", vmCell(foreignHandle)), Contract, "cannot free foreign memory")
+      case VmTrapped(_)
+        assert(false)
+    end
+  end
+
+  test "vm neg_07 overwrite filled or lent slot traps" effects [alloc]
+  do
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 3)
+    let _ = vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(0), vmWord(10)))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(0), vmWord(20))), Contract, "already initialized")
+    let _ = vmMemoryOperation(edit heap, "$memory.slot_lend", vmTwoArguments(handle, vmWord(1)))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(1), vmWord(30))), Contract, "lent slot")
+  end
+
+  test "vm neg_08 free while non-POD slot filled traps" effects [alloc]
+  do
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 2)
+    let ticket = VmRecord("LabeledTicket", vmTwoArguments(VmString("active"), vmWord(42)))
+    let _ = vmMemoryOperation(edit heap, "$memory.write", vmThreeArguments(handle, vmWord(0), ticket))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.free", vmCell(handle)), Contract, "non-POD slots remain filled")
+  end
+
+  test "vm neg_09 use after free double free and forgotten handle trap" effects [alloc]
+  do
+    var heap = vmMemoryHeapNew()
+    let handle = vmAllocateHandle(edit heap, 2)
+    let _ = vmMemoryOperation(edit heap, "$memory.free", vmCell(handle))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.free", vmCell(handle)), Contract, "use after free or double free")
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.read", vmTwoArguments(handle, vmWord(0))), Contract, "use after free or double free")
+    let forgotten = vmAllocateHandle(edit heap, 2)
+    let _ = vmMemoryOperation(edit heap, "$memory.forget", vmCell(forgotten))
+    expectDirectTrap(vmMemoryOperation(edit heap, "$memory.read", vmTwoArguments(forgotten, vmWord(0))), Contract, "forgotten")
+  end
+end

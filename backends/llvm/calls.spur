@@ -1,0 +1,415 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_ops
+
+  use backends::llvm::runtime_scopes
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::keys
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  use backends::llvm::runtime_decls
+
+  use backends::llvm::runtime_fibers
+
+  record RuntimeCall
+    symbol: String
+    target: MirType
+    checkError: Bool
+  end
+
+  function emitMath(edit builder: LlvmBuilder, callee: LlvmValue, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    var cursor = arguments
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = expressionValue(edit builder, unbox(head))
+          listPush(edit parts, typed(value))
+          cursor = unbox(tail)
+      end
+    end
+    return emitInvocation(edit builder, llvmType(callee.valueType), callee.operand + "(" + joinText(parts, ", ") + ")")
+  end
+
+  function rawExpression(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == rawSpelling(RawSubslice)
+      return emitView(edit builder, MirViewSubslice, arguments)
+    end
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        let value = expressionValue(edit builder, first)
+        if value.valueType == request.target
+          return value.operand
+        end
+        if request.target == MirTypeDecimal or value.valueType == MirTypeDecimal or floating(request.target)
+          return llvmCast(edit builder, value, request.target)
+        end
+        if floating(value.valueType)
+          let operation = if llvmSigned(request.target)
+            "fptosi "
+          else
+            "fptoui "
+          end
+          return registerValue(edit builder, operation + typed(value) + " to " + llvmType(request.target))
+        end
+        return integerResize(edit builder, value, request.target)
+      case TwoOperands(first, second)
+        if symbol == rawSpelling(RawArrayGet) or symbol == rawSpelling(RawViewGet)
+          return arrayRead(edit builder, first, second)
+        end
+        let pair = expressionPair(edit builder, first, second)
+        if symbol == rawSpelling(RawCastOutOfRange)
+          if floating(first.valueType) and not floating(second.valueType) and second.valueType != MirTypeDecimal
+            return floatRangeFailure(edit builder, pair.left, second.valueType)
+          end
+          return "false"
+        end
+        if symbol == rawSpelling(RawDivide)
+          return registerValue(edit builder, llvmSign(pair.left.valueType) + "div " + typed(pair.left) + ", " + pair.right.operand)
+        end
+        if symbol == rawSpelling(RawRemainder)
+          return registerValue(edit builder, llvmSign(pair.left.valueType) + "rem " + typed(pair.left) + ", " + pair.right.operand)
+        end
+        let count = integerResize(edit builder, pair.right, pair.left.valueType)
+        let spelling = llvmType(pair.left.valueType)
+        if symbol == rawSpelling(RawRotateLeft)
+          return emitInvocation(edit builder, spelling, "llvm.fshl." + spelling + "(" + typed(pair.left) + ", " + typed(pair.left) + ", " + spelling + " " + count + ")")
+        end
+        if symbol == rawSpelling(RawRotateRight)
+          return emitInvocation(edit builder, spelling, "llvm.fshr." + spelling + "(" + typed(pair.left) + ", " + typed(pair.left) + ", " + spelling + " " + count + ")")
+        end
+        if symbol == rawSpelling(RawShiftLeft)
+          return registerValue(edit builder, "shl " + typed(pair.left) + ", " + count)
+        end
+        if llvmSigned(pair.left.valueType)
+          return registerValue(edit builder, "ashr " + typed(pair.left) + ", " + count)
+        end
+        return registerValue(edit builder, "lshr " + typed(pair.left) + ", " + count)
+      else
+        return llvmError(edit builder, "invalid intrinsic " + symbol)
+    end
+  end
+
+  function explicitDropRuntime(symbol: String) returns Bool
+  do
+    return ir::ownership_plan::classifyRuntimeOwnership(symbol).mutationKind == ir::ownership_plan::MutationExplicitDrop
+  end
+
+  function mutableHandlePlace(borrowed: util::text_index::TextIndex, expression: MirExpression) returns Bool
+    effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        util::text_index::textPosition(borrowed, name) < 0
+      case MirExpressionField(base, _)
+        mutableHandlePlace(borrowed, unbox(base))
+      else
+        false
+    end
+  end
+
+  function emitExplicitDrop(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    let signature = "declare i64 @" + symbol + "(i64)"
+    if not isSome(indexedName(builder.module.signatures, signature))
+      return llvmError(edit builder, "unsupported runtime signature: " + signature)
+    end
+    match fixedOperands(arguments)
+      case OneOperand(argument)
+        var handle = ""
+        var cleared = ""
+        if mutableHandlePlace(builder.borrowed, argument)
+          let slot = expressionAddress(edit builder, argument)
+          handle = loadValue(edit builder, slot)
+          cleared = slot.operand
+        else
+          handle = ownedExpression(edit builder, argument).operand
+        end
+        let result = emitInvocation(edit builder, "i64", symbol + "(i64 " + handle + ")")
+        if cleared != ""
+          instruction(edit builder, "store i64 0, ptr " + cleared)
+        end
+        if request.checkError and not infallibleRuntime(symbol)
+          checkSticky(edit builder)
+        end
+        if request.target == MirTypeUnit
+          return ""
+        end
+        return fromWord(edit builder, result, request.target)
+      else
+        return llvmError(edit builder, "invalid drop call " + symbol)
+    end
+  end
+
+  -- A box copy only retains the handle. The payload stays read-only until
+  -- make_unique returns a private one.
+  function emitRuntime(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    let rawSymbol = nativeSymbol(request.symbol)
+    if emitOwnershipIntrinsic(edit builder, rawSymbol, arguments)
+      return ""
+    end
+    if rawSymbol == "spur_runtime_slice_set"
+      return emitSliceSet(edit builder, arguments)
+    end
+    if classifyRaw(rawSymbol) != None
+      return rawExpression(edit builder, request, arguments)
+    end
+    if rawSymbol == ownedWordSymbol() or rawSymbol == clockSymbol() or fiberSignature(rawSymbol) != ""
+      return emitFiberOperation(edit builder, request, arguments)
+    end
+    if explicitDropRuntime(rawSymbol)
+      return emitExplicitDrop(edit builder, request, arguments)
+    end
+    let targetPlan = runtimeTargetPlan(builder, rawSymbol, arguments)
+    let symbol = targetPlan.symbol
+    let effect = targetPlan.effect
+    let borrowing = readsHandles(symbol)
+    var cursor = arguments
+    var types: List<String> = listNew()
+    var parts: List<String> = listNew()
+    var transferred = LlvmValue(MirTypeUnit, "")
+    var changed = ChangedContainer(transferred, "")
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var argument = unbox(head)
+          let position = listLength(parts)
+          if position == 0 and not targetPlan.skipCow and changesContainer(symbol)
+            changed = changedContainer(edit builder, argument)
+            listPush(edit parts, typed(changed.value))
+            listPush(edit types, "i64")
+            cursor = unbox(tail)
+            continue
+          end
+          if borrowing
+            argument = readArgument(argument, unbox(tail))
+          end
+          let storing = storedArgument(symbol, position)
+          let mapValue = effect.container == ir::ownership_plan::ContainerMap and effect.storedArgumentIndex == position
+          let boxing = (storing or mapValue) and boxedListElement(argument.valueType)
+          let value = if symbol == "spur_runtime_own_make_unique" or storing or boxing
+            ownedExpression(edit builder, argument)
+          else
+            expressionValue(edit builder, argument)
+          end
+          if effect.keyArgumentIndex == position and boxedListElement(argument.valueType)
+            listPush(edit parts, "i64 " + boxKey(edit builder, value))
+            listPush(edit types, "i64")
+          else if boxing
+            let snapshot = boxValue(edit builder, value)
+            let boxed = LlvmValue(MirTypeOwn(own(value.valueType)), snapshot)
+            if mapValue
+              let address = spillValue(edit builder, boxed)
+              trackSlot(edit builder, LlvmValue(boxed.valueType, address), true)
+            else
+              transferred = boxed
+            end
+            checkSticky(edit builder)
+            listPush(edit parts, "i64 " + snapshot)
+            listPush(edit types, "i64")
+          else if storing
+            if handleGroup(value.valueType) != ""
+              transferred = value
+            end
+            listPush(edit parts, runtimeOperand(edit builder, value, false))
+            listPush(edit types, "i64")
+          else if symbol == "spur_runtime_dec_from_f64"
+            listPush(edit parts, "double " + numericCast(edit builder, value, MirTypeFloat64))
+            listPush(edit types, "double")
+          else if symbol == "spur_runtime_cli_init" and position == 0
+            listPush(edit parts, "i32 " + integerResize(edit builder, value, MirTypeInteger(MirInt32)))
+            listPush(edit types, "i32")
+          else
+            let pointer = llvmPointerSlot(symbol, position) or symbol == "spur_runtime_cli_init"
+            listPush(edit types, runtimeWordType(pointer))
+            listPush(edit parts, runtimeOperand(edit builder, value, pointer))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let spelling = llvmRuntimeResult(symbol)
+    let signature = "declare " + spelling + " @" + symbol + "(" + joinText(types, ", ") + ")"
+    if not isSome(indexedName(builder.module.signatures, signature))
+      return llvmError(edit builder, "unsupported runtime signature: " + signature)
+    end
+    if changed.address != ""
+      listSet(edit parts, 0, typed(detachedContainer(edit builder, changed)))
+    end
+    let result = emitInvocation(edit builder, spelling, symbol + "(" + joinText(parts, ", ") + ")")
+    if transferred.operand != ""
+      checkStickyTransfer(edit builder, transferred)
+    else if request.checkError and not infallibleRuntime(symbol)
+      checkSticky(edit builder)
+    end
+    if effect.allocatesContainer != ir::ownership_plan::ContainerNone
+      collectionHooks(edit builder, result, request.target)
+    end
+    if spelling == "void" or request.target == MirTypeUnit
+      return ""
+    end
+    if spelling == "double"
+      return numericCast(edit builder, LlvmValue(MirTypeFloat64, result), request.target)
+    end
+    return fetchedValue(edit builder, symbol, LlvmValue(request.target, result))
+  end
+
+  function llvmCallee(module: LlvmIndex, name: String) returns String effects [alloc]
+  do
+    if isSome(indexedName(module.externals, name))
+      return darwinForeignSymbol(module.triple, resolvedForeignName(module, name))
+    end
+    if isSome(indexedName(module.exports, name)) or isSome(indexedName(module.routines, name))
+      return llvmSymbolName(module, name)
+    end
+    if startsWith(name, "spur_runtime_")
+      return name
+    end
+    return llvmSymbolName(module, name)
+  end
+
+  function emitCall(edit builder: LlvmBuilder, callee: LlvmValue, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    if startsWith(callee.operand, fiberPrefix())
+      return emitSpawn(edit builder, callee.operand, arguments)
+    end
+    match indexedName(builder.module.externals, callee.operand)
+      case Some(external)
+        if startsWith(external.name, selectPrefix())
+          return emitSelect(edit builder, arguments)
+        end
+        let foreign = resolvedForeignName(builder.module, external.name)
+        if not startsWith(foreign, "spur_runtime_")
+          return emitForeignCall(edit builder, external, arguments)
+        end
+        if fiberSignature(foreign) != ""
+          return emitFiberExtern(edit builder, RuntimeCall(foreign, callee.valueType, true), arguments)
+        end
+      case None
+        let _ = 0
+    end
+    let symbol = llvmCallee(builder.module, callee.operand)
+    let isExported = isSome(indexedName(builder.module.exports, callee.operand))
+    let isDefinedRoutine = isSome(indexedName(builder.module.routines, callee.operand))
+    let internal = not isSome(indexedName(builder.module.externals, callee.operand)) and (isDefinedRoutine or isExported or not startsWith(callee.operand, "spur_runtime_"))
+    if internal and builder.sharded
+      listPush(edit builder.demands, LlvmDemand(-4, callee.operand))
+    end
+    let rawStore = callee.operand == rawSpelling(RawStore)
+    var parameters: MirSeq<MirParameter> = MirNil
+    match indexedName(builder.module.routines, callee.operand)
+      case Some(routine)
+        parameters = routine.parameters
+      case None
+        let _ = 0
+    end
+    var cursor = arguments
+    var parts: List<String> = listNew()
+    var destination = LlvmValue(MirTypeUnit, "")
+    var offset = LlvmValue(MirTypeUnit, "")
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var taking = false
+          var reading = false
+          match parameters
+            case MirCons(first, rest)
+              taking = unbox(first).mode == MirModeTake
+              reading = internal and unbox(first).mode == MirModeRead
+              parameters = unbox(rest)
+            case MirNil
+              let _ = 0
+          end
+          match unbox(head)
+            case MirArgumentPlace(place)
+              destination = placeAddress(edit builder, place)
+              listPush(edit parts, "ptr " + destination.operand)
+            case MirArgumentValue(expression)
+              if reading and aggregateParameter(expression.valueType)
+                let address = expressionAddress(edit builder, expression)
+                listPush(edit parts, "ptr " + address.operand)
+                cursor = unbox(tail)
+                continue
+              end
+              let value = if taking
+                ownedExpression(edit builder, expression)
+              else if reading
+                readValue(edit builder, expression)
+              else
+                expressionValue(edit builder, expression)
+              end
+              if rawStore
+                if listLength(parts) == 2
+                  let sequence = sequenceParts(edit builder, destination)
+                  let address = elementAddress(edit builder, sequence, offset)
+                  let saved = if trivialOperand(builder.borrowed, expression)
+                    value
+                  else
+                    storedValue(edit builder, value)
+                  end
+                  replaceValue(edit builder, address, saved)
+                  return ""
+                end
+                offset = value
+              end
+              listPush(edit parts, cAbiPassedValue(edit builder, value, isExported))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let invocation = symbol + "(" + joinText(parts, ", ") + ")"
+    let result = if isExported
+      cAbiPassingCall(edit builder, callee.valueType, invocation)
+    else
+      passingCall(edit builder, callee.valueType, invocation)
+    end
+    let needsSticky = if builder.trapFreeRuntime
+      false
+    else if internal
+      unwrapOr(indexedName(builder.module.canSetSticky, callee.operand), true)
+    else
+      not infallibleRuntime(symbol)
+    end
+    if needsSticky
+      checkSticky(edit builder)
+    end
+    return result
+  end
+end

@@ -1,0 +1,414 @@
+namespace kernels.scan
+  -- ROLE: Wired decision API (frontend/flat/{literals,spans}.spur, frontend/flat_check/diag_lines.spur, diag/render.spur, pkg/json_*.spur).
+  -- Wave 1 microkernel: bounds-proved lexical scanning transitions (`docs/spec/GRAMMAR.md` §1).
+  choice Radix
+    RadixBinary
+    RadixDecimal
+    RadixHexadecimal
+  end
+
+  choice AccumulateResult
+    AccumulateValue(value: UInt64)
+    AccumulateOverflow
+  end
+
+  record ScanPosition
+    offset: UInt64
+    line: UInt64
+    column: UInt64
+  end
+
+  -- Half-open byte span `startOffset..endOffset` into a source of known length.
+  record ByteSpan
+    startOffset: UInt64
+    endOffset: UInt64
+  end
+
+  -- Up to three source bytes at a cursor (`0` past the end).
+  record BreakBytes
+    firstByte: Int
+    secondByte: Int
+    thirdByte: Int
+  end
+
+  -- `is_line_break`: `\n`, `\r`, VT, FF, FS..RS, NEL, LS, PS (cross-checked by `lineBreakCodePointWidth`).
+  function isLineBreakCodePoint(codePoint: Int) returns Bool
+  do
+    if codePoint <= 30
+      return codePoint >= 28 or codePoint >= 10 and codePoint <= 13
+    end
+    return codePoint == 133 or codePoint == 8232 or codePoint == 8233
+  end
+
+  -- UTF-8 width of a line-break code point (`ch.len_utf8()`); `0` for every other code point.
+  function lineBreakCodePointWidth(codePoint: Int) returns Int
+    ensures result >= 0 and result <= 3
+    ensures result >= 1 == isLineBreakCodePoint(codePoint)
+    ensures codePoint == 133 implies result == 2
+    ensures codePoint == 8232 or codePoint == 8233 implies result == 3
+    ensures codePoint <= 127 implies result <= 1
+  do
+    if codePoint == 10 or codePoint == 11 or codePoint == 12 or codePoint == 13 or codePoint == 28 or codePoint == 29 or codePoint == 30
+      return 1
+    end
+    if codePoint == 133
+      return 2
+    end
+    if codePoint == 8232 or codePoint == 8233
+      return 3
+    end
+    return 0
+  end
+
+  -- Bytes one break consumes at `firstByte secondByte thirdByte`: `\r\n` counts once (width 2), NEL `C2 85`, LS/PS `E2 80 A8/A9`.
+  function lineBreakStepWidth(bytes: BreakBytes) returns Int
+    ensures result >= 0 and result <= 3
+    ensures bytes.firstByte == 13 implies result == 2 == (bytes.secondByte == 10)
+    ensures bytes.firstByte == 13 and bytes.secondByte != 10 implies result == 1
+    ensures bytes.firstByte <= 127 and bytes.firstByte != 13 implies result == lineBreakCodePointWidth(bytes.firstByte)
+    ensures bytes.firstByte == 194 implies result == 2 == (bytes.secondByte == 133)
+    ensures bytes.firstByte == 194 and bytes.secondByte != 133 implies result == 0
+    ensures bytes.firstByte == 226 implies result == 3 == (bytes.secondByte == 128 and (bytes.thirdByte == 168 or bytes.thirdByte == 169))
+    ensures bytes.firstByte == 226 and not (bytes.secondByte == 128 and (bytes.thirdByte == 168 or bytes.thirdByte == 169)) implies result == 0
+    ensures bytes.firstByte >= 128 and bytes.firstByte != 194 and bytes.firstByte != 226 implies result == 0
+  do
+    if bytes.firstByte == 13
+      if bytes.secondByte == 10
+        return 2
+      end
+      return 1
+    end
+    if bytes.firstByte <= 127
+      return lineBreakCodePointWidth(bytes.firstByte)
+    end
+    if bytes.firstByte == 194 and bytes.secondByte == 133
+      return 2
+    end
+    if bytes.firstByte == 226 and bytes.secondByte == 128 and (bytes.thirdByte == 168 or bytes.thirdByte == 169)
+      return 3
+    end
+    return 0
+  end
+
+  -- Skipped blanks: space and tab only (a `\r` before `\n` is folded into the break width).
+  function isHorizontalSpace(byte: Int) returns Bool
+    ensures result == (byte == 9 or byte == 32)
+  do
+    return byte == 32 or byte == 9
+  end
+
+  -- `is_ascii_alphabetic() || '_'`.
+  function isIdentifierStartAscii(byte: Int) returns Bool
+    ensures result == (byte == 95 or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122)
+  do
+    return byte >= 97 and byte <= 122 or byte >= 65 and byte <= 90 or byte == 95
+  end
+
+  -- `is_ascii_alphanumeric() || '_'`.
+  function isIdentifierContinueAscii(byte: Int) returns Bool
+    ensures result == (isIdentifierStartAscii(byte) or byte >= 48 and byte <= 57)
+  do
+    return byte >= 48 and byte <= 57 or byte >= 65 and byte <= 90 or byte == 95 or byte >= 97 and byte <= 122
+  end
+
+  -- `strip_bom` drops one leading `U+FEFF`.
+  function isBomCodePoint(codePoint: Int) returns Bool
+    ensures result == (codePoint == 65279)
+  do
+    return codePoint == 65279
+  end
+
+  -- `lex_number`: `0x` / `0X` selects hex, `0b` / `0B` binary, anything else decimal.
+  function prefixRadix(firstByte: Int, secondByte: Int) returns Radix
+    ensures result == RadixHexadecimal == (firstByte == 48 and (secondByte == 88 or secondByte == 120))
+    ensures result == RadixBinary == (firstByte == 48 and (secondByte == 66 or secondByte == 98))
+  do
+    if firstByte == 48 and (secondByte == 120 or secondByte == 88)
+      return RadixHexadecimal
+    end
+    if firstByte == 48 and (secondByte == 98 or secondByte == 66)
+      return RadixBinary
+    end
+    return RadixDecimal
+  end
+
+  function radixBase(radix: Radix) returns Int
+    ensures radix == RadixBinary implies result == 2
+    ensures radix == RadixDecimal implies result == 10
+    ensures radix == RadixHexadecimal implies result == 16
+  do
+    if radix == RadixBinary
+      return 2
+    end
+    if radix == RadixDecimal
+      return 10
+    end
+    return 16
+  end
+
+  -- Digit value of `byte` in radix `radix` (`is_ascii_hexdigit` for hex), `-1` when no digit of `radix`.
+  function digitValue(radix: Radix, byte: Int) returns Int
+    ensures result >= -1 and result < radixBase(radix)
+    ensures byte == 48 or byte == 49 implies result == wrappingSub(byte, 48)
+    ensures radix != RadixBinary and byte >= 48 and byte <= 57 implies result == wrappingSub(byte, 48)
+    ensures radix == RadixHexadecimal and byte >= 65 and byte <= 70 implies result == wrappingSub(byte, 55)
+    ensures radix == RadixHexadecimal and byte >= 97 and byte <= 102 implies result == wrappingSub(byte, 87)
+    ensures radix == RadixBinary and byte != 48 and byte != 49 implies result == -1
+    ensures radix == RadixDecimal and (byte < 48 or byte > 57) implies result == -1
+    ensures radix == RadixHexadecimal and (byte < 48 or byte > 102 or byte > 57 and byte < 65 or byte > 70 and byte < 97) implies result == -1
+  do
+    if byte >= 48 and byte <= 57
+      if radix == RadixBinary and byte >= 50
+        return -1
+      end
+      return byte - 48
+    end
+    if radix == RadixHexadecimal and byte >= 65 and byte <= 102
+      if byte <= 70
+        return byte - 55
+      end
+      if byte >= 97
+        return byte - 87
+      end
+    end
+    return -1
+  end
+
+  function isDigitFor(radix: Radix, byte: Int) returns Bool
+    ensures result == (digitValue(radix, byte) >= 0)
+  do
+    return byte == 48 or byte == 49 or radix != RadixBinary and byte >= 50 and byte <= 57 or radix == RadixHexadecimal and (byte >= 65 and byte <= 70 or byte >= 97 and byte <= 102)
+  end
+
+  -- Checked `accumulator * base + digit` in `UInt64`, failing closed with `AccumulateOverflow`.
+  function accumulateStep(accumulator: UInt64, radix: Radix, digit: UInt64) returns AccumulateResult
+    ensures radix == RadixBinary implies result != AccumulateOverflow == (accumulator <= (18446744073709551615 - digit) / 2)
+    ensures radix == RadixDecimal implies result != AccumulateOverflow == (accumulator <= (18446744073709551615 - digit) / 10)
+    ensures radix == RadixHexadecimal implies result != AccumulateOverflow == (accumulator <= (18446744073709551615 - digit) / 16)
+    ensures radix == RadixBinary and result != AccumulateOverflow implies result == AccumulateValue(wrappingAdd(wrappingMul(accumulator, 2), digit))
+    ensures radix == RadixDecimal and result != AccumulateOverflow implies result == AccumulateValue(wrappingAdd(wrappingMul(accumulator, 10), digit))
+    ensures radix == RadixHexadecimal and result != AccumulateOverflow implies result == AccumulateValue(wrappingAdd(wrappingMul(accumulator, 16), digit))
+  do
+    match radix
+      case RadixBinary
+        if accumulator <= (18446744073709551615 - digit) / 2
+          return AccumulateValue(accumulator * 2 + digit)
+        end
+      case RadixDecimal
+        if accumulator <= (18446744073709551615 - digit) / 10
+          return AccumulateValue(accumulator * 10 + digit)
+        end
+      case RadixHexadecimal
+        if accumulator <= (18446744073709551615 - digit) / 16
+          return AccumulateValue(accumulator * 16 + digit)
+        end
+    end
+    return AccumulateOverflow
+  end
+
+  -- `lex_string` escapes `\n \t \r \" \\` (by the byte after `\`).
+  function isValidEscape(byte: Int) returns Bool
+    ensures result == (byte == 34 or byte == 92 or byte == 110 or byte == 114 or byte == 116)
+  do
+    return byte == 110 or byte == 116 or byte == 114 or byte == 34 or byte == 92
+  end
+
+  function escapeByte(byte: Int) returns Int
+    ensures result >= 0 == isValidEscape(byte)
+    ensures byte == 110 implies result == 10
+    ensures byte == 116 implies result == 9
+    ensures byte == 114 implies result == 13
+    ensures byte == 34 or byte == 92 implies result == byte
+    ensures not isValidEscape(byte) implies result == -1
+  do
+    if byte == 110
+      return 10
+    end
+    if byte == 116
+      return 9
+    end
+    if byte == 114
+      return 13
+    end
+    if byte == 34 or byte == 92
+      return byte
+    end
+    return -1
+  end
+
+  -- `LexCursor`: byte `pos` (`usize`), `line` / `column` (`u32`) starting at `1`.
+  function positionIsValid(length: UInt64, position: ScanPosition) returns Bool
+    ensures result == (position.offset <= length and position.line >= 1 and position.column >= 1)
+  do
+    return 1 <= position.line and 1 <= position.column and position.offset <= length
+  end
+
+  -- One non-break code point of `width` bytes: same line, next column.
+  function advanceInline(length: UInt64, position: ScanPosition, width: UInt64) returns ScanPosition
+    requires position.offset <= length
+    requires width >= 1
+    requires width <= 4
+    requires width <= length - position.offset
+    requires position.column <= 4294967294
+    ensures result.offset == position.offset + width
+    ensures result.line == position.line
+    ensures result.column == position.column + 1
+  do
+    return ScanPosition(position.offset + width, position.line, position.column + 1)
+  end
+
+  -- One line break of `width` bytes (`\n`, lone `\r`: 1; `\r\n`, NEL: 2; LS, PS: 3).
+  function advanceNewline(length: UInt64, position: ScanPosition, width: UInt64) returns ScanPosition
+    requires position.offset <= length
+    requires width >= 1
+    requires width <= 3
+    requires width <= length - position.offset
+    requires position.line <= 4294967294
+    ensures result.offset == position.offset + width
+    ensures result.line == position.line + 1
+    ensures result.column == 1
+  do
+    return ScanPosition(offset: position.offset + width, line: position.line + 1, column: 1)
+  end
+
+  function spanIsValid(length: UInt64, span: ByteSpan) returns Bool
+    ensures result == (span.endOffset >= span.startOffset and length >= span.endOffset)
+  do
+    return span.startOffset <= span.endOffset and span.endOffset <= length
+  end
+
+  -- Two valid spans in source order merge into the covering span `first.startOffset..second.endOffset`.
+  function spanMergeIsValid(length: UInt64, first: ByteSpan, second: ByteSpan) returns Bool
+    ensures result == (first.endOffset >= first.startOffset and second.startOffset >= first.endOffset and second.endOffset >= second.startOffset and length >= second.endOffset)
+  do
+    return first.startOffset <= first.endOffset and first.endOffset <= second.startOffset and second.startOffset <= second.endOffset and second.endOffset <= length
+  end
+
+  -- The next token starts at or after the previous token's end and stays in bounds.
+  function tokenMonotonic(length: UInt64, previous: ByteSpan, next: ByteSpan) returns Bool
+    ensures result == (next.startOffset >= previous.endOffset and next.endOffset >= next.startOffset and length >= next.endOffset)
+  do
+    return previous.endOffset <= next.startOffset and next.startOffset <= next.endOffset and next.endOffset <= length
+  end
+
+  law charClassesDisjoint(codePoint: Int)
+    ensures isLineBreakCodePoint(codePoint) implies not isHorizontalSpace(codePoint)
+    ensures isIdentifierContinueAscii(codePoint) implies not isLineBreakCodePoint(codePoint)
+    ensures isIdentifierStartAscii(codePoint) implies isIdentifierContinueAscii(codePoint)
+    ensures isIdentifierContinueAscii(codePoint) and not isIdentifierStartAscii(codePoint) implies isDigitFor(RadixDecimal, codePoint)
+    ensures not isLineBreakCodePoint(65279) and isBomCodePoint(65279)
+  end
+
+  law crlfCoalescesToTwo(firstByte: Int, secondByte: Int, thirdByte: Int)
+    ensures lineBreakStepWidth(BreakBytes(13, 10, thirdByte)) == 2
+    ensures secondByte != 10 implies lineBreakStepWidth(BreakBytes(13, secondByte, thirdByte)) == 1
+    ensures firstByte <= 127 implies lineBreakStepWidth(BreakBytes(firstByte, secondByte, thirdByte)) >= 1 == isLineBreakCodePoint(firstByte)
+    ensures lineBreakStepWidth(BreakBytes(194, 133, thirdByte)) == lineBreakCodePointWidth(133)
+    ensures lineBreakStepWidth(BreakBytes(226, 128, 168)) == lineBreakCodePointWidth(8232)
+  end
+
+  law digitValueBoundsAndExact(radix: Radix, byte: Int)
+    ensures digitValue(radix, byte) >= -1 and digitValue(radix, byte) < radixBase(radix)
+    ensures isDigitFor(radix, byte) == (digitValue(radix, byte) >= 0)
+  end
+
+  law radixHierarchy(byte: Int)
+    ensures isDigitFor(RadixBinary, byte) implies isDigitFor(RadixDecimal, byte)
+    ensures isDigitFor(RadixDecimal, byte) implies isDigitFor(RadixHexadecimal, byte)
+    ensures isDigitFor(RadixBinary, byte) implies digitValue(RadixDecimal, byte) == digitValue(RadixBinary, byte)
+    ensures isDigitFor(RadixDecimal, byte) implies digitValue(RadixHexadecimal, byte) == digitValue(RadixDecimal, byte)
+  end
+
+  law accumulateStepExactAndSound(accumulator: UInt64, radix: Radix, digit: UInt64)
+    ensures accumulateStep(accumulator, radix, digit) != AccumulateOverflow implies accumulator <= 9223372036854775807
+    ensures accumulateStep(0, radix, digit) == AccumulateValue(digit)
+    ensures accumulateStep(18446744073709551615, radix, digit) == AccumulateOverflow
+    ensures accumulator <= 1844674407370955160 and digit <= 9 implies accumulateStep(accumulator, RadixDecimal, digit) == AccumulateValue(wrappingAdd(wrappingMul(accumulator, 10), digit))
+  end
+
+  law escapeMatchesValidSet(byte: Int)
+    ensures escapeByte(byte) >= 0 == isValidEscape(byte)
+    ensures isValidEscape(byte) implies isLineBreakCodePoint(escapeByte(byte)) == (byte == 110 or byte == 114)
+  end
+
+  law spansNestAndOrder(length: UInt64, firstStart: UInt64, firstEnd: UInt64, secondStart: UInt64, secondEnd: UInt64)
+    let first = ByteSpan(startOffset: firstStart, endOffset: firstEnd)
+    let second = ByteSpan(startOffset: secondStart, endOffset: secondEnd)
+    ensures spanMergeIsValid(length, first, second) implies spanIsValid(length, ByteSpan(startOffset: firstStart, endOffset: secondEnd))
+    ensures spanMergeIsValid(length, first, second) == (spanIsValid(length, first) and spanIsValid(length, second) and firstEnd <= secondStart)
+    ensures tokenMonotonic(length, first, second) implies spanIsValid(length, second) and spanMergeIsValid(length, ByteSpan(startOffset: firstEnd, endOffset: firstEnd), second)
+  end
+
+  law advanceInlinePreservesLineAndMonotonic(length: UInt64, position: ScanPosition, width: UInt64)
+    requires positionIsValid(length, position)
+    requires width >= 1
+    requires width <= 4
+    requires width <= length - position.offset
+    requires position.column <= 4294967294
+    ensures advanceInline(length, position, width).line == position.line
+    ensures advanceInline(length, position, width).column == position.column + 1
+    ensures spanIsValid(length, ByteSpan(position.offset, advanceInline(length, position, width).offset))
+  end
+
+  law advanceNewlineResetsColumnAndMonotonic(length: UInt64, position: ScanPosition, width: UInt64)
+    requires positionIsValid(length, position)
+    requires width >= 1
+    requires width <= 3
+    requires width <= length - position.offset
+    requires position.line <= 4294967294
+    ensures advanceNewline(length, position, width).column == 1
+    ensures advanceNewline(length, position, width).line == position.line + 1
+    ensures spanIsValid(length, ByteSpan(position.offset, advanceNewline(length, position, width).offset))
+  end
+
+  test "line breaks, blanks, identifiers, BOM and radix prefixes match Stage 0 byte for byte" effects none
+  do
+    assert(isLineBreakCodePoint(10) and isLineBreakCodePoint(11) and isLineBreakCodePoint(12) and isLineBreakCodePoint(13) and isLineBreakCodePoint(28) and isLineBreakCodePoint(29))
+    assert(isLineBreakCodePoint(30) and isLineBreakCodePoint(133) and isLineBreakCodePoint(8232) and isLineBreakCodePoint(8233) and not isLineBreakCodePoint(9) and not isLineBreakCodePoint(14))
+    assert(not isLineBreakCodePoint(27) and not isLineBreakCodePoint(31) and not isLineBreakCodePoint(132) and not isLineBreakCodePoint(134) and not isLineBreakCodePoint(8231))
+    assert(not isLineBreakCodePoint(8234) and not isLineBreakCodePoint(32) and not isLineBreakCodePoint(0) and not isLineBreakCodePoint(-1) and not isLineBreakCodePoint(65279) and lineBreakCodePointWidth(10) == 1 and lineBreakCodePointWidth(30) == 1 and lineBreakCodePointWidth(133) == 2 and lineBreakCodePointWidth(8232) == 3)
+    assert(lineBreakCodePointWidth(8233) == 3 and lineBreakCodePointWidth(14) == 0 and lineBreakStepWidth(BreakBytes(13, 10, 0)) == 2 and lineBreakStepWidth(BreakBytes(13, 13, 10)) == 1)
+    assert(lineBreakStepWidth(BreakBytes(13, 32, 0)) == 1 and lineBreakStepWidth(BreakBytes(10, 13, 0)) == 1 and lineBreakStepWidth(BreakBytes(11, 0, 0)) == 1 and lineBreakStepWidth(BreakBytes(12, 0, 0)) == 1 and lineBreakStepWidth(BreakBytes(28, 0, 0)) == 1 and lineBreakStepWidth(BreakBytes(30, 0, 0)) == 1)
+    assert(lineBreakStepWidth(BreakBytes(194, 133, 0)) == 2 and lineBreakStepWidth(BreakBytes(226, 128, 168)) == 3 and lineBreakStepWidth(BreakBytes(226, 128, 169)) == 3)
+    assert(lineBreakStepWidth(BreakBytes(194, 129, 0)) == 0 and lineBreakStepWidth(BreakBytes(194, 132, 0)) == 0 and lineBreakStepWidth(BreakBytes(226, 128, 167)) == 0 and lineBreakStepWidth(BreakBytes(226, 128, 170)) == 0 and lineBreakStepWidth(BreakBytes(226, 129, 168)) == 0)
+    assert(lineBreakStepWidth(BreakBytes(133, 0, 0)) == 0 and lineBreakStepWidth(BreakBytes(9, 0, 0)) == 0 and lineBreakStepWidth(BreakBytes(31, 0, 0)) == 0 and isHorizontalSpace(32) and isHorizontalSpace(9) and not isHorizontalSpace(10) and not isHorizontalSpace(13) and not isHorizontalSpace(11) and not isHorizontalSpace(12))
+    assert(not isHorizontalSpace(8) and not isHorizontalSpace(33) and isIdentifierStartAscii(97) and isIdentifierStartAscii(122) and isIdentifierStartAscii(65))
+    assert(isIdentifierStartAscii(90) and isIdentifierStartAscii(95) and not isIdentifierStartAscii(48) and not isIdentifierStartAscii(96) and not isIdentifierStartAscii(123))
+    assert(not isIdentifierStartAscii(64) and not isIdentifierStartAscii(91) and isIdentifierContinueAscii(48) and isIdentifierContinueAscii(57) and isIdentifierContinueAscii(95) and isIdentifierContinueAscii(122) and not isIdentifierContinueAscii(47) and not isIdentifierContinueAscii(58) and not isIdentifierContinueAscii(36))
+    assert(isBomCodePoint(65279) and not isBomCodePoint(65278) and not isBomCodePoint(65280) and not isBomCodePoint(239) and prefixRadix(48, 120) == RadixHexadecimal and prefixRadix(48, 88) == RadixHexadecimal and prefixRadix(48, 98) == RadixBinary)
+    assert(prefixRadix(48, 66) == RadixBinary and prefixRadix(48, 111) == RadixDecimal and prefixRadix(49, 120) == RadixDecimal)
+  end
+
+  test "digit values, checked accumulation and escapes hit every boundary" effects none
+  do
+    assert(radixBase(RadixBinary) == 2 and radixBase(RadixDecimal) == 10 and radixBase(RadixHexadecimal) == 16 and prefixRadix(48, 48) == RadixDecimal and digitValue(RadixBinary, 48) == 0 and digitValue(RadixBinary, 49) == 1 and digitValue(RadixBinary, 50) == -1 and digitValue(RadixBinary, 47) == -1)
+    assert(digitValue(RadixBinary, 97) == -1 and digitValue(RadixDecimal, 48) == 0 and digitValue(RadixDecimal, 55) == 7 and digitValue(RadixDecimal, 57) == 9 and digitValue(RadixDecimal, 47) == -1 and digitValue(RadixDecimal, 58) == -1 and digitValue(RadixDecimal, 97) == -1 and digitValue(RadixDecimal, 65) == -1)
+    assert(digitValue(RadixHexadecimal, 48) == 0 and digitValue(RadixHexadecimal, 57) == 9 and digitValue(RadixHexadecimal, 97) == 10 and digitValue(RadixHexadecimal, 99) == 12 and digitValue(RadixHexadecimal, 102) == 15 and digitValue(RadixHexadecimal, 65) == 10 and digitValue(RadixHexadecimal, 68) == 13 and digitValue(RadixHexadecimal, 70) == 15)
+    assert(digitValue(RadixHexadecimal, 103) == -1 and digitValue(RadixHexadecimal, 71) == -1 and digitValue(RadixHexadecimal, 96) == -1 and digitValue(RadixHexadecimal, 64) == -1)
+    assert(digitValue(RadixHexadecimal, 47) == -1 and digitValue(RadixHexadecimal, 58) == -1 and digitValue(RadixHexadecimal, 95) == -1 and isDigitFor(RadixBinary, 49) and not isDigitFor(RadixBinary, 50) and isDigitFor(RadixDecimal, 57) and not isDigitFor(RadixDecimal, 65) and isDigitFor(RadixHexadecimal, 70))
+    assert(not isDigitFor(RadixHexadecimal, 103) and isDigitFor(RadixHexadecimal, 97) and not isDigitFor(RadixDecimal, 47) and not isDigitFor(RadixBinary, 47))
+    assert(accumulateStep(12, RadixDecimal, 3) == AccumulateValue(123) and accumulateStep(5, RadixBinary, 1) == AccumulateValue(11) and accumulateStep(10, RadixHexadecimal, 15) == AccumulateValue(175) and accumulateStep(1844674407370955161, RadixDecimal, 5) == AccumulateValue(18446744073709551615))
+    assert(accumulateStep(1844674407370955161, RadixDecimal, 6) == AccumulateOverflow and accumulateStep(1844674407370955162, RadixDecimal, 0) == AccumulateOverflow and accumulateStep(1152921504606846975, RadixHexadecimal, 15) == AccumulateValue(18446744073709551615))
+    assert(accumulateStep(1152921504606846976, RadixHexadecimal, 0) == AccumulateOverflow and accumulateStep(1152921504606846975, RadixHexadecimal, 16) == AccumulateOverflow and accumulateStep(9223372036854775807, RadixBinary, 1) == AccumulateValue(18446744073709551615))
+    assert(accumulateStep(9223372036854775808, RadixBinary, 0) == AccumulateOverflow and accumulateStep(9223372036854775807, RadixBinary, 2) == AccumulateOverflow and escapeByte(110) == 10 and escapeByte(116) == 9 and escapeByte(114) == 13 and escapeByte(34) == 34 and escapeByte(92) == 92)
+    assert(escapeByte(39) == -1 and escapeByte(48) == -1 and escapeByte(97) == -1 and escapeByte(98) == -1 and escapeByte(117) == -1 and escapeByte(78) == -1 and escapeByte(-1) == -1 and escapeByte(10) == -1 and isValidEscape(110) and not isValidEscape(36))
+  end
+
+  test "cursor steps on CRLF, lone CR, LF, LS and multi-byte code points; spans stay ordered" effects none
+  do
+    let origin = ScanPosition(offset: 0, line: 1, column: 1)
+    let crlf = advanceNewline(5, origin, lineBreakStepWidth(BreakBytes(13, 10, 65)) as UInt64)
+    let carriageReturn = advanceNewline(5, origin, lineBreakStepWidth(BreakBytes(13, 65, 10)) as UInt64)
+    let lineFeed = advanceNewline(5, ScanPosition(offset: 1, line: 2, column: 3), lineBreakStepWidth(BreakBytes(10, 13, 10)) as UInt64)
+    let lineSeparator = advanceNewline(5, ScanPosition(offset: 2, line: 7, column: 9), lineBreakStepWidth(BreakBytes(226, 128, 168)) as UInt64)
+    let twoByteStep = advanceInline(5, ScanPosition(offset: 1, line: 3, column: 4), 2)
+    let oneByteStep = advanceInline(5, ScanPosition(offset: 4, line: 3, column: 4), 1)
+    assert(crlf.offset == 2 and crlf.line == 2 and crlf.column == 1 and carriageReturn.offset == 1 and carriageReturn.line == 2 and carriageReturn.column == 1 and lineFeed.offset == 2 and lineFeed.line == 3 and lineFeed.column == 1 and lineSeparator.offset == 5 and lineSeparator.line == 8 and lineSeparator.column == 1 and positionIsValid(5, lineSeparator))
+    assert(twoByteStep.offset == 3 and twoByteStep.line == 3 and twoByteStep.column == 5 and oneByteStep.offset == 5 and oneByteStep.line == 3 and oneByteStep.column == 5 and positionIsValid(5, oneByteStep) and positionIsValid(0, origin) and not positionIsValid(4, ScanPosition(offset: 5, line: 1, column: 1)) and not positionIsValid(4, ScanPosition(offset: 0, line: 0, column: 1)))
+    assert(not positionIsValid(4, ScanPosition(offset: 0, line: 1, column: 0)) and spanIsValid(10, ByteSpan(0, 10)) and spanIsValid(10, ByteSpan(4, 4)) and not spanIsValid(10, ByteSpan(5, 4)))
+    assert(not spanIsValid(10, ByteSpan(3, 11)) and spanMergeIsValid(10, ByteSpan(0, 3), ByteSpan(3, 7)) and spanMergeIsValid(10, ByteSpan(2, 2), ByteSpan(9, 10)) and not spanMergeIsValid(10, ByteSpan(0, 4), ByteSpan(3, 7)))
+    assert(not spanMergeIsValid(10, ByteSpan(4, 3), ByteSpan(5, 6)) and not spanMergeIsValid(10, ByteSpan(0, 3), ByteSpan(7, 6)) and not spanMergeIsValid(10, ByteSpan(0, 3), ByteSpan(4, 11)))
+    assert(tokenMonotonic(5, ByteSpan(0, 3), ByteSpan(3, 5)) and tokenMonotonic(10, ByteSpan(0, 0), ByteSpan(4, 9)) and not tokenMonotonic(10, ByteSpan(0, 4), ByteSpan(3, 5)))
+    assert(not tokenMonotonic(10, ByteSpan(0, 0), ByteSpan(6, 5)) and not tokenMonotonic(10, ByteSpan(0, 0), ByteSpan(4, 11)))
+  end
+end

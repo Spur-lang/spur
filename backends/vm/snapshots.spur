@@ -1,0 +1,409 @@
+namespace backends.vm.lists
+  use backends::vm::shared_ops
+
+  use backends::vm::value
+
+  use backends::vm::containers
+
+  use backends::vm::integer
+
+  use ir::shared_operations
+
+  use types::bc
+
+  use types::span
+
+  use kernels::cow
+
+  use kernels::seq
+
+  function vmListValue(items: List<VmValue>, head: Int) returns VmValue effects [alloc]
+  do
+    if head == 0
+      return VmList(items)
+    end
+    var sliced: List<VmValue> = listNew()
+    for index in head..listLength(items)
+      listPush(edit sliced, listGet(items, index))
+    end
+    return VmList(sliced)
+  end
+
+  function vmCollectHandleDroppedOwn(heap: VmHeap, handle: Int, call: VmHeapCall) returns List<VmValue> effects [alloc]
+  do
+    return vmCollectDroppedOwn(vmSlotValue(heap, handle), vmHeapSymbol(call.operation), call.items)
+  end
+
+  function vmHeapAsSlice(heap: VmHeap, handle: Int) returns VmResult effects [alloc]
+  do
+    let slot = listGet(heap.slots, handle)
+    return match slot.kind
+      case VmHeapList
+        let items = listGet(heap.listBuffers, handle)
+        VmSuccess(VmSlice(listClone(items), 0, listLength(items)))
+      case VmHeapBytes
+        let data = listGet(heap.byteBuffers, handle)
+        var values: List<VmValue> = listNew()
+        for index in 0..listLength(data)
+          listPush(edit values, vmNumber(listGet(data, index) as Int128, BytecodeUInt8))
+        end
+        VmSuccess(VmSlice(values, 0, listLength(values)))
+      else
+        vmView(slot.value, 0, vmLength(slot.value))
+    end
+  end
+
+  -- A copied container gets a handle of its own that shares the storage. The
+  -- count tells a later write to detach first, so neither copy sees the other.
+  function vmShareHandle(edit heap: VmHeap, handle: Int) returns Int effects [alloc]
+  do
+    if not indexInBounds(listLength(heap.slots), handle)
+      return handle
+    end
+    let slot = listGet(heap.slots, handle)
+    if slot.storage < 0
+      return handle
+    end
+    let count = listGet(heap.references, slot.storage)
+    listSet(edit heap.references, slot.storage, count + 1)
+    let copiedOther = match slot.value
+      case VmMap(keys, values)
+        VmMap(listClone(keys), listClone(values))
+      else
+        slot.value
+    end
+    let sharedSlot = VmHeapSlot(slot.storage, slot.kind, copiedOther, slot.head)
+    let copiedList = if slot.kind == VmHeapList
+      listClone(listGet(heap.listBuffers, handle))
+    else
+      heap.emptyItems
+    end
+    let copiedBytes = if slot.kind == VmHeapBytes
+      listClone(listGet(heap.byteBuffers, handle))
+    else
+      heap.emptyBytes
+    end
+    let copiedPool = if slot.kind == VmHeapPool
+      listGet(heap.poolStores, handle)
+    else
+      heap.emptyPool
+    end
+    let copiedPoolEntries = if slot.kind == VmHeapPool
+      listClone(listGet(heap.poolEntries, handle))
+    else
+      heap.emptyPoolEntries
+    end
+    let copiedPoolFree = if slot.kind == VmHeapPool
+      listClone(listGet(heap.poolFreeSlots, handle))
+    else
+      heap.emptyFreeSlots
+    end
+    if heap.vacantCount == 0
+      listPush(edit heap.slots, sharedSlot)
+      listPush(edit heap.listBuffers, copiedList)
+      listPush(edit heap.byteBuffers, copiedBytes)
+      listPush(edit heap.poolStores, copiedPool)
+      listPush(edit heap.poolEntries, copiedPoolEntries)
+      listPush(edit heap.poolFreeSlots, copiedPoolFree)
+      return listLength(heap.slots) - 1
+    end
+    let last = heap.vacantCount - 1
+    heap.vacantCount = last
+    let reused = listGet(heap.vacant, last)
+    listSet(edit heap.slots, reused, sharedSlot)
+    listSet(edit heap.listBuffers, reused, copiedList)
+    listSet(edit heap.byteBuffers, reused, copiedBytes)
+    listSet(edit heap.poolStores, reused, copiedPool)
+    listSet(edit heap.poolEntries, reused, copiedPoolEntries)
+    listSet(edit heap.poolFreeSlots, reused, copiedPoolFree)
+    return reused
+  end
+
+  private function vmReleaseContainerElements(edit heap: VmHeap, edit sharedTable: VmSharedTable, value: VmValue) effects [alloc]
+  do
+    match value
+      case VmList(items)
+        for index in 0..listLength(items)
+          vmReleaseValue(edit heap, edit sharedTable, listGet(items, index))
+        end
+      case VmMap(keys, values)
+        for index in 0..listLength(keys)
+          vmReleaseValue(edit heap, edit sharedTable, listGet(keys, index))
+          vmReleaseValue(edit heap, edit sharedTable, listGet(values, index))
+        end
+      else
+    end
+  end
+
+  -- Guest-initiated drop: releases storage elements when the last owner ends,
+  -- and leaves the handle dead permanently (never recycled).
+  function vmDropHandle(edit heap: VmHeap, edit sharedTable: VmSharedTable, handle: Int) effects [alloc]
+  do
+    if not indexInBounds(listLength(heap.slots), handle)
+      return
+    end
+    let slot = listGet(heap.slots, handle)
+    if slot.storage < 0
+      return
+    end
+    let remaining = listGet(heap.references, slot.storage) - 1
+    listSet(edit heap.references, slot.storage, remaining)
+    let deadValue = if remaining == 0
+      vmSlotValue(heap, handle)
+    else
+      VmUnit
+    end
+    let deadPoolEntries = if remaining == 0 and slot.kind == VmHeapPool
+      listGet(heap.poolEntries, handle)
+    else
+      heap.emptyPoolEntries
+    end
+    listSet(edit heap.slots, handle, VmHeapSlot(-1, VmHeapEmpty, VmUnit, 0))
+    listSet(edit heap.listBuffers, handle, heap.emptyItems)
+    listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+    listSet(edit heap.poolStores, handle, heap.emptyPool)
+    listSet(edit heap.poolEntries, handle, heap.emptyPoolEntries)
+    listSet(edit heap.poolFreeSlots, handle, heap.emptyFreeSlots)
+    if remaining == 0
+      if slot.kind == VmHeapPool
+        vmReleasePoolEntries(edit heap, edit sharedTable, deadPoolEntries)
+      else
+        vmReleaseContainerElements(edit heap, edit sharedTable, deadValue)
+      end
+    end
+  end
+
+  -- The end of a local gives up its share. A handle that the guest already
+  -- dropped stays dead, and its slot is never used again.
+  function vmReleaseHandleWithTable(edit heap: VmHeap, edit sharedTable: VmSharedTable, handle: Int) effects [alloc]
+  do
+    if not indexInBounds(listLength(heap.slots), handle)
+      return
+    end
+    let slot = listGet(heap.slots, handle)
+    if slot.storage < 0
+      return
+    end
+    let remaining = listGet(heap.references, slot.storage) - 1
+    listSet(edit heap.references, slot.storage, remaining)
+    let deadValue = if remaining == 0
+      vmSlotValue(heap, handle)
+    else
+      VmUnit
+    end
+    let deadPoolEntries = if remaining == 0 and slot.kind == VmHeapPool
+      listGet(heap.poolEntries, handle)
+    else
+      heap.emptyPoolEntries
+    end
+    listSet(edit heap.slots, handle, VmHeapSlot(-1, VmHeapEmpty, VmUnit, 0))
+    listSet(edit heap.listBuffers, handle, heap.emptyItems)
+    listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+    listSet(edit heap.poolStores, handle, heap.emptyPool)
+    listSet(edit heap.poolEntries, handle, heap.emptyPoolEntries)
+    listSet(edit heap.poolFreeSlots, handle, heap.emptyFreeSlots)
+    let vacancy = heap.vacantCount
+    if not listSet(edit heap.vacant, vacancy, handle)
+      listPush(edit heap.vacant, handle)
+    end
+    heap.vacantCount = vacancy + 1
+    if remaining == 0
+      if slot.kind == VmHeapPool
+        vmReleasePoolEntries(edit heap, edit sharedTable, deadPoolEntries)
+      else
+        vmReleaseContainerElements(edit heap, edit sharedTable, deadValue)
+      end
+    end
+  end
+
+  function vmReleaseHandle(edit heap: VmHeap, handle: Int) effects [alloc]
+  do
+    var emptyTable = vmSharedTableNew()
+    vmReleaseHandleWithTable(edit heap, edit emptyTable, handle)
+  end
+
+  function vmSnapshotList(edit heap: VmHeap, edit sharedTable: VmSharedTable, items: List<VmValue>) returns List<VmValue>
+    effects [alloc]
+  do
+    var copies: List<VmValue> = listNew()
+    for index in 0..listLength(items)
+      let copy = vmSnapshot(edit heap, edit sharedTable, listGet(items, index))
+      listPush(edit copies, copy)
+    end
+    return copies
+  end
+
+  -- Copy a value as an assignment does. A box stays shared: its contents never
+  -- change in place, because every read out of a box takes a snapshot.
+  function vmSnapshot(edit heap: VmHeap, edit sharedTable: VmSharedTable, value: VmValue) returns VmValue effects [alloc]
+  do
+    return match value
+      case VmHandle(handle)
+        VmHandle(vmShareHandle(edit heap, handle))
+      case VmRecord(name, fields)
+        if name == sharedTypeName()
+          vmSharedCloneValue(edit sharedTable, value)
+        else
+          VmRecord(name, vmSnapshotList(edit heap, edit sharedTable, fields))
+        end
+      case VmChoice(name, tag, fields)
+        VmChoice(name, tag, vmSnapshotList(edit heap, edit sharedTable, fields))
+      case VmArray(items)
+        VmArray(vmSnapshotList(edit heap, edit sharedTable, items))
+      case VmSlice(items, offset, length)
+        VmSlice(vmSnapshotList(edit heap, edit sharedTable, items), offset, length)
+      case VmSecret(cell)
+        VmSecret(vmSnapshotList(edit heap, edit sharedTable, cell))
+      case VmOwn(cell)
+        VmOwn(vmSnapshotList(edit heap, edit sharedTable, cell))
+      case VmList(items)
+        VmList(vmSnapshotList(edit heap, edit sharedTable, items))
+      case VmMap(keys, values)
+        VmMap(vmSnapshotList(edit heap, edit sharedTable, keys), vmSnapshotList(edit heap, edit sharedTable, values))
+      else
+        value
+    end
+  end
+
+  -- Overwrite secret bytes that no other handle shares. The slot lets go of
+  -- them first, so that the zeros reach the buffer itself and not a copy.
+  function vmWipeHandle(edit heap: VmHeap, handle: Int) effects [alloc]
+  do
+    if not indexInBounds(listLength(heap.slots), handle)
+      return
+    end
+    let slot = listGet(heap.slots, handle)
+    if slot.storage < 0 or slot.kind != VmHeapBytes or decideDrop(listGet(heap.references, slot.storage), true) != ZeroizeAndFree
+      return
+    end
+    var data = listGet(heap.byteBuffers, handle)
+    listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+    for index in 0..listLength(data)
+      listSet(edit data, index, 0)
+    end
+    listSet(edit heap.byteBuffers, handle, data)
+  end
+
+  private function vmReleaseSecret(edit heap: VmHeap, edit sharedTable: VmSharedTable, contents: List<VmValue>) effects [alloc]
+  do
+    for index in 0..listLength(contents)
+      let item = listGet(contents, index)
+      match item
+        case VmHandle(handle)
+          vmWipeHandle(edit heap, handle)
+        else
+      end
+      vmReleaseValue(edit heap, edit sharedTable, item)
+    end
+  end
+
+  -- Give up every handle that a dying value owns directly. Handles inside a
+  -- container belong to its storage, which another container may still share.
+  -- @sace-calls vmReleaseSecret
+  function vmReleaseValue(edit heap: VmHeap, edit sharedTable: VmSharedTable, value: VmValue) effects [alloc]
+  do
+    let items = match value
+      case VmHandle(handle)
+        vmReleaseHandleWithTable(edit heap, edit sharedTable, handle)
+        return
+      case VmRecord(name, fields)
+        if name == sharedTypeName()
+          match vmSharedDropValue(edit sharedTable, value)
+            case Some(freedValue)
+              vmReleaseValue(edit heap, edit sharedTable, freedValue)
+            case None
+          end
+          return
+        end
+        fields
+      case VmList(_)
+        return
+      case VmSecret(contents)
+        vmReleaseSecret(edit heap, edit sharedTable, contents)
+        return
+      else
+        vmFields(value)
+    end
+    for index in 0..listLength(items)
+      vmReleaseValue(edit heap, edit sharedTable, listGet(items, index))
+    end
+  end
+
+  private function vmDetachSharedWithHeap(edit heap: VmHeap, edit table: VmSharedTable, handleId: Int) effects [alloc]
+  do
+    let handle = listGet(table.handles, handleId)
+    let block = listGet(table.blocks, handle.blockId)
+    if block.referenceCount == 1 and not block.everShared
+      return
+    end
+    let clonedValue = vmSnapshot(edit heap, edit table, block.value)
+    let freshBlockId = listLength(table.blocks)
+    listPush(edit table.blocks, VmSharedBlock(1, false, true, clonedValue))
+    table.liveBlocks = table.liveBlocks + 1
+    let _ = vmDecrementBlock(edit table, handle.blockId)
+    listSet(edit table.handles, handleId, VmSharedHandle(freshBlockId, true))
+  end
+
+  -- Executes `Shared<item>` runtime operations with full `VmHeap` and nested-`Shared`
+  -- snapshot/release fidelity so `List`, `Map`, and nested `Shared` payloads stay alive.
+  record VmSharedCall
+    symbol: String
+    arguments: List<VmValue>
+  end
+
+  function vmRunSharedOperation(edit heap: VmHeap, edit table: VmSharedTable, call: VmSharedCall) returns VmResult
+    effects [alloc]
+  do
+    let symbol = call.symbol
+    let arguments = call.arguments
+    let argumentCount = listLength(arguments)
+    if symbol == sharedReadSymbol() and argumentCount == 1
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("sharedRead requires a live Shared handle")
+        case Some(handleId)
+          let handle = listGet(table.handles, handleId)
+          let block = listGet(table.blocks, handle.blockId)
+          return VmSuccess(vmSnapshot(edit heap, edit table, block.value))
+      end
+    end
+    if symbol == sharedDetachSymbol() and argumentCount == 1
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("sharedDetach requires a live Shared handle")
+        case Some(handleId)
+          vmDetachSharedWithHeap(edit heap, edit table, handleId)
+          return VmSuccess(VmUnit)
+      end
+    end
+    if symbol == sharedSwapSymbol() and argumentCount == 2
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("sharedSwap requires a live Shared handle")
+        case Some(handleId)
+          vmDetachSharedWithHeap(edit heap, edit table, handleId)
+          let handle = listGet(table.handles, handleId)
+          let block = listGet(table.blocks, handle.blockId)
+          let previousValue = block.value
+          listSet(edit table.blocks, handle.blockId, VmSharedBlock(block.referenceCount, block.everShared, true, listGet(arguments, 1)))
+          return VmSuccess(previousValue)
+      end
+    end
+    if symbol == sharedReleaseSymbol() and argumentCount == 1
+      match vmResolveSharedHandle(table, listGet(arguments, 0))
+        case None
+          return vmSharedTrap("use after release or double release of Shared handle")
+        case Some(handleId)
+          let handle = listGet(table.handles, handleId)
+          listSet(edit table.handles, handleId, VmSharedHandle(handle.blockId, false))
+          match vmDecrementBlock(edit table, handle.blockId)
+            case Some(freedValue)
+              vmReleaseValue(edit heap, edit table, freedValue)
+            case None
+          end
+          return VmSuccess(VmUnit)
+      end
+    end
+    return vmSharedOperation(edit table, symbol, arguments)
+  end
+end

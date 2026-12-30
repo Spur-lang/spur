@@ -1,0 +1,181 @@
+namespace backends.devices.glsl_webgl
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::devices::common
+
+  use backends::devices::glsl_expr
+
+  use backends::devices::gpu_math
+
+  use backends::devices::gpu_stages
+
+  use backends::devices::names
+
+  use backends::devices::prepare
+
+  use backends::devices::statements
+
+  use backends::devices::wgsl_unchecked
+
+  use util::text
+
+  private function filterGlslRecords(records: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration>
+    effects [alloc]
+  do
+    return match records
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let declaration = unbox(head)
+        let rest = filterGlslRecords(unbox(tail))
+        if ir::simd_operations::isSimdTypeName(declaration.name) or isGpuBuiltinContainerName(declaration.name)
+          rest
+        else
+          MirCons(head, own(rest))
+        end
+    end
+  end
+
+  private function glslStruct(edit writer: DeviceWriter, declaration: MirRecordDeclaration) returns String
+    effects [alloc]
+  do
+    var members: List<String> = listNew()
+    let leadingPads = backends::devices::gpu_layout_emit::gpuRecordLeadingPadWords(declaration, writer.records, writer.choices)
+    var fieldIndex = 0
+    var cursor = declaration.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if fieldIndex < listLength(leadingPads)
+            for padIndex in 0..listGet(leadingPads, fieldIndex)
+              listPush(edit members, "    uint spur_pad_lead_" + integerText(fieldIndex) + "_" + integerText(padIndex) + ";\n")
+            end
+          end
+          let field = unbox(head)
+          listPush(edit members, "    " + glslType(edit writer, field.valueType) + " " + deviceIdentifier(LanguageGlsl, field.name) + ";\n")
+          fieldIndex = fieldIndex + 1
+          cursor = unbox(tail)
+      end
+    end
+    let padWords = backends::devices::gpu_layout_emit::gpuTrailingPadWords(declaration, writer.records, writer.choices)
+    for padIndex in 0..padWords
+      listPush(edit members, "    uint spur_pad_" + integerText(padIndex) + ";\n")
+    end
+    return "struct " + declareGlobal(edit writer, declaration.name) + " {\n" + joinText(members, "") + "};\n\n"
+  end
+
+  private function glslFunction(edit writer: DeviceWriter, definition: MirFunction) returns String effects [alloc]
+  do
+    let body = writeBody(edit writer, definition)
+    var output = "void"
+    if definition.returnType != MirTypeUnit
+      output = glslType(edit writer, definition.returnType)
+    end
+    var parameters = ""
+    var cursor = definition.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          if parameters != ""
+            parameters = parameters + ", "
+          end
+          if parameter.mode == MirModeEdit
+            parameters = parameters + "inout "
+          end
+          parameters = parameters + glslType(edit writer, parameter.valueType) + " " + localText(writer, parameter.name)
+          cursor = unbox(tail)
+      end
+    end
+    return output + " " + writer.functionName + "(" + parameters + ") {\n" + body + "}\n\n"
+  end
+
+  function printGlslEssl300Shaders(code: DeviceCode, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    var writer = deviceWriterFor(LanguageGlsl, code)
+    let noShaders: MirSeq<GpuShaderDescriptor> = MirNil
+    writer.shaderMode = shaders != noShaders
+    let multiStage = isMultiStageEssl300(shaders)
+    var pieces: List<String> = listNew()
+    listPush(edit pieces, gpuChoiceDeclarations(edit writer, code.choices))
+    var records = code.records
+    while true
+      match records
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if not ir::simd_operations::isSimdTypeName(declaration.name) and not isGpuBuiltinContainerName(declaration.name)
+            listPush(edit pieces, glslStruct(edit writer, declaration))
+          end
+          records = unbox(tail)
+      end
+    end
+    declareFunctions(edit writer, code.functions)
+    var functions = code.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          let text = match findExactGpuShader(shaders, definition.name)
+            case Some(shader)
+              glslEssl300ShaderEntry(edit writer, Essl300EntryRequest(definition, shader, multiStage))
+            case None
+              glslFunction(edit writer, definition)
+          end
+          listPush(edit pieces, text)
+          functions = unbox(tail)
+      end
+    end
+    if writer.failure != ""
+      return Err(writer.failure)
+    end
+    if listHas(writer.features, "glsl_f16")
+      return Err("target glsl-es300 does not support Float16 (GL_EXT_shader_explicit_arithmetic_types_float16)")
+    end
+    return Ok(glslEssl300Prologue(writer) + joinText(pieces, ""))
+  end
+
+  function printGlslEssl300(code: DeviceCode) returns Result<String, String> effects [alloc]
+  do
+    return printGlslEssl300Shaders(code, MirNil)
+  end
+
+  -- Emit `program` as WebGL2 GLSL ES 3.00 (`#version 300 es`), omitting desktop-only `spur_fault` SSBOs.
+  function emitGlslEssl300Shaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    let compiled = match backends::devices::gpu_pipeline::compileDeviceModule(program, shaders, backends::devices::gpu_lower::GpuLowerOptions(backends::caps::TargetGlsl, backends::devices::wgsl::moduleHasHostMain(program.functions), 0, true))
+      case Err(reason)
+        return Err(reason)
+      case Ok(module)
+        module
+    end
+    var cleanModule = MirModule(filterGlslRecords(compiled.lowered.records), compiled.module.choices, compiled.module.externs, compiled.module.functions, compiled.module.trapSites)
+    let profileFailure = validateGlslEssl300(cleanModule, shaders)
+    if profileFailure != ""
+      return Err(profileFailure)
+    end
+    cleanModule = stripWgslModuleFaults(cleanModule)
+    match prepareDevice(cleanModule, LanguageGlsl, true)
+      case Err(reason)
+        return Err(reason)
+      case Ok(prepared)
+        return printGlslEssl300Shaders(prepared, shaders)
+    end
+  end
+
+  function emitGlslEssl300(program: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return emitGlslEssl300Shaders(program, MirNil)
+  end
+end

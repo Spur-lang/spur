@@ -1,0 +1,241 @@
+namespace frontend.flat_check.driver
+  use diag::render
+
+  use types::span
+
+  use types::diag
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::body_functions
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::index_moves
+
+  use frontend::flat_check::program
+
+  use frontend::flat_check::safety_driver
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::wellformed
+
+  -- The whole checker: source texts in, diagnostics out. One pass over the texts makes one tree, one
+  -- index and one set of node types for the program, and a body is read twice while it is still in
+  -- the cache: once for its types and once for ownership, effects and secrets.
+  -- Checks bodies file by file, in any order. Both walks look at the same index in turn, so it moves
+  -- between them, and what they remember of names and types stays. Between files it is with `checker`.
+  record FileChecker
+    checker: BodyChecker
+    walk: SafetyWalk
+  end
+
+  -- All diagnostics of a program in order. A syntax error hides everything else.
+  function checkFlatProgram(sources: List<String>, strictImports: Bool) returns List<Diagnostic> effects [alloc]
+  do
+    var parser = newProgramParser()
+    for file in 0..listLength(sources)
+      let _ = parseFile(edit parser, listGet(sources, file), file as UInt32)
+    end
+    if listLength(parser.diagnostics) > 0
+      return parser.diagnostics
+    end
+    return checkParsedFiles(take parser, sources, strictImports)
+  end
+
+  -- A checked program, for whatever reads it next.
+  --   index = the tree, the names and all declarations; `index.files` starts with the files given
+  --   bodies = the type and the target of every node, which only a program without errors has in full
+  --   diagnostics = all errors in order; `span.file` is the position of the file
+  record CheckedFlatProgram
+    index: FlatIndex
+    bodies: BodyCheckOutput
+    diagnostics: List<Diagnostic>
+  end
+
+  -- Checks files in the order given. That their imports make a sound module graph is up to
+  -- `frontend::flat_check::graph`. After syntax errors, `index` and `bodies` are those of a program
+  -- without files.
+  record CheckedSources
+    sources: List<String>
+    paths: List<String>
+    origins: List<SourceOrigin>
+  end
+
+  function checkFlatSources(files: List<SourceFile>, strictImports: Bool) returns CheckedFlatProgram effects [alloc]
+  do
+    return checkFlatSourcesWithOrigins(files, listNew(), strictImports)
+  end
+
+  function checkFlatSourcesWithOrigins(
+    files: List<SourceFile>,
+    origins: List<SourceOrigin>,
+    strictImports: Bool
+  ) returns CheckedFlatProgram
+    effects [alloc]
+  do
+    var parser = newProgramParser()
+    var sources: List<String> = listNew()
+    var paths: List<String> = listNew()
+    for file in 0..listLength(files)
+      let item = listGet(files, file)
+      let _ = parseFile(edit parser, item.text, file as UInt32)
+      listPush(edit sources, item.text)
+      listPush(edit paths, item.name)
+    end
+    let syntaxErrors = parser.diagnostics
+    if listLength(syntaxErrors) == 0
+      return checkedProgramWithPaths(take parser, CheckedSources(sources, paths, origins), strictImports)
+    end
+    return rejectedProgram(syntaxErrors)
+  end
+
+  -- A program of one file.
+  function checkFlatSource(source: String) returns CheckedFlatProgram effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("", source))
+    return checkFlatSources(files, false)
+  end
+
+  -- A program without files, for diagnostics that leave nothing to check.
+  function rejectedProgram(diagnostics: List<Diagnostic>) returns CheckedFlatProgram effects [alloc]
+  do
+    var nothing = newProgramParser()
+    var program = checkedProgram(take nothing, listNew(), false)
+    program.diagnostics = diagnostics
+    return program
+  end
+
+  function checkedProgramWithPaths(
+    take parser: FlatParser,
+    input: CheckedSources,
+    strictImports: Bool
+  ) returns CheckedFlatProgram
+    effects [alloc]
+  do
+    var index = indexSignatures(take parser, listClone(input.sources), strictImports)
+    index.filePaths = input.paths
+    index.fileOrigins = input.origins
+    for file in 0..index.programFiles
+      checkDeclarations(edit index, file)
+    end
+    let bodies = checkBodies(edit index)
+    return CheckedFlatProgram(index, bodies, programReports(index))
+  end
+
+  function checkedProgram(take parser: FlatParser, sources: List<String>, strictImports: Bool) returns CheckedFlatProgram
+    effects [alloc]
+  do
+    return checkedProgramWithPaths(take parser, CheckedSources(sources, listNew(), listNew()), strictImports)
+  end
+
+  -- The diagnostics alone, for files without syntax errors that `newProgramParser` has parsed. Their
+  -- texts are `sources`, in the order of `parser.files`.
+  function checkParsedFiles(take parser: FlatParser, sources: List<String>, strictImports: Bool) returns List<Diagnostic>
+    effects [alloc]
+  do
+    return checkedProgram(take parser, sources, strictImports).diagnostics
+  end
+
+  -- Checks every body of an indexed program and gives the hints for files without errors.
+  function checkFiles(edit index: FlatIndex) returns List<HintRow> effects [alloc]
+  do
+    var hints: List<HintRow> = listNew()
+    var files = newFileChecker(edit index)
+    for file in 0..files.checker.index.programFiles
+      makeRoom(edit files.checker.output, files.checker.index.tree.nodeCount)
+      checkFile(edit files, file)
+      addFileHints(edit files, edit hints, file)
+    end
+    swapIndexes(edit files.checker.index, edit index)
+    return hints
+  end
+
+  function checkBodies(edit index: FlatIndex) returns BodyCheckOutput effects [alloc]
+  do
+    var files = newFileChecker(edit index)
+    for file in 0..files.checker.index.programFiles
+      makeRoom(edit files.checker.output, files.checker.index.tree.nodeCount)
+      checkFile(edit files, file)
+    end
+    swapIndexes(edit files.checker.index, edit index)
+    return files.checker.output
+  end
+
+  -- A checker without room for any node yet. It keeps the index and leaves a vacant one.
+  function newFileChecker(edit index: FlatIndex) returns FileChecker effects [alloc]
+  do
+    let walk = startWalk(edit index)
+    var checker = newBodyChecker(index)
+    swapIndexes(edit checker.index, edit index)
+    return FileChecker(checker, walk)
+  end
+
+  function checkFile(edit files: FileChecker, file: Int) effects [alloc]
+  do
+    let rows = listGet(files.checker.index.files, file)
+    for declaration in rows.firstDeclaration..rows.endDeclaration
+      checkDeclaredBody(edit files.checker, file, declaration)
+    end
+    forgetBroken(edit files.checker.output)
+    swapWalk(edit files.walk, edit files.checker.index, edit files.checker.output)
+    files.walk.index.site.file = file
+    for declaration in rows.firstDeclaration..rows.endDeclaration
+      visitDeclaration(edit files.walk, declaration)
+    end
+    swapWalk(edit files.walk, edit files.checker.index, edit files.checker.output)
+  end
+
+  -- Gives the lists of a checker the nodes of `file` alone, all without a type.
+  function narrowToFile(edit files: FileChecker, file: Int) effects [alloc]
+  do
+    let rows = listGet(files.checker.index.files, file)
+    let count = rows.endNode - rows.firstNode + 1
+    files.checker.output.firstNode = rows.firstNode - 1
+    for slot in 0..listLength(files.checker.output.nodeTypes)
+      if slot == count
+        break
+      end
+      listSet(edit files.checker.output.nodeTypes, slot, 0)
+      listSet(edit files.checker.output.nodeTargets, slot, 0)
+    end
+    makeRoom(edit files.checker.output, count)
+  end
+
+  function makeRoom(edit output: BodyCheckOutput, count: Int) effects [alloc]
+  do
+    for _ in listLength(output.nodeTypes)..count
+      listPush(edit output.nodeTypes, 0)
+      listPush(edit output.nodeTargets, 0)
+    end
+  end
+
+  use frontend::flat_check::driver_hints
+
+  function addFileHints(edit files: FileChecker, edit hints: List<HintRow>, file: Int) effects [alloc]
+  do
+    if listLength(files.checker.index.reports.keys) > 0
+      return
+    end
+    let found = fileHints(files.checker, file)
+    if listLength(files.checker.literalCasts) + listLength(files.checker.hintNodes) > 0
+      files.checker.literalCasts = listNew()
+      files.checker.hintNodes = listNew()
+    end
+    for position in 0..listLength(found)
+      listPush(edit hints, listGet(found, position))
+    end
+  end
+end

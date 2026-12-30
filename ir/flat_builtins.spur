@@ -1,0 +1,380 @@
+namespace ir.flat_builtins
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use frontend::flat::interner
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::table
+
+  use ir::flat_choices
+
+  use ir::flat_emit
+
+  use ir::flat_operators
+
+  use ir::flat_state
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  use ir::mono_derive
+
+  -- A call of a builtin with its arguments computed. `isTaken` says that the first one was `take`.
+  record BuiltinUse
+    node: Int
+    builtin: Int
+    operands: MirSeq<MirExpression>
+    isTaken: Bool
+  end
+
+  function builtinValue(edit state: FlatState, use: BuiltinUse, output: MirType) returns MirExpression effects [alloc]
+  do
+    let builtin = use.builtin
+    let builtinName = symbolText(state.index.types.names, builtinBase() + builtin)
+    match lowerMemoryOrAssume(MemoryBuiltinCall(builtinName, use.operands, output, state.request.mode == ProofMir))
+      case Some(lowered)
+        if state.request.mode == ExecutableMir
+          match lowered.kind
+            case MirExpressionRuntime(symbol, arguments, _)
+              appendFlat(edit state, memoryBoundsGuardsWithOrigin(symbol, arguments, use.node))
+            else
+          end
+          return lowered
+        end
+        match lowered.kind
+          case MirExpressionRuntime(symbol, arguments, checked)
+            let tagged = ir::memory_slice_operations::taggedMemorySymbol(symbol, use.node)
+            return MirExpression(MirExpressionRuntime(tagged, arguments, checked), lowered.valueType)
+          else
+            return lowered
+        end
+      case None
+    end
+    if builtin >= builtinIsSome() and builtin <= builtinWithContext() or builtin == builtinUnwrapOrResult()
+      return lowerChoiceMethod(edit state, use, output)
+    end
+    let first = argumentAt(use.operands, 0)
+    let second = argumentAt(use.operands, 1)
+    if builtin == builtinHash()
+      let initial = MirExpression(MirExpressionRuntime("spur_runtime_hash_init", MirNil, false), derivedType(Hashing))
+      return structuralResult(edit state, Hashing, StructuralPair(initial, first))
+    end
+    if builtin == builtinAssert() or builtin == builtinAssertEq()
+      return lowerAssertion(edit state, use, output)
+    end
+    if builtin == builtinMinimum() or builtin == builtinMaximum()
+      let operator = if builtin == builtinMinimum()
+        MirOperatorLess
+      else
+        MirOperatorGreater
+      end
+      let isFirst = MirExpression(MirExpressionBinary(operator, own(first), own(second)), MirTypeBool)
+      let slot = freshName(edit state, "extremum")
+      emitFlat(edit state, MirLet(slot, output, second))
+      let update = MirAssign(PlaceLocal(slot, output), first)
+      emitFlat(edit state, MirIf(isFirst, MirCons(own(update), own(MirNil)), MirNil))
+      return localValue(slot, output)
+    end
+    if builtin == builtinArraySet()
+      emitFlat(edit state, MirArraySet(concretePlace(first), second, argumentAt(use.operands, 2)))
+      return zeroValue(output)
+    end
+    if builtin >= builtinSecret()
+      return MirExpression(intrinsicKind(state, use), output)
+    end
+    if builtin == builtinMapNew() or builtin == builtinSetNew()
+      let isStringKey = match output
+        case MirTypeContainer(_, arguments)
+          match arguments
+            case MirCons(head, _)
+              unbox(head) == MirTypeString
+            case MirNil
+              false
+          end
+        else
+          false
+      end
+      if isStringKey
+        let stringRuntime = if builtin == builtinMapNew()
+          "spur_runtime_map_new_str"
+        else
+          "spur_runtime_set_new_str"
+        end
+        return MirExpression(MirExpressionRuntime(stringRuntime, use.operands, false), output)
+      end
+    end
+    let name = builtinRuntimeSymbol(state.index.builtins, builtin)
+    if name == ""
+      return flatFailure(edit state, "unregistered runtime builtin")
+    end
+    return MirExpression(MirExpressionRuntime(name, use.operands, builtinIsCheckedRuntime(state.index.builtins, builtin)), output)
+  end
+
+  private function lowerAssertion(edit state: FlatState, use: BuiltinUse, output: MirType) returns MirExpression effects [alloc]
+  do
+    let first = argumentAt(use.operands, 0)
+    let isEquality = use.builtin == builtinAssertEq()
+    let detail = if isEquality
+      "assertEq"
+    else
+      "assert"
+    end
+    var predicate = first
+    if isEquality
+      let second = argumentAt(use.operands, 1)
+      predicate = if structuralType(first.valueType)
+        structuralResult(edit state, Equality, StructuralPair(first, second))
+      else
+        MirExpression(MirExpressionBinary(MirOperatorEqual, own(first), own(second)), MirTypeBool)
+      end
+    end
+    let span = flatSpan(edit state, use.node)
+    let site = TrapSite(state.instance.name, span, Assert, detail)
+    emitCheck(edit state, predicate, site)
+    return zeroValue(output)
+  end
+
+  -- Builtins that are instructions of MIR and not calls of the runtime.
+  private function intrinsicKind(state: FlatState, use: BuiltinUse) returns MirExpressionKind effects [alloc]
+  do
+    let first = argumentAt(use.operands, 0)
+    let builtin = use.builtin
+    if builtin == builtinSecret()
+      return first.kind
+    end
+    if builtin == builtinOwn()
+      return MirExpressionOwnNew(own(first))
+    end
+    if builtin == builtinUnbox()
+      return MirExpressionUnbox(own(first), use.isTaken)
+    end
+    if builtin == builtinArrayLength()
+      return match first.valueType
+        case MirTypeArray(_, length)
+          MirExpressionInteger(length as Int128)
+        else
+          MirExpressionZero
+      end
+    end
+    if builtin <= builtinStringSliceEquals()
+      return viewKind(state.index.builtins, builtin, use.operands)
+    end
+    if builtin >= builtinFloat32Sqrt()
+      let name = symbolText(state.index.types.names, builtinBase() + builtin)
+      return MirExpressionFloatMath(floatOperation(name), use.operands)
+    end
+    let second = argumentAt(use.operands, 1)
+    if builtin == builtinArrayGet()
+      return MirExpressionArrayGet(own(first), own(second))
+    end
+    if builtin == builtinRotateLeft() or builtin == builtinRotateRight()
+      return MirExpressionRotate(builtin == builtinRotateLeft(), own(first), own(second))
+    end
+    if builtin == builtinPopCount()
+      return MirExpressionBitCount(MirBitsOnes, own(first))
+    end
+    if builtin == builtinLeadingZeros()
+      return MirExpressionBitCount(MirBitsLeading, own(first))
+    end
+    if builtin == builtinTrailingZeros()
+      return MirExpressionBitCount(MirBitsTrailing, own(first))
+    end
+    let operation = if builtin == builtinWrappingAdd()
+      MirWrappingAdd
+    else if builtin == builtinWrappingSubtract()
+      MirWrappingSubtract
+    else
+      MirWrappingMultiply
+    end
+    return MirExpressionWrapping(operation, own(first), own(second))
+  end
+
+  private function viewKind(catalog: BuiltinCatalog, builtin: Int, operands: MirSeq<MirExpression>) returns MirExpressionKind
+    effects [alloc]
+  do
+    if builtin == builtinSliceSet()
+      return MirExpressionRuntime(builtinRuntimeSymbol(catalog, builtinSliceSet()), operands, builtinIsCheckedRuntime(catalog, builtinSliceSet()))
+    end
+    let operation = if builtin == builtinAsSlice() or builtin == builtinAsEditSlice()
+      MirViewAsSlice
+    else if builtin == builtinPartOfSlice() or builtin == builtinPartOfEditSlice()
+      MirViewSubslice
+    else if builtin == builtinSliceGet()
+      MirViewSliceGet
+    else if builtin == builtinSliceLength()
+      MirViewSliceLength
+    else if builtin == builtinAsStringSlice()
+      MirViewAsStringSlice
+    else if builtin == builtinPartOfStringSlice()
+      MirViewStringSubslice
+    else if builtin == builtinStringSliceByteAt()
+      MirViewStringByteAt
+    else if builtin == builtinStringSliceLength()
+      MirViewStringLength
+    else
+      MirViewStringEquals
+    end
+    return MirExpressionView(operation, operands)
+  end
+
+  use ir::lower_request
+
+  use ir::memory_operations
+
+  -- Maps a Phase 1 `Memory<item>` builtin name to its MIR runtime intrinsic symbol, or "".
+  function memoryIntrinsicSymbol(name: String) returns String
+  do
+    if name == "memoryAllocate"
+      return memoryAllocateSymbol()
+    end
+    if name == "memoryReallocate"
+      return ir::memory_slice_operations::memoryReallocateSymbol()
+    end
+    if name == "memoryRead"
+      return memoryReadSymbol()
+    end
+    if name == "memoryWrite"
+      return memoryWriteSymbol()
+    end
+    if name == "memoryTake"
+      return memoryTakeSymbol()
+    end
+    if name == "memoryMove"
+      return memoryMoveSymbol()
+    end
+    if name == "memoryCopy"
+      return memoryCopySymbol()
+    end
+    if name == "memoryShift"
+      return ir::hw_operations::memoryShiftSymbol()
+    end
+    if name == "zeroMemory"
+      return ir::hw_operations::memoryZeroSymbol()
+    end
+    if name == "slotLend"
+      return slotLendSymbol()
+    end
+    if name == "slotReturn"
+      return slotReturnSymbol()
+    end
+    if name == "sliceLend"
+      return ir::memory_slice_operations::sliceLendSymbol()
+    end
+    if name == "sliceReturn"
+      return ir::memory_slice_operations::sliceReturnSymbol()
+    end
+    if name == "memoryFree"
+      return memoryFreeSymbol()
+    end
+    if name == "memoryAsRawPtr"
+      return memoryAsRawPointerSymbol()
+    end
+    if name == "memoryFromAddress"
+      return memoryFromAddressSymbol()
+    end
+    if name == "memoryForget"
+      return memoryForgetSymbol()
+    end
+    if name == "memorySwap"
+      return memorySwapSymbol()
+    end
+    return ir::shared_operations::sharedIntrinsicSymbol(name)
+  end
+
+  -- Whether an extern builtin is lowered directly in `ir::flat_calls` before `lowerMemoryOrAssume`.
+  function isEarlyLoweredExternIntrinsic(name: String) returns Bool
+  do
+    return name == "unreachable" or name == "targetOs" or name == "ignoreResult" or name == "functionAddress" or ir::flat_hardware::isHardwareEarlyBuiltin(name) or ir::flat_gpu_embed::gpuShaderEmbedSymbol(name) != ""
+  end
+
+  -- Whether an extern builtin name is handled by `lowerMemoryOrAssume`.
+  function isLoweredExternIntrinsic(name: String) returns Bool
+  do
+    return name == "unsafeAssume" or name == "bytesUtf8CodepointCount" or name == "intToString" or memoryIntrinsicSymbol(name) != "" or ir::device_operations::deviceIntrinsicSymbol(name) != "" or ir::hw_operations::hwIntrinsicSymbol(name) != "" or ir::simd_operations::simdIntrinsicSymbol(name) != "" or ir::mir_operations::floatBitsIntrinsicSymbol(name) != "" or ir::mir_operations::listMutationIntrinsicSymbol(name) != ""
+  end
+
+  -- Lowers a Phase 1 `Memory<item>` intrinsic or `assume(cond)` if `name` matches.
+  function lowerMemoryOrAssume(call: MemoryBuiltinCall) returns Option<MirExpression> effects [alloc]
+  do
+    if call.name == "bytesUtf8CodepointCount"
+      return Some(MirExpression(MirExpressionRuntime("spur_runtime_bytes_utf8_count", call.operands, false), call.output))
+    end
+    if call.name == "intToString"
+      return Some(MirExpression(MirExpressionRuntime("spur_runtime_str_from_i64", call.operands, false), MirTypeString))
+    end
+    if call.name == "unsafeAssume"
+      let arguments: MirSeq<MirExpression> = if call.isProof
+        call.operands
+      else
+        MirNil
+      end
+      return Some(MirExpression(MirExpressionRuntime(ghostEraseSymbol(), arguments, false), MirTypeUnit))
+    end
+    let symbol = memoryIntrinsicSymbol(call.name)
+    if symbol != ""
+      return Some(MirExpression(MirExpressionRuntime(symbol, call.operands, false), call.output))
+    end
+    let deviceSymbol = ir::device_operations::deviceIntrinsicSymbol(call.name)
+    if deviceSymbol != ""
+      return Some(MirExpression(MirExpressionRuntime(deviceSymbol, call.operands, false), call.output))
+    end
+    let hwSymbol = ir::hw_operations::hwIntrinsicSymbol(call.name)
+    if hwSymbol != ""
+      return Some(MirExpression(MirExpressionRuntime(hwSymbol, call.operands, ir::hw_operations::isCallFunctionPointerSymbol(hwSymbol)), call.output))
+    end
+    let simdSymbol = ir::simd_operations::simdIntrinsicSymbol(call.name)
+    if simdSymbol != ""
+      return Some(MirExpression(MirExpressionRuntime(simdSymbol, call.operands, ir::simd_operations::simdOperationFallible(simdSymbol)), call.output))
+    end
+    let floatSymbol = ir::mir_operations::floatBitsIntrinsicSymbol(call.name)
+    if floatSymbol != ""
+      return Some(MirExpression(MirExpressionRuntime(floatSymbol, call.operands, false), call.output))
+    end
+    let listSymbol = ir::mir_operations::listMutationIntrinsicSymbol(call.name)
+    if listSymbol != ""
+      return Some(MirExpression(MirExpressionRuntime(listSymbol, call.operands, true), call.output))
+    end
+    return None
+  end
+
+  -- Lowers `functionAddress(target)` to `$hw.function_address` with the target's canonical MIR name.
+  function lowerFunctionAddressCall(edit state: FlatState, targetArgument: Int) returns MirExpression effects [alloc]
+  do
+    let targetDeclaration = flatTarget(state, targetArgument)
+    if targetDeclaration > 0 and ir::flat_constructors::builtinTarget(state, targetDeclaration) == 0
+      let targetName = ir::flat_mono::requestFunction(edit state, targetDeclaration, frontend::flat_check::type_operations::emptyBindings())
+      let symbolArgument = MirExpression(MirExpressionString(targetName), MirTypeString)
+      return MirExpression(MirExpressionRuntime(ir::hw_operations::functionAddressSymbol(), MirCons(own(symbolArgument), own(MirNil)), false), MirTypeInteger(MirUInt64))
+    end
+    return flatFailure(edit state, "functionAddress requires a concrete function")
+  end
+
+  -- Compile-time operating system name for the active lowering target.
+  function activeTargetOs(state: FlatState) returns String
+  do
+    if state.request.target.targetOs != ""
+      return state.request.target.targetOs
+    end
+    if state.request.target.id == backends::caps::TargetWasm
+      return "wasm"
+    end
+    return ""
+  end
+
+  record MemoryBuiltinCall
+    name: String
+    operands: MirSeq<MirExpression>
+    output: MirType
+    isProof: Bool
+  end
+end

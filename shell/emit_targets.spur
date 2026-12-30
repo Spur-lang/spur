@@ -1,0 +1,230 @@
+namespace shell.emit_targets
+  use types::mir
+
+  use types::fir
+
+  use util::text
+
+  use ir::gpu_mir
+
+  use backends::caps
+
+  use backends::wasm::encode
+
+  use backends::wasm::wasm_emit
+
+  use backends::wasm::wasm_dts
+
+  use backends::text::c11
+
+  use backends::devices::wgsl
+
+  use backends::devices::glsl_webgl
+
+  use backends::devices::spirv_emit
+
+  use backends::devices::msl_emit
+
+  use prove::source
+
+  use backends::formal::output
+
+  use backends::formal::smt
+
+  use backends::formal::lean
+
+  use backends::formal::quint
+
+  use shell::cli_args
+
+  use shell::target_registry
+
+  -- `text` is the artifact and only counts while `problems` is empty. A warning
+  -- names a declaration that a formal document leaves out.
+  record Emission
+    text: String
+    warnings: List<String>
+    problems: List<String>
+  end
+
+  record MirEmitRequest
+    module: MirModule
+    targetName: String
+    target: TargetId
+    shaders: MirSeq<GpuShaderDescriptor>
+  end
+
+  function shellTarget(name: String) returns Option<TargetId>
+  do
+    return targetIdForName(name)
+  end
+
+  -- Formal documents model source programs, so they have no MIR target.
+  function isFormalTarget(name: String) returns Bool
+  do
+    return isFormalTargetName(name)
+  end
+
+  function isBundleBuildTarget(name: String) returns Bool
+  do
+    return isBundleTargetName(name)
+  end
+
+  function emitTargetNames() returns String effects [alloc]
+  do
+    return advertisedEmitTargets()
+  end
+
+  -- What the pipeline may assume about the printer that reads its output.
+  function emitCapabilities(target: TargetId) returns TargetCapabilities
+  do
+    return emitterCapabilitiesFor(target)
+  end
+
+  function c11OptionsForCommand(command: ShellCommand) returns C11EmitOptions effects [alloc]
+  do
+    let fault = if command.faultMode == "flag"
+      FaultFlag
+    else if command.faultMode == "abort"
+      FaultAbort
+    else if command.freestandingMode
+      FaultAbort
+    else
+      FaultHosted
+    end
+    let freestanding = command.freestandingMode or command.faultMode != ""
+    let wantsHeader = command.emitHeader or command.targetName == "c-header"
+    let usesCAbi = command.abiMode == "c"
+    return C11EmitOptions(freestanding, fault, wantsHeader, usesCAbi, "")
+  end
+
+  function emitC11Command(module: MirModule, command: ShellCommand) returns Result<C11Artifacts, String> effects [alloc]
+  do
+    return emitC11WithOptions(module, c11OptionsForCommand(command))
+  end
+
+  -- A String holds UTF-8, which a binary module is not.
+  private function wasmHex(module: MirModule) returns Result<String, String> effects [alloc]
+  do
+    return match emitWasmBytes(module)
+      case Ok(content)
+        Ok(bytesHex(content))
+      case Err(reason)
+        Err(reason)
+    end
+  end
+
+  private function spirvHex(module: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<String, String>
+    effects [alloc]
+  do
+    return match emitSpirvShaders(module, shaders)
+      case Ok(content)
+        Ok(bytesHex(content))
+      case Err(reason)
+        Err(reason)
+    end
+  end
+
+  private function emissionFromResult(outcome: Result<String, String>) returns Emission effects [alloc]
+  do
+    return match outcome
+      case Ok(text)
+        Emission(text, listNew(), listNew())
+      case Err(reason)
+        Emission("", listNew(), splitText(reason, "\n"))
+    end
+  end
+
+  -- A module lowered with `emitCapabilities(target)`, printed for `target`.
+  -- WebAssembly, WASI and SPIR-V come back as hex.
+  function emitMirTarget(module: MirModule, target: TargetId) returns Emission effects [alloc]
+  do
+    let printed: Result<String, String> = match target
+      case TargetWasm
+        wasmHex(module)
+      case TargetWasi
+        wasmHex(module)
+      case TargetC11
+        emitC11Source(module)
+      case TargetEmbedded
+        match emitC11WithOptions(module, freestandingC11Options(FaultAbort, false, false))
+          case Ok(artifacts)
+            Ok(artifacts.source)
+          case Err(reason)
+            Err(reason)
+        end
+      case TargetTypeScriptDts
+        emitWasmTypeScriptDeclarations(module)
+      case TargetWgsl
+        emitWgslSource(module)
+      case TargetGlsl
+        emitGlslEssl300(module)
+      else
+        Err("this target has no source printer")
+    end
+    return emissionFromResult(printed)
+  end
+
+  function emitMirNamedTarget(request: MirEmitRequest) returns Emission effects [alloc]
+  do
+    return match request.target
+      case TargetSpirv
+        emissionFromResult(spirvHex(request.module, request.shaders))
+      case TargetMsl
+        emissionFromResult(emitMslShaders(request.module, request.shaders))
+      case TargetWgsl
+        emissionFromResult(emitWgslShaders(request.module, request.shaders))
+      case TargetGlsl
+        emissionFromResult(emitGlslEssl300Shaders(request.module, request.shaders))
+      else
+        emitMirTarget(request.module, request.target)
+    end
+  end
+
+  function emitFormalTargetWithMbt(sources: List<String>, name: String, emitMbt: Bool) returns Emission effects [alloc]
+  do
+    let lowered = prove::source::prepareFormalFirFromSources(sources)
+    if listLength(lowered.errors) > 0
+      return Emission("", listNew(), lowered.errors)
+    end
+    let output = if name == "lean"
+      emitLeanModule(lowered.module)
+    else if name == "quint" and emitMbt
+      emitQuintStateMachine(lowered.module)
+    else if name == "quint"
+      emitQuintModule(lowered.module)
+    else
+      emitSmtModule(lowered.module)
+    end
+    var warnings: List<String> = listNew()
+    for index in 0..listLength(output.skipped)
+      let skipped = listGet(output.skipped, index)
+      listPush(edit warnings, "not modeled: " + skipped.name + ": " + skipped.reason)
+    end
+    return Emission(output.text, warnings, listNew())
+  end
+
+  -- `sources` are the texts of a program that has passed the checker. The document claims nothing about a
+  -- declaration it can't model, so each one becomes a warning.
+  function emitFormalTarget(sources: List<String>, name: String) returns Emission effects [alloc]
+  do
+    return emitFormalTargetWithMbt(sources, name, false)
+  end
+
+  function usageText() returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "usage: spur check|run|test|prove|build|emit [--stdlib[=PATH]] [--target NAME] [--triple TRIPLE] [--shards N] [--cache-dir PATH] [--strict-imports] [-o PATH] [--json] [--entry NAME] [--replay TRACE] FILE...")
+    listPush(edit lines, "       spur run FILE FUNCTION [ARGS...]")
+    listPush(edit lines, "       spur test [--vm|--native] [--filter TEXT] FILE...")
+    listPush(edit lines, "       spur fmt [--check|--stdout] [--simplify] FILE...")
+    listPush(edit lines, "       spur prove [--solver tier0|auto|z3|lean] [--lean] [--no-cache] [--cache-dir PATH] [--target " + advertisedProveTargets() + "] FILE...")
+    listPush(edit lines, "       spur emit wasm [--dts] FILE... | spur emit ts-dts|dts FILE...")
+    listPush(edit lines, "       spur emit c11 [--freestanding] [--header] [--fault=abort|flag] [--abi=native|c] FILE... | spur emit c-header FILE...")
+    listPush(edit lines, "       spur emit wasi FILE... | spur emit wgsl|glsl|msl|spirv [--es300] [--no-fault] FILE...")
+    listPush(edit lines, "       spur emit quint [--mbt] FILE...")
+    listPush(edit lines, "       emit targets: " + emitTargetNames())
+    listPush(edit lines, "       build targets: " + advertisedBuildTargets())
+    return joinText(lines, "\n")
+  end
+end

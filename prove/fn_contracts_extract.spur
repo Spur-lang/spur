@@ -1,0 +1,167 @@
+namespace prove.fn_contracts_extract
+  use types::fir
+
+  use types::diag
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use ir::fir_types
+
+  use prove::fn_contracts_types
+
+  use prove::fn_contracts_lower
+
+  use prove::fn_contracts_passing
+
+  private record LocalScanTarget
+    program: CheckedFlatProgram
+    ownerName: String
+  end
+
+  private record CollectContractState
+    contracts: FirSeq<FunctionTypeContract>
+    skipped: List<String>
+  end
+
+  private function collectLocalContracts(target: LocalScanTarget, statementsList: Int, edit collected: CollectContractState)
+    effects [alloc]
+  do
+    let tree = target.program.index.tree
+    for position in 0..childListLength(tree, statementsList)
+      let node = nodeAt(tree, childAt(tree, statementsList, position))
+      let tag = nodeTag(node)
+      if tag == tagLet() or tag == tagVariable()
+        let bindingValue = rightOf(node)
+        if bindingValue != 0 and nodeTag(nodeAt(tree, bindingValue)) == tagAnnotated()
+          let typeNodeId = rightOf(nodeAt(tree, bindingValue))
+          let localName = symbolText(target.program.index.types.names, leftOf(node))
+          let site = ContractOwnerSite(target.ownerName, localName, "", -1)
+          match extractContractFromTypeNode(target.program, ContractTypeTarget(site, typeNodeId), edit collected.skipped)
+            case Some(contract)
+              collected.contracts = FirCons(own(contract), own(collected.contracts))
+            case None
+          end
+        end
+      else if tag == tagIf()
+        let branches = rightOf(node)
+        collectLocalContracts(target, partOf(tree, branches, 0), edit collected)
+        collectLocalContracts(target, partOf(tree, branches, 1), edit collected)
+      else if tag == tagWhile()
+        collectLocalContracts(target, partOf(tree, rightOf(node), 2), edit collected)
+      else if tag == tagFor()
+        collectLocalContracts(target, partOf(tree, rightOf(node), 3), edit collected)
+      else if tag == tagMatch()
+        let arms = rightOf(node)
+        for armIndex in 0..childListLength(tree, arms)
+          let armNode = nodeAt(tree, childAt(tree, arms, armIndex))
+          collectLocalContracts(target, rightOf(armNode), edit collected)
+        end
+      end
+    end
+  end
+
+  private function collectDeclarationContracts(program: CheckedFlatProgram) returns CollectContractState effects [alloc]
+  do
+    var collected = CollectContractState(FirNil, listNew())
+    let limit = program.index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(program.index.declarations, declaration)
+      if row.node == 0 or row.path == 0
+        continue
+      end
+      let ownerName = pathName(program.index.types, row.path, "::")
+      let kind = declarationKind(row)
+      if kind == declaredFunction()
+        for position in 0..row.memberCount
+          let parameter = listGet(program.index.parameters, row.firstMember + position)
+          let typeNodeId = parameterTypeNode(program.index.tree, nodeAt(program.index.tree, parameter.node))
+          let bindingName = symbolText(program.index.types.names, parameter.symbol)
+          let site = ContractOwnerSite(ownerName, bindingName, "", position)
+          match extractContractFromTypeNode(program, ContractTypeTarget(site, typeNodeId), edit collected.skipped)
+            case Some(contract)
+              collected.contracts = FirCons(own(contract), own(collected.contracts))
+            case None
+          end
+        end
+        let parts = rightOf(nodeAt(program.index.tree, row.node))
+        collectLocalContracts(LocalScanTarget(program, ownerName), partOf(program.index.tree, parts, 4), edit collected)
+      else if kind == declaredRecord()
+        for position in 0..row.memberCount
+          let field = listGet(program.index.fields, row.firstMember + position)
+          let typeNodeId = rightOf(nodeAt(program.index.tree, field.node))
+          let fieldName = symbolText(program.index.types.names, field.symbol)
+          let site = ContractOwnerSite(ownerName, fieldName, ownerName, -1)
+          match extractContractFromTypeNode(program, ContractTypeTarget(site, typeNodeId), edit collected.skipped)
+            case Some(contract)
+              collected.contracts = FirCons(own(contract), own(collected.contracts))
+            case None
+          end
+        end
+      end
+    end
+    return CollectContractState(orderedFir(collected.contracts), collected.skipped)
+  end
+
+  -- Conservative syntactic pre-filter before full AST checking in `extractFunctionContracts`.
+  private function hasAnyFunctionContractSyntax(sources: List<String>) returns Bool
+  do
+    for index in 0..listLength(sources)
+      let text = listGet(sources, index)
+      if containsText(text, "Fn") and (containsText(text, "requires") or containsText(text, "ensures"))
+        return true
+      end
+    end
+    return false
+  end
+
+  function extractFunctionContracts(sources: List<String>) returns ExtractedFunctionContracts effects [alloc]
+  do
+    if not hasAnyFunctionContractSyntax(sources)
+      return ExtractedFunctionContracts(FirNil, listNew(), listNew(), listNew())
+    end
+    var files: List<diag::render::SourceFile> = listNew()
+    for index in 0..listLength(sources)
+      listPush(edit files, diag::render::SourceFile("file" + integerText(index) + ".spur", listGet(sources, index)))
+    end
+    let program = checkFlatSources(files, false)
+    if listLength(program.diagnostics) > 0
+      return ExtractedFunctionContracts(FirNil, listNew(), listNew(), listNew())
+    end
+    let collected = collectDeclarationContracts(program)
+    let contracts = collected.contracts
+    match contracts
+      case FirNil
+        return ExtractedFunctionContracts(FirNil, listNew(), listNew(), collected.skipped)
+      else
+    end
+    var passingSites: List<FunctionPassingObligation> = listNew()
+    var uncontracted: List<String> = listNew()
+    let limit = program.index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(program.index.declarations, declaration)
+      if row.node != 0 and row.path != 0 and declarationKind(row) == declaredFunction()
+        let callerName = pathName(program.index.types, row.path, "::")
+        let parts = rightOf(nodeAt(program.index.tree, row.node))
+        var state = PassingScanState(program, contracts, callerName, 0, listNew(), listNew(), listNew(), passingSites, uncontracted)
+        scanStatementsPassing(edit state, partOf(program.index.tree, parts, 4))
+        passingSites = state.passingSites
+        uncontracted = state.uncontractedImplementations
+      end
+    end
+    return ExtractedFunctionContracts(contracts, passingSites, uncontracted, collected.skipped)
+  end
+end

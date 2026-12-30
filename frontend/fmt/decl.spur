@@ -1,0 +1,412 @@
+namespace frontend.fmt.decl
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::words
+
+  use frontend::fmt::print_blocks
+
+  use frontend::fmt::print_expressions
+
+  use frontend::fmt::print_modifiers
+
+  use frontend::fmt::print_statements
+
+  use frontend::fmt::print_types
+
+  use frontend::fmt::printer
+
+  -- Items and modules.
+  -- A return type of `Unit` stays implicit.
+  function writeReturn(edit printer: Printer, returnType: Int, effectsFollow: Bool) effects [alloc]
+  do
+    let node = nodeAt(printer.tree, returnType)
+    if returnType == 0
+      return
+    end
+    if nodeTag(node) == tagTypeName() and leftOf(node) == 0 and not hasFlag(node, flagQualified())
+      if symbolText(printer.names, rightOf(node)) == "Unit"
+        return
+      end
+    end
+    write(edit printer, " returns ")
+    writeType(edit printer, returnType, effectsFollow)
+  end
+
+  -- `function name<T>(` with the `(`.
+  function writeFunctionName(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    write(edit printer, "function ")
+    writeName(edit printer, leftOf(node))
+    let typeParameters = partOf(printer.tree, rightOf(node), 1)
+    writeTypeParameters(edit printer, typeParameters)
+    write(edit printer, "(")
+  end
+
+  -- One line when it fits and no contracts follow. Otherwise `effects` moves to its own line, and
+  -- a header that is still too wide lists one parameter per line. Words in front do not count.
+  function writeSignature(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    let returnType = partOf(printer.tree, rightOf(node), 0)
+    let parameters = partOf(printer.tree, rightOf(node), 2)
+    let effectSet = nodeExtra(node)
+    let earlier = setAside(edit printer)
+    writeFunctionName(edit printer, node)
+    writeTypedNames(edit printer, parameters)
+    write(edit printer, ")")
+    let headLength = bytesLength(printer.output)
+    writeReturn(edit printer, returnType, effectSet != 0)
+    if effectSet != 0
+      write(edit printer, " effects " + effectText(effectSet))
+    end
+    let single = resume(edit printer, earlier)
+    if partOf(printer.tree, rightOf(node), 3) == 0 and bytesLength(single) <= widestLine()
+      bytesAppend(edit printer.output, single)
+      return
+    end
+    let before = setAside(edit printer)
+    writeReturn(edit printer, returnType, false)
+    let returned = resume(edit printer, before)
+    if parameters != 0 and headLength + bytesLength(returned) > widestLine()
+      writeFunctionName(edit printer, node)
+      writeTypedLines(edit printer, parameters, ",")
+      writeLine(edit printer, ")")
+    else
+      bytesAppend(edit printer.output, bytesSlice(single, 0, headLength))
+    end
+    bytesAppend(edit printer.output, returned)
+    if effectSet != 0
+      indent(edit printer, 2)
+      writeLine(edit printer, "effects " + effectText(effectSet))
+      indent(edit printer, -2)
+    end
+  end
+
+  function writeFunction(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    writeExportPrefix(edit printer, node)
+    writeGpuPrefix(edit printer, node)
+    if hasFlag(node, flagUnsafe())
+      write(edit printer, "unsafe ")
+    end
+    if hasFlag(node, flagGhost())
+      write(edit printer, "ghost ")
+    end
+    if hasFlag(node, flagExtern())
+      writeExternPrefix(edit printer, node)
+    end
+    writeSignature(edit printer, node)
+    if hasFlag(node, flagExtern())
+      return
+    end
+    let contracts = partOf(printer.tree, rightOf(node), 3)
+    let body = partOf(printer.tree, rightOf(node), 4)
+    let overrides = partOf(printer.tree, rightOf(node), 5)
+    writeConditions(edit printer, contracts)
+    if overrides == 0
+      writeLine(edit printer, "do")
+    else
+      writeLine(edit printer, "default")
+    end
+    writeBlock(edit printer, Block(body, 0, false))
+    for index in 0..childListLength(printer.tree, overrides)
+      let section = nodeAt(printer.tree, childAt(printer.tree, overrides, index))
+      writeLine(edit printer, "target(")
+      writeName(edit printer, leftOf(section))
+      write(edit printer, ")")
+      writeBlock(edit printer, Block(rightOf(section), 0, false))
+    end
+    writeLine(edit printer, "end")
+  end
+
+  private function writeGuarantees(edit printer: Printer, clause: AstNode) effects [alloc]
+  do
+    write(edit printer, "guarantees ")
+    let items = leftOf(clause)
+    for index in 0..childListLength(printer.tree, items)
+      if index > 0
+        write(edit printer, ", ")
+      end
+      let item = nodeAt(printer.tree, childAt(printer.tree, items, index))
+      let code = nodeExtra(item)
+      if code == guaranteeCodeAllocationZero()
+        write(edit printer, "alloc = 0")
+      else if code == guaranteeCodeReferenceCountZero()
+        write(edit printer, "rc = 0")
+      else if code == guaranteeCodeLocksZero()
+        write(edit printer, "locks = 0")
+      else if code == guaranteeCodeNoRecursion()
+        write(edit printer, "no_recursion")
+      else if code == guaranteeCodeStaticScratch()
+        write(edit printer, "static_scratch <= ")
+        writeExpression(edit printer, leftOf(item))
+      else if code == guaranteeCodeDeterministic()
+        write(edit printer, "deterministic")
+      end
+    end
+  end
+
+  -- `requires`, `ensures`, `decreases`, and `guarantees` lines, and the `let` lines of a law.
+  function writeConditions(edit printer: Printer, list: Int) effects [alloc]
+  do
+    indent(edit printer, 2)
+    for index in 0..childListLength(printer.tree, list)
+      let clause = nodeAt(printer.tree, childAt(printer.tree, list, index))
+      startLine(edit printer)
+      if nodeTag(clause) == tagLet()
+        writeBinding(edit printer, clause)
+      else if nodeTag(clause) == tagGuarantees()
+        writeGuarantees(edit printer, clause)
+      else
+        if nodeTag(clause) == tagEnsures()
+          write(edit printer, "ensures ")
+        else if nodeTag(clause) == tagDecreases()
+          write(edit printer, "decreases ")
+        else
+          write(edit printer, "requires ")
+        end
+        writeExpression(edit printer, leftOf(clause))
+      end
+    end
+    indent(edit printer, -2)
+  end
+
+  -- `proof auto` is the default and stays implicit.
+  function writeLaw(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    let parts = rightOf(node)
+    let parameters = partOf(printer.tree, parts, 0)
+    let clauses = partOf(printer.tree, parts, 1)
+    let proof = partOf(printer.tree, parts, 2)
+    let theorem = partOf(printer.tree, parts, 3)
+    write(edit printer, "law ")
+    writeName(edit printer, leftOf(node))
+    write(edit printer, "(")
+    writeTypedNames(edit printer, parameters)
+    write(edit printer, ")")
+    writeConditions(edit printer, clauses)
+    if proof == wordLean()
+      writeLine(edit printer, "  proof lean ")
+      writePath(edit printer, theorem, ".")
+    else if proof == wordTested()
+      writeLine(edit printer, "  proof tested")
+    end
+    writeLine(edit printer, "end")
+  end
+
+  function writeVariants(edit printer: Printer, list: Int) effects [alloc]
+  do
+    indent(edit printer, 2)
+    for index in 0..childListLength(printer.tree, list)
+      let variant = nodeAt(printer.tree, childAt(printer.tree, list, index))
+      startLine(edit printer)
+      writeName(edit printer, leftOf(variant))
+      if rightOf(variant) != 0
+        write(edit printer, "(")
+        writeTypedNames(edit printer, rightOf(variant))
+        write(edit printer, ")")
+      end
+    end
+    indent(edit printer, -2)
+  end
+
+  -- A record or choice.
+  function writeTypeBlock(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    let tag = nodeTag(node)
+    let typeParameters = partOf(printer.tree, rightOf(node), 0)
+    let members = partOf(printer.tree, rightOf(node), 1)
+    if hasFlag(node, flagMust())
+      write(edit printer, "must ")
+    end
+    if hasFlag(node, flagCompact())
+      write(edit printer, "compact ")
+    end
+    writeRecordLayoutModifiers(edit printer, node)
+    if hasFlag(node, flagGhost())
+      write(edit printer, "ghost ")
+    end
+    if tag == tagRecord()
+      write(edit printer, "record ")
+    else
+      write(edit printer, "choice ")
+    end
+    writeName(edit printer, leftOf(node))
+    writeTypeParameters(edit printer, typeParameters)
+    if tag == tagRecord()
+      writeTypedLines(edit printer, members, "")
+      let invariants = partOf(printer.tree, rightOf(node), 2)
+      writeRecordInvariants(edit printer, invariants)
+    else
+      writeVariants(edit printer, members)
+    end
+    writeLine(edit printer, "end")
+  end
+
+  function writeRecordInvariants(edit printer: Printer, list: Int) effects [alloc]
+  do
+    indent(edit printer, 2)
+    for index in 0..childListLength(printer.tree, list)
+      writeLine(edit printer, "invariant ")
+      let condition = childAt(printer.tree, list, index)
+      writeExpression(edit printer, condition)
+    end
+    indent(edit printer, -2)
+  end
+
+  function writeTest(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    write(edit printer, "test ")
+    writeQuoted(edit printer, leftOf(node) + 1)
+    write(edit printer, " effects " + effectText(nodeExtra(node)))
+    writeLine(edit printer, "do")
+    writeBlock(edit printer, Block(rightOf(node), 0, false))
+    writeLine(edit printer, "end")
+  end
+
+  function writeUse(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    write(edit printer, "use ")
+    writePath(edit printer, leftOf(node), "::")
+    if rightOf(node) != 0
+      write(edit printer, " as ")
+      writeName(edit printer, rightOf(node))
+    end
+  end
+
+  function writeFlags(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    let parts = rightOf(node)
+    let backing = partOf(printer.tree, parts, 0)
+    let members = partOf(printer.tree, parts, 1)
+    write(edit printer, "flags ")
+    writeName(edit printer, leftOf(node))
+    if backing != 0
+      write(edit printer, ": ")
+      writeType(edit printer, backing, false)
+    end
+    write(edit printer, " do")
+    indent(edit printer, 2)
+    for index in 0..childListLength(printer.tree, members)
+      let member = nodeAt(printer.tree, childAt(printer.tree, members, index))
+      writeLine(edit printer, "")
+      writeName(edit printer, leftOf(member))
+      write(edit printer, " = ")
+      writeExpression(edit printer, rightOf(member))
+    end
+    indent(edit printer, -2)
+    writeLine(edit printer, "end")
+  end
+
+  function writeItem(edit printer: Printer, node: AstNode) effects [alloc]
+  do
+    let tag = nodeTag(node)
+    startLine(edit printer)
+    if tag == tagUse()
+      writeUse(edit printer, node)
+    else if tag == tagLaw()
+      writeLaw(edit printer, node)
+    else if tag == tagTest()
+      writeTest(edit printer, node)
+    else
+      if hasFlag(node, flagPrivate())
+        write(edit printer, "private ")
+      end
+      if tag == tagFunction()
+        writeFunction(edit printer, node)
+      else if tag == tagGlobal()
+        writeGlobal(edit printer, node)
+      else if tag == tagConst()
+        writeConstant(edit printer, node)
+      else if tag == tagUnit() or tag == tagAlias()
+        writeAlias(edit printer, node)
+      else if tag == tagFlags()
+        writeFlags(edit printer, node)
+      else
+        writeTypeBlock(edit printer, node)
+      end
+    end
+  end
+
+  -- What stands before the next item: the namespace block that is open ("" for none), and whether
+  -- the last item was a `use` outside of all namespaces.
+  record ItemPlace
+    openNamespace: String
+    afterTopUse: Bool
+  end
+
+  -- The items of `list`, which stand in the namespace `path` ("" for none).
+  record ItemGroup
+    list: Int
+    path: String
+  end
+
+  -- One blank line between items, except between top-level `use` lines. Neighbours in the same
+  -- namespace share one `namespace a.b .. end` block, and nested blocks turn into separate ones.
+  function writeItems(edit printer: Printer, edit place: ItemPlace, group: ItemGroup) effects [alloc]
+  do
+    for index in 0..childListLength(printer.tree, group.list)
+      let node = nodeAt(printer.tree, childAt(printer.tree, group.list, index))
+      if nodeTag(node) == tagNamespace()
+        let inner = innerPath(printer, node, group.path)
+        writeItems(edit printer, edit place, ItemGroup(rightOf(node), inner))
+        continue
+      end
+      printer.margin = 0
+      printer.emptyMargin = 0
+      if place.openNamespace != "" and place.openNamespace != group.path
+        writeLine(edit printer, "end")
+      end
+      let isTopUse = nodeTag(node) == tagUse() and group.path == ""
+      if bytesLength(printer.output) > 0 and not (isTopUse and place.afterTopUse)
+        writeEmptyLine(edit printer)
+      end
+      if group.path != "" and place.openNamespace != group.path
+        writeLine(edit printer, "namespace " + group.path)
+      end
+      if group.path != ""
+        printer.margin = 2
+      end
+      printer.outerMargin = printer.margin
+      writeItem(edit printer, node)
+      place.afterTopUse = isTopUse
+      place.openNamespace = group.path
+    end
+  end
+
+  -- `outer.a.b` for a namespace block `a.b`.
+  function innerPath(printer: Printer, node: AstNode, outer: String) returns String effects [alloc]
+  do
+    var row = listGet(printer.paths.rows, leftOf(node))
+    var path = symbolText(printer.names, row.second)
+    while row.first != 0
+      row = listGet(printer.paths.rows, row.first)
+      path = symbolText(printer.names, row.second) + "." + path
+    end
+    if outer == ""
+      return path
+    end
+    return outer + "." + path
+  end
+
+  -- Canonical text of the file that was parsed last, without its comments.
+  function moduleText(edit parser: FlatParser, syntax: FileSyntax) returns String effects [alloc]
+  do
+    var printer = printerFor(parser)
+    var place = ItemPlace("", false)
+    writeItems(edit printer, edit place, ItemGroup(syntax.items, ""))
+    printer.margin = 0
+    if place.openNamespace != ""
+      writeLine(edit printer, "end")
+    end
+    if bytesLength(printer.output) > 0
+      write(edit printer, "\n")
+    end
+    return bytesToString(printer.output)
+  end
+end

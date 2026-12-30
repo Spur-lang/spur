@@ -1,0 +1,412 @@
+namespace prove.solver_tests
+  use util::text
+
+  use shell::proc
+
+  use prove::types
+
+  use prove::solver
+
+  use prove::smt
+
+  use prove::lean
+
+  use prove::cache
+
+  use prove::property
+
+  use prove::source
+
+  use prove::stages
+
+  use prove::driver
+
+  use prove::report
+
+  use prove::external
+
+  private function smtText(output: String) returns String effects [alloc]
+  do
+    return answerText(parseSmtOutput(output))
+  end
+
+  private function answerText(answer: SmtAnswer) returns String effects [alloc]
+  do
+    return match answer
+      case SmtUnsat
+        "unsat"
+      case SmtSat(model)
+        "sat: " + modelText(model)
+      case SmtUnknown(reason)
+        "unknown: " + reason
+      case SmtInvalid(reason)
+        "invalid: " + reason
+    end
+  end
+
+  -- The first outputs are verbatim from Z3 4.8.12.
+  test "Z3 answers: models are read, anything irregular is invalid" effects [alloc]
+  do
+    let model = "sat\n(\n  (define-fun |a b| () (_ BitVec 8)\n    #x06)\n  (define-fun x () Int\n    (- 5))\n  (define-fun f () Bool\n    true)\n  (define-fun s () String\n    \"a)\\u{e9}\"\"(\")\n  (define-fun g ((x!0 Int)) Int\n    4)\n)\n"
+    assertEq(smtText(model), "sat: a b = 6:8, x = -5, f = true, s = \"a)\\u{e9}\"\"(\"")
+    assertEq(smtText("sat\n(model\n  (define-fun y () (_ BitVec 4) #b1010)\n)\n"), "sat: y = 10:4")
+    assertEq(smtText("unsat\n"), "unsat")
+    assertEq(smtText("sat\n"), "sat: ")
+    assertEq(smtText("unknown\n"), "unknown: the solver gave up")
+    assertEq(smtText("timeout\n"), "unknown: solver timeout")
+    assertEq(smtText("(error \"line 2 column 24: unknown constant y\")\nunsat\n"), "invalid: solver error \"line 2 column 24: unknown constant y\"")
+    assertEq(smtText("unsat\n(error \"line 4 column 10: model is not available\")\n"), "invalid: solver error \"line 4 column 10: model is not available\"")
+    let broken = ["", "unsat\nsat\n", "unsat unsat", "unsat\n(", ")unsat", "\"unsat\"", "(unsat)", "UNSAT", "unsat\n\"open"]
+    for index in 0..9
+      assert(startsWith(smtText(arrayGet(broken, index)), "invalid: "))
+    end
+  end
+
+  test "a query asks one question about everything it asserts" effects [alloc]
+  do
+    assertEq(queryProblem("(set-logic ALL)\n; (exit)\n(declare-const |x)| Int)\n(assert (> |x)| 0))\n(check-sat)\n"), "")
+    assertEq(queryProblem("(assert true)"), "the query must end with check-sat")
+    assertEq(queryProblem("(check-sat)(assert true)(check-sat)"), "unexpected SMT-LIB command check-sat")
+    assertEq(queryProblem("(push 1)(assert false)(check-sat)"), "unexpected SMT-LIB command push")
+    assertEq(queryProblem("(echo \"unsat\")(check-sat)"), "unexpected SMT-LIB command echo")
+    let malformed = ["(assert true", "(assert true))", "check-sat", "((check-sat))", "()(check-sat)", "(assert |x)(check-sat)"]
+    for index in 0..6
+      assertEq(queryProblem(arrayGet(malformed, index)), "malformed SMT-LIB query")
+    end
+  end
+
+  private function leanText(output: String) returns String effects [alloc]
+  do
+    return match parseLeanOutput(output, "S.goal")
+      case LeanProved
+        "proved"
+      case LeanRejected(reason)
+        "rejected: " + reason
+      case LeanUnknown(reason)
+        "unknown: " + reason
+    end
+  end
+
+  -- Message shapes are those of Lean 4.36.
+  test "Lean answers: only a clean run on standard axioms counts" effects [alloc]
+  do
+    assertEq(leanText("'S.goal' does not depend on any axioms\n"), "proved")
+    assertEq(leanText("'S.goal' depends on axioms: [propext, Classical.choice, Quot.sound]\n"), "proved")
+    assertEq(leanText("a.lean:1:4: warning: unused variable `h`\n'S.goal' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n"), "proved")
+    assertEq(leanText("a.lean:1:8: warning: declaration uses `sorry`\n'S.goal' depends on axioms: [sorryAx]\n"), "rejected: the proof uses sorry")
+    assertEq(leanText("'S.goal' depends on axioms: [propext, myAxiom]\n"), "rejected: the proof depends on axiom myAxiom")
+    assertEq(leanText("'S.goal' depends on axioms: [S.goal._native.native_decide.ax_1_1]\n"), "rejected: the proof depends on axiom S.goal._native.native_decide.ax_1_1")
+    assertEq(leanText("'S.goal' depends on axioms: [propext\n"), "rejected: malformed axiom report")
+    assertEq(leanText("'S.other' does not depend on any axioms\n"), "rejected: expected one axiom report for S.goal")
+    assertEq(leanText(""), "rejected: expected one axiom report for S.goal")
+    assert(startsWith(leanText("a.lean:8:14: error(lean.unknownIdentifier): Unknown constant\n'S.goal' does not depend on any axioms\n"), "rejected: Lean reports an error"))
+    assert(startsWith(leanText("'S.goal' does not depend on any axioms\na.lean:4:28: error: Tactic failed\n"), "rejected: Lean reports an error"))
+    assertEq(leanText("'S.goal' does not depend on any axioms\n'S.goal' does not depend on any axioms\n"), "rejected: expected one axiom report for S.goal")
+  end
+
+  test "Lean scripts that could forge or skip the audit are refused" effects [alloc]
+  do
+    let fine = "-- sorry is only mentioned here\n/- axiom /- nested -/ #eval -/\ntheorem goal (n : Nat) : #[n].size = 1 := by simp -- \"\ndef text := \"sorry \\\" axiom\"\ndef quote := '\"'\n"
+    assertEq(leanScriptProblem(fine), "")
+    assertEq(leanScriptProblem("theorem goal : 1 = 2 := by sorry"), "the Lean script uses sorry")
+    assertEq(leanScriptProblem("axiom cheat : 1 = 2"), "the Lean script uses axiom")
+    assertEq(leanScriptProblem("theorem goal : 1 = 1 := by native_decide"), "the Lean script uses native_decide")
+    assertEq(leanScriptProblem("set_option debug.skipKernelTC true"), "the Lean script uses skipKernelTC")
+    assertEq(leanScriptProblem("#eval IO.println \"forged\""), "the Lean script runs a # command")
+    assertEq(leanScriptProblem("def quote := '\"'\naxiom cheat : 1 = 2"), "the Lean script uses axiom")
+    assertEq(leanScriptProblem("theorem goal : 1 = 1 := rfl /- open"), "unterminated string, name or comment in the Lean script")
+  end
+
+  test "plans carry exact argv, stable file names and the audited script" effects [alloc]
+  do
+    let owner = ProofOwner(OwnerFunction, "t::shape<Int>::area")
+    var names: List<String> = listNew()
+    listPush(edit names, "S.goal")
+    let smt = SolverQuery(owner, 3, ToolZ3, "(check-sat)", names)
+    let first = planSmt(smt, queryFileName(smt, 0), SolverLimits(5, 512))
+    assertEq(joinText(first.invocation.command, " "), "z3 -smt2 -model rlimit=5000000 -memory:512 q0-t-shape-Int-area-s3.smt2")
+    let floorPlan = planSmt(smt, queryFileName(smt, 0), SolverLimits(0, 16))
+    assertEq(joinText(floorPlan.invocation.command, " "), "z3 -smt2 -model rlimit=1000000 -memory:64 q0-t-shape-Int-area-s3.smt2")
+    let cappedPlan = planSmt(smt, queryFileName(smt, 0), SolverLimits(99999, 512))
+    assertEq(joinText(cappedPlan.invocation.command, " "), "z3 -smt2 -model rlimit=2000000000 -memory:512 q0-t-shape-Int-area-s3.smt2")
+    let lean = SolverQuery(owner, 3, ToolLean, "theorem S.goal : 1 = 1 := rfl", names)
+    let second = planLean(lean, queryFileName(lean, 1), SolverLimits(5, 512))
+    assertEq(joinText(second.invocation.command, " "), "lean --memory=512 q1-t-shape-Int-area-s3.lean")
+    assertEq(second.script, "theorem S.goal : 1 = 1 := rfl\n#print axioms S.goal\n")
+    let bad = SolverQuery(owner, 3, ToolLean, "", listNew())
+    assertEq(leanQueryProblem(bad), "no theorem to audit")
+  end
+
+  test "a failed, missing or timed out process never proves anything" effects [alloc]
+  do
+    let good = ProcessStreams("unsat\n", "")
+    assertEq(answerText(readSmtOutcome(classifyProcess(Some(0), false, good))), "unsat")
+    assertEq(answerText(readSmtOutcome(classifyProcess(Some(1), false, good))), "invalid: the solver exited with a failure")
+    assertEq(answerText(readSmtOutcome(classifyProcess(Some(0), true, good))), "unknown: solver timeout")
+    assertEq(answerText(readSmtOutcome(classifyProcess(None, false, good))), "unknown: solver not found")
+    let audit = ProcessStreams("'S.goal' does not depend on any axioms\n", "")
+    assert(readLeanOutcome(classifyProcess(Some(0), false, audit), "S.goal") == LeanProved)
+    assert(readLeanOutcome(classifyProcess(Some(1), false, audit), "S.goal") == LeanRejected("Lean exited with a failure"))
+    assert(readLeanOutcome(classifyProcess(Some(0), true, audit), "S.goal") == LeanUnknown("Lean timeout"))
+  end
+
+  -- Tier 0 can't decide either law, and no trial runs, so only a solver can.
+  private function lawSource(claim: String) returns ProofSource effects [alloc]
+  do
+    let source = loadProofModule("namespace t\n  law even(value: Int16)\n    ensures (value as Int * value as Int + value as Int) % 2 == " + claim + "\n  end\nend\n")
+    assertEq(joinText(source.errors, "; "), "")
+    return source
+  end
+
+  -- With Tier 0 on, exactly one site is left for the solver.
+  private function solverOptions(source: ProofSource, kind: SolverKind) returns ProveOptions effects [alloc]
+  do
+    var options = externalOptions(source, kind, "secret")
+    options.property = PropertyOptions(None, 0, 0)
+    options.kernelOnly = false
+    return options
+  end
+
+  private function verdictText(report: ProveReport) returns String effects [alloc]
+  do
+    return match listGet(report.results, 0).verdict
+      case VerdictProved(trust)
+        "proved: " + trustText(trust)
+      case VerdictRefuted(counterexample)
+        "refuted: " + counterexample
+      case VerdictUnknown(reason)
+        "unknown: " + reason
+    end
+  end
+
+  record FakeRun
+    exitCode: Option<Int>
+    timedOut: Bool
+    output: String
+  end
+
+  private function finished(output: String) returns FakeRun
+  do
+    return FakeRun(Some(0), false, output)
+  end
+
+  -- One round against a solver that answers `run` to its only request.
+  private function answered(source: ProofSource, edit options: ProveOptions, run: FakeRun) returns ProveReport effects [alloc]
+  do
+    let requests = externalRequests(proveLoaded(source, options), options)
+    assertEq(listLength(requests), 1)
+    var responses: List<ExternalSolverResponse> = listNew()
+    let output = ProcessStreams(run.output, "")
+    listPush(edit responses, ExternalSolverResponse(listGet(requests, 0).script, run.exitCode, run.timedOut, output))
+    options = acceptResponses(options, responses)
+    return proveLoaded(source, options)
+  end
+
+  -- The verdict of one round. Tier 0 settles the seven checks of the clause;
+  -- its claim is stored as a fact and in the cache only when it is proved.
+  private function settledText(claim: String, kind: SolverKind, run: FakeRun) returns String effects [alloc]
+  do
+    let source = lawSource(claim)
+    var options = solverOptions(source, kind)
+    let report = answered(source, edit options, run)
+    let result = verdictText(report)
+    let isProof = startsWith(result, "proved: ")
+    assertEq(isAccepted(report), isProof)
+    let settled = if isProof
+      1
+    else
+      0
+    end
+    assertEq(listLength(report.facts), 7 + settled)
+    assertEq(listLength(report.cache.entries), 1 + settled)
+    var again = solverOptions(source, kind)
+    again.cache = deserializeCache(serializeCache(report.cache), "secret")
+    let recalled = proveLoaded(source, again)
+    assertEq(listLength(externalRequests(recalled, again)) == 0, isProof)
+    if isProof
+      assertEq(verdictText(recalled), result)
+      assertEq(reportCounts(recalled).cached, listLength(recalled.results))
+    end
+    return result
+  end
+
+  test "solver names are exact" effects [alloc]
+  do
+    assert(solverNamed("auto") == Some(SolverAuto))
+    assert(solverNamed("z3") == Some(SolverZ3))
+    assert(solverNamed("lean") == Some(SolverLean))
+    assert(solverNamed("Z3") == None)
+    assert(solverNamed("") == None)
+  end
+
+  test "Z3 rounds: unsat proves, a replayed model refutes, the rest stays open" effects [alloc]
+  do
+    let source = lawSource("0")
+    let options = solverOptions(source, SolverZ3)
+    let request = listGet(externalRequests(proveLoaded(source, options), options), 0)
+    assertEq(joinText(request.command, " "), "z3 -smt2 -model rlimit=10000000 -memory:1024 q0-t-even-s0.smt2")
+    assertEq(request.timeoutSeconds, 15)
+    assertEq(queryProblem(request.script), "")
+    assertEq(settledText("0", SolverZ3, finished("unsat\n")), "proved: smt")
+    let model = "sat\n(\n  (define-fun |value$1.0| () (_ BitVec 16)\n    #x0007)\n)\n"
+    assertEq(settledText("0", SolverZ3, finished(model)), "unknown: unconfirmed solver model: value$1.0 = 7:16")
+    assertEq(settledText("1", SolverZ3, finished(model)), "refuted: value = 0")
+    let narrow = lawSource("0 and value as Int != 7")
+    var narrowOptions = solverOptions(narrow, SolverZ3)
+    assertEq(verdictText(answered(narrow, edit narrowOptions, finished(model))), "refuted: value = 7")
+    assertEq(settledText("0", SolverZ3, finished("unknown\n")), "unknown: the solver gave up")
+    assertEq(settledText("0", SolverZ3, finished("timeout\n")), "unknown: solver timeout")
+    assertEq(settledText("0", SolverZ3, FakeRun(Some(0), true, "unsat\n")), "unknown: solver timeout")
+    assertEq(settledText("0", SolverZ3, FakeRun(None, false, "")), "unknown: solver not found")
+    assertEq(settledText("0", SolverZ3, FakeRun(Some(1), false, "unsat\n")), "unknown: the solver exited with a failure")
+  end
+
+  test "Lean rounds: only a clean audited proof counts" effects [alloc]
+  do
+    let source = lawSource("0")
+    let options = solverOptions(source, SolverLean)
+    let request = listGet(externalRequests(proveLoaded(source, options), options), 0)
+    assertEq(joinText(request.command, " "), "lean --memory=6144 q0-t-even-s0.lean")
+    assertEq(request.timeoutSeconds, 300)
+    assert(endsWith(request.script, "end Sal\n\n#print axioms Sal.«t::even.ensures.0»\n"))
+    let audit = "'Sal.«t::even.ensures.0»' depends on axioms: ["
+    assertEq(settledText("0", SolverLean, finished(audit + "propext,\n Quot.sound]\n")), "proved: kernel")
+    assertEq(settledText("0", SolverLean, finished(audit + "sorryAx]\n")), "unknown: the proof uses sorry")
+    assertEq(settledText("0", SolverLean, finished(audit + "cheat]\n")), "unknown: the proof depends on axiom cheat")
+    assertEq(settledText("0", SolverLean, FakeRun(Some(1), false, "q.lean:9:2: error: unsolved goals\n")), "unknown: Lean reports an error: q.lean:9:2: error: unsolved goals")
+    assertEq(settledText("0", SolverLean, FakeRun(Some(0), true, "")), "unknown: Lean timeout")
+    assertEq(settledText("0", SolverLean, FakeRun(None, false, "")), "unknown: Lean not found")
+    assertEq(settledText("0", SolverLean, FakeRun(Some(137), false, "")), "unknown: Lean exited with a failure (exit code 137)")
+    assertEq(settledText("0", SolverLean, FakeRun(Some(134), false, "terminate called\naborted\n")), "unknown: Lean exited with a failure (exit code 134): terminate called; aborted")
+    assertEq(settledText("0", SolverLean, finished("")), "unknown: expected one axiom report for Sal.«t::even.ensures.0»")
+  end
+
+  test "a kernel run takes no proof from Tier 0, but real inputs still refute" effects [alloc]
+  do
+    let source = lawSource("0")
+    var options = solverOptions(source, SolverLean)
+    assertEq(reportCounts(proveLoaded(source, options)).tier0, 7)
+    options.kernelOnly = true
+    let report = proveLoaded(source, options)
+    assertEq(reportCounts(report).tier0, 0)
+    assert(listLength(report.pending) > 0)
+    assert(externalOptions(source, SolverLean, "").kernelOnly)
+    assert(not externalOptions(source, SolverAuto, "").kernelOnly)
+    let wrong = lawSource("1")
+    var strict = solverOptions(wrong, SolverLean)
+    strict.kernelOnly = true
+    strict.property = PropertyOptions(None, 100, 400)
+    assertEq(verdictText(proveLoaded(wrong, strict)), "refuted: value = 0")
+  end
+
+  test "the automatic order hands to Lean what Z3 leaves open" effects [alloc]
+  do
+    let source = lawSource("0")
+    var options = solverOptions(source, SolverAuto)
+    let handed = answered(source, edit options, FakeRun(None, false, ""))
+    assertEq(verdictText(handed), "unknown: waiting for q0-t-even-s0.lean")
+    let settled = answered(source, edit options, finished("'Sal.«t::even.ensures.0»' does not depend on any axioms\n"))
+    assertEq(verdictText(settled), "proved: kernel")
+    assertEq(listLength(externalRequests(settled, options)), 0)
+    assertEq(externalRounds(SolverAuto), 2)
+  end
+
+  test "a proof script may hold our prelude and quoted names, and no other macro" effects [alloc]
+  do
+    let query = listGet(solverOptions(lawSource("0"), SolverLean).queries, 0)
+    assertEq(leanQueryProblem(query), "")
+    assertEq(leanScriptProblem("theorem «a::axiom::b» : 1 = 1 := rfl"), "")
+    assertEq(leanScriptProblem("def x := «sorryAx»"), "the Lean script uses sorryAx")
+    assertEq(leanScriptProblem("def x := «open"), "unterminated string, name or comment in the Lean script")
+    assertEq(leanScriptProblem("macro \"easy\" : tactic => `(tactic| rfl)"), "the Lean script uses macro")
+    assertEq(leanScriptProblem(query.script + "axiom cheat : 1 = 2"), "the Lean script uses axiom")
+  end
+
+  test "Lean is asked about every check around a loop, in scripts the audit takes" effects [alloc]
+  do
+    var source = "namespace t\n  function count(limit: Int) returns Int\n    requires limit >= 0 and limit <= 9\n    ensures result == limit\n  do\n"
+    source = source + "    var index: Int = 0\n    while index < limit\n      invariant 0 <= index and index <= limit\n      decreases limit - index\n"
+    source = source + "      index = index + 1\n    end\n    return index\n  end\nend\n"
+    let loaded = loadProofModule(source)
+    let queries = solverOptions(loaded, SolverLean).queries
+    let results = proveLoaded(loaded, solverOptions(loaded, SolverLean)).results
+    assert(listLength(results) > 1)
+    assertEq(listLength(queries), listLength(results))
+    for index in 0..listLength(queries)
+      assertEq(leanQueryProblem(listGet(queries, index)), "")
+    end
+  end
+
+  test "SolverBitwuzla dispatches exclusively to ToolBitwuzla and never invokes Z3" effects [alloc]
+  do
+    let source = lawSource("0")
+    var options = solverOptions(source, SolverBitwuzla)
+    let initial = proveLoaded(source, options)
+    let requests = externalRequests(initial, options)
+    assertEq(listLength(requests), 1)
+    let request = listGet(requests, 0)
+    assert(request.tool == ToolBitwuzla)
+    assertEq(listGet(request.command, 0), "bitwuzla")
+    assert(endsWith(request.fileName, "-bitwuzla.smt2"))
+    var missingOptions = options
+    let missingReport = answered(source, edit missingOptions, FakeRun(None, false, ""))
+    assertEq(verdictText(missingReport), "unknown: solver not found")
+    let provedReport = answered(source, edit options, finished("unsat\n"))
+    assertEq(verdictText(provedReport), "proved: smt")
+  end
+
+  test "SolverCross dispatches both Z3 and Bitwuzla and fails closed on disagreement or missing solver" effects [alloc]
+  do
+    let source = lawSource("0")
+    let baseOptions = solverOptions(source, SolverCross)
+    let initial = proveLoaded(source, baseOptions)
+    let requests = externalRequests(initial, baseOptions)
+    assertEq(listLength(requests), 2)
+    assert(listGet(requests, 0).tool == ToolZ3)
+    assert(listGet(requests, 1).tool == ToolBitwuzla)
+    let z3Script = listGet(requests, 0).script
+    let bitwuzlaScript = listGet(requests, 1).script
+
+    var agreeResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit agreeResponses, ExternalSolverResponse(z3Script, Some(0), false, ProcessStreams("unsat\n", "")))
+    listPush(edit agreeResponses, ExternalSolverResponse(bitwuzlaScript, Some(0), false, ProcessStreams("unsat\n", "")))
+    let agreed = proveLoaded(source, acceptResponses(baseOptions, agreeResponses))
+    assertEq(verdictText(agreed), "proved: smt")
+    assertEq(listLength(agreed.conflicts), 0)
+
+    var disagreeResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit disagreeResponses, ExternalSolverResponse(z3Script, Some(0), false, ProcessStreams("unsat\n", "")))
+    listPush(edit disagreeResponses, ExternalSolverResponse(bitwuzlaScript, Some(0), false, ProcessStreams("sat\n", "")))
+    let disagreed = proveLoaded(source, acceptResponses(baseOptions, disagreeResponses))
+    assert(containsText(verdictText(disagreed), "disagreement"))
+    assertEq(listLength(disagreed.conflicts), 1)
+
+    var missingResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit missingResponses, ExternalSolverResponse(z3Script, Some(0), false, ProcessStreams("unsat\n", "")))
+    listPush(edit missingResponses, ExternalSolverResponse(bitwuzlaScript, None, false, ProcessStreams("", "")))
+    let incomplete = proveLoaded(source, acceptResponses(baseOptions, missingResponses))
+    assert(containsText(verdictText(incomplete), "incomplete"))
+  end
+
+  test "SMT cache keys include solver selection so cached Z3 never short-circuits Bitwuzla or Cross" effects [alloc]
+  do
+    let source = lawSource("0")
+    var z3Options = solverOptions(source, SolverZ3)
+    let z3Proved = answered(source, edit z3Options, finished("unsat\n"))
+    assertEq(verdictText(z3Proved), "proved: smt")
+    assert(listLength(z3Proved.cache.entries) > 0)
+
+    var bitwuzlaOptions = solverOptions(source, SolverBitwuzla)
+    bitwuzlaOptions.cache = z3Proved.cache
+    let bitwuzlaReport = proveLoaded(source, bitwuzlaOptions)
+    assertEq(listLength(externalRequests(bitwuzlaReport, bitwuzlaOptions)), 1)
+    assert(listGet(externalRequests(bitwuzlaReport, bitwuzlaOptions), 0).tool == ToolBitwuzla)
+    assert(not listGet(bitwuzlaReport.results, 0).isCached)
+
+    var crossOptions = solverOptions(source, SolverCross)
+    crossOptions.cache = z3Proved.cache
+    let crossReport = proveLoaded(source, crossOptions)
+    assertEq(listLength(externalRequests(crossReport, crossOptions)), 2)
+    assert(not listGet(crossReport.results, 0).isCached)
+  end
+end

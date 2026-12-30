@@ -1,0 +1,393 @@
+namespace ir.gpu_mir
+  use types::mir
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::device_operations
+
+  use ir::gpu_mir_scan
+
+  use ir::mir_util
+
+  use ir::mono_gpu_layout
+
+  choice GpuStageKind
+    GpuCompute(width: Int, height: Int, depth: Int)
+    GpuVertex
+    GpuFragment
+  end
+
+  choice GpuBindingKind
+    GpuUniform
+    GpuStorageRead
+    GpuStorageReadWrite
+    GpuWorkgroup
+    GpuTexture2d
+    GpuSampler
+  end
+
+  record GpuBindingDescriptor
+    parameterName: String
+    bindingIndex: Int
+    bindingKind: GpuBindingKind
+    elementType: MirType
+    elementTypeName: String
+    layout: Option<GpuRecordLayout>
+    metrics: GpuTypeMetrics
+    isEditable: Bool
+  end
+
+  record GpuValueParameter
+    parameterName: String
+    locationIndex: Int
+    valueType: MirType
+    typeName: String
+  end
+
+  record GpuShaderDescriptor
+    name: String
+    stage: GpuStageKind
+    workgroup: frontend::flat_check::gpu_stages::GpuWorkgroupSize
+    bindings: MirSeq<GpuBindingDescriptor>
+    bindingCount: Int
+    inputs: MirSeq<GpuValueParameter>
+    inputCount: Int
+    returnType: MirType
+    returnTypeName: String
+    returnLayout: Option<GpuRecordLayout>
+    usesBarriers: Bool
+    usesWorkgroupMemory: Bool
+    mirFunctionFound: Bool
+  end
+
+  record GpuModuleSummary
+    shaders: MirSeq<GpuShaderDescriptor>
+    shaderCount: Int
+    layouts: MirSeq<GpuRecordLayout>
+    layoutCount: Int
+  end
+
+  private record GpuParameterState
+    bindings: MirSeq<GpuBindingDescriptor>
+    bindingCount: Int
+    inputs: MirSeq<GpuValueParameter>
+    inputCount: Int
+    nextBinding: Int
+    usesWorkgroup: Bool
+  end
+
+  function gpuStageLabel(stage: GpuStageKind) returns String
+  do
+    return match stage
+      case GpuCompute(_, _, _)
+        "compute"
+      case GpuVertex
+        "vertex"
+      case GpuFragment
+        "fragment"
+    end
+  end
+
+  function gpuBindingLabel(kind: GpuBindingKind) returns String
+  do
+    return match kind
+      case GpuUniform
+        "uniform"
+      case GpuStorageRead
+        "storage_read"
+      case GpuStorageReadWrite
+        "storage_read_write"
+      case GpuWorkgroup
+        "workgroup"
+      case GpuTexture2d
+        "texture2d"
+      case GpuSampler
+        "sampler"
+    end
+  end
+
+  function gpuAddressSpaceFromMirType(valueType: MirType) returns Option<GpuBindingKind>
+  do
+    let names = [uniformTypeName(), storageReadTypeName(), storageReadWriteTypeName(), workgroupTypeName(), "Texture2d", "Sampler"]
+    let kinds = [GpuUniform, GpuStorageRead, GpuStorageReadWrite, GpuWorkgroup, GpuTexture2d, GpuSampler]
+    match valueType
+      case MirTypeContainer(name, _)
+        for index in 0..6
+          if name == arrayGet(names, index)
+            return Some(arrayGet(kinds, index))
+          end
+        end
+      else
+    end
+    return None
+  end
+
+  function gpuAddressSpaceElementMirType(valueType: MirType) returns Option<MirType> effects [alloc]
+  do
+    match valueType
+      case MirTypeContainer(name, arguments)
+        if isGpuAddressSpaceName(name)
+          match arguments
+            case MirCons(head, _)
+              return Some(unbox(head))
+            case MirNil
+          end
+        end
+      else
+    end
+    return None
+  end
+
+  function gpuSeqAt<item>(items: MirSeq<item>, targetIndex: Int) returns Option<item> effects [alloc]
+  do
+    match items
+      case MirNil
+        return None
+      case MirCons(head, tail)
+        if targetIndex == 0
+          return Some(unbox(head))
+        end
+        return gpuSeqAt(unbox(tail), targetIndex - 1)
+    end
+  end
+
+  function mirFunctionUsesGpuBarrier(routine: MirFunction) returns Bool
+  do
+    var flags = GpuScanFlags(false, false)
+    scanGpuStatements(routine.body, edit flags)
+    return flags.usesBarriers
+  end
+
+  function mirFunctionUsesWorkgroupMemory(routine: MirFunction) returns Bool
+  do
+    var flags = GpuScanFlags(false, false)
+    scanGpuStatements(routine.body, edit flags)
+    return flags.usesWorkgroupMemory
+  end
+
+  private function gpuMirTypeFromFlat(index: FlatIndex, valueType: Int, depth: Int) returns MirType effects [alloc]
+  do
+    if depth <= 0 or valueType == typeUnknown()
+      return MirTypeHandle
+    end
+    let current = canonicalScalar(frontend::flat_check::type_graph::peeledType(index, valueType))
+    let ids = [typeUnit(), typeBool(), typeFloat32(), typeFloat64(), typeInt32(), typeUInt32(), typeInt64(), typeUInt64()]
+    let mirs = [MirTypeUnit, MirTypeBool, MirTypeFloat32, MirTypeFloat64, MirTypeInteger(MirInt32), MirTypeInteger(MirUInt32), MirTypeInteger(MirInt64), MirTypeInteger(MirUInt64)]
+    for position in 0..8
+      if current == arrayGet(ids, position)
+        return arrayGet(mirs, position)
+      end
+    end
+    let row = typeAt(index.types, current)
+    if kindOf(index.types, current) == frontend::flat_check::type_kinds::kindArrayType()
+      return MirTypeArray(own(gpuMirTypeFromFlat(index, row.first, depth - 1)), row.second as UInt32)
+    end
+    if kindOf(index.types, current) == frontend::flat_check::type_kinds::kindNamedType() and row.first > 0
+      let declared = declaredOf(index.types, current)
+      let phaseOneStart = index.builtins.firstDeclaration + listLength(index.builtins.traits) - 1
+      let rootName = frontend::flat_check::gpu_types::gpuRootTypeName(index.types, current)
+      if declared.declaration >= phaseOneStart and stringLength(rootName) > 0
+        if ir::simd_operations::isSimdTypeName(rootName) or isGpuOpaqueResourceName(rootName)
+          return MirTypeContainer(rootName, MirNil)
+        else if isGpuAddressSpaceName(rootName)
+          let inner = frontend::flat_check::gpu_types::gpuAddressSpaceInnerType(index.types, current)
+          return MirTypeContainer(rootName, MirCons(own(gpuMirTypeFromFlat(index, inner, depth - 1)), own(MirNil)))
+        end
+      end
+      if declared.kind == frontend::flat_check::declared_kinds::declaredRecord()
+        return MirTypeRecord(frontend::flat_check::type_text::pathName(index.types, declared.path, "::"))
+      end
+    end
+    return MirTypeHandle
+  end
+
+  private function buildGpuLayoutIndex(index: FlatIndex, module: MirModule) returns ir::mono_layout::LayoutIndex effects [alloc]
+  do
+    var records = indexRecords(module.records)
+    for declarationIndex in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declarationIndex)
+      if declarationKind(row) == frontend::flat_check::declared_kinds::declaredRecord() and row.node != 0
+        let qualified = frontend::flat_check::type_text::pathName(index.types, row.path, "::")
+        if not isSome(indexedName(records, qualified))
+          var reverseFields: MirSeq<MirField> = MirNil
+          for offset in 0..row.memberCount
+            let field = listGet(index.fields, row.firstMember + offset)
+            let fieldName = frontend::flat::interner::symbolText(index.types.names, field.symbol)
+            reverseFields = MirCons(own(MirField(fieldName, gpuMirTypeFromFlat(index, field.valueType, 16), 0)), own(reverseFields))
+          end
+          let explicitAlign = frontend::flat_check::declared_kinds::explicitAlignFromHead(row.head) as UInt32
+          indexName(edit records, qualified, own(MirRecordDeclaration(qualified, orderedMir(reverseFields), 0, 1, false, true, explicitAlign)))
+        end
+      end
+    end
+    return ir::mono_layout::LayoutIndex(records, indexChoices(module.choices))
+  end
+
+  private function recordLayoutOption(layouts: ir::mono_layout::LayoutIndex, valueType: MirType) returns Option<GpuRecordLayout>
+    effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(recordName)
+        let layout = gpuRecordLayout(layouts, recordName)
+        if layout.isValid
+          return Some(layout)
+        end
+      else
+    end
+    return None
+  end
+
+  private function extractShaderParameters(
+    index: FlatIndex,
+    layouts: ir::mono_layout::LayoutIndex,
+    row: DeclarationRow
+  ) returns GpuParameterState
+    effects [alloc]
+  do
+    var state = GpuParameterState(MirNil, 0, MirNil, 0, 0, false)
+    let kinds = [GpuUniform, GpuStorageRead, GpuStorageReadWrite, GpuWorkgroup, GpuTexture2d, GpuSampler]
+    for offset in 0..row.memberCount
+      let parameter = listGet(index.parameters, row.firstMember + offset)
+      let parameterName = frontend::flat::interner::symbolText(index.types.names, parameter.symbol)
+      let currentType = frontend::flat_check::type_graph::peeledType(index, parameter.valueType)
+      let phaseOneStart = index.builtins.firstDeclaration + listLength(index.builtins.traits) - 1
+      let currentRow = typeAt(index.types, currentType)
+      let isBuiltinResource = kindOf(index.types, currentType) == frontend::flat_check::type_kinds::kindNamedType() and currentRow.first > 0 and declaredOf(index.types, currentType).declaration >= phaseOneStart
+      let spaceKind = if isBuiltinResource
+        frontend::flat_check::gpu_types::gpuAddressSpaceKind(index.types, currentType)
+      else
+        0
+      end
+      if spaceKind >= 1 and spaceKind <= 6
+        let kind = arrayGet(kinds, spaceKind - 1)
+        var assignedBinding = -1
+        if kind == GpuWorkgroup
+          state.usesWorkgroup = true
+        else
+          assignedBinding = state.nextBinding
+          state.nextBinding = assignedBinding + 1
+        end
+        let item = if kind == GpuTexture2d or kind == GpuSampler
+          let resourceName = if kind == GpuTexture2d
+            "Texture2d"
+          else
+            "Sampler"
+          end
+          GpuBindingDescriptor(parameterName, assignedBinding, kind, MirTypeContainer(resourceName, MirNil), resourceName, None, GpuTypeMetrics(0, 0, 0, 0, 0, false, ""), false)
+        else
+          let inner = frontend::flat_check::gpu_types::gpuAddressSpaceInnerType(index.types, currentType)
+          let innerMir = gpuMirTypeFromFlat(index, inner, 16)
+          GpuBindingDescriptor(parameterName, assignedBinding, kind, innerMir, frontend::flat_check::type_text::formatType(index.types, inner), recordLayoutOption(layouts, innerMir), gpuTypeMetrics(layouts, innerMir), parameter.mode == 1)
+        end
+        state.bindings = MirCons(own(item), own(state.bindings))
+        state.bindingCount = state.bindingCount + 1
+      else
+        let location = state.inputCount
+        let item = GpuValueParameter(parameterName, location, gpuMirTypeFromFlat(index, parameter.valueType, 16), frontend::flat_check::type_text::formatType(index.types, parameter.valueType))
+        state.inputs = MirCons(own(item), own(state.inputs))
+        state.inputCount = location + 1
+      end
+    end
+    state.bindings = orderedMir(state.bindings)
+    state.inputs = orderedMir(state.inputs)
+    return state
+  end
+
+  function extractGpuModuleSummary(index: FlatIndex, module: MirModule) returns GpuModuleSummary effects [alloc]
+  do
+    let layouts = buildGpuLayoutIndex(index, module)
+    var shaders: MirSeq<GpuShaderDescriptor> = MirNil
+    var shaderCount = 0
+    var recordLayouts: MirSeq<GpuRecordLayout> = MirNil
+    var layoutCount = 0
+    for declarationIndex in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declarationIndex)
+      if row.node != 0
+        let node = nodeAt(index.tree, row.node)
+        let qualifiedName = frontend::flat_check::type_text::pathName(index.types, row.path, "::")
+        let rowKind = declarationKind(row)
+        if rowKind == frontend::flat_check::declared_kinds::declaredRecord() and hasFlag(node, flagGpuLayout())
+          let layout = gpuRecordLayout(layouts, qualifiedName)
+          if layout.isValid
+            recordLayouts = MirCons(own(layout), own(recordLayouts))
+            layoutCount = layoutCount + 1
+          end
+        else if rowKind == frontend::flat_check::declared_kinds::declaredFunction() and hasFlag(node, flagGpu())
+          let stageNodeId = functionGpuStage(index.tree, node)
+          let stageTag = nodeExtra(nodeAt(index.tree, stageNodeId))
+          let workgroup = frontend::flat_check::gpu_stages::gpuWorkgroupSize(index, stageNodeId)
+          let stage = if stageTag == gpuStageCompute()
+            GpuCompute(workgroup.width, workgroup.height, workgroup.depth)
+          else if stageTag == gpuStageVertex()
+            GpuVertex
+          else
+            GpuFragment
+          end
+          let parameters = extractShaderParameters(index, layouts, row)
+          let returnMir = gpuMirTypeFromFlat(index, row.valueType, 16)
+          var flags = GpuScanFlags(false, parameters.usesWorkgroup)
+          let mirFound = scanNamedGpuMirFunction(module.functions, qualifiedName, edit flags)
+          let descriptor = GpuShaderDescriptor(qualifiedName, stage, workgroup, parameters.bindings, parameters.bindingCount, parameters.inputs, parameters.inputCount, returnMir, frontend::flat_check::type_text::formatType(index.types, row.valueType), recordLayoutOption(layouts, returnMir), flags.usesBarriers, flags.usesWorkgroupMemory, mirFound)
+          shaders = MirCons(own(descriptor), own(shaders))
+          shaderCount = shaderCount + 1
+        end
+      end
+    end
+    return GpuModuleSummary(orderedMir(shaders), shaderCount, orderedMir(recordLayouts), layoutCount)
+  end
+
+  function extractGpuShaders(index: FlatIndex, module: MirModule) returns MirSeq<GpuShaderDescriptor> effects [alloc]
+  do
+    return extractGpuModuleSummary(index, module).shaders
+  end
+
+  function findGpuShader(shaders: MirSeq<GpuShaderDescriptor>, name: String) returns Option<GpuShaderDescriptor>
+    effects [alloc]
+  do
+    var exactCursor = shaders
+    while true
+      match exactCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let shader = unbox(head)
+          if shader.name == name
+            return Some(shader)
+          end
+          exactCursor = unbox(tail)
+      end
+    end
+    if containsText(name, "::")
+      return None
+    end
+    let suffix = "::" + name
+    var matchCount = 0
+    var matched: Option<GpuShaderDescriptor> = None
+    var suffixCursor = shaders
+    while true
+      match suffixCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let shader = unbox(head)
+          if endsWith(shader.name, suffix)
+            matchCount = matchCount + 1
+            matched = Some(shader)
+          end
+          suffixCursor = unbox(tail)
+      end
+    end
+    if matchCount == 1
+      return matched
+    end
+    return None
+  end
+end

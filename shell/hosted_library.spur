@@ -1,0 +1,224 @@
+namespace shell.native_entry
+  use types::mir
+
+  use shell::standard_library
+
+  use shell::symbol_cache
+
+  use util::text
+
+  -- The Rust library behind the hosted modules of the standard library, or an empty text. A release
+  -- has it in `lib`, beside the folder of the compiler.
+  private function hostedLibrary(executablePath: String) returns String effects [alloc, ffi]
+  do
+    let target = environmentText("CARGO_TARGET_DIR")
+    if target != ""
+      let path = joinPath(target, "release/libspur_stdlib_ffi.a")
+      if nativeFileStamp(asStrSlice(path)) != 0
+        return path
+      end
+    end
+    let built = runtimeFile(executablePath, "stdlib_ffi/target/release/libspur_stdlib_ffi.a")
+    if built != ""
+      return built
+    end
+    let shipped = joinPath(parentFolder(executablePath), "../lib/libspur_stdlib_ffi.a")
+    if nativeFileStamp(asStrSlice(shipped)) != 0
+      return shipped
+    end
+    return ""
+  end
+
+  private function missingHostedLibrary() returns String
+  do
+    return "hosted modules of the standard library need libspur_stdlib_ffi.a, which is not there: install SPUR again, or run bash runtime/stdlib_ffi/build_archive.sh in a source checkout"
+  end
+
+  -- Whether a lowered program can call the library. Lowering keeps only externs that the entry reaches,
+  -- and only modules of the standard library may declare these names.
+  function reachesHostedLibrary(externs: MirSeq<MirExtern>) returns Bool effects [alloc]
+  do
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let parts = splitText(unbox(head).name, "::")
+          if startsWith(listGet(parts, listLength(parts) - 1), "spur_std_")
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- Links the library if the program reaches it; false and a failure if it is missing then.
+  -- @sace-calls hostedLibrary
+  private function useHostedLibrary(edit session: SymbolSession, externs: MirSeq<MirExtern>) returns Bool effects [alloc, ffi]
+  do
+    session.hosted = ""
+    if not reachesHostedLibrary(externs)
+      return true
+    end
+    session.hosted = hostedLibrary(session.build.executablePath)
+    if session.hosted == ""
+      session.report.failure = missingHostedLibrary()
+      return false
+    end
+    return true
+  end
+
+  -- Before lowering, only the setup of the last build tells whether that one had the library. Unchanged
+  -- sources still need the same.
+  -- @sace-calls hostedLibrary
+  -- @sace-calls setupDigest
+  private function assumeHostedLibrary(edit session: SymbolSession, savedSetup: String) effects [alloc, ffi]
+  do
+    session.hosted = hostedLibrary(session.build.executablePath)
+    if setupDigest(session) != savedSetup
+      session.hosted = ""
+    end
+  end
+
+  -- The library reads the trusted certificates of macOS through these.
+  function isIosTriple(triple: String) returns Bool
+  do
+    return containsText(triple, "ios")
+  end
+
+  private function hostedFrameworks(triple: String) returns List<String> effects [alloc]
+  do
+    if isDarwinTriple(triple) or isIosTriple(triple)
+      return words("-framework Security -framework CoreFoundation")
+    end
+    return listNew()
+  end
+
+  private function objectPaths(session: SymbolSession, objects: List<SymbolObject>) returns List<String> effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    for position in 0..listLength(objects)
+      listPush(edit paths, shell::symbol_cache::symbolObjectPath(session.build.cacheFolder, listGet(objects, position).objectKey))
+    end
+    return paths
+  end
+
+  private function appendExtraLinkDigest(session: SymbolSession, edit parts: List<String>) effects [alloc]
+  do
+    if listLength(session.extraLinkFlags) > 0
+      listPush(edit parts, "link:" + joinText(session.extraLinkFlags, " "))
+    end
+  end
+
+  private function appendExtraLinkFlags(session: SymbolSession, edit command: List<String>) effects [alloc]
+  do
+    for position in 0..listLength(session.extraLinkFlags)
+      listPush(edit command, listGet(session.extraLinkFlags, position))
+    end
+  end
+
+  private function setGraphicsLinkFlags(edit session: SymbolSession, externs: MirSeq<MirExtern>) effects [alloc]
+  do
+    session.extraLinkFlags = if session.build.noRuntime
+      listNew()
+    else
+      graphicsLinkFlags(session.target.triple, externs)
+    end
+  end
+
+  private function isDarwinGraphicsSymbol(symbol: String) returns Bool
+  do
+    return symbol == "objc_msgSend" or symbol == "objc_getClass" or symbol == "sel_registerName" or symbol == "objc_autoreleasePoolPush" or symbol == "MTLCreateSystemDefaultDevice" or symbol == "CGColorSpaceCreateDeviceRGB" or startsWith(symbol, "spur_mtl_")
+  end
+
+  private function isWindowsGraphicsSymbol(symbol: String) returns Bool
+  do
+    return symbol == "CreateWindowExA" or symbol == "RegisterClassExA" or symbol == "DefWindowProcA" or symbol == "GetDC" or symbol == "LoadLibraryA"
+  end
+
+  private function externLinkSymbol(name: String) returns String effects [alloc]
+  do
+    match ir::global_operations::parseExternAlias(name)
+      case Some(mapping)
+        return mapping.exportName
+      case None
+        let parts = splitText(name, "::")
+        return listGet(parts, listLength(parts) - 1)
+    end
+  end
+
+  function graphicsLinkFlags(triple: String, externs: MirSeq<MirExtern>) returns List<String> effects [alloc]
+  do
+    let isIos = isIosTriple(triple)
+    let isDarwin = not isIos and isDarwinTriple(triple)
+    let isWindows = containsText(triple, "windows") or containsText(triple, "win32") or containsText(triple, "mingw")
+    if not isIos and not isDarwin and not isWindows
+      return listNew()
+    end
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          return listNew()
+        case MirCons(head, tail)
+          let symbol = externLinkSymbol(unbox(head).name)
+          if isIos and isDarwinGraphicsSymbol(symbol)
+            return words("-framework UIKit -framework Metal -framework QuartzCore")
+          end
+          if isDarwin and isDarwinGraphicsSymbol(symbol)
+            return words("-framework Cocoa -framework Metal -framework QuartzCore")
+          end
+          if isWindows and isWindowsGraphicsSymbol(symbol)
+            return words("-luser32 -lgdi32")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return listNew()
+  end
+
+  function llvmHeaderGraphicsFlags(triple: String, llvmText: String) returns List<String> effects [alloc]
+  do
+    if llvmText == ""
+      return listNew()
+    end
+    if isIosTriple(triple)
+      if containsText(llvmText, "@objc_msgSend(") or containsText(llvmText, "@objc_getClass(") or containsText(llvmText, "@sel_registerName(") or containsText(llvmText, "@objc_autoreleasePoolPush(") or containsText(llvmText, "@MTLCreateSystemDefaultDevice(") or containsText(llvmText, "@CGColorSpaceCreateDeviceRGB(") or containsText(llvmText, "@spur_mtl_")
+        return words("-framework UIKit -framework Metal -framework QuartzCore")
+      end
+    else if isDarwinTriple(triple)
+      if containsText(llvmText, "@objc_msgSend(") or containsText(llvmText, "@objc_getClass(") or containsText(llvmText, "@sel_registerName(") or containsText(llvmText, "@objc_autoreleasePoolPush(") or containsText(llvmText, "@MTLCreateSystemDefaultDevice(") or containsText(llvmText, "@CGColorSpaceCreateDeviceRGB(") or containsText(llvmText, "@spur_mtl_")
+        return words("-framework Cocoa -framework Metal -framework QuartzCore")
+      end
+    else if containsText(triple, "windows") or containsText(triple, "win32") or containsText(triple, "mingw")
+      if containsText(llvmText, "@CreateWindowExA(") or containsText(llvmText, "@RegisterClassExA(") or containsText(llvmText, "@DefWindowProcA(") or containsText(llvmText, "@GetDC(") or containsText(llvmText, "@LoadLibraryA(")
+        return words("-luser32 -lgdi32")
+      end
+    end
+    return listNew()
+  end
+
+  test "only externs of the hosted library call for it" effects [alloc]
+  do
+    let runtimeCall = MirExtern("stdlib::net::spur_runtime_net_close", MirNil, MirTypeUnit, false)
+    let ownCall = MirExtern("app::spur_std_::probe", MirNil, MirTypeUnit, false)
+    let others: MirSeq<MirExtern> = MirCons(own(runtimeCall), own(MirCons(own(ownCall), own(MirNil))))
+    assert(not reachesHostedLibrary(MirNil))
+    assert(not reachesHostedLibrary(others))
+    let hostedCall = MirExtern("stdlib::fs::spur_std_fs_exists", MirNil, MirTypeUnit, false)
+    assert(reachesHostedLibrary(MirCons(own(hostedCall), own(others))))
+  end
+
+  test "only macOS links frameworks, and only with the hosted library" effects [alloc]
+  do
+    var session = exampleSession(false, "arm64-apple-macosx14.0.0")
+    assertEq(joinText(driverLink(session, words("a.o"), "app"), " "), "clang -pthread --target=arm64-apple-macosx14.0.0 -Wl,-dead_strip a.o -lm -ldl -o app")
+    session.hosted = "lib/libspur_stdlib_ffi.a"
+    let frameworks = " -framework Security -framework CoreFoundation"
+    assertEq(joinText(driverLink(session, words("a.o"), "app"), " "), "clang -pthread --target=arm64-apple-macosx14.0.0 -Wl,-dead_strip a.o -lm -ldl" + frameworks + " -o app")
+    session.target.triple = "x86_64-pc-linux-gnu"
+    assert(not containsText(joinText(driverLink(session, words("a.o"), "app"), " "), "framework"))
+  end
+end

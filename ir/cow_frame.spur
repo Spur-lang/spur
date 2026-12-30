@@ -1,0 +1,416 @@
+namespace ir.secret_lower
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::slot_table
+
+  use ir::verify_state
+
+  use ir::cow_values
+
+  record ReleaseOwnershipContext
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    options: CowLowerOptions
+  end
+
+  record ReleaseFrame
+    signatures: MirNameIndex<MirExtern>
+    pass: ReleasePass
+    splitsReturns: Bool
+    slots: SlotTable
+    path: LivePath
+    managed: MirSeq<ManagedSlot>
+    reverse: MirSeq<MirStatement>
+    fresh: Option<String>
+    uniqueFresh: UniqueFreshSet
+    ownership: ReleaseOwnershipContext
+    loopFloor: Int
+    protectedFloor: Int
+    serial: Int
+    scrubSerial: Int
+  end
+
+  record ManagedSlot
+    index: Int
+    name: String
+    valueType: MirType
+  end
+
+  function newReleaseFrame(
+    signatures: MirNameIndex<MirExtern>,
+    pass: ReleasePass,
+    splitsReturns: Bool
+  ) returns ReleaseFrame
+    effects [alloc]
+  do
+    return ReleaseFrame(
+      signatures: signatures,
+      pass: pass,
+      splitsReturns: splitsReturns,
+      slots: newSlotTable(),
+      path: emptyPath(),
+      managed: MirNil,
+      reverse: MirNil,
+      fresh: None,
+      uniqueFresh: emptyUniqueFreshSet(),
+      ownership: ReleaseOwnershipContext(MirNameEmpty, MirNameEmpty, defaultCowLowerOptions()),
+      loopFloor: 0,
+      protectedFloor: 0,
+      serial: 0,
+      scrubSerial: 0,
+    )
+  end
+
+  record OuterBlock
+    floor: Int
+    dropped: DropState
+    managed: MirSeq<ManagedSlot>
+    reverse: MirSeq<MirStatement>
+    loopFloor: Int
+    protectedFloor: Int
+  end
+
+  function enterBlock(edit frame: ReleaseFrame) returns OuterBlock effects [alloc]
+  do
+    let outer = OuterBlock(frame.slots.count, frame.path.dropped, frame.managed, frame.reverse, frame.loopFloor, frame.protectedFloor)
+    frame.path.dropped = forkDrops(outer.dropped)
+    frame.path.reachable = true
+    frame.reverse = MirNil
+    frame.fresh = None
+    return outer
+  end
+
+  function leaveBlock(edit frame: ReleaseFrame, outer: OuterBlock) effects [alloc]
+  do
+    popSlots(edit frame.slots, outer.floor)
+    frame.path.dropped = outer.dropped
+    frame.managed = outer.managed
+    frame.reverse = outer.reverse
+    frame.loopFloor = outer.loopFloor
+    frame.protectedFloor = outer.protectedFloor
+  end
+
+  -- How a nested block ends.
+  record BlockExit
+    reachable: Bool
+    dropped: DropState
+  end
+
+  function inheritContinuation(edit frame: ReleaseFrame, branch: BlockExit) effects [alloc]
+  do
+    if branch.reachable
+      frame.path.reachable = true
+      frame.path.dropped = branch.dropped
+    end
+  end
+
+  function bindRelease(edit frame: ReleaseFrame, slot: MirParameter) effects [alloc]
+  do
+    let index = frame.slots.count
+    let marks = modeMark(slot.mode) | storageMark(slot.valueType)
+    bindSlot(edit frame.slots, edit frame.path, SlotName(slot.name, marks, 0))
+    if marks > slotTake() and slotMode(marks) == slotTake()
+      frame.managed = MirCons(own(ManagedSlot(index, slot.name, slot.valueType)), own(frame.managed))
+    end
+  end
+
+  function bindReleases(edit frame: ReleaseFrame, parameters: MirSeq<MirParameter>) effects [alloc]
+  do
+    var remaining = parameters
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          bindRelease(edit frame, unbox(head))
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function bindReleasePattern(edit frame: ReleaseFrame, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, _, bindings)
+        var remaining = bindings
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              bindRelease(edit frame, MirParameter(unbox(head).local, unbox(head).valueType, MirModeTake))
+              remaining = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  -- Whether neither `prepareValue` nor `prepareInvocation` would change a value, whatever the
+  -- signatures say.
+  function inertValue(pass: ReleasePass, value: MirExpression) returns Bool effects [alloc]
+  do
+    return match value.kind
+      case MirExpressionLocal(_)
+        not managesStorage(pass, value.valueType)
+      case MirExpressionField(_, _)
+        not managesStorage(pass, value.valueType)
+      case MirExpressionUnbox(_, consumeBox)
+        not (consumeBox and pass == ReleaseOwners)
+      case MirExpressionCall(_, arguments)
+        var remaining = arguments
+        var inert = true
+        while inert
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(operand)
+                  inert = inertValue(pass, operand)
+                case MirArgumentPlace(_)
+              end
+              remaining = unbox(tail)
+          end
+        end
+        inert
+      else
+        true
+    end
+  end
+
+  -- An unchanged statement keeps its box.
+  function keepStep(edit frame: ReleaseFrame, statement: Own<MirStatement>) effects [alloc]
+  do
+    frame.reverse = MirCons(statement, own(frame.reverse))
+  end
+
+  function emitReleaseStep(edit frame: ReleaseFrame, statement: MirStatement) effects [alloc]
+  do
+    keepStep(edit frame, own(statement))
+  end
+
+  function releaseScope(edit frame: ReleaseFrame, floor: Int) effects [alloc]
+  do
+    let pass = frame.pass
+    var remaining = frame.managed
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let slot = unbox(head)
+          if slot.index < floor
+            break
+          end
+          if not isDropped(frame.path.dropped, slot.index) and managesStorage(pass, slot.valueType)
+            let releaseStep = scopeReleaseStatement(pass == ReleaseOwners and frame.ownership.options.elideUniqueWholeFunction, frame.uniqueFresh, MirParameter(slot.name, slot.valueType, MirModeTake))
+            keepStep(edit frame, own(releaseStep))
+            setDropped(edit frame.path.dropped, slot.index, true)
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  use ir::cow_lower
+
+  function armsOverwriteState(name: String, arms: MirSeq<MirArm>) returns OverwriteState effects [alloc]
+  do
+    if not ir::lower_request::hasItems(arms)
+      return OverwriteBlocked
+    end
+    var combined = OverwriteDone
+    var started = false
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          return combined
+        case MirCons(head, tail)
+          let armState = blockOverwriteState(name, unbox(head).body)
+          if not started
+            combined = armState
+            started = true
+          else
+            combined = combineOverwriteStates(combined, armState)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return combined
+  end
+
+  private function blockedIf(blocked: Bool) returns OverwriteState
+  do
+    return if blocked
+      OverwriteBlocked
+    else
+      OverwriteUntouched
+    end
+  end
+
+  function blockOverwriteState(name: String, body: MirSeq<MirStatement>) returns OverwriteState effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return OverwriteUntouched
+        case MirCons(head, tail)
+          let step = match unbox(head)
+            case MirLet(local, _, value)
+              blockedIf(local == name or expressionMentionsLocal(name, value))
+            case MirAssign(place, value)
+              if expressionMentionsLocal(name, value)
+                OverwriteBlocked
+              else
+                match place
+                  case PlaceLocal(target, _)
+                    if target == name
+                      OverwriteDone
+                    else
+                      OverwriteUntouched
+                    end
+                  case PlaceField(_, _, _)
+                    blockedIf(storageRoot(place).name == name)
+                end
+              end
+            case MirArraySet(place, index, value)
+              blockedIf(storageRoot(place).name == name or expressionMentionsLocal(name, index) or expressionMentionsLocal(name, value))
+            case MirIf(condition, thenBody, elseBody)
+              if expressionMentionsLocal(name, condition)
+                OverwriteBlocked
+              else
+                combineOverwriteStates(blockOverwriteState(name, thenBody), blockOverwriteState(name, elseBody))
+              end
+            case MirMatch(scrutinee, arms)
+              if expressionMentionsLocal(name, scrutinee)
+                OverwriteBlocked
+              else
+                armsOverwriteState(name, arms)
+              end
+            case MirWhile(condition, nested)
+              blockedIf(expressionMentionsLocal(name, condition) or blockMentionsLocal(name, nested) or blockHasReturn(nested))
+            case MirForRange(loopVariable, _, rangeStart, rangeEnd, nested)
+              blockedIf(loopVariable == name or expressionMentionsLocal(name, rangeStart) or expressionMentionsLocal(name, rangeEnd) or blockMentionsLocal(name, nested) or blockHasReturn(nested))
+            case MirExpressionStatement(value)
+              blockedIf(expressionMentionsLocal(name, value))
+            case MirTrapIf(condition, _, _)
+              if expressionMentionsLocal(name, condition)
+                OverwriteBlocked
+              else if ir::verify::alwaysTrue(condition)
+                OverwriteDone
+              else
+                OverwriteUntouched
+              end
+            case MirDrop(place)
+              blockedIf(storageRoot(place).name == name)
+            else
+              OverwriteBlocked
+          end
+          if step != OverwriteUntouched
+            return step
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return OverwriteUntouched
+  end
+
+  record LastUseQuery
+    targetName: String
+    valueType: MirType
+    value: MirExpression
+    rest: MirSeq<MirStatement>
+  end
+
+  record LastUseMatch
+    index: Int
+    name: String
+  end
+
+  function lastUseSource(frame: ReleaseFrame, query: LastUseQuery) returns LastUseMatch effects [alloc]
+  do
+    if frame.pass != ReleaseOwners or not managesStorage(frame.pass, query.valueType)
+      return LastUseMatch(-1, "")
+    end
+    if util::text::startsWith(query.targetName, "saved$") or util::text::startsWith(query.targetName, "$")
+      return LastUseMatch(-1, "")
+    end
+    return match query.value.kind
+      case MirExpressionLocal(sourceName)
+        let found = lookupSlot(frame.slots, frame.path, sourceName)
+        if sourceName != query.targetName and query.value.valueType == query.valueType and found.index >= frame.protectedFloor and not found.dropped and slotMode(found.marks) == slotTake() and not blockMentionsLocal(sourceName, query.rest)
+          LastUseMatch(found.index, sourceName)
+        else
+          LastUseMatch(-1, "")
+        end
+      else
+        LastUseMatch(-1, "")
+    end
+  end
+
+  function applyOwnershipExpression(edit frame: ReleaseFrame, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let options = frame.ownership.options
+    if not options.elideUniqueWholeFunction and not options.emitExplicitDetach
+      return value
+    end
+    if options.elideUniqueWholeFunction
+      let upgraded = rewriteUniqueMutation(frame.uniqueFresh, value)
+      if upgraded != value
+        markDirectDropConsumed(frame.slots, edit frame.path, upgraded)
+        return upgraded
+      end
+    end
+    if options.emitExplicitDetach
+      match value.kind
+        case MirExpressionRuntime(symbol, arguments, _)
+          if ir::ownership_plan::classifyRuntimeOwnership(symbol).mutationKind == ir::ownership_plan::MutationCowDetach
+            match arguments
+              case MirCons(first, _)
+                let target = unbox(first)
+                let isUnique = match target.kind
+                  case MirExpressionLocal(name)
+                    isUniqueFreshLocal(frame.uniqueFresh, name)
+                  else
+                    false
+                end
+                if not isUnique and ir::ownership_plan::isMutablePlaceExpression(target)
+                  emitReleaseStep(edit frame, ir::ownership_plan::makeDetachStatement(ir::mir_operations::concretePlace(target)))
+                end
+              case MirNil
+            end
+          end
+        else
+      end
+    end
+    return value
+  end
+
+  function maybeEmitInstallHooks(edit frame: ReleaseFrame, statement: MirStatement) effects [alloc]
+  do
+    if frame.pass != ReleaseOwners or not frame.ownership.options.emitExplicitHooks
+      return
+    end
+    match statement
+      case MirLet(name, valueType, value)
+        match ir::ownership_plan::collectionHookPayload(valueType)
+          case Some(elementType)
+            match value.kind
+              case MirExpressionRuntime(symbol, _, _)
+                if ir::ownership_plan::isContainerConstructorRuntime(symbol) and ir::ownership_plan::typeNeedsOwnershipHooks(frame.ownership.records, frame.ownership.choices, elementType)
+                  emitReleaseStep(edit frame, ir::ownership_plan::makeInstallHooksStatement(name, valueType, elementType))
+                end
+              else
+            end
+          case None
+        end
+      else
+    end
+  end
+end

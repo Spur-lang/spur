@@ -1,0 +1,404 @@
+namespace kernels.utf8
+  -- ROLE: Wired decision API (util/text.spur, diag/render.spur, pkg/json_scan.spur, backends/vm/{byte_lists,containers}.spur).
+  -- Wave 1 microkernel: exact RFC 3629 UTF-8 byte classes, shortest-form decoding and
+  -- byte-slice boundary safety. Bytes are `Int` in `0..255`, code points are `Int`.
+  -- One candidate 4-byte sequence: lead `firstByte`, continuations `secondByte..fourthByte`.
+  record Utf8Bytes4
+    firstByte: Int
+    secondByte: Int
+    thirdByte: Int
+    fourthByte: Int
+  end
+
+  -- One candidate 3-byte sequence: lead `firstByte`, continuations `secondByte`, `thirdByte`.
+  record Utf8Bytes3
+    firstByte: Int
+    secondByte: Int
+    thirdByte: Int
+  end
+
+  -- Offset `position` into `length` bytes; `onBoundary` says it sits on a char boundary.
+  record BoundaryRequest
+    length: Int
+    position: Int
+    onBoundary: Bool
+  end
+
+  -- Advancing a cursor at `position` over `length` bytes by one `width`-byte scalar.
+  record StepRequest
+    length: Int
+    position: Int
+    width: Int
+  end
+
+  -- A `strSlice(text, startOffset, endOffset)` request over `length` bytes; the flags say `startOffset`/`endOffset` sit on char boundaries.
+  record Utf8SliceRequest
+    length: Int
+    startOffset: Int
+    endOffset: Int
+    startOnBoundary: Bool
+    endOnBoundary: Bool
+  end
+
+  function isByte(byte: Int) returns Bool
+  do
+    return byte >= 0 and byte <= 255
+  end
+
+  -- `10xxxxxx` (`0x80..0xBF`).
+  function isContinuation(byte: Int) returns Bool
+  do
+    return byte >= 128 and byte <= 191
+  end
+
+  function isCharBoundaryByte(byte: Int) returns Bool
+  do
+    return byte >= 0 and byte <= 255 and (byte < 128 or byte > 191)
+  end
+
+  -- Sequence length announced by a lead byte; `0` for continuations, the overlong leads
+  -- `0xC0`/`0xC1`, `0xF5..0xFF` and non-bytes.
+  function leadByteLength(byte: Int) returns Int
+    ensures result >= 0 and result <= 4
+  do
+    if byte >= 0 and byte <= 127
+      return 1
+    end
+    if byte >= 194 and byte <= 223
+      return 2
+    end
+    if byte >= 224 and byte <= 239
+      return 3
+    end
+    if byte >= 240 and byte <= 244
+      return 4
+    end
+    return 0
+  end
+
+  function validUtf8_1(firstByte: Int) returns Bool
+  do
+    return firstByte >= 0 and firstByte <= 127
+  end
+
+  function validUtf8_2(firstByte: Int, secondByte: Int) returns Bool
+  do
+    return firstByte >= 194 and firstByte <= 223 and secondByte >= 128 and secondByte <= 191
+  end
+
+  -- RFC 3629 table: `0xE0` needs `secondByte >= 0xA0` (overlong), `0xED` needs `secondByte <= 0x9F`
+  -- (surrogates); `0xE1..0xEC`/`0xEE..0xEF` take any continuation.
+  function validUtf8_3(sequence: Utf8Bytes3) returns Bool
+  do
+    return sequence.thirdByte >= 128 and sequence.thirdByte <= 191 and (sequence.firstByte == 224 and sequence.secondByte >= 160 and sequence.secondByte <= 191 or sequence.firstByte == 237 and sequence.secondByte >= 128 and sequence.secondByte <= 159 or sequence.firstByte >= 225 and sequence.firstByte <= 239 and sequence.firstByte != 237 and sequence.secondByte >= 128 and sequence.secondByte <= 191)
+  end
+
+  -- RFC 3629 table: `0xF0` needs `secondByte >= 0x90` (overlong), `0xF4` needs `secondByte <= 0x8F`
+  -- (`<= U+10FFFF`); `0xF1..0xF3` take any continuation.
+  function validUtf8_4(sequence: Utf8Bytes4) returns Bool
+  do
+    return sequence.thirdByte >= 128 and sequence.thirdByte <= 191 and sequence.fourthByte >= 128 and sequence.fourthByte <= 191 and (sequence.firstByte == 240 and sequence.secondByte >= 144 and sequence.secondByte <= 191 or sequence.firstByte == 244 and sequence.secondByte >= 128 and sequence.secondByte <= 143 or sequence.firstByte >= 241 and sequence.firstByte <= 243 and sequence.secondByte >= 128 and sequence.secondByte <= 191)
+  end
+
+  -- Unicode scalar values: `0..0x10FFFF` minus the UTF-16 surrogates `0xD800..0xDFFF`.
+  function isValidScalar(codePoint: Int) returns Bool
+  do
+    return codePoint >= 0 and codePoint <= 55295 or codePoint >= 57344 and codePoint <= 1114111
+  end
+
+  -- Shortest-form encoded length of `codePoint`; `0` for non-scalars.
+  function encodedLength(codePoint: Int) returns Int
+    ensures result >= 0 and result <= 4
+    ensures isValidScalar(codePoint) == (result >= 1)
+  do
+    if codePoint < 0
+      return 0
+    end
+    if codePoint <= 127
+      return 1
+    end
+    if codePoint <= 2047
+      return 2
+    end
+    if codePoint <= 55295
+      return 3
+    end
+    if codePoint <= 57343
+      return 0
+    end
+    if codePoint <= 65535
+      return 3
+    end
+    if codePoint <= 1114111
+      return 4
+    end
+    return 0
+  end
+
+  function decodeUtf8_1(firstByte: Int) returns Int
+    requires validUtf8_1(firstByte)
+    ensures result == firstByte
+    ensures isValidScalar(result)
+    ensures encodedLength(result) == 1
+  do
+    return firstByte
+  end
+
+  function decodeUtf8_2(firstByte: Int, secondByte: Int) returns Int
+    requires validUtf8_2(firstByte, secondByte)
+    ensures result == wrappingAdd(wrappingMul(wrappingSub(firstByte, 192), 64), wrappingSub(secondByte, 128))
+    ensures isValidScalar(result)
+    ensures encodedLength(result) == 2
+  do
+    return (firstByte - 192) * 64 + (secondByte - 128)
+  end
+
+  -- Low 12 payload bits carried by two continuation bytes.
+  function low12(secondByte: Int, thirdByte: Int) returns Int
+    requires secondByte >= 128
+    requires secondByte <= 191
+    requires thirdByte >= 128
+    requires thirdByte <= 191
+    ensures result == wrappingAdd(wrappingMul(wrappingSub(secondByte, 128), 64), wrappingSub(thirdByte, 128))
+    ensures result >= 0 and result <= 4095
+    ensures secondByte >= 160 implies result >= 2048
+    ensures secondByte <= 159 implies result <= 2047
+    ensures secondByte >= 144 implies result >= 1024
+    ensures secondByte <= 143 implies result <= 1023
+  do
+    return (secondByte - 128) * 64 + (thirdByte - 128)
+  end
+
+  -- Raw 3-byte value over the lead/continuation ranges; the `ensures` expose exactly the
+  -- overlong (`secondByte < 0xA0` after `0xE0`) and surrogate (`secondByte > 0x9F` after `0xED`) cuts.
+  function join3(sequence: Utf8Bytes3) returns Int
+    requires sequence.firstByte >= 224
+    requires sequence.firstByte <= 239
+    requires sequence.secondByte >= 128
+    requires sequence.secondByte <= 191
+    requires sequence.thirdByte >= 128
+    requires sequence.thirdByte <= 191
+    ensures result <= 65535
+    ensures sequence.firstByte > 224 or sequence.secondByte >= 160 implies result >= 2048
+    ensures sequence.firstByte <= 236 implies result <= 53247
+    ensures sequence.firstByte == 237 and sequence.secondByte <= 159 implies result <= 55295
+    ensures sequence.firstByte >= 238 implies result >= 57344
+  do
+    return (sequence.firstByte - 224) * 4096 + low12(sequence.secondByte, sequence.thirdByte)
+  end
+
+  -- Raw 4-byte value; the `ensures` expose the overlong (`secondByte < 0x90` after `0xF0`) and
+  -- above-max (`secondByte > 0x8F` after `0xF4`) cuts.
+  function join4(sequence: Utf8Bytes4) returns Int
+    requires sequence.firstByte >= 240
+    requires sequence.firstByte <= 244
+    requires sequence.secondByte >= 128
+    requires sequence.secondByte <= 191
+    requires sequence.thirdByte >= 128
+    requires sequence.thirdByte <= 191
+    requires sequence.fourthByte >= 128
+    requires sequence.fourthByte <= 191
+    ensures result == wrappingAdd(wrappingAdd(wrappingMul(wrappingSub(sequence.firstByte, 240), 262144), wrappingMul(wrappingSub(sequence.secondByte, 128), 4096)), low12(sequence.thirdByte, sequence.fourthByte))
+    ensures result >= 0
+    ensures sequence.firstByte > 240 or sequence.secondByte >= 144 implies result >= 65536
+    ensures sequence.firstByte < 244 or sequence.secondByte <= 143 implies result <= 1114111
+  do
+    return (sequence.firstByte - 240) * 262144 + (sequence.secondByte - 128) * 4096 + low12(sequence.thirdByte, sequence.fourthByte)
+  end
+
+  function decodeUtf8_3(sequence: Utf8Bytes3) returns Int
+    requires validUtf8_3(sequence)
+    ensures result == join3(sequence)
+    ensures isValidScalar(result)
+    ensures encodedLength(result) == 3
+  do
+    return join3(sequence)
+  end
+
+  function decodeUtf8_4(sequence: Utf8Bytes4) returns Int
+    requires validUtf8_4(sequence)
+    ensures result == join4(sequence)
+    ensures isValidScalar(result)
+    ensures encodedLength(result) == 4
+  do
+    return join4(sequence)
+  end
+
+  -- Offsets `0` and `length` are always char boundaries; interior offsets need the flag.
+  function boundaryIsValid(request: BoundaryRequest) returns Bool
+  do
+    return request.position == 0 or request.position == request.length or request.onBoundary
+  end
+
+  -- Precondition of a safe `strSlice(text, startOffset, endOffset)` over `length` bytes.
+  function sliceBoundsAreValid(request: Utf8SliceRequest) returns Bool
+  do
+    return request.length >= 0 and request.startOffset >= 0 and request.startOffset <= request.endOffset and request.endOffset <= request.length and boundaryIsValid(BoundaryRequest(request.length, request.startOffset, request.startOnBoundary)) and boundaryIsValid(BoundaryRequest(request.length, request.endOffset, request.endOnBoundary))
+  end
+
+  -- Precondition of advancing a cursor at `position` by one `width`-byte scalar.
+  function nextStepIsValid(step: StepRequest) returns Bool
+  do
+    return step.length >= 0 and step.position >= 0 and step.position <= step.length and step.width >= 1 and step.width <= 4 and step.width <= step.length - step.position
+  end
+
+  law leadLengthExactRange(byte: Int)
+    ensures leadByteLength(byte) >= 0 and leadByteLength(byte) <= 4
+    ensures byte == 192 or byte == 193 implies leadByteLength(byte) == 0
+    ensures byte >= 245 implies leadByteLength(byte) == 0
+    ensures isContinuation(byte) implies leadByteLength(byte) == 0
+    ensures leadByteLength(byte) >= 1 implies isCharBoundaryByte(byte)
+  end
+
+  -- `isCharBoundaryByte` is inlined (call-free for Lean) but equals its definition.
+  law charBoundaryIsNonContinuationByte(byte: Int)
+    ensures isCharBoundaryByte(byte) == (isByte(byte) and not isContinuation(byte))
+  end
+
+  -- Completeness of the lead classes; with `leadLengthMatchesValidators` every accepted
+  -- `k`-byte sequence starts with a lead announcing exactly `k`.
+  law leadLengthClassesExact(byte: Int)
+    ensures leadByteLength(byte) == 2 == (byte >= 194 and byte <= 223)
+    ensures leadByteLength(byte) == 3 == (byte >= 224 and byte <= 239)
+    ensures leadByteLength(byte) == 4 == (byte >= 240 and byte <= 244)
+  end
+
+  law leadLengthMatchesValidators(firstByte: Int, secondByte: Int, thirdByte: Int, fourthByte: Int)
+    let sequence = Utf8Bytes4(firstByte, secondByte, thirdByte, fourthByte)
+    ensures validUtf8_1(firstByte) == (leadByteLength(firstByte) == 1)
+    ensures validUtf8_2(firstByte, secondByte) implies leadByteLength(firstByte) == 2
+    ensures validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte)) implies firstByte >= 224 and firstByte <= 239
+    ensures validUtf8_4(sequence) implies firstByte >= 240 and firstByte <= 244
+  end
+
+  law utf8_2RejectsOverlong(firstByte: Int, secondByte: Int)
+    ensures firstByte == 192 or firstByte == 193 implies not validUtf8_2(firstByte, secondByte)
+    ensures validUtf8_2(firstByte, secondByte) == (firstByte >= 194 and firstByte <= 223 and secondByte >= 128 and secondByte <= 191)
+  end
+
+  law utf8_3RejectsOverlongAndSurrogates(firstByte: Int, secondByte: Int, thirdByte: Int)
+    ensures firstByte == 224 and secondByte <= 159 implies not validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte))
+    ensures firstByte == 237 and secondByte >= 160 implies not validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte))
+    ensures validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte)) implies isCharBoundaryByte(firstByte) and isContinuation(secondByte) and isContinuation(thirdByte)
+  end
+
+  law utf8_4RejectsOverlongAndAboveMaximum(firstByte: Int, secondByte: Int, thirdByte: Int, fourthByte: Int)
+    let sequence = Utf8Bytes4(firstByte, secondByte, thirdByte, fourthByte)
+    ensures firstByte == 240 and secondByte <= 143 implies not validUtf8_4(sequence)
+    ensures firstByte == 244 and secondByte >= 144 implies not validUtf8_4(sequence)
+    ensures firstByte >= 245 implies not validUtf8_4(sequence)
+    ensures validUtf8_4(sequence) implies isContinuation(secondByte) and isContinuation(thirdByte) and isContinuation(fourthByte)
+  end
+
+  law join3ExactPayload(firstByte: Int, secondByte: Int, thirdByte: Int)
+    requires firstByte >= 224
+    requires firstByte <= 239
+    requires secondByte >= 128
+    requires secondByte <= 191
+    requires thirdByte >= 128
+    requires thirdByte <= 191
+    ensures join3(Utf8Bytes3(firstByte, secondByte, thirdByte)) == wrappingAdd(wrappingMul(wrappingSub(firstByte, 224), 4096), low12(secondByte, thirdByte))
+  end
+
+  law utf8_3AcceptsWellFormed(firstByte: Int, secondByte: Int, thirdByte: Int)
+    requires secondByte >= 128
+    requires secondByte <= 191
+    requires thirdByte >= 128
+    requires thirdByte <= 191
+    ensures firstByte >= 225 and firstByte <= 239 and firstByte != 237 implies validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte))
+    ensures firstByte == 224 and secondByte >= 160 implies validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte))
+    ensures firstByte == 237 and secondByte <= 159 implies validUtf8_3(Utf8Bytes3(firstByte, secondByte, thirdByte))
+  end
+
+  law utf8_4AcceptsWellFormed(firstByte: Int, secondByte: Int, thirdByte: Int, fourthByte: Int)
+    requires secondByte >= 128
+    requires secondByte <= 191
+    requires thirdByte >= 128
+    requires thirdByte <= 191
+    requires fourthByte >= 128
+    requires fourthByte <= 191
+    let sequence = Utf8Bytes4(firstByte, secondByte, thirdByte, fourthByte)
+    ensures firstByte >= 241 and firstByte <= 243 implies validUtf8_4(sequence)
+    ensures firstByte == 240 and secondByte >= 144 implies validUtf8_4(sequence)
+    ensures firstByte == 244 and secondByte <= 143 implies validUtf8_4(sequence)
+  end
+
+  law scalarEncodedLengthSoundAndComplete(codePoint: Int)
+    ensures isValidScalar(codePoint) == (encodedLength(codePoint) >= 1 and encodedLength(codePoint) <= 4)
+    ensures codePoint >= 55296 and codePoint <= 57343 implies encodedLength(codePoint) == 0
+    ensures codePoint < 0 or codePoint > 1114111 implies encodedLength(codePoint) == 0
+  end
+
+  law sliceBoundsValid(length: Int, startOffset: Int, endOffset: Int, startOnBoundary: Bool, endOnBoundary: Bool)
+    let request = Utf8SliceRequest(length, startOffset, endOffset, startOnBoundary, endOnBoundary)
+    ensures sliceBoundsAreValid(request) implies 0 <= startOffset and startOffset <= endOffset and endOffset <= length and endOffset - startOffset >= 0
+    ensures length >= 0 and startOffset >= 0 and startOffset <= endOffset and endOffset <= length and startOnBoundary and endOnBoundary implies sliceBoundsAreValid(request)
+  end
+
+  law nextStepStaysInBounds(length: Int, position: Int, width: Int)
+    ensures nextStepIsValid(StepRequest(length, position, width)) implies position < length and width <= length - position
+  end
+
+  test "lead bytes and validators hit every RFC 3629 boundary byte" effects none
+  do
+    assert(isByte(0) and isByte(255) and not isByte(-1) and not isByte(256))
+    assert(isContinuation(128) and isContinuation(191) and not isContinuation(127) and not isContinuation(192))
+    assert(isCharBoundaryByte(0) and isCharBoundaryByte(127) and isCharBoundaryByte(192))
+    assert(not isCharBoundaryByte(128) and not isCharBoundaryByte(191) and not isCharBoundaryByte(256))
+    assert(leadByteLength(0) == 1 and leadByteLength(127) == 1)
+    assert(leadByteLength(128) == 0 and leadByteLength(191) == 0)
+    assert(leadByteLength(192) == 0 and leadByteLength(193) == 0)
+    assert(leadByteLength(194) == 2 and leadByteLength(223) == 2)
+    assert(leadByteLength(224) == 3 and leadByteLength(239) == 3)
+    assert(leadByteLength(240) == 4 and leadByteLength(244) == 4)
+    assert(leadByteLength(245) == 0)
+    assert(leadByteLength(255) == 0 and leadByteLength(-1) == 0)
+    assert(leadByteLength(256) == 0 and validUtf8_1(0) and validUtf8_1(127) and not validUtf8_1(128) and not validUtf8_1(-1))
+    assert(validUtf8_2(194, 128) and validUtf8_2(223, 191) and not validUtf8_2(192, 128))
+    assert(not validUtf8_2(193, 191) and not validUtf8_2(224, 128) and not validUtf8_2(194, 192) and not validUtf8_2(194, 127))
+    assert(not validUtf8_3(Utf8Bytes3(224, 159, 128)) and validUtf8_3(Utf8Bytes3(224, 160, 128)))
+    assert(validUtf8_3(Utf8Bytes3(237, 159, 191)) and not validUtf8_3(Utf8Bytes3(237, 160, 128)))
+    assert(validUtf8_3(Utf8Bytes3(225, 128, 128)) and validUtf8_3(Utf8Bytes3(236, 191, 191)) and validUtf8_3(Utf8Bytes3(238, 128, 128)))
+    assert(validUtf8_3(Utf8Bytes3(239, 191, 191)) and not validUtf8_3(Utf8Bytes3(239, 192, 128)) and not validUtf8_3(Utf8Bytes3(239, 191, 192)))
+    assert(not validUtf8_3(Utf8Bytes3(223, 128, 128)) and not validUtf8_3(Utf8Bytes3(240, 144, 128)))
+    assert(not validUtf8_4(Utf8Bytes4(240, 143, 128, 128)) and validUtf8_4(Utf8Bytes4(240, 144, 128, 128)))
+    assert(validUtf8_4(Utf8Bytes4(244, 143, 191, 191)) and not validUtf8_4(Utf8Bytes4(244, 144, 128, 128)))
+    assert(validUtf8_4(Utf8Bytes4(241, 128, 128, 128)) and validUtf8_4(Utf8Bytes4(243, 191, 191, 191)))
+    assert(not validUtf8_4(Utf8Bytes4(245, 128, 128, 128)) and not validUtf8_4(Utf8Bytes4(239, 128, 128, 128)))
+    assert(not validUtf8_4(Utf8Bytes4(241, 128, 127, 128)) and not validUtf8_4(Utf8Bytes4(241, 128, 128, 192)))
+  end
+
+  test "decoders hit exact scalar edges and encodedLen rejects non-scalars" effects none
+  do
+    assert(decodeUtf8_1(0) == 0 and decodeUtf8_1(127) == 127)
+    assert(decodeUtf8_2(194, 128) == 128 and decodeUtf8_2(223, 191) == 2047)
+    assert(decodeUtf8_3(Utf8Bytes3(224, 160, 128)) == 2048 and decodeUtf8_3(Utf8Bytes3(237, 159, 191)) == 55295)
+    assert(decodeUtf8_3(Utf8Bytes3(238, 128, 128)) == 57344 and decodeUtf8_3(Utf8Bytes3(239, 191, 191)) == 65535)
+    assert(decodeUtf8_4(Utf8Bytes4(240, 144, 128, 128)) == 65536 and decodeUtf8_4(Utf8Bytes4(244, 143, 191, 191)) == 1114111)
+    assert(decodeUtf8_2(194, 129) == 129 and decodeUtf8_3(Utf8Bytes3(225, 128, 129)) == 4097)
+    assert(decodeUtf8_3(Utf8Bytes3(226, 130, 172)) == 8364 and decodeUtf8_4(Utf8Bytes4(240, 144, 128, 129)) == 65537)
+    assert(decodeUtf8_4(Utf8Bytes4(240, 159, 152, 128)) == 128512)
+    assert(isValidScalar(0) and isValidScalar(55295) and isValidScalar(57344) and isValidScalar(1114111))
+    assert(not isValidScalar(-1) and not isValidScalar(55296) and not isValidScalar(57343) and not isValidScalar(1114112))
+    assert(encodedLength(0) == 1 and encodedLength(127) == 1)
+    assert(encodedLength(128) == 2 and encodedLength(2047) == 2)
+    assert(encodedLength(2048) == 3 and encodedLength(55295) == 3)
+    assert(encodedLength(55296) == 0 and encodedLength(57343) == 0)
+    assert(encodedLength(57344) == 3 and encodedLength(65535) == 3)
+    assert(encodedLength(65536) == 4 and encodedLength(1114111) == 4)
+    assert(encodedLength(1114112) == 0 and encodedLength(-1) == 0)
+  end
+
+  test "slice bounds and cursor steps reject every out-of-range or split offset" effects none
+  do
+    assert(sliceBoundsAreValid(Utf8SliceRequest(10, 0, 10, false, false)) and sliceBoundsAreValid(Utf8SliceRequest(10, 10, 10, false, false)))
+    assert(sliceBoundsAreValid(Utf8SliceRequest(10, 3, 7, true, true)) and sliceBoundsAreValid(Utf8SliceRequest(0, 0, 0, false, false)))
+    assert(not sliceBoundsAreValid(Utf8SliceRequest(10, 3, 7, false, true)) and not sliceBoundsAreValid(Utf8SliceRequest(10, 3, 7, true, false)))
+    assert(not sliceBoundsAreValid(Utf8SliceRequest(10, 7, 3, true, true)) and not sliceBoundsAreValid(Utf8SliceRequest(10, -1, 3, true, true)))
+    assert(not sliceBoundsAreValid(Utf8SliceRequest(10, 3, 11, true, true)) and not sliceBoundsAreValid(Utf8SliceRequest(-1, 0, 0, true, true)))
+    assert(sliceBoundsAreValid(Utf8SliceRequest(10, 0, 4, false, true)) and not sliceBoundsAreValid(Utf8SliceRequest(10, 0, 4, true, false)))
+    assert(nextStepIsValid(StepRequest(4, 0, 4)) and nextStepIsValid(StepRequest(5, 4, 1)) and nextStepIsValid(StepRequest(10, 6, 4)))
+    assert(not nextStepIsValid(StepRequest(4, 1, 4)) and not nextStepIsValid(StepRequest(5, 5, 1)) and not nextStepIsValid(StepRequest(10, 0, 0)))
+    assert(not nextStepIsValid(StepRequest(10, 0, 5)) and not nextStepIsValid(StepRequest(10, -1, 1)) and not nextStepIsValid(StepRequest(-1, 0, 1)))
+  end
+end

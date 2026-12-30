@@ -1,0 +1,346 @@
+namespace backends.vm.stack
+  use backends::vm::value
+
+  use backends::vm::lists
+
+  use backends::vm::cells
+
+  use backends::vm::fibers
+
+  use backends::vm::flat
+
+  use types::bc
+
+  use types::span
+
+  use kernels::cow
+
+  -- Addresses index the shared flat code list. `limit` is where the locals of
+  -- the next frame start, and `floor` is where the operands of this one do.
+  record VmFrame
+    functionIndex: Int
+    address: Int
+    start: Int
+    base: Int
+    limit: Int
+    floor: Int
+    touched: Int
+  end
+
+  -- `touched` lists every local that a live frame has written, so a return
+  -- clears those alone and not each local that the function declares.
+  record VmMachine
+    code: List<VmFlat>
+    routines: List<VmRoutine>
+    operands: List<VmCell>
+    top: Int
+    locals: List<VmCell>
+    touched: List<Int>
+    touchedCount: Int
+    pool: VmPool
+    callers: List<VmFrame>
+    depth: Int
+    frame: VmFrame
+    scrubs: Int
+    pending: Option<TrapCode>
+    heap: VmHeap
+    fibers: VmFibers
+    memoryHeap: backends::vm::memory_heap::VmMemoryHeap
+    sharedTable: backends::vm::shared_ops::VmSharedTable
+    globals: backends::vm::global_ops::VmGlobalTable
+  end
+
+  function vmMachineNew(functionCount: Int) returns VmMachine effects [alloc]
+  do
+    var routines: List<VmRoutine> = listNew()
+    for index in 0..functionCount
+      listPush(edit routines, VmRoutine(-1, 0, 0, 0))
+    end
+    return VmMachine(
+      code: listNew(),
+      routines: routines,
+      operands: listNew(),
+      top: 0,
+      locals: listNew(),
+      touched: listNew(),
+      touchedCount: 0,
+      pool: vmPoolNew(),
+      callers: listNew(),
+      depth: 0,
+      frame: VmFrame(0, 0, 0, 0, 0, 0, 0),
+      scrubs: 0,
+      pending: None,
+      heap: vmHeapNew(),
+      fibers: vmFibersNew(),
+      memoryHeap: backends::vm::memory_heap::vmMemoryHeapNew(),
+      sharedTable: backends::vm::shared_ops::vmSharedTableNew(),
+      globals: backends::vm::global_ops::vmGlobalTableNew(),
+    )
+  end
+
+  function vmPushCell(edit machine: VmMachine, cell: VmCell) effects [alloc]
+  do
+    let top = machine.top
+    if not listSet(edit machine.operands, top, cell)
+      listPush(edit machine.operands, cell)
+
+      for index in 0..64
+        listPush(edit machine.operands, VmCell(0, VmKindEmpty))
+      end
+    end
+    machine.top = top + 1
+  end
+
+  function vmCellOf(edit machine: VmMachine, value: VmValue) returns VmCell effects [alloc]
+  do
+    let imported = vmImportValue(edit machine.heap, value)
+    return vmPoolCell(edit machine.pool, imported)
+  end
+
+  function vmPush(edit machine: VmMachine, value: VmValue) effects [alloc]
+  do
+    let cell = vmCellOf(edit machine, value)
+    vmPushCell(edit machine, cell)
+  end
+
+  function vmPop(edit machine: VmMachine) returns VmValue effects [alloc]
+  do
+    let top = machine.top - 1
+    machine.top = top
+    let cell = listGet(machine.operands, top)
+    let value = vmPoolValue(machine.pool, cell)
+    vmDiscard(edit machine.pool, cell)
+    return value
+  end
+
+  private function vmIsLastSecret(machine: VmMachine, cell: VmCell) returns Bool
+  do
+    return cell.kind == VmKindSecret and decideDrop(listGet(machine.pool.entries, cell.word).count, true) == ZeroizeAndFree
+  end
+
+  -- Releasing the last use of a secret scrubs its cell. Popping one to use it
+  -- does not. The cell may only lend a container that a field still holds, so
+  -- the owner alone ends the container: see `vmReleaseValue`.
+  -- @sace-calls vmIsLastSecret
+  function vmRelease(edit machine: VmMachine, cell: VmCell) effects [alloc]
+  do
+    if vmIsLastSecret(machine, cell)
+      listSet(edit machine.pool.values, cell.word, VmUnit)
+      machine.scrubs = machine.scrubs + 1
+    end
+    vmDiscard(edit machine.pool, cell)
+  end
+
+  private function vmTouch(edit machine: VmMachine, index: Int) effects [alloc]
+  do
+    let count = machine.touchedCount
+    if not listSet(edit machine.touched, count, index)
+      listPush(edit machine.touched, index)
+    end
+    machine.touchedCount = count + 1
+  end
+
+  function vmSetLocal(edit machine: VmMachine, index: Int, cell: VmCell) effects [alloc]
+  do
+    let previous = listGet(machine.locals, index)
+    if previous.kind == VmKindEmpty
+      vmTouch(edit machine, index)
+    else if vmPooled(previous.kind)
+      vmRelease(edit machine, previous)
+    end
+    listSet(edit machine.locals, index, cell)
+  end
+
+  function vmClearLocal(edit machine: VmMachine, index: Int) effects [alloc]
+  do
+    let previous = listGet(machine.locals, index)
+    if previous.kind != VmKindEmpty
+      if vmPooled(previous.kind)
+        vmRelease(edit machine, previous)
+      end
+      listSet(edit machine.locals, index, VmCell(0, VmKindUnit))
+    end
+  end
+
+  -- The end of a local that owns containers, by itself or in its fields.
+  function vmScrubLocal(edit machine: VmMachine, index: Int) effects [alloc]
+  do
+    let cell = listGet(machine.locals, index)
+    if cell.kind == VmKindHandle
+      vmReleaseHandle(edit machine.heap, cell.word)
+    else if vmIsLastSecret(machine, cell) or cell.kind == VmKindChoice or cell.kind == VmKindBoxed
+      let value = vmPoolValue(machine.pool, cell)
+      vmReleaseValue(edit machine.heap, edit machine.sharedTable, value)
+    end
+    vmClearLocal(edit machine, index)
+  end
+
+  function vmDropOperands(edit machine: VmMachine, floor: Int) effects [alloc]
+  do
+    while machine.top > floor
+      let top = machine.top - 1
+      machine.top = top
+      let cell = listGet(machine.operands, top)
+      vmRelease(edit machine, cell)
+    end
+  end
+
+  function vmDropLocals(edit machine: VmMachine, floor: Int) effects [alloc]
+  do
+    var count = machine.touchedCount
+    while count > floor
+      count = count - 1
+      let index = listGet(machine.touched, count)
+      let cell = listGet(machine.locals, index)
+      if vmPooled(cell.kind)
+        vmRelease(edit machine, cell)
+      end
+      listSet(edit machine.locals, index, VmCell(0, VmKindEmpty))
+    end
+    machine.touchedCount = floor
+  end
+
+  -- The end of a run. After a trap, frames still hold their locals and operands,
+  -- and nothing reads them again, so even a lent secret can end here.
+  function vmUnwind(edit machine: VmMachine) effects [alloc]
+  do
+    for index in 0..machine.top
+      let cell = listGet(machine.operands, index)
+      if vmIsLastSecret(machine, cell)
+        let value = vmPoolValue(machine.pool, cell)
+        vmReleaseValue(edit machine.heap, edit machine.sharedTable, value)
+      end
+    end
+    vmDropOperands(edit machine, 0)
+    for index in 0..machine.touchedCount
+      let slot = listGet(machine.touched, index)
+      vmScrubLocal(edit machine, slot)
+    end
+    vmDropLocals(edit machine, 0)
+  end
+
+  function vmTake(edit machine: VmMachine, count: Int) returns List<VmValue> effects [alloc]
+  do
+    var items: List<VmValue> = listNew()
+    let floor = machine.top - count
+    for index in floor..machine.top
+      let cell = listGet(machine.operands, index)
+      listPush(edit items, vmPoolValue(machine.pool, cell))
+      vmDiscard(edit machine.pool, cell)
+    end
+    machine.top = floor
+    return items
+  end
+
+  -- The caller has loaded the routine and stored its own return address.
+  function vmEnter(edit machine: VmMachine, target: Int) effects [alloc]
+  do
+    let routine = listGet(machine.routines, target)
+    if not listSet(edit machine.callers, machine.depth, machine.frame)
+      listPush(edit machine.callers, machine.frame)
+    end
+    machine.depth = machine.depth + 1
+    let base = machine.frame.limit
+    let limit = base + routine.localCount
+    while listLength(machine.locals) < limit
+      listPush(edit machine.locals, VmCell(0, VmKindEmpty))
+    end
+    let floor = machine.top - routine.arity
+    let touched = machine.touchedCount
+    for index in 0..routine.arity
+      let cell = listGet(machine.operands, floor + index)
+      vmTouch(edit machine, base + index)
+      listSet(edit machine.locals, base + index, cell)
+    end
+    machine.top = floor
+    machine.frame = VmFrame(target, routine.start, routine.start, base, limit, floor, touched)
+  end
+
+  -- Leave the current frame with its result as the only operand.
+  function vmLeave(edit machine: VmMachine, cell: VmCell) effects [alloc]
+  do
+    let floor = machine.frame.floor
+    vmDropOperands(edit machine, floor)
+    let touched = machine.frame.touched
+    vmDropLocals(edit machine, touched)
+    let depth = machine.depth - 1
+    machine.depth = depth
+    machine.frame = listGet(machine.callers, depth)
+    vmPushCell(edit machine, cell)
+  end
+
+  private function vmVisitList(heap: VmHeap, items: List<VmValue>, edit seen: List<Bool>) returns Int effects [alloc]
+  do
+    var total = 0
+    for index in 0..listLength(items)
+      total = total + vmVisitReachable(heap, listGet(items, index), edit seen)
+    end
+    return total
+  end
+
+  private function vmVisitReachable(heap: VmHeap, value: VmValue, edit seen: List<Bool>) returns Int effects [alloc]
+  do
+    return match value
+      case VmHandle(handle)
+        if handle < 0 or handle >= listLength(heap.slots)
+          0
+        else
+          let entry = listGet(heap.slots, handle)
+          if entry.storage < 0 or entry.storage >= listLength(seen) or listGet(seen, entry.storage)
+            0
+          else
+            listSet(edit seen, entry.storage, true)
+            if entry.kind == VmHeapPool
+              let entries = listGet(heap.poolEntries, handle)
+              var poolTotal = 1
+              for index in 0..listLength(entries)
+                let item = listGet(entries, index)
+                if item.isLive
+                  poolTotal = poolTotal + vmVisitReachable(heap, item.value, edit seen)
+                end
+              end
+              poolTotal
+            else
+              1 + vmVisitReachable(heap, vmSlotValue(heap, handle), edit seen)
+            end
+          end
+        end
+      case VmMap(keys, values)
+        vmVisitList(heap, keys, edit seen) + vmVisitList(heap, values, edit seen)
+      case VmRecord(_, fields)
+        vmVisitList(heap, fields, edit seen)
+      case VmChoice(_, _, fields)
+        vmVisitList(heap, fields, edit seen)
+      case VmArray(items)
+        vmVisitList(heap, items, edit seen)
+      case VmSlice(items, _, _)
+        vmVisitList(heap, items, edit seen)
+      case VmList(items)
+        vmVisitList(heap, items, edit seen)
+      case VmOwn(cell)
+        vmVisitList(heap, cell, edit seen)
+      case VmSecret(cell)
+        vmVisitList(heap, cell, edit seen)
+      else
+        0
+    end
+  end
+
+  function vmLiveAllocations(machine: VmMachine) returns Int effects [alloc]
+  do
+    var seen: List<Bool> = listNew()
+    for index in 0..listLength(machine.heap.references)
+      listPush(edit seen, false)
+    end
+    var total = 0
+    for index in 0..machine.top
+      let value = vmPoolValue(machine.pool, listGet(machine.operands, index))
+      total = total + vmVisitReachable(machine.heap, value, edit seen)
+    end
+    for index in 0..machine.frame.limit
+      let value = vmPoolValue(machine.pool, listGet(machine.locals, index))
+      total = total + vmVisitReachable(machine.heap, value, edit seen)
+    end
+    return total
+  end
+end

@@ -1,0 +1,354 @@
+namespace kernels.arith
+  -- ROLE: Wired decision API (frontend/flat_check/const_eval, ir/opt_*, backends/vm/integer.spur).
+  -- Wave 1 flagship microkernel: exact checked Int64 arithmetic predicates and a sound
+  -- Tier 0 interval domain. Pure, trap-free predicates; every law is Lean kernel-proved.
+  choice ArithWidth
+    ArithW8
+    ArithW16
+    ArithW32
+    ArithW64
+  end
+
+  function widthBits(width: ArithWidth) returns Int
+    ensures width == ArithW8 implies result == 8
+    ensures width == ArithW16 implies result == 16
+    ensures width == ArithW32 implies result == 32
+    ensures width == ArithW64 implies result == 64
+  do
+    match width
+      case ArithW8
+        return 8
+      case ArithW16
+        return 16
+      case ArithW32
+        return 32
+      case ArithW64
+        return 64
+    end
+  end
+
+  function minimumSigned(width: ArithWidth) returns Int
+    ensures result < 0
+  do
+    match width
+      case ArithW8
+        return -128
+      case ArithW16
+        return -32768
+      case ArithW32
+        return -2147483648
+      case ArithW64
+        return -9223372036854775807 - 1
+    end
+  end
+
+  function maximumSigned(width: ArithWidth) returns Int
+    ensures result > 0
+  do
+    match width
+      case ArithW8
+        return 127
+      case ArithW16
+        return 32767
+      case ArithW32
+        return 2147483647
+      case ArithW64
+        return 9223372036854775807
+    end
+  end
+
+  -- True iff the mathematical `left + right` fits Int64. The bound never wraps: `right > 0`
+  -- keeps `MAX - right` in `[0, MAX)` and `right <= 0` keeps `MIN - right` in `[MIN, 0]`.
+  function addFitsI64(left: Int, right: Int) returns Bool
+  do
+    if right > 0
+      return left <= wrappingSub(9223372036854775807, right)
+    end
+    return left >= wrappingSub(-9223372036854775807 - 1, right)
+  end
+
+  -- True iff the mathematical `left - right` fits Int64. The bound never wraps: `right > 0`
+  -- keeps `MIN + right` in `(MIN, 0]` and `right <= 0` keeps `MAX + right` in `[-1, MAX]`.
+  function subtractFitsI64(left: Int, right: Int) returns Bool
+  do
+    if right > 0
+      return left >= wrappingAdd(-9223372036854775807 - 1, right)
+    end
+    return left <= wrappingAdd(9223372036854775807, right)
+  end
+
+  function negateFitsI64(value: Int) returns Bool
+  do
+    return value != -9223372036854775807 - 1
+  end
+
+  function divideFitsI64(left: Int, right: Int) returns Bool
+  do
+    return right != 0 and not (left == -9223372036854775807 - 1 and right == -1)
+  end
+
+  function shiftFits(width: ArithWidth, count: Int) returns Bool
+  do
+    return count >= 0 and count < widthBits(width)
+  end
+
+  function castFitsSigned(value: Int, width: ArithWidth) returns Bool
+  do
+    return value >= minimumSigned(width) and value <= maximumSigned(width)
+  end
+
+  -- `W64` only needs `value >= 0`: every non-negative Int64 fits UInt64.
+  function castFitsUnsigned(value: Int, width: ArithWidth) returns Bool
+  do
+    match width
+      case ArithW8
+        return value >= 0 and value <= 255
+      case ArithW16
+        return value >= 0 and value <= 65535
+      case ArithW32
+        return value >= 0 and value <= 4294967295
+      case ArithW64
+        return value >= 0
+    end
+  end
+
+  -- Checked operations: each predicate is exactly the fault-freedom precondition.
+  function checkedAddI64(left: Int, right: Int) returns Int
+    requires addFitsI64(left, right)
+  do
+    return left + right
+  end
+
+  function checkedSubtractI64(left: Int, right: Int) returns Int
+    requires subtractFitsI64(left, right)
+  do
+    return left - right
+  end
+
+  function checkedNegateI64(value: Int) returns Int
+    requires negateFitsI64(value)
+  do
+    return -value
+  end
+
+  function checkedDivideI64(left: Int, right: Int) returns Int
+    requires divideFitsI64(left, right)
+  do
+    return left / right
+  end
+
+  law addFitsCommutes(left: Int, right: Int)
+    ensures addFitsI64(left, right) == addFitsI64(right, left)
+  end
+
+  law divideFitsExcludesZeroAndOverflow(left: Int, right: Int)
+    ensures divideFitsI64(left, right) implies right != 0 and not (left == -9223372036854775807 - 1 and right == -1)
+  end
+
+  record Interval
+    low: Int
+    high: Int
+  end
+
+  choice IntervalResult
+    IntervalBounded(interval: Interval)
+    IntervalEmpty
+    IntervalTop
+  end
+
+  function intervalValid(interval: Interval) returns Bool
+  do
+    return interval.low <= interval.high
+  end
+
+  function intervalContains(interval: Interval, value: Int) returns Bool
+  do
+    return interval.low <= value and value <= interval.high
+  end
+
+  -- Concretization test: `IntervalTop` admits every value, `IntervalEmpty` admits none.
+  function intervalAdmits(outcome: IntervalResult, value: Int) returns Bool
+  do
+    match outcome
+      case IntervalBounded(interval)
+        return intervalContains(interval, value)
+      case IntervalEmpty
+        return false
+      case IntervalTop
+        return true
+    end
+  end
+
+  -- An `IntervalBounded` sum result certifies `left + right` is fault-free and inside the interval.
+  function intervalAdmitsSum(outcome: IntervalResult, left: Int, right: Int) returns Bool
+  do
+    match outcome
+      case IntervalBounded(interval)
+        return addFitsI64(left, right) and intervalContains(interval, checkedAddI64(left, right))
+      case IntervalEmpty
+        return false
+      case IntervalTop
+        return true
+    end
+  end
+
+  -- An `IntervalBounded` difference result certifies `left - right` is fault-free and inside the interval.
+  function intervalAdmitsDifference(outcome: IntervalResult, left: Int, right: Int) returns Bool
+  do
+    match outcome
+      case IntervalBounded(interval)
+        return subtractFitsI64(left, right) and intervalContains(interval, checkedSubtractI64(left, right))
+      case IntervalEmpty
+        return false
+      case IntervalTop
+        return true
+    end
+  end
+
+  function intervalConstant(value: Int) returns Interval
+    ensures intervalValid(result) and intervalContains(result, value)
+  do
+    return Interval(low: value, high: value)
+  end
+
+  function intervalJoin(left: Interval, right: Interval) returns Interval
+    requires intervalValid(left) and intervalValid(right)
+    ensures intervalValid(result)
+  do
+    var low: Int = left.low
+    if right.low < low
+      low = right.low
+    end
+    var high: Int = left.high
+    if right.high > high
+      high = right.high
+    end
+    return Interval(low: low, high: high)
+  end
+
+  function intervalAdd(left: Interval, right: Interval) returns IntervalResult
+    requires intervalValid(left) and intervalValid(right)
+  do
+    if addFitsI64(left.low, right.low) and addFitsI64(left.high, right.high)
+      return IntervalBounded(Interval(checkedAddI64(left.low, right.low), checkedAddI64(left.high, right.high)))
+    end
+    return IntervalTop
+  end
+
+  function intervalSubtract(left: Interval, right: Interval) returns IntervalResult
+    requires intervalValid(left) and intervalValid(right)
+  do
+    if subtractFitsI64(left.low, right.high) and subtractFitsI64(left.high, right.low)
+      return IntervalBounded(Interval(checkedSubtractI64(left.low, right.high), checkedSubtractI64(left.high, right.low)))
+    end
+    return IntervalTop
+  end
+
+  -- Refine `interval` under `value < bound`; `IntervalEmpty` when no value of `interval` survives.
+  function intervalNarrowBelow(interval: Interval, bound: Int) returns IntervalResult
+    requires intervalValid(interval)
+  do
+    if bound <= interval.low
+      return IntervalEmpty
+    end
+    if interval.high < bound
+      return IntervalBounded(interval)
+    end
+    return IntervalBounded(Interval(low: interval.low, high: bound - 1))
+  end
+
+  -- Refine `interval` under `value >= bound`; `IntervalEmpty` when no value of `interval` survives.
+  function intervalNarrowAtLeast(interval: Interval, bound: Int) returns IntervalResult
+    requires intervalValid(interval)
+  do
+    if bound > interval.high
+      return IntervalEmpty
+    end
+    if interval.low >= bound
+      return IntervalBounded(interval)
+    end
+    return IntervalBounded(Interval(low: bound, high: interval.high))
+  end
+
+  law intervalJoinSound(leftLow: Int, leftHigh: Int, rightLow: Int, rightHigh: Int, value: Int)
+    requires leftLow <= leftHigh
+    requires rightLow <= rightHigh
+    requires leftLow <= value and value <= leftHigh or rightLow <= value and value <= rightHigh
+    ensures intervalContains(intervalJoin(Interval(low: leftLow, high: leftHigh), Interval(low: rightLow, high: rightHigh)), value)
+  end
+
+  -- `right <= rightHigh` is a premise, not a `requires`, so `spur test` keeps over 5% of random cases.
+  law intervalAddSound(leftLow: Int, leftHigh: Int, rightLow: Int, rightHigh: Int, left: Int, right: Int)
+    requires leftLow <= left
+    requires left <= leftHigh
+    requires rightLow <= right
+    ensures right <= rightHigh implies intervalAdmitsSum(intervalAdd(Interval(low: leftLow, high: leftHigh), Interval(low: rightLow, high: rightHigh)), left, right)
+  end
+
+  law intervalSubtractSound(leftLow: Int, leftHigh: Int, rightLow: Int, rightHigh: Int, left: Int, right: Int)
+    requires leftLow <= left
+    requires left <= leftHigh
+    requires rightLow <= right
+    ensures right <= rightHigh implies intervalAdmitsDifference(intervalSubtract(Interval(low: leftLow, high: leftHigh), Interval(low: rightLow, high: rightHigh)), left, right)
+  end
+
+  law intervalNarrowBelowSound(low: Int, high: Int, bound: Int, value: Int)
+    requires low <= value
+    requires value <= high
+    requires value < bound
+    ensures intervalAdmits(intervalNarrowBelow(Interval(low: low, high: high), bound), value)
+  end
+
+  law intervalNarrowAtLeastSound(low: Int, high: Int, bound: Int, value: Int)
+    requires low <= value
+    requires value <= high
+    requires value >= bound
+    ensures intervalAdmits(intervalNarrowAtLeast(Interval(low: low, high: high), bound), value)
+  end
+
+  test "arith predicates and interval transfers hit exact Int64 edges" effects none
+  do
+    let smallest = -9223372036854775807 - 1
+    let largest = 9223372036854775807
+    assert(addFitsI64(largest, 0) and addFitsI64(smallest, largest) and addFitsI64(smallest, 0))
+    assert(not addFitsI64(largest, 1) and not addFitsI64(1, largest) and not addFitsI64(smallest, -1))
+    assert(subtractFitsI64(smallest, 0) and subtractFitsI64(-1, smallest) and subtractFitsI64(largest, 0))
+    assert(not subtractFitsI64(smallest, 1) and not subtractFitsI64(largest, -1) and not subtractFitsI64(0, smallest))
+    assert(negateFitsI64(largest) and not negateFitsI64(smallest))
+    assert(divideFitsI64(smallest, 1) and not divideFitsI64(smallest, -1) and not divideFitsI64(7, 0))
+    assertEq(checkedAddI64(largest, smallest), -1)
+    assertEq(checkedSubtractI64(smallest, -1), smallest + 1)
+    assertEq(checkedNegateI64(largest), smallest + 1)
+    assertEq(checkedDivideI64(smallest, 2), -4611686018427387904)
+    assert(not shiftFits(ArithW8, -1) and shiftFits(ArithW8, 0) and shiftFits(ArithW8, 7))
+    assert(not shiftFits(ArithW8, 8) and shiftFits(ArithW16, 15) and not shiftFits(ArithW16, 16))
+    assert(shiftFits(ArithW32, 31) and not shiftFits(ArithW32, 32))
+    assert(shiftFits(ArithW64, 63) and not shiftFits(ArithW64, 64))
+    assert(castFitsSigned(-128, ArithW8) and not castFitsSigned(-129, ArithW8))
+    assert(castFitsSigned(127, ArithW8) and not castFitsSigned(128, ArithW8))
+    assert(castFitsSigned(-32768, ArithW16) and not castFitsSigned(32768, ArithW16))
+    assert(castFitsSigned(2147483647, ArithW32) and not castFitsSigned(2147483648, ArithW32))
+    assert(castFitsSigned(smallest, ArithW64) and castFitsSigned(largest, ArithW64))
+    assert(castFitsUnsigned(255, ArithW8) and not castFitsUnsigned(256, ArithW8))
+    assert(castFitsUnsigned(65535, ArithW16) and not castFitsUnsigned(65536, ArithW16))
+    assert(castFitsUnsigned(4294967295, ArithW32) and not castFitsUnsigned(4294967296, ArithW32))
+    assert(castFitsUnsigned(largest, ArithW64) and not castFitsUnsigned(-1, ArithW64))
+    let joined = intervalJoin(Interval(low: -5, high: 0), Interval(low: 3, high: 9))
+    assert(joined.low == -5 and joined.high == 9 and intervalContains(intervalConstant(4), 4))
+    let sum = intervalAdd(Interval(low: 1, high: 2), Interval(low: 10, high: 20))
+    assert(intervalAdmits(sum, 11) and intervalAdmits(sum, 22) and not intervalAdmits(sum, 23))
+    let top = intervalAdd(Interval(low: 0, high: largest), Interval(low: 0, high: 1))
+    assert(intervalAdmits(top, smallest) and intervalAdmits(top, largest))
+    let difference = intervalSubtract(Interval(low: 0, high: 5), Interval(low: 1, high: 2))
+    assert(intervalAdmits(difference, -2) and intervalAdmits(difference, 4) and not intervalAdmits(difference, 5))
+    let low = intervalSubtract(Interval(low: smallest, high: 0), Interval(low: 0, high: 1))
+    assert(intervalAdmits(low, smallest) and intervalAdmits(low, largest))
+    let below = intervalNarrowBelow(Interval(low: 0, high: 100), 10)
+    assert(intervalAdmits(below, 9) and not intervalAdmits(below, 10))
+    assert(not intervalAdmits(intervalNarrowBelow(Interval(low: 5, high: 9), 5), 5))
+    assert(not intervalAdmits(intervalNarrowBelow(Interval(low: smallest, high: 0), smallest), smallest))
+    let atLeast = intervalNarrowAtLeast(Interval(low: 0, high: 100), 10)
+    assert(intervalAdmits(atLeast, 10) and not intervalAdmits(atLeast, 9))
+    assert(not intervalAdmits(intervalNarrowAtLeast(Interval(low: 0, high: 9), 10), 9))
+  end
+end

@@ -1,0 +1,340 @@
+namespace ir.cow_values
+  use types::mir
+
+  use backends::caps
+
+  use ir::mir_util
+
+  use ir::verify_calls
+
+  use kernels::cow
+
+  use ir::verify_state
+
+  choice ReleasePass
+    ScrubLocals
+    ReleaseOwners
+    CheckedTraps
+    CheckedHeapTraps
+  end
+
+  function managesStorage(pass: ReleasePass, valueType: MirType) returns Bool
+  do
+    if pass == ScrubLocals
+      return secretStorage(valueType) and decideDrop(1, true) == ZeroizeAndFree
+    end
+    if pass == CheckedTraps or pass == CheckedHeapTraps
+      return false
+    end
+    return heapStorage(valueType) and decideDrop(1, false) == FreePlain
+  end
+
+  function runtimeUnary(symbol: String, operand: MirExpression) returns MirExpression effects [alloc]
+  do
+    let arguments: MirSeq<MirExpression> = MirCons(own(operand), own(MirNil))
+    return mirExpressionOf(MirExpressionRuntime(symbol, arguments, false), operand.valueType)
+  end
+
+  function retainValue(value: MirExpression) returns MirExpression effects [alloc]
+  do
+    match value.valueType
+      case MirTypeOwn(_)
+        return runtimeUnary("spur_runtime_own_clone", value)
+      case MirTypeString
+        return runtimeUnary("spur_runtime_str_clone", value)
+      case MirTypeContainer(name, _)
+        if name == "List"
+          return runtimeUnary("spur_runtime_list_retain", value)
+        end
+      else
+        return mirExpressionOf(MirExpressionDeepClone(own(value)), value.valueType)
+    end
+    return mirExpressionOf(MirExpressionDeepClone(own(value)), value.valueType)
+  end
+
+  -- Never consume a borrowed box. A retained handle is potentially shared;
+  -- make_unique checks the real runtime count and returns the detached handle.
+  function detachBox(boxed: MirExpression) returns MirExpression effects [alloc]
+  do
+    match boxed.kind
+      case MirExpressionOwnNew(_)
+        if decideWrite(1) == MutateInPlace
+          return boxed
+        end
+      case MirExpressionLocal(_)
+        if decideWrite(2) == DetachAndClone
+          return runtimeUnary("spur_runtime_own_make_unique", retainValue(boxed))
+        end
+      case MirExpressionField(_, _)
+        return runtimeUnary("spur_runtime_own_make_unique", retainValue(boxed))
+      else
+        return runtimeUnary("spur_runtime_own_make_unique", boxed)
+    end
+    return boxed
+  end
+
+  -- A take parameter releases its argument in the callee. Retain a copy of
+  -- the caller's live binding; the caller still unwinds the original normally.
+  private function callNeedsPrepare(pass: ReleasePass, formals: MirSeq<MirParameter>, arguments: MirSeq<MirArgument>) returns Bool
+    effects [alloc]
+  do
+    var parameters = formals
+    var remaining = arguments
+    while true
+      match remaining
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          match parameters
+            case MirNil
+              return false
+            case MirCons(first, rest)
+              match unbox(head)
+                case MirArgumentValue(operand)
+                  if unbox(first).mode == MirModeTake
+                    match operand.kind
+                      case MirExpressionLocal(_)
+                        if managesStorage(pass, operand.valueType)
+                          return true
+                        end
+                      case MirExpressionField(_, _)
+                        if managesStorage(pass, operand.valueType)
+                          return true
+                        end
+                      case MirExpressionUnbox(_, consumeBox)
+                        if pass == ReleaseOwners and consumeBox
+                          return true
+                        end
+                      case MirExpressionCall(_, _)
+                        return true
+                      else
+                    end
+                  else
+                    match operand.kind
+                      case MirExpressionCall(_, _)
+                        return true
+                      else
+                    end
+                  end
+                case MirArgumentPlace(_)
+              end
+              parameters = unbox(rest)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function prepareInvocation(
+    pass: ReleasePass,
+    value: MirExpression,
+    signatures: MirNameIndex<MirExtern>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionCall(callee, arguments)
+        match findCallable(signatures, callee)
+          case None
+            return value
+          case Some(signature)
+            if not callNeedsPrepare(pass, signature.parameters, arguments)
+              return value
+            end
+            var formals = signature.parameters
+            var remaining = arguments
+            var reverse: MirSeq<MirArgument> = MirNil
+            while true
+              match remaining
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  var argument = unbox(head)
+                  match formals
+                    case MirNil
+                      return value
+                    case MirCons(first, rest)
+                      match argument
+                        case MirArgumentValue(operand)
+                          if unbox(first).mode == MirModeTake
+                            argument = MirArgumentValue(prepareValue(pass, operand, signatures))
+                          else
+                            argument = MirArgumentValue(prepareInvocation(pass, operand, signatures))
+                          end
+                        case MirArgumentPlace(_)
+                          argument = unbox(head)
+                      end
+                      formals = unbox(rest)
+                  end
+                  reverse = MirCons(own(argument), own(reverse))
+                  remaining = unbox(tail)
+              end
+            end
+            return mirExpressionOf(MirExpressionCall(callee, orderedMir(reverse)), value.valueType)
+        end
+      else
+        return value
+    end
+  end
+
+  function prepareValue(
+    pass: ReleasePass,
+    value: MirExpression,
+    signatures: MirNameIndex<MirExtern>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(_)
+        if managesStorage(pass, value.valueType)
+          return retainValue(value)
+        end
+      case MirExpressionField(_, _)
+        if managesStorage(pass, value.valueType)
+          return retainValue(value)
+        end
+      case MirExpressionCall(_, _)
+        return prepareInvocation(pass, value, signatures)
+      case MirExpressionUnbox(boxed, consumeBox)
+        if pass == ReleaseOwners and consumeBox
+          return mirExpressionOf(MirExpressionUnbox(own(detachBox(unbox(boxed))), true), value.valueType)
+        end
+      else
+        return value
+    end
+    return value
+  end
+
+  -- The adjacent allocation is a witness of exclusivity only until the next
+  -- instruction. Do not speculate past an alias, branch, call, or loop.
+  function freshList(statement: MirStatement) returns Option<String> effects [alloc]
+  do
+    match statement
+      case MirLet(name, _, value)
+        if value.kind == MirExpressionRuntime("spur_runtime_list_new", MirNil, false)
+          return Some(name)
+        end
+      else
+        return None
+    end
+    return None
+  end
+
+  function directPush(fresh: Option<String>, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "spur_runtime_list_push"
+          match fixedOperands(arguments)
+            case TwoOperands(first, second)
+              match first.kind
+                case MirExpressionLocal(name)
+                  match second.kind
+                    case MirExpressionInteger(_)
+                      let unique = fresh == Some(name)
+                      if decideOwnDirect(OwnContext(unique, false, not unique))
+                        return mirExpressionOf(MirExpressionRuntime("spur_runtime_list_push_unique", arguments, true), value.valueType)
+                      end
+                    else
+                  end
+                else
+              end
+            else
+          end
+        end
+      else
+    end
+    return value
+  end
+
+  record UniqueFreshSet
+    index: util::text_index::TextIndex
+    names: List<String>
+    valid: List<Bool>
+  end
+
+  function emptyUniqueFreshSet() returns UniqueFreshSet effects [alloc]
+  do
+    return UniqueFreshSet(util::text_index::newTextIndex(), listNew(), listNew())
+  end
+
+  function isUniqueFreshLocal(uniqueSet: UniqueFreshSet, name: String) returns Bool
+  do
+    let position = util::text_index::textPosition(uniqueSet.index, name)
+    return position >= 0 and position < listLength(uniqueSet.valid) and listGet(uniqueSet.valid, position)
+  end
+
+  function disqualifyUniqueName(edit uniqueSet: UniqueFreshSet, name: String) effects [alloc]
+  do
+    let position = util::text_index::textPosition(uniqueSet.index, name)
+    if position >= 0 and position < listLength(uniqueSet.valid)
+      listSet(edit uniqueSet.valid, position, false)
+    end
+  end
+
+  function rewriteUniqueMutation(uniqueSet: UniqueFreshSet, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let uniqueTarget = ir::ownership_plan::uniqueSymbolFor(symbol)
+        let upgraded = if uniqueTarget != ""
+          uniqueTarget
+        else
+          ir::ownership_plan::directDropSymbolFor(symbol)
+        end
+        if upgraded != ""
+          match arguments
+            case MirCons(first, tail)
+              let target = unbox(first)
+              let emptyTail = match unbox(tail)
+                case MirNil
+                  true
+                else
+                  false
+              end
+              let dropArityValid = not ir::ownership_plan::isDirectDropRuntime(upgraded) or emptyTail
+              let expectedKind = ir::ownership_plan::classifyRuntimeOwnership(upgraded).container
+              let actualKind = ir::ownership_plan::containerOfType(target.valueType)
+              if dropArityValid and expectedKind != ir::ownership_plan::ContainerNone and expectedKind == actualKind
+                match target.kind
+                  case MirExpressionLocal(name)
+                    let unique = isUniqueFreshLocal(uniqueSet, name)
+                    if decideOwnDirect(OwnContext(unique, false, not unique))
+                      return mirExpressionOf(MirExpressionRuntime(upgraded, arguments, true), value.valueType)
+                    end
+                  else
+                end
+              end
+            case MirNil
+          end
+        end
+      else
+    end
+    return value
+  end
+
+  record CowLowerOptions
+    elideUniqueWholeFunction: Bool
+    emitExplicitHooks: Bool
+    emitExplicitDetach: Bool
+  end
+
+  function defaultCowLowerOptions() returns CowLowerOptions
+  do
+    return CowLowerOptions(false, true, false)
+  end
+
+  function cowLowerOptionsForTarget(target: TargetCapabilities) returns CowLowerOptions
+  do
+    if target.id == TargetLlvm
+      return CowLowerOptions(true, true, false)
+    end
+    return defaultCowLowerOptions()
+  end
+
+  function fullCowLowerOptions() returns CowLowerOptions
+  do
+    return CowLowerOptions(true, true, true)
+  end
+end

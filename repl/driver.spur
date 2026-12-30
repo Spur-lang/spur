@@ -1,0 +1,128 @@
+namespace repl.driver
+  use util::text
+
+  use stdlib::args
+
+  use repl::session
+
+  -- Interactive and batch driver for `spur repl`.
+  extern function getchar() returns Int32 effects [ffi]
+
+  extern function fflush(stream: UInt64) returns Int32 effects [ffi]
+
+  function buildReplCommandDefinition() returns CommandDefinition effects [alloc]
+  do
+    var definition = commandDefinitionNew("spur repl", "Start an interactive SPUR evaluation session")
+    commandAddFlag(edit definition, flagWithShort(flagOption("eval", "Evaluate a single expression or statement and exit"), "e"))
+    commandAddFlag(edit definition, flagBoolean("no-banner", "Suppress the startup banner"))
+    return definition
+  end
+
+  function evaluateReplInline(inlineCode: String) returns ReplStepOutcome effects [alloc]
+  do
+    var session = newReplSession()
+    let step = evaluateReplLine(edit session, inlineCode)
+    if step.kind == ReplContinue or session.pendingBuffer != ""
+      return ReplStepOutcome(ReplError, "error: incomplete input in --eval (unclosed block)")
+    end
+    return step
+  end
+
+  function evaluateReplLines(lines: List<String>) returns List<String> effects [alloc]
+  do
+    var session = newReplSession()
+    var outputs: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let step = evaluateReplLine(edit session, listGet(lines, index))
+      match step.kind
+        case ReplQuit
+          break
+        case ReplContinue
+        case ReplOutput
+          if step.text != ""
+            listPush(edit outputs, step.text)
+          end
+        case ReplError
+          listPush(edit outputs, step.text)
+      end
+    end
+    return outputs
+  end
+
+  private function readStdinLine() returns Option<String> effects [alloc, ffi]
+  do
+    var buffer = bytesNew()
+    var sawAny = false
+    while true
+      let raw = getchar() as Int
+      if raw < 0
+        if not sawAny
+          return None
+        end
+        return Some(bytesToString(buffer))
+      end
+      sawAny = true
+      if raw == 10
+        return Some(bytesToString(buffer))
+      end
+      if raw != 13
+        bytesPush(edit buffer, raw as UInt8)
+      end
+    end
+    return None
+  end
+
+  function runReplCommand(arguments: List<String>) returns Int effects [alloc, ffi, io]
+  do
+    let definition = buildReplCommandDefinition()
+    let parsed = match cliParse(definition, arguments)
+      case Err(problem)
+        printText("error: " + problem.message)
+        return 1
+      case Ok(value)
+        value
+    end
+    if parsed.helpRequested
+      printText(cliHelpText(definition))
+      return 0
+    end
+    match parsedGetFlag(parsed, "eval")
+      case Some(inlineCode)
+        let step = evaluateReplInline(inlineCode)
+        if step.text != ""
+          printText(step.text)
+        end
+        return if step.kind == ReplError
+          1
+        else
+          0
+        end
+      case None
+    end
+    if not parsedHasFlag(parsed, "no-banner")
+      printText("SPUR REPL (type :help for commands, :quit to exit)")
+    end
+    var session = newReplSession()
+    while true
+      let _ = fflush(0)
+      match readStdinLine()
+        case None
+          break
+        case Some(line)
+          let step = evaluateReplLine(edit session, line)
+          match step.kind
+            case ReplQuit
+              break
+            case ReplContinue
+            case ReplOutput
+              if step.text != ""
+                printText(step.text)
+              end
+            case ReplError
+              printText(step.text)
+          end
+      end
+    end
+    return 0
+  end
+end

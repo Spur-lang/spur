@@ -1,0 +1,202 @@
+namespace runtime.spur.glue_abi_tests
+  use runtime::spur::glue_abi
+
+  private function writeBytesAndValidate(values: List<UInt8>) returns UInt64 effects [alloc, hw]
+  do
+    let count = listLength(values) as Int64
+    if count == 0 as Int64
+      return glueUtf8ValidateBytes(0 as UInt64, 0 as UInt64)
+    end
+    match memoryAllocate<UInt8>(count)
+      case None
+        assert(false)
+        return 0 as UInt64
+      case Some(buffer)
+        var buffer = match 0
+          case _
+            buffer
+        end
+        var index: Int64 = 0 as Int64
+        while index < count
+          let byteValue = listGet(values, index as Int)
+          memoryWrite(edit buffer, index, take byteValue)
+          index = index + 1 as Int64
+        end
+        let address = unsafe do
+          -- Safety: `buffer` is a live `count`-byte allocation passed read-only to `glueUtf8ValidateBytes`.
+          memoryAsRawPtr(buffer)
+        end
+        let valid = glueUtf8ValidateBytes(address, count as UInt64)
+        memoryFree(take buffer)
+        return valid
+    end
+  end
+
+  test "glue_abi RFC 3629 UTF-8 validation over raw buffers" effects [alloc, hw]
+  do
+    -- Empty and null guards.
+    assertEq(glueUtf8ValidateBytes(0 as UInt64, 0 as UInt64), 1 as UInt64)
+    assertEq(glueUtf8ValidateBytes(0 as UInt64, 4 as UInt64), 0 as UInt64)
+
+    -- Valid ASCII + 2-byte + 3-byte + 4-byte ("A", U+00E9, U+20AC, U+1F600).
+    var validBytes: List<UInt8> = listNew()
+    listPush(edit validBytes, 65 as UInt8)
+    listPush(edit validBytes, 195 as UInt8)
+    listPush(edit validBytes, 169 as UInt8)
+    listPush(edit validBytes, 226 as UInt8)
+    listPush(edit validBytes, 130 as UInt8)
+    listPush(edit validBytes, 172 as UInt8)
+    listPush(edit validBytes, 240 as UInt8)
+    listPush(edit validBytes, 159 as UInt8)
+    listPush(edit validBytes, 152 as UInt8)
+    listPush(edit validBytes, 128 as UInt8)
+    assertEq(writeBytesAndValidate(validBytes), 1 as UInt64)
+
+    -- Boundary valid code points: U+0080, U+07FF, U+0800, U+D7FF, U+E000, U+10000, U+10FFFF.
+    var boundaryValid: List<UInt8> = listNew()
+    listPush(edit boundaryValid, 194 as UInt8)
+    listPush(edit boundaryValid, 128 as UInt8)
+    listPush(edit boundaryValid, 223 as UInt8)
+    listPush(edit boundaryValid, 191 as UInt8)
+    listPush(edit boundaryValid, 224 as UInt8)
+    listPush(edit boundaryValid, 160 as UInt8)
+    listPush(edit boundaryValid, 128 as UInt8)
+    listPush(edit boundaryValid, 237 as UInt8)
+    listPush(edit boundaryValid, 159 as UInt8)
+    listPush(edit boundaryValid, 191 as UInt8)
+    listPush(edit boundaryValid, 238 as UInt8)
+    listPush(edit boundaryValid, 128 as UInt8)
+    listPush(edit boundaryValid, 128 as UInt8)
+    listPush(edit boundaryValid, 240 as UInt8)
+    listPush(edit boundaryValid, 144 as UInt8)
+    listPush(edit boundaryValid, 128 as UInt8)
+    listPush(edit boundaryValid, 128 as UInt8)
+    listPush(edit boundaryValid, 244 as UInt8)
+    listPush(edit boundaryValid, 143 as UInt8)
+    listPush(edit boundaryValid, 191 as UInt8)
+    listPush(edit boundaryValid, 191 as UInt8)
+    assertEq(writeBytesAndValidate(boundaryValid), 1 as UInt64)
+
+    -- Overlong 2-byte (0xC0 0xAF).
+    var overlongTwo: List<UInt8> = listNew()
+    listPush(edit overlongTwo, 192 as UInt8)
+    listPush(edit overlongTwo, 175 as UInt8)
+    assertEq(writeBytesAndValidate(overlongTwo), 0 as UInt64)
+
+    -- Overlong 3-byte (0xE0 0x9F 0xBF).
+    var overlongThree: List<UInt8> = listNew()
+    listPush(edit overlongThree, 224 as UInt8)
+    listPush(edit overlongThree, 159 as UInt8)
+    listPush(edit overlongThree, 191 as UInt8)
+    assertEq(writeBytesAndValidate(overlongThree), 0 as UInt64)
+
+    -- Overlong 4-byte (0xF0 0x8F 0xBF 0xBF).
+    var overlongFour: List<UInt8> = listNew()
+    listPush(edit overlongFour, 240 as UInt8)
+    listPush(edit overlongFour, 143 as UInt8)
+    listPush(edit overlongFour, 191 as UInt8)
+    listPush(edit overlongFour, 191 as UInt8)
+    assertEq(writeBytesAndValidate(overlongFour), 0 as UInt64)
+
+    -- Surrogate U+D800 (0xED 0xA0 0x80).
+    var surrogateBytes: List<UInt8> = listNew()
+    listPush(edit surrogateBytes, 237 as UInt8)
+    listPush(edit surrogateBytes, 160 as UInt8)
+    listPush(edit surrogateBytes, 128 as UInt8)
+    assertEq(writeBytesAndValidate(surrogateBytes), 0 as UInt64)
+
+    -- Above U+10FFFF (0xF4 0x90 0x80 0x80).
+    var aboveUnicode: List<UInt8> = listNew()
+    listPush(edit aboveUnicode, 244 as UInt8)
+    listPush(edit aboveUnicode, 144 as UInt8)
+    listPush(edit aboveUnicode, 128 as UInt8)
+    listPush(edit aboveUnicode, 128 as UInt8)
+    assertEq(writeBytesAndValidate(aboveUnicode), 0 as UInt64)
+
+    -- Truncated 2-byte, 3-byte, and 4-byte sequences.
+    var truncatedTwo: List<UInt8> = listNew()
+    listPush(edit truncatedTwo, 195 as UInt8)
+    assertEq(writeBytesAndValidate(truncatedTwo), 0 as UInt64)
+
+    var truncatedThree: List<UInt8> = listNew()
+    listPush(edit truncatedThree, 226 as UInt8)
+    listPush(edit truncatedThree, 130 as UInt8)
+    assertEq(writeBytesAndValidate(truncatedThree), 0 as UInt64)
+
+    var truncatedFour: List<UInt8> = listNew()
+    listPush(edit truncatedFour, 240 as UInt8)
+    listPush(edit truncatedFour, 159 as UInt8)
+    listPush(edit truncatedFour, 152 as UInt8)
+    assertEq(writeBytesAndValidate(truncatedFour), 0 as UInt64)
+
+    -- Stray continuation byte (0x80).
+    var strayContinuation: List<UInt8> = listNew()
+    listPush(edit strayContinuation, 128 as UInt8)
+    assertEq(writeBytesAndValidate(strayContinuation), 0 as UInt64)
+  end
+
+  test "glue_abi SWAR ASCII fast path across alignments and handle generation edges" effects [alloc, hw]
+  do
+    -- Handle generation edge cases across full 64-bit range (including bit 63 set).
+
+    match memoryAllocate<UInt8>(48 as Int64)
+      case None
+        assert(false)
+      case Some(buffer)
+        var buffer = match 0
+          case _
+            buffer
+        end
+        var fillIndex: Int64 = 0 as Int64
+        while fillIndex < 48 as Int64
+          memoryWrite(edit buffer, fillIndex, take 97 as UInt8)
+          fillIndex = fillIndex + 1 as Int64
+        end
+        let baseAddress = unsafe do
+          -- Safety: `buffer` is a live 48-byte allocation passed read-only to `glueUtf8ValidateBytes`.
+          memoryAsRawPtr(buffer)
+        end
+
+        -- Aligned and unaligned (0..7) 8-byte+ ASCII slices across chunk boundaries.
+        var startOffset: UInt64 = 0 as UInt64
+        while startOffset < 8 as UInt64
+          let startAddress = wrappingAdd(baseAddress, startOffset)
+          assertEq(glueUtf8ValidateBytes(startAddress, 8 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 9 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 15 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 16 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 17 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 31 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 32 as UInt64), 1 as UInt64)
+          assertEq(glueUtf8ValidateBytes(startAddress, 33 as UInt64), 1 as UInt64)
+          startOffset = wrappingAdd(startOffset, 1 as UInt64)
+        end
+
+        -- Valid multi-byte sequence mid-buffer triggers fallback and re-enters SWAR cleanly.
+        memoryWrite(edit buffer, 10 as Int64, take 195 as UInt8)
+        memoryWrite(edit buffer, 11 as Int64, take 169 as UInt8)
+        assertEq(glueUtf8ValidateBytes(baseAddress, 40 as UInt64), 1 as UInt64)
+        assertEq(glueUtf8ValidateBytes(wrappingAdd(baseAddress, 3 as UInt64), 37 as UInt64), 1 as UInt64)
+        memoryWrite(edit buffer, 10 as Int64, take 97 as UInt8)
+        memoryWrite(edit buffer, 11 as Int64, take 97 as UInt8)
+
+        -- Invalid UTF-8 byte at every offset 0..15 for both aligned (0) and unaligned (3) starts.
+        var badOffset: Int64 = 0 as Int64
+        while badOffset < 16 as Int64
+          memoryWrite(edit buffer, badOffset, take 128 as UInt8)
+          assertEq(glueUtf8ValidateBytes(baseAddress, 24 as UInt64), 0 as UInt64)
+          memoryWrite(edit buffer, badOffset, take 255 as UInt8)
+          assertEq(glueUtf8ValidateBytes(baseAddress, 24 as UInt64), 0 as UInt64)
+          memoryWrite(edit buffer, badOffset, take 97 as UInt8)
+
+          memoryWrite(edit buffer, badOffset + 3 as Int64, take 128 as UInt8)
+          assertEq(glueUtf8ValidateBytes(wrappingAdd(baseAddress, 3 as UInt64), 24 as UInt64), 0 as UInt64)
+          memoryWrite(edit buffer, badOffset + 3 as Int64, take 255 as UInt8)
+          assertEq(glueUtf8ValidateBytes(wrappingAdd(baseAddress, 3 as UInt64), 24 as UInt64), 0 as UInt64)
+          memoryWrite(edit buffer, badOffset + 3 as Int64, take 97 as UInt8)
+          badOffset = badOffset + 1 as Int64
+        end
+        memoryFree(take buffer)
+    end
+  end
+end

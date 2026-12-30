@@ -1,0 +1,287 @@
+namespace shell.main
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::wasm::loader
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use shell::cli_args
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use shell::emit_parity
+
+  use shell::emit_targets
+
+  use shell::target_registry
+
+  use shell::fs_io
+
+  use shell::law_tests
+
+  use shell::outcome
+
+  private function resultOutcome(outcome: Result<String, String>, outputJson: Bool) returns ShellOutcome effects [alloc]
+  do
+    return match outcome
+      case Ok(text)
+        shellLine(text, 0)
+      case Err(reason)
+        shellEmission(Emission("", listNew(), splitText(reason, "\n")), outputJson)
+    end
+  end
+
+  private function emitLlvmCommand(module: MirModule, command: ShellCommand) returns ShellOutcome effects [alloc]
+  do
+    let embedded = backends::llvm::embedded_targets::isEmbeddedTarget(command.targetTriple)
+    if command.freestandingMode or embedded
+      let label = if command.targetTriple != ""
+        command.targetTriple
+      else
+        "embedded"
+      end
+      let problems = backends::llvm::embedded_targets::validateEmbeddedModule(module, label)
+      if listLength(problems) > 0
+        return ShellOutcome(1, listNew(), problems)
+      end
+    end
+    let entry = if command.noRuntime or embedded
+      ""
+    else
+      command.entryName
+    end
+    let emitted = emitLlvmShardsWithProvenance(module, entry, LlvmProvenanceOutput(LlvmOutput(command.targetTriple, command.shardCount, command.callsRuntime, command.emitNoalias), command.parity.builtinRuntime))
+    if listLength(emitted.errors) > 0
+      return ShellOutcome(1, listNew(), emitted.errors)
+    end
+    return shellLine(emitted.llvmText, 0)
+  end
+
+  private record EmitModuleRequest
+    index: FlatIndex
+    module: MirModule
+    target: TargetId
+  end
+
+  -- Dispatches module emission across LLVM, C11/embedded, WASI/WIT, WASM/JS with `.d.ts`, and remaining targets.
+  -- @sace-calls shellEmission
+  private function dispatchEmitModule(request: EmitModuleRequest, take command: ShellCommand) returns ShellOutcome effects [alloc]
+  do
+    let module = request.module
+    let target = request.target
+    match lookupTarget(command.targetName)
+      case Some(descriptor)
+        if descriptor.route == RouteLlvm
+          return emitLlvmCommand(module, command)
+        end
+        if descriptor.route == RouteC11
+          return emitC11WithParity(module, command, descriptor.canonicalName)
+        end
+      case None
+    end
+    var artifact = if target == TargetWasm
+      resultOutcome(emitWasmHexWithParity(request.index, module, command), command.outputJson)
+    else
+      shellEmission(emitMirTarget(module, target), command.outputJson)
+    end
+    if artifact.exitCode != 0
+      return artifact
+    end
+    if target == TargetWasm
+      if command.kind == CommandBuild
+        artifact = combineShellOutcomes(artifact, shellLine(wasmLoaderSource(module), 0))
+      end
+      if command.emitDts
+        let declarations = resultOutcome(backends::wasm::wasm_dts::emitWasmTypeScriptDeclarations(module), command.outputJson)
+        return if declarations.exitCode == 0
+          combineShellOutcomes(artifact, declarations)
+        else
+          declarations
+        end
+      end
+    end
+    return artifact
+  end
+
+  -- Counts GPU shader descriptors lowered into the active module.
+  private function gpuShaderCount(shaders: MirSeq<GpuShaderDescriptor>) returns Int effects [alloc]
+  do
+    var count = 0
+    var cursor = shaders
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).mirFunctionFound
+            count = count + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  private function gpuEmissionResult(outcome: Result<String, String>) returns Emission effects [alloc]
+  do
+    return match outcome
+      case Ok(text)
+        Emission(text, listNew(), listNew())
+      case Err(reason)
+        Emission("", listNew(), splitText(reason, "\n"))
+    end
+  end
+
+  private function emitGpuTarget(
+    activeModule: MirModule,
+    shaders: MirSeq<GpuShaderDescriptor>,
+    command: ShellCommand
+  ) returns Emission
+    effects [alloc]
+  do
+    let deviceTarget = unwrapOr(shellTarget(command.targetName), TargetWgsl)
+    if deviceTarget == TargetGlsl
+      return gpuEmissionResult(backends::devices::glsl_webgl::emitGlslEssl300Shaders(activeModule, shaders))
+    end
+    if command.parity.gpuNoFault
+      if deviceTarget == TargetMsl
+        return gpuEmissionResult(backends::devices::msl_emit::emitMslUnchecked(activeModule, shaders))
+      else if deviceTarget == TargetWgsl
+        return gpuEmissionResult(backends::devices::wgsl::emitWgslUnchecked(activeModule, shaders))
+      else
+        let stripped = backends::devices::wgsl_unchecked::stripWgslModuleFaults(activeModule)
+        return emitMirNamedTarget(MirEmitRequest(stripped, command.targetName, deviceTarget, shaders))
+      end
+    end
+    return emitMirNamedTarget(MirEmitRequest(activeModule, command.targetName, deviceTarget, shaders))
+  end
+
+  private function emitGpuDeviceCommand(edit archive: SourceArchive, command: ShellCommand) returns Emission effects [alloc]
+  do
+    let entries = allRequestedEntries(command)
+    let deviceTarget = unwrapOr(shellTarget(command.targetName), TargetWgsl)
+    let request = LowerRequest(entries, capabilitiesFor(deviceTarget), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit archive.checked.program, take request)
+    if listLength(lowered.errors) > 0
+      return Emission("", listNew(), lowered.errors)
+    end
+    var activeModule = lowered.module
+    if command.proofsPath != ""
+      let bindingConfig = prove::facts_bridge::FactsBindingConfig("0.1.0", command.entryName, command.strictImports, command.freestandingMode, command.noRuntime)
+      let verifyRequest = prove::facts_bridge::FactsVerifyRequest(archive.checked.program, command.factsPayload, command.factsSecret, bindingConfig)
+      match prove::facts_bridge::verifyFactsBundleForProgram(verifyRequest)
+        case Err(reason)
+          var problems: List<String> = listNew()
+          listPush(edit problems, reason)
+          return Emission("", listNew(), problems)
+        case Ok(bundle)
+          activeModule = prove::facts_bridge::applyVerifiedGpuFacts(archive.checked.program, bundle, activeModule)
+      end
+    else if command.elideProved
+      let gpuElided = prove::gpu_elision::proveGpuBoundsElision(archive.checked.program, activeModule)
+      activeModule = gpuElided.elidedModule
+    end
+    let shaders = extractGpuShaders(archive.checked.program.index, activeModule)
+    if deviceTarget == TargetGlsl and gpuShaderCount(shaders) > 1
+      var problems: List<String> = listNew()
+      listPush(edit problems, "GLSL backend emits one shader entry per file; select one with --entry NAME")
+      return Emission("", listNew(), problems)
+    end
+    return emitGpuTarget(activeModule, shaders, command)
+  end
+
+  private function targetCommandRefusal(command: ShellCommand) returns Option<ShellOutcome> effects [alloc]
+  do
+    if command.kind == CommandEmit
+      return match lookupTarget(command.targetName)
+        case Some(descriptor)
+          if descriptor.route == RouteVm
+            Some(shellFailure("the vm target runs in process and emits nothing", command.outputJson))
+          else if not descriptor.options.allowEmit
+            Some(shellLine("unsupported emit target: " + command.targetName, 1))
+          else
+            None
+          end
+        case None
+          None
+      end
+    end
+    if command.kind == CommandBuild
+      return match lookupTarget(command.targetName)
+        case Some(descriptor)
+          if not descriptor.options.allowBuild
+            Some(shellLine("unsupported build target: " + command.targetName, 2))
+          else
+            None
+          end
+        case None
+          None
+      end
+    end
+    return None
+  end
+
+  -- Resolves the effective entrypoint when `--entry` is omitted: prefers root `main`,
+  -- then a unique non-private `OriginUser` `<namespace>::main` function; fails closed if ambiguous.
+  function resolveDefaultEntry(index: FlatIndex, explicitEntry: String) returns Result<String, String> effects [alloc]
+  do
+    if explicitEntry != ""
+      return Ok(explicitEntry)
+    end
+    var candidates: List<String> = listNew()
+    for declarationIndex in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declarationIndex)
+      if declarationKind(row) != declaredFunction() or declarationHas(row, declarationDuplicate()) or childListLength(index.tree, row.typeParameters) != 0
+        continue
+      end
+      let isSkipped = row.node != 0 and (hasFlag(nodeAt(index.tree, row.node), flagGhost()) or hasFlag(nodeAt(index.tree, row.node), flagExtern()) or hasFlag(nodeAt(index.tree, row.node), flagGpu()))
+      if isSkipped
+        continue
+      end
+      let qualifiedName = pathName(index.types, row.path, "::")
+      if qualifiedName == "main"
+        return Ok("main")
+      end
+      if not declarationHas(row, declarationPrivate()) and declarationOrigin(index, declarationIndex) == OriginUser and endsWith(qualifiedName, "::main")
+        listPush(edit candidates, qualifiedName)
+      end
+    end
+    if listLength(candidates) == 1
+      return Ok(listGet(candidates, 0))
+    end
+    if listLength(candidates) > 1
+      sortArchivePaths(edit candidates)
+      return Err("ambiguous entry main: found " + joinText(candidates, ", ") + "; pass --entry <name>")
+    end
+    return Ok("main")
+  end
+
+  private function resolveCommandEntries(index: FlatIndex, command: ShellCommand) returns Result<List<String>, String>
+    effects [alloc]
+  do
+    var entries = allRequestedEntries(command)
+    if listLength(entries) == 0 and command.kind == CommandRun
+      let resolved = try resolveDefaultEntry(index, "")
+      listPush(edit entries, resolved)
+    end
+    return Ok(entries)
+  end
+end

@@ -1,0 +1,265 @@
+namespace shell.native_entry
+  use diag::render
+
+  use shell::cli_args
+
+  use shell::object_cache
+
+  use shell::fs_io
+
+  use shell::outcome
+
+  use shell::standard_library
+
+  use util::text
+
+  use stdlib::path
+
+  use pkg::toml_manifest
+
+  use shell::bundle_build
+
+  private function fileStamps(paths: List<String>) returns List<Int> effects [alloc, ffi]
+  do
+    var stamps: List<Int> = listNew()
+    for position in 0..listLength(paths)
+      let path = listGet(paths, position)
+      listPush(edit stamps, nativeFileStamp(asStrSlice(path)))
+    end
+    return stamps
+  end
+
+  -- Prints all `*.spur` files anywhere below folder `$1`, each with a NUL byte behind it. Status 3 when
+  -- `$1` is something else. Links to files count, links to folders are not followed.
+  private function folderScript() returns String
+  do
+    return "[ -d \"$1\" ] || exit 3; exec find -H \"$1\" -name '*.spur' '(' -type f -o -type l -exec test -f {} ';' ')' -print0"
+  end
+
+  -- The folder without slashes at its end, in a form that no program takes for an option.
+  private function folderOperand(path: String) returns String effects [alloc]
+  do
+    var limit = stringLength(path)
+    while limit > 1 and byteAt(path, limit - 1) == 47
+      limit = limit - 1
+    end
+    let folder = stringSlice(path, 0, limit)
+    if startsWith(folder, "-")
+      return "./" + folder
+    end
+    return folder
+  end
+
+  -- What `folderScript` printed, in byte order, as each system lists a folder in an order of its own.
+  private function listedPaths(printed: String) returns List<String> effects [alloc]
+  do
+    var marker = bytesNew()
+    bytesPush(edit marker, 0)
+    let parts = splitText(printed, bytesToString(marker))
+    var paths: List<String> = listNew()
+    for index in 0..listLength(parts)
+      if listGet(parts, index) != ""
+        listPush(edit paths, listGet(parts, index))
+      end
+    end
+    sortArchivePaths(edit paths)
+    return paths
+  end
+
+  -- `check`, `fmt` and `test` take a folder for all sources in it. A file that is also named on its own
+  -- counts once. False after a message about a folder without sources, or one that can't be listed.
+  -- @sace-calls runScript
+  -- @sace-calls oneText
+  -- @sace-calls filesDetail
+  private function nativeExpandFolders(edit command: ShellCommand, edit detail: String) returns Bool effects [alloc, ffi]
+  do
+    if command.kind != CommandCheck and command.kind != CommandFormat and command.kind != CommandTest
+      return true
+    end
+    var expanded: List<String> = listNew()
+    var hasFolder = false
+    for index in 0..listLength(command.inputPaths)
+      let path = listGet(command.inputPaths, index)
+      if nativeFileStamp(asStrSlice(path)) != 0
+        listPush(edit expanded, path)
+        continue
+      end
+      let listing = runScript(folderScript(), oneText(folderOperand(path)))
+      if listing.exitCode == Some(3)
+        listPush(edit expanded, path)
+        continue
+      end
+      let found = listedPaths(listing.output.standardOutput)
+      if listing.exitCode != Some(0) or listLength(found) == 0
+        let message = if listing.exitCode == Some(0)
+          "no .spur files found under " + path
+        else
+          "cannot list " + path + "\n" + listing.output.standardError
+        end
+        nativeErrorLine(asStrSlice(message))
+        return false
+      end
+      for position in 0..listLength(found)
+        listPush(edit expanded, listGet(found, position))
+      end
+      hasFolder = true
+    end
+    if hasFolder
+      command.inputPaths = mergeUniquePaths(expanded, listNew())
+      detail = filesDetail(command)
+    end
+    return true
+  end
+
+  -- Whether `build` links a program. `-o NAME.ll` and `--target llvm` ask for LLVM text, and so does a
+  -- build that has neither `-o` nor a cache.
+  private function linksProgram(command: ShellCommand) returns Bool
+  do
+    if command.kind != CommandBuild or command.targetName != "native" or listLength(command.inputPaths) == 0
+      return false
+    end
+    return not endsWith(command.outputPath, ".ll") and (command.outputPath != "" or command.cacheDirectory != "")
+  end
+
+  private function objectExtensionWarning(command: ShellCommand) returns String effects [alloc]
+  do
+    if not command.noRuntime and endsWith(command.outputPath, ".o")
+      return "warning: linking an executable to " + command.outputPath + "; pass --no-runtime -o " + command.outputPath + " to emit a relocatable object file"
+    end
+    return ""
+  end
+
+  -- Builds a program. Without a cache folder its objects go into a scratch folder, so that nothing but
+  -- the program stays.
+  -- @sace-calls nativeSymbolBuild
+  private function nativeProgramBuild(take command: ShellCommand, executable: String, edit detail: String) returns ShellOutcome
+    effects [alloc, ffi, io]
+  do
+    let warning = objectExtensionWarning(command)
+    if warning != ""
+      nativeErrorLine(asStrSlice(warning))
+    end
+    var activeCommand = command
+    if activeCommand.cacheDirectory != "" and not activeCommand.skipProofCache and readObjectCacheEnvironment() != EnvironmentEmpty
+      return nativeSymbolBuild(take activeCommand, executable, edit detail)
+    end
+    let scratch = nativeScratchOpen()
+    if scratch == 0
+      return shellLine("cannot make a scratch folder", 1)
+    end
+    activeCommand.cacheDirectory = nativeText(scratch)
+    activeCommand.scratchCache = true
+    let outcome = nativeSymbolBuild(take activeCommand, executable, edit detail)
+    let _ = nativeScratchClose()
+    return outcome
+  end
+
+  private function ensureBundleParentFolder(filePath: String) returns Bool effects [alloc, ffi]
+  do
+    let parent = pathDirname(filePath)
+    if parent == "" or parent == "." or parent == "/"
+      return true
+    end
+    var command: List<String> = listNew()
+    listPush(edit command, "mkdir")
+    listPush(edit command, "-p")
+    listPush(edit command, parent)
+    let result = listGet(runHostCommands(oneCommand(command), 0), 0)
+    return result.exitCode == Some(0)
+  end
+
+  private function readWorkspaceProjectName() returns String effects [alloc, ffi]
+  do
+    let manifestPath = "spur.toml"
+    let handle = nativeReadFile(asStrSlice(manifestPath))
+    if handle == 0
+      return ""
+    end
+    return match parseSpurTomlManifest(nativeText(handle))
+      case Ok(manifest)
+        manifest.name
+      case Err(_)
+        ""
+    end
+  end
+
+  private function nativeBundleBuild(take command: ShellCommand) returns ShellOutcome effects [alloc, ffi, io]
+  do
+    if listLength(command.inputPaths) == 0
+      return shellLine("missing source path", 2)
+    end
+    var activeCommand = command
+    var files: List<SourceFile> = listNew()
+    if not nativeLoadSourcesWithStdlib(edit activeCommand, edit files)
+      return ShellOutcome(1, listNew(), listNew())
+    end
+    var archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(listClone(activeCommand.inputPaths), listClone(activeCommand.inputOrigins), activeCommand.strictImports))
+    let diagnostics = archiveProblems(archive)
+    if listLength(diagnostics) > 0
+      var rendered: List<String> = listNew()
+      for index in 0..listLength(diagnostics)
+        listPush(edit rendered, renderArchiveDiagnostic(files, listGet(diagnostics, index), activeCommand.outputJson))
+      end
+      return ShellOutcome(1, listNew(), rendered)
+    end
+    let projectName = readWorkspaceProjectName()
+    let plan = match buildBundlePlan(activeCommand, edit archive, projectName)
+      case Err(reason)
+        return shellLine(reason, 1)
+      case Ok(built)
+        built
+    end
+    for index in 0..listLength(plan.artifacts)
+      let artifact = listGet(plan.artifacts, index)
+      if not ensureBundleParentFolder(artifact.outputPath)
+        return shellLine("cannot create folder for " + artifact.outputPath, 1)
+      end
+      let written = if artifact.isBinary
+        let outputPath = artifact.outputPath
+        let hexDigits = artifact.binaryHex
+        nativeWriteHex(asStrSlice(outputPath), asStrSlice(hexDigits)) != 0
+      else
+        let outputPath = artifact.outputPath
+        let content = artifact.textContent
+        nativeWriteFile(asStrSlice(outputPath), asStrSlice(content)) != 0
+      end
+      if not written
+        return shellLine("cannot write " + artifact.outputPath, 1)
+      end
+    end
+    return bundleOutcomeSummary(plan)
+  end
+
+  test "folders lose their last slashes and never look like options" effects [alloc]
+  do
+    let folders = words("kernels kernels/ kernels// / // . -odd -odd/")
+    let expected = words("kernels kernels kernels / / . ./-odd ./-odd")
+    for index in 0..listLength(folders)
+      assertEq(folderOperand(listGet(folders, index)), listGet(expected, index))
+    end
+    assertEq(folderOperand(""), "")
+  end
+
+  test "listed paths come in byte order and keep spaces and line breaks" effects [alloc]
+  do
+    var marker = bytesNew()
+    bytesPush(edit marker, 0)
+    let terminator = bytesToString(marker)
+    let printed = joinText(splitText("src/b.spur|src/a b.spur|src/a/z.spur|src/B.spur|src/a\nb.spur|", "|"), terminator)
+    assertEq(joinText(listedPaths(printed), "|"), "src/B.spur|src/a\nb.spur|src/a b.spur|src/a/z.spur|src/b.spur")
+    assertEq(listLength(listedPaths("")), 0)
+  end
+
+  test "build links a program unless the options ask for something else" effects [alloc]
+  do
+    for line in ["build -o app a.spur", "build --target native -o app.o a.spur", "build --cache-dir cache a.spur", "build --incremental -o app a.spur"]
+      assert(linksProgram(unwrapOr(parseCommandLine(words(line)), defaultCommand())))
+    end
+    for line in ["build a.spur", "build -o app.ll a.spur", "build --cache-dir cache -o app.ll a.spur", "build --target llvm -o app a.spur", "build --target wasm -o app a.spur", "emit llvm -o app a.spur", "build -o app"]
+      assert(not linksProgram(unwrapOr(parseCommandLine(words(line)), defaultCommand())))
+    end
+    assert(containsText(objectExtensionWarning(unwrapOr(parseCommandLine(words("build -o out.o a.spur")), defaultCommand())), "--no-runtime"))
+    assertEq(objectExtensionWarning(unwrapOr(parseCommandLine(words("build --no-runtime -o out.o a.spur")), defaultCommand())), "")
+    assertEq(objectExtensionWarning(unwrapOr(parseCommandLine(words("build -o out a.spur")), defaultCommand())), "")
+  end
+end

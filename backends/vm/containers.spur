@@ -1,0 +1,376 @@
+namespace backends.vm.containers
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::scalar
+
+  use backends::vm::decimal_math
+
+  use types::bc
+
+  use types::span
+
+  use kernels::decimal
+
+  use kernels::seq
+
+  use kernels::utf8
+
+  use runtime::abi
+
+  function vmLength(value: VmValue) returns Int effects [alloc]
+  do
+    return match value
+      case VmString(text)
+        stringLength(text)
+      case VmBytes(data)
+        listLength(data)
+      case VmStringSlice(_, _, length)
+        length
+      case VmSlice(_, _, length)
+        length
+      case VmMap(keys, _)
+        listLength(keys)
+      else
+        listLength(vmFields(value))
+    end
+  end
+
+  function vmAt(value: VmValue, index: Int) returns VmResult effects [alloc]
+  do
+    if not indexInBounds(vmLength(value), index)
+      return vmFault(Bounds)
+    end
+    return match value
+      case VmString(text)
+        VmSuccess(vmNumber(stringByteAt(text, index) as Int128, BytecodeInt64))
+      case VmBytes(data)
+        VmSuccess(vmNumber(listGet(data, index) as Int128, BytecodeUInt8))
+      case VmStringSlice(text, offset, _)
+        VmSuccess(vmNumber(stringByteAt(text, offset + index) as Int128, BytecodeInt64))
+      case VmSlice(items, offset, _)
+        VmSuccess(listGet(items, offset + index))
+      else
+        VmSuccess(listGet(vmFields(value), index))
+    end
+  end
+
+  function vmView(value: VmValue, start: Int, limit: Int) returns VmResult effects [alloc]
+  do
+    let view = makeSlice(vmLength(value), SeqRange(low: start, high: limit))
+    if not view.isValid
+      return vmFault(Bounds)
+    end
+    return match value
+      case VmString(text)
+        vmStringView(text, start, limit)
+      case VmStringSlice(text, offset, _)
+        vmStringView(text, offset + start, offset + limit)
+      case VmSlice(items, offset, _)
+        VmSuccess(VmSlice(items, offset + start, view.span.length))
+      else
+        VmSuccess(VmSlice(vmFields(value), start, view.span.length))
+    end
+  end
+
+  function vmBoundary(text: String, index: Int) returns Bool
+  do
+    if index == stringLength(text)
+      return true
+    end
+    return isCharBoundaryByte(stringByteAt(text, index))
+  end
+
+  function vmStringView(text: String, start: Int, limit: Int) returns VmResult
+  do
+    if not vmBoundary(text, start) or not vmBoundary(text, limit)
+      return vmFault(Bounds)
+    end
+    return VmSuccess(VmStringSlice(text, start, limit - start))
+  end
+
+  -- Guest handles already own a CoW snapshot. Value aggregates detach here.
+  -- A write may move a host list, so each answer is built from the written one.
+  function vmWrite(take value: VmValue, index: Int, item: VmValue) returns VmResult effects [alloc]
+  do
+    if not indexInBounds(vmLength(value), index)
+      return vmFault(Bounds)
+    end
+    match value
+      case VmList(elements)
+        var mutableElements = elements
+        listSet(edit mutableElements, index, item)
+        return VmSuccess(VmList(mutableElements))
+      case VmBytes(data)
+        let octet = vmIndex(item)
+        if octet < 0 or octet > 255
+          return vmFault(Cast)
+        end
+        var mutableData = data
+        listSet(edit mutableData, index, octet as UInt8)
+        return VmSuccess(VmBytes(mutableData))
+      else
+    end
+    var items = listClone(vmFields(value))
+    return match value
+      case VmSlice(_, offset, length)
+        listSet(edit items, index + offset, item)
+        VmSuccess(VmSlice(items, offset, length))
+      case VmArray(_)
+        listSet(edit items, index, item)
+        VmSuccess(VmArray(items))
+      case VmRecord(name, _)
+        listSet(edit items, index, item)
+        VmSuccess(VmRecord(name, items))
+      case VmChoice(name, tag, _)
+        listSet(edit items, index, item)
+        VmSuccess(VmChoice(name, tag, items))
+      else
+        vmFault(Contract)
+    end
+  end
+
+  function vmAppend(take value: VmValue, item: VmValue) returns VmResult effects [alloc]
+  do
+    var items = vmFields(value)
+    listPush(edit items, item)
+    return VmSuccess(VmList(items))
+  end
+
+  function vmBytesFromString(text: String) returns VmValue effects [alloc]
+  do
+    var data: List<UInt8> = listNew()
+    for index in 0..stringLength(text)
+      listPush(edit data, stringByteAt(text, index) as UInt8)
+    end
+    return VmBytes(data)
+  end
+
+  function vmMapIndex(keys: List<VmValue>, key: VmValue) returns Int effects [alloc]
+  do
+    for index in 0..listLength(keys)
+      if vmKeyEqual(listGet(keys, index), key)
+        return index
+      end
+    end
+    return -1
+  end
+
+  function vmMapCall(symbol: String, take value: VmValue, arguments: List<VmValue>) returns VmResult effects [alloc]
+  do
+    match value
+      case VmMap(keys, values)
+        if listLength(arguments) < 2
+          return vmFault(Contract)
+        end
+        let key = listGet(arguments, 1)
+        if symbol == "spur_runtime_map_key_at"
+          return vmAt(VmList(keys), vmIndex(key))
+        end
+        if symbol == "spur_runtime_map_val_at"
+          return vmAt(VmList(values), vmIndex(key))
+        end
+        let index = vmMapIndex(keys, key)
+        if symbol == "spur_runtime_map_has"
+          return VmSuccess(VmBool(index >= 0))
+        end
+        if symbol == "spur_runtime_map_get"
+          if index < 0
+            return vmFault(Overflow)
+          end
+          return vmAt(VmList(values), index)
+        end
+        if symbol == "spur_runtime_map_set" and listLength(arguments) == 3
+          let item = listGet(arguments, 2)
+          var mutableKeys = keys
+          var mutableValues = values
+          if index < 0
+            listPush(edit mutableKeys, key)
+            listPush(edit mutableValues, item)
+          else
+            listSet(edit mutableValues, index, item)
+          end
+          return VmSuccess(VmMap(mutableKeys, mutableValues))
+        end
+        if symbol == "spur_runtime_map_remove"
+          if index < 0
+            return VmSuccess(value)
+          end
+          var keptKeys: List<VmValue> = listNew()
+          var keptValues: List<VmValue> = listNew()
+          for cursor in 0..listLength(keys)
+            if cursor != index
+              listPush(edit keptKeys, listGet(keys, cursor))
+              listPush(edit keptValues, listGet(values, cursor))
+            end
+          end
+          return VmSuccess(VmMap(keptKeys, keptValues))
+        end
+        return vmFault(Contract)
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  private function vmKeyedOrOwnRuntime(symbol: String, value: VmValue) returns Option<VmResult> effects [alloc]
+  do
+    if symbol == "spur_runtime_map_new_keyed"
+      let keyKind = vmIndex(value)
+      if keyKind == 0 or keyKind == 1
+        return Some(VmSuccess(VmMap(listNew(), listNew())))
+      end
+      return Some(vmFault(Contract))
+    end
+    if symbol == "spur_runtime_own_new"
+      return Some(VmSuccess(VmOwn(vmCell(value))))
+    end
+    if symbol == "spur_runtime_own_data"
+      return Some(vmAt(value, 0))
+    end
+    if symbol == "spur_runtime_own_ref_count"
+      return Some(VmSuccess(vmNumber(1, BytecodeInt64)))
+    end
+    if symbol == "spur_runtime_own_clone" or symbol == "spur_runtime_own_retain" or symbol == "spur_runtime_own_make_unique"
+      return Some(VmSuccess(vmDeepClone(value)))
+    end
+    return None
+  end
+
+  function vmRuntime(symbol: String, arguments: List<VmValue>) returns VmResult effects [alloc]
+  do
+    if symbol == "spur_runtime_map_new" or symbol == "spur_runtime_map_new_str" or symbol == "spur_runtime_set_new" or symbol == "spur_runtime_set_new_str"
+      return VmSuccess(VmMap(listNew(), listNew()))
+    end
+    if symbol == "spur_runtime_bytes_new"
+      return VmSuccess(VmBytes(listNew()))
+    end
+    if symbol == "spur_runtime_list_new" or symbol == "spur_runtime_queue_new"
+      return VmSuccess(VmList(listNew()))
+    end
+    if symbol == "spur_runtime_print_int" or symbol == "spur_runtime_print_text"
+      let message = "the VM cannot print: use `spur build -o PROGRAM` and run the program"
+      return VmTrapped(VmTrap(Contract, None, message, false))
+    end
+    let count = listLength(arguments)
+    if count == 0 and symbol == "spur_runtime_hash_init"
+      return VmSuccess(VmInteger(spur_runtime_hash_init() as UInt128, BytecodeUInt64))
+    end
+    if count == 0
+      return vmFault(Contract)
+    end
+    let value = listGet(arguments, 0)
+    if symbol == "spur_runtime_bytes_from_str"
+      let text = vmText(value)
+      return VmSuccess(vmBytesFromString(text))
+    end
+    if symbol == "spur_runtime_str_len"
+      return VmSuccess(vmNumber(vmLength(value) as Int128, BytecodeInt64))
+    end
+    match vmKeyedOrOwnRuntime(symbol, value)
+      case Some(outcome)
+        return outcome
+      case None
+    end
+    if symbol == "spur_runtime_str_clone"
+      return VmSuccess(value)
+    end
+    match backends::vm::float_bits_ops::vmFormatStringRuntime(symbol, arguments)
+      case Some(formatted)
+        return formatted
+      case None
+    end
+    if symbol == "spur_runtime_dec_from_int"
+      return vmDecimalConvert(value)
+    end
+    if symbol == "spur_runtime_dec_scale"
+      return VmSuccess(vmNumber(vmCoefficient(value).scale as Int128, BytecodeInt64))
+    end
+    if symbol == "spur_runtime_dec_mantissa"
+      return vmDecimalMantissa(vmCoefficient(value))
+    end
+    if symbol == "spur_runtime_pool_drop"
+      return VmSuccess(vmNumber(1, BytecodeInt64))
+    end
+    if symbol == "spur_runtime_own_drop" or symbol == "spur_runtime_dec_drop" or symbol == "spur_runtime_own_scrub" or symbol == "spur_runtime_secret_scrub_bytes" or symbol == "spur_runtime_secret_scrub_str"
+      return VmSuccess(VmUnit)
+    end
+    if symbol == "vm.secret"
+      return VmSuccess(VmSecret(vmCell(value)))
+    end
+    if count == 2
+      let second = listGet(arguments, 1)
+      if symbol == "spur_runtime_hash_mix" or symbol == "spur_runtime_dec_hash"
+        return vmHashWord(symbol, value, second)
+      end
+      if symbol == "$raw.castOutOfRange"
+        return vmCastGuard(value, second)
+      end
+      if symbol == "spur_runtime_str_concat"
+        return VmSuccess(VmString(vmText(value) + vmText(second)))
+      end
+      if symbol == "spur_runtime_dec_from_scaled"
+        return vmDecimalScaled(value, vmIndex(second))
+      end
+      if symbol == "spur_runtime_dec_add"
+        return vmScalar(BytecodeDecimalAdd, value, second)
+      end
+      if symbol == "spur_runtime_dec_sub"
+        return vmScalar(BytecodeDecimalSubtract, value, second)
+      end
+      if symbol == "spur_runtime_dec_mul"
+        return vmScalar(BytecodeDecimalMultiply, value, second)
+      end
+      if symbol == "spur_runtime_dec_equals" or symbol == "spur_runtime_dec_eq"
+        return vmScalar(BytecodeCompareDecimal(BytecodeCompareEqual), value, second)
+      end
+      if symbol == "spur_runtime_dec_less_than" or symbol == "spur_runtime_dec_lt"
+        return vmScalar(BytecodeCompareDecimal(BytecodeCompareLess), value, second)
+      end
+      if symbol == "spur_runtime_str_eq" or symbol == "spur_runtime_str_equals"
+        return VmSuccess(VmBool(vmText(value) == vmText(second)))
+      end
+      if symbol == "spur_runtime_str_byte_at"
+        return vmAt(value, vmIndex(second))
+      end
+    end
+    if count == 3
+      let index = vmIndex(listGet(arguments, 1))
+      let item = listGet(arguments, 2)
+      if symbol == "spur_runtime_str_slice"
+        return match vmView(value, index, vmIndex(item))
+          case VmSuccess(view)
+            VmSuccess(VmString(vmText(view)))
+          case VmTrapped(fault)
+            VmTrapped(fault)
+        end
+      end
+    end
+    return vmFault(Contract)
+  end
+
+  function vmCastGuard(value: VmValue, witness: VmValue) returns VmResult effects [alloc]
+  do
+    let outcome = match witness
+      case VmInteger(_, width)
+        match value
+          case VmDecimal(number)
+            vmDecimalInteger(number, width)
+          case VmFloat(number, _, _)
+            vmFloatInteger(number, width)
+          else
+            vmCast(value, width)
+        end
+      case VmDecimal(_)
+        vmDecimalConvert(value)
+      else
+        VmSuccess(value)
+    end
+    return match outcome
+      case VmSuccess(_)
+        VmSuccess(VmBool(false))
+      case VmTrapped(_)
+        VmSuccess(VmBool(true))
+    end
+  end
+end

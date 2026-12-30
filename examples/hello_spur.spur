@@ -1,0 +1,143 @@
+-- A small ledger that shows what the SPUR checker enforces.
+--   spur3 check examples/hello_spur.spur
+--   spur3 test examples/hello_spur.spur
+--   spur3 run examples/hello_spur.spur transferFee 2000
+--   spur3 prove examples/hello_spur.spur
+-- `run` uses a VM that cannot print, so it calls a pure function here and not `main`.
+-- `prove` exits with 1: it proves both laws and finds that `deposit` can overflow. It skips functions
+-- that pass `edit` arguments on, such as `transfer`. Their contracts are tested, not proved.
+unit Cents: Int
+
+-- `Secret<T>` is zeroed on drop. Passing one to `printText` or `==` is a compile error.
+record Account
+  balance: Cents
+  passcode: Secret<String>
+end
+
+-- The accounts a transfer touches. `fees` collects what each transfer costs.
+record Ledger
+  source: Account
+  target: Account
+  fees: Account
+end
+
+choice TransferError
+  InvalidAmount
+  InsufficientFunds(missing: Cents)
+end
+
+-- Linear: a withdrawal must be consumed exactly once. Dropping one is a compile error.
+must record Withdrawal
+  amount: Cents
+end
+
+-- `spur3 test` checks contracts at run time. `spur3 prove` proves this one for every input.
+function transferFee(amount: Cents) returns Cents
+  requires amount >= 0 Cents
+  ensures result >= 0 Cents and result <= amount
+do
+  return (amount as Int / 100) as Cents
+end
+
+law netIsNeverNegative(amount: Cents)
+  requires amount >= 0 Cents
+  ensures amount - transferFee(amount) >= 0 Cents
+end
+
+record Balances
+  source: Cents
+  target: Cents
+  fees: Cents
+end
+
+-- The arithmetic of `transfer`, proved for all balances within bounds that rule out overflow.
+-- The `ensures` of `transfer` checks at run time that the code itself keeps the total.
+law transferConservesMoney(before: Balances, amount: Cents)
+  requires amount > 0 Cents and amount <= before.source and before.source <= 1000000000000 Cents
+  requires before.target >= 0 Cents and before.target <= 1000000000000 Cents
+  requires before.fees >= 0 Cents and before.fees <= 1000000000000 Cents
+  ensures before.source - amount + (before.target + (amount - transferFee(amount))) + (before.fees + transferFee(amount)) == before.source + before.target + before.fees
+end
+
+-- `edit` is exclusive, in-place mutation of the caller's value.
+function withdraw(edit account: Account, amount: Cents) returns Result<Withdrawal, TransferError>
+  requires account.balance >= 0 Cents
+do
+  if amount <= 0 Cents
+    return Err(InvalidAmount)
+  end
+  if amount > account.balance
+    return Err(InsufficientFunds(missing: amount - account.balance))
+  end
+  account.balance = account.balance - amount
+  return Ok(Withdrawal(amount: amount))
+end
+
+-- `take` moves the withdrawal in, so it cannot be deposited twice. Overflow would trap here.
+function deposit(edit account: Account, take withdrawal: Withdrawal)
+do
+  let Withdrawal(amount) = take withdrawal
+  account.balance = account.balance + amount
+end
+
+-- Moves the fee into `fees` and returns what is left, so no part of the withdrawal is lost.
+function collectFee(edit fees: Account, take withdrawal: Withdrawal) returns Withdrawal
+do
+  let Withdrawal(amount) = take withdrawal
+  let fee = transferFee(amount)
+  deposit(edit fees, take Withdrawal(amount: fee))
+  return Withdrawal(amount: amount - fee)
+end
+
+-- `try` unwraps `Ok` or returns the `Err`. Ignoring a `Result` is a compile error.
+function transfer(edit ledger: Ledger, amount: Cents) returns Result<Cents, TransferError>
+  requires ledger.source.balance >= 0 Cents
+  ensures ledger.source.balance + ledger.target.balance + ledger.fees.balance == old(ledger.source.balance + ledger.target.balance + ledger.fees.balance)
+do
+  let withdrawal = try withdraw(edit ledger.source, amount)
+  let remainder = collectFee(edit ledger.fees, take withdrawal)
+  deposit(edit ledger.target, take remainder)
+  return Ok(ledger.target.balance)
+end
+
+function openLedger(funds: Cents) returns Ledger effects [alloc]
+do
+  return Ledger(
+    source: Account(balance: funds, passcode: secret("correct horse")),
+    target: Account(balance: 0 Cents, passcode: secret("battery staple")),
+    fees: Account(balance: 0 Cents, passcode: secret("house account")),
+  )
+end
+
+-- Functions are pure unless they declare effects. Wrapping secret text needs `alloc`, and printing needs `io`.
+function main() returns Int effects [alloc, io]
+do
+  var ledger = openLedger(5000 Cents)
+  printText("sending 2000 cents")
+  return unwrapOr(transfer(edit ledger, 2000 Cents), -1 Cents) as Int
+end
+
+test "a transfer credits its fee" effects [alloc]
+do
+  var ledger = openLedger(5000 Cents)
+  assertEq(transfer(edit ledger, 2000 Cents), Ok(1980 Cents))
+  assertEq(ledger.source.balance, 3000 Cents)
+  assertEq(ledger.fees.balance, 20 Cents)
+  assertEq(ledger.target.balance, 1980 Cents)
+end
+
+test "transfers of every size keep the total" effects [alloc]
+do
+  for amount in 1..301
+    var ledger = openLedger(300 Cents)
+    assert(isOk(transfer(edit ledger, amount as Cents)))
+    assertEq(ledger.source.balance + ledger.target.balance + ledger.fees.balance, 300 Cents)
+  end
+end
+
+test "a failed transfer changes nothing" effects [alloc]
+do
+  var ledger = openLedger(100 Cents)
+  assertEq(transfer(edit ledger, 250 Cents), Err(InsufficientFunds(missing: 150 Cents)))
+  assertEq(ledger.source.balance, 100 Cents)
+end

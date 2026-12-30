@@ -1,0 +1,317 @@
+namespace backends.llvm.symbol_emit_tests
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_emit
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  private function entryList(name: String) returns List<String> effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    listPush(edit entries, name)
+    return entries
+  end
+
+  private function loweredModule(source: String) returns MirModule effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let request = LowerRequest(entryList("shop::main"), capabilitiesFor(TargetLlvm), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    assertEq(listLength(lowered.errors), 0)
+    return lowered.module
+  end
+
+  private function wholeText(source: String) returns String effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    let request = PipelineRequest(entryList("shop::main"), capabilitiesFor(TargetLlvm), ir::elide_apply::noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        ""
+      case MirReady(module)
+        emitLlvmShards(module, "shop::main", LlvmOutput("x86_64-pc-linux-gnu", 2, false, false)).llvmText
+    end
+  end
+
+  private function linuxTarget() returns SymbolTarget
+  do
+    return SymbolTarget("x86_64-pc-linux-gnu", 2, "test", false, false, false, false)
+  end
+
+  -- `name key` of every function, in the order of their names.
+  private function moduleKeys(module: MirModule, target: SymbolTarget) returns List<String> effects [alloc]
+  do
+    let program = symbolProgram(module, target)
+    var keys: List<String> = listNew()
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let piece = planSymbolUnit(program, unbox(head))
+          listPush(edit keys, piece.name + " " + piece.objectKey)
+          cursor = unbox(tail)
+      end
+    end
+    return keys
+  end
+
+  -- The names whose keys are not among those of `before`.
+  private function changedNames(before: String, after: String) returns String effects [alloc]
+  do
+    let known = moduleKeys(loweredModule(before), linuxTarget())
+    let current = moduleKeys(loweredModule(after), linuxTarget())
+    var changed: List<String> = listNew()
+    for position in 0..listLength(current)
+      let key = listGet(current, position)
+      if not listHas(known, key)
+        listPush(edit changed, listGet(splitText(key, " "), 0))
+      end
+    end
+    return joinText(changed, " ")
+  end
+
+  -- Records, choices, a generic with two instances, a boxed closure, text, lists and boxes.
+  private function shopSource() returns String effects [alloc]
+  do
+    let types = "namespace shop\n record Price\n  cents: Int\n  label: String\n end\n choice Order\n  Single(price: Price)\n  Bundle(first: Price, count: Int)\n  Empty\n end\n"
+    let generic = " function larger<item>(left: item, right: item, isLeft: Bool) returns item\n do\n  if isLeft\n   return left\n  end\n  return right\n end\n"
+    let totals = " function total(order: Order) returns Int\n do\n  return match order\n   case Single(price)\n    price.cents\n   case Bundle(first, count)\n    first.cents * count\n   case Empty\n    0\n  end\n end\n"
+    let applied = " function applied(change: Fn(Int) returns Int, amount: Int) returns Int\n do\n  return change(amount)\n end\n"
+    let names = " function named(count: Int) returns String effects [alloc]\n do\n  return \"a longer label \" + \"for the shelf\"\n end\n function double(count: Int) returns Int\n do\n  if count > 9\n   return double(count - 1)\n  end\n  return count * 2\n end\n"
+    let entry = " function main() returns Int effects [alloc, io]\n do\n  let extra = 3\n  let order = Bundle(Price(5, named(1)), 4)\n  var items: List<Int> = listNew()\n  listPush(edit items, total(order))\n  let boxed = own(larger(7, 9, false))\n  let _ = printText(larger(named(1), \"b\", true))\n  return applied(function(value: Int) returns Int do return value + extra end, listGet(items, 0)) + unbox(boxed) + double(1)\n end\nend\n"
+    return types + generic + totals + applied + names + entry
+  end
+
+  private function edited(before: String, after: String) returns String effects [alloc]
+  do
+    let parts = splitText(shopSource(), before)
+    assertEq(listLength(parts), 2)
+    return joinText(parts, after)
+  end
+
+  test "a unit holds the very definition that a whole build has, and only that one" effects [alloc]
+  do
+    let whole = wholeText(shopSource())
+    let module = loweredModule(shopSource())
+    let program = symbolProgram(module, linuxTarget())
+    var cursor = module.functions
+    var count = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let piece = planSymbolUnit(program, unbox(head))
+          let emitted = emitSymbolUnit(program, piece, head)
+          assertEq(joinText(emitted.errors, "\n"), "")
+          let parts = splitText(emitted.llvmText, "\ndefine ")
+          let definition = listGet(splitText(listGet(parts, listLength(parts) - 1), "\n}\n"), 0)
+          assert(containsText(definition, " @spur_fn_" + backends::llvm::abi::llvmName(piece.name) + "("))
+          assert(containsText(whole, "\ndefine " + definition + "\n}\n"))
+          assert(not containsText(definition, "define "))
+          assert(not containsText(emitted.llvmText, "declare i64 @spur_fn_" + backends::llvm::abi::llvmName(piece.name) + "("))
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    assertEq(count, 9)
+  end
+
+  test "a unit that starts a fiber has its start, and the fiber as a prototype" effects [alloc]
+  do
+    let source = "namespace shop\n function main() returns Int effects [concurrent]\n do\n  scope outer do\n   spawn(edit outer) do\n    let _ = 1 + 1\n   end\n  end\n  return 0\n end\nend\n"
+    let module = loweredModule(source)
+    let program = symbolProgram(module, linuxTarget())
+    var cursor = module.functions
+    var starts = 0
+    var fibers = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let emitted = emitSymbolUnit(program, planSymbolUnit(program, unbox(head)), head)
+          assertEq(joinText(emitted.errors, "\n"), "")
+          let text = emitted.llvmText
+          if containsText(text, "define internal void @spur_start_")
+            starts = starts + 1
+            assertEq(listLength(splitText(text, "define internal void @spur_leave_scope(ptr %slot)")), 2)
+            assert(containsText(text, "declare i64 @spur_runtime_fiber_spawn("))
+            let name = listGet(splitText(listGet(splitText(text, "define internal void @spur_start_"), 1), "("), 0)
+            assert(containsText(text, " @spur_fn_" + name + "(i64, i64"))
+            assert(not containsText(text, "define i64 @spur_fn_" + name + "("))
+          else
+            fibers = fibers + 1
+            assert(not containsText(text, "@spur_runtime_scope_exit"))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    assertEq(starts, 1)
+    assertEq(fibers, 1)
+  end
+
+  test "the entry unit calls the entry through its prototype" effects [alloc]
+  do
+    let program = symbolProgram(loweredModule(shopSource()), linuxTarget())
+    let piece = planEntryUnit(program, "shop::main")
+    let emitted = emitEntryUnit(program, piece)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "declare i64 @spur_fn_shop_3a_3amain()\n"))
+    assert(containsText(emitted.llvmText, "define i32 @main() #0 {"))
+    assert(not containsText(emitted.llvmText, "define i64"))
+    assertEq(listLength(emitEntryUnit(program, planEntryUnit(program, "shop::absent")).errors), 1)
+  end
+
+  test "a body edit changes one key and blanks change none" effects [alloc]
+  do
+    assertEq(changedNames(shopSource(), edited("first.cents * count", "first.cents * count + 1")), "shop::total")
+    assertEq(changedNames(shopSource(), edited("choice Order", "-- A comment.\n\n choice   Order")), "")
+    let generic = changedNames(shopSource(), edited("  return right", "  let chosen = right\n  return chosen"))
+    assertEq(generic, "__spur_m_shop_clarger_LInt_R __spur_m_shop_clarger_LString_R")
+  end
+
+  test "a layout reaches exactly the functions that touch it" effects [alloc]
+  do
+    let wider = edited("  cents: Int\n", "  cents: Int\n  tax: Int\n")
+    let call = joinText(splitText(wider, "Price(5, "), "Price(5, 0, ")
+    assertEq(changedNames(shopSource(), call), "shop::main shop::total")
+    let mode = edited("function double(count: Int)", "function twice(take count: Int)")
+    assertEq(changedNames(shopSource(), joinText(splitText(mode, "double("), "twice(take ")), "shop::main shop::twice")
+  end
+
+  -- The key of the first function if generated code took `contract` for granted about the runtime.
+  private function contractKey(contract: String) returns String effects [alloc]
+  do
+    let module = loweredModule(shopSource())
+    var program = symbolProgram(module, linuxTarget())
+    program.seed = contractSeed(linuxTarget(), contract)
+    match module.functions
+      case MirCons(head, _)
+        let piece = planSymbolUnit(program, unbox(head))
+        return piece.name + " " + piece.objectKey
+      case MirNil
+        return ""
+    end
+  end
+
+  test "keys change with what generated code takes for granted about the runtime" effects [alloc]
+  do
+    let contract = backends::llvm::element_reads::readContract()
+    let known = listGet(moduleKeys(loweredModule(shopSource()), linuxTarget()), 0)
+    assertEq(contractKey(contract), known)
+    let moved = joinText(splitText(contract, "ptr %block, i64 24\n"), "ptr %block, i64 32\n")
+    let written = joinText(splitText(contract, "memory(read)"), "memory(none)")
+    for changed in [moved, written]
+      assert(changed != contract)
+      assert(contractKey(changed) != known)
+    end
+  end
+
+  test "a unit reads lists itself unless its target leaves that to the runtime" effects [alloc]
+  do
+    let words = "namespace shop\nfunction main(items: List<Int>) returns Int\ndo\n  return listGet(items, 0) + listLength(items)\nend\nend\n"
+    let boxes = "namespace shop\nrecord Named\n  label: String\nend\nfunction main(items: List<Named>) returns Named effects [alloc]\ndo\n  return listGet(items, 0)\nend\nend\n"
+    let spots = "namespace shop\nrecord Spot\n  row: Int\nend\nfunction main(items: List<Spot>) returns Spot\ndo\n  return listGet(items, 0)\nend\nend\n"
+    let calls = [" call i64 @spur_runtime_list_len(i64 %", " call i64 @spur_runtime_own_data(i64 %", " call i64 @spur_runtime_list_slot(i64 %"]
+    let sources = [words, boxes, spots]
+    for callsRuntime in [false, true]
+      for position in 0..3
+        let module = loweredModule(arrayGet(sources, position))
+        let program = symbolProgram(module, SymbolTarget("x86_64-pc-linux-gnu", 2, "test", callsRuntime, false, false, false))
+        match module.functions
+          case MirCons(head, _)
+            let emitted = emitSymbolUnit(program, planSymbolUnit(program, unbox(head)), head)
+            assertEq(listLength(emitted.errors), 0)
+            assertEq(containsText(emitted.llvmText, "@__spur_list_"), not callsRuntime)
+            assertEq(containsText(emitted.llvmText, "@__spur_own_data"), not callsRuntime and position == 1)
+            assert(callsRuntime == false or containsText(emitted.llvmText, arrayGet(calls, position)))
+          case MirNil
+            assert(false)
+        end
+      end
+    end
+  end
+
+  test "keys tell targets, levels and compilers apart" effects [alloc]
+  do
+    let module = loweredModule(shopSource())
+    let known = moduleKeys(module, linuxTarget())
+    assertEq(joinText(known, "\n"), joinText(moduleKeys(loweredModule(shopSource()), linuxTarget()), "\n"))
+    let others = [SymbolTarget("aarch64-unknown-linux-gnu", 2, "test", false, false, false, false), SymbolTarget("x86_64-pc-linux-gnu", 0, "test", false, false, false, false), SymbolTarget("x86_64-pc-linux-gnu", 2, "next", false, false, false, false), SymbolTarget("x86_64-pc-linux-gnu", 2, "test", true, false, false, false), SymbolTarget("x86_64-pc-linux-gnu", 2, "test", false, true, false, false), SymbolTarget("x86_64-pc-linux-gnu", 2, "test", false, false, true, false), SymbolTarget("x86_64-pc-linux-gnu", 2, "test", false, false, false, true)]
+    for position in 0..7
+      let other = arrayGet(others, position)
+      assert(listGet(moduleKeys(module, other), 0) != listGet(known, 0))
+    end
+  end
+
+  test "compact and plain records with identical layout produce distinct object keys" effects [alloc]
+  do
+    let plainSource = "namespace shop\nrecord Pair\n  first: Int\n  second: Int\nend\nfunction main(pair: Pair) returns Int\ndo\n  return pair.first + pair.second\nend\nend\n"
+    let compactSource = "namespace shop\ncompact record Pair\n  first: Int\n  second: Int\nend\nfunction main(pair: Pair) returns Int\ndo\n  return pair.first + pair.second\nend\nend\n"
+    let plainModule = loweredModule(plainSource)
+    let compactModule = loweredModule(compactSource)
+    let plainProgram = symbolProgram(plainModule, linuxTarget())
+    let compactProgram = symbolProgram(compactModule, linuxTarget())
+    match plainModule.functions
+      case MirCons(plainHead, _)
+        match compactModule.functions
+          case MirCons(compactHead, _)
+            let plainUnit = planSymbolUnit(plainProgram, unbox(plainHead))
+            let compactUnit = planSymbolUnit(compactProgram, unbox(compactHead))
+            assertEq(plainUnit.name, compactUnit.name)
+            assert(plainUnit.objectKey != compactUnit.objectKey)
+          case MirNil
+            assert(false)
+        end
+      case MirNil
+        assert(false)
+    end
+  end
+
+  test "C3: emitSymbolUnit with elideProved accepts post-check_lower raw arithmetic and casts" effects [alloc]
+  do
+    let source = "namespace shop\n" + "function main(x: Int64, d: Int64, s: Int64) returns UInt64\n" + "  requires x >= 0 and x < 1000 and d > 0 and d < 10 and s >= 0 and s < 8\n" + "do\n" + "  let q = x / d\n" + "  let r = x % d\n" + "  let l = q << s\n" + "  let g = l >> s\n" + "  let p = g * d\n" + "  return (p + r) as UInt64\n" + "end\n" + "end\n"
+    let lowered = loweredModule(source)
+    let expanded = match ir::check_lower::lowerCheckedForElision(lowered, backends::caps::capabilitiesFor(backends::caps::TargetLlvm))
+      case Ok(checked)
+        checked
+      case Err(_)
+        assert(false)
+        lowered
+    end
+    let elideTarget = SymbolTarget("x86_64-pc-linux-gnu", 2, "test", false, false, true, false)
+    let program = symbolProgram(expanded, elideTarget)
+    let strictProgram = symbolProgram(expanded, linuxTarget())
+    match expanded.functions
+      case MirCons(head, _)
+        let piece = planSymbolUnit(program, unbox(head))
+        let emitted = emitSymbolUnit(program, piece, head)
+        assertEq(listLength(emitted.errors), 0)
+        assert(containsText(emitted.llvmText, "define "))
+        let rejected = emitSymbolUnit(strictProgram, planSymbolUnit(strictProgram, unbox(head)), head)
+        assert(listLength(rejected.errors) > 0)
+      case MirNil
+        assert(false)
+    end
+  end
+end

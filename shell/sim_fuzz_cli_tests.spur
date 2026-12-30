@@ -1,0 +1,111 @@
+namespace shell.sim_fuzz_cli_tests
+  use diag::render
+
+  use prove::ledger
+
+  use shell::cli_args
+
+  use shell::main
+
+  use util::text
+
+  test "cli parses test simulate with seed and test fuzz options" effects [alloc]
+  do
+    match parseCommandLine(words("test --simulate --seed 42 sample.spur"))
+      case Err(_)
+        assert(false)
+      case Ok(command)
+        assertEq(command.kind, CommandTest)
+        assert(command.simulateMode)
+        assertEq(command.simulationSeed, "42")
+        assert(not command.fuzzMode)
+    end
+    match parseCommandLine(words("test --fuzz --seed 1337 --max-tests 64 sample.spur"))
+      case Err(_)
+        assert(false)
+      case Ok(command)
+        assertEq(command.kind, CommandTest)
+        assert(command.fuzzMode)
+        assertEq(command.simulationSeed, "1337")
+        assertEq(command.testLimit, 64)
+    end
+    match parseCommandLine(words("test --simulate --seed bad sample.spur"))
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "invalid seed"))
+    end
+    match parseCommandLine(words("check --simulate sample.spur"))
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "requires test"))
+    end
+  end
+
+  test "shell test simulate runs deterministically with seed" effects [alloc]
+  do
+    let source = "test \"arithmetic holds\" do\n  assertEq(2 + 2, 4)\nend\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", source))
+    let first = executeShellCommand(words("test --simulate --seed 42 demo.spur"), files)
+    let second = executeShellCommand(words("test --simulate --seed 42 demo.spur"), files)
+    assertEq(first.exitCode, 0)
+    assertEq(second.exitCode, 0)
+    assertEq(joinText(first.outputLines, "\n"), joinText(second.outputLines, "\n"))
+    assert(containsText(joinText(first.outputLines, "\n"), "PASS"))
+  end
+
+  test "shell test fuzz reads unknown proof ledger and shrinks planted bug" effects [alloc]
+  do
+    let source = "function triggerBug(amount: Int) returns Int do\n  assert(amount < 50)\n  return amount\nend\n"
+    var entries: List<LedgerEntry> = listNew()
+    var checks: List<String> = listNew()
+    listPush(edit checks, "Contract")
+    listPush(edit entries, LedgerEntry("triggerBug", "buggy.spur:1:1", "amount < 50", "unknown", "solver timeout", checks))
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("buggy.spur", source))
+    listPush(edit files, SourceFile(proofLogPath(), renderLedgerJsonl(entries)))
+    let outcome = executeShellCommand(words("test --fuzz --seed 1337 --max-tests 256 buggy.spur"), files)
+    assertEq(outcome.exitCode, 1)
+    let text = joinText(outcome.outputLines, "\n")
+    assert(containsText(text, "FAIL triggerBug"))
+    assert(containsText(text, "inputs: 50"))
+    assert(containsText(text, "let _ = triggerBug(50)"))
+  end
+
+  test "shell test fuzz fails cleanly on corrupt proof ledger" effects [alloc]
+  do
+    let source = "function safeFunction(amount: Int) returns Int do\n  return amount\nend\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("safe.spur", source))
+    listPush(edit files, SourceFile(proofLogPath(), "{corrupt json\n"))
+    let outcome = executeShellCommand(words("test --fuzz safe.spur"), files)
+    assertEq(outcome.exitCode, 1)
+    assert(containsText(joinText(outcome.errorLines, "\n"), "corrupt proof ledger"))
+  end
+
+  test "shell test fuzz fails closed on ambiguous unqualified symbol and accepts exact qualified match" effects [alloc]
+  do
+    let source = "namespace alpha\nfunction triggerBug(amount: Int) returns Int do\n  assert(amount < 50)\n  return amount\nend\nend\nnamespace beta\nfunction triggerBug(amount: Int) returns Int do\n  return amount\nend\nend\n"
+    var checks: List<String> = listNew()
+    listPush(edit checks, "Contract")
+    var ambiguousEntries: List<LedgerEntry> = listNew()
+    listPush(edit ambiguousEntries, LedgerEntry("triggerBug", "dual.spur:1:1", "amount < 50", "unknown", "solver timeout", checks))
+    var ambiguousFiles: List<SourceFile> = listNew()
+    listPush(edit ambiguousFiles, SourceFile("dual.spur", source))
+    listPush(edit ambiguousFiles, SourceFile(proofLogPath(), renderLedgerJsonl(ambiguousEntries)))
+    let ambiguousOutcome = executeShellCommand(words("test --fuzz --seed 7 --max-tests 32 dual.spur"), ambiguousFiles)
+    assertEq(ambiguousOutcome.exitCode, 1)
+    assert(containsText(joinText(ambiguousOutcome.errorLines, "\n"), "ambiguous fuzz target symbol"))
+
+    var exactEntries: List<LedgerEntry> = listNew()
+    listPush(edit exactEntries, LedgerEntry("alpha::triggerBug", "dual.spur:2:1", "amount < 50", "unknown", "solver timeout", checks))
+    var exactFiles: List<SourceFile> = listNew()
+    listPush(edit exactFiles, SourceFile("dual.spur", source))
+    listPush(edit exactFiles, SourceFile(proofLogPath(), renderLedgerJsonl(exactEntries)))
+    let exactOutcome = executeShellCommand(words("test --fuzz --seed 7 --max-tests 256 dual.spur"), exactFiles)
+    assertEq(exactOutcome.exitCode, 1)
+    assert(containsText(joinText(exactOutcome.outputLines, "\n"), "FAIL alpha::triggerBug"))
+  end
+end

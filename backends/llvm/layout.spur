@@ -1,0 +1,306 @@
+namespace backends.llvm.abi
+  use types::mir
+
+  use ir::mir_util
+
+  use kernels::layout
+
+  -- MIR uses narrow tags. Compute the layout of the emitted LLVM types
+  -- instead, caching named aggregates so shared subtrees are visited once.
+  record NamedMemoryQuery
+    name: String
+    isChoice: Bool
+    bits: Int
+  end
+
+  record LlvmLayouts
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    sizes: MirNameIndex<Layout>
+  end
+
+  function llvmMemoryForBits(edit layouts: LlvmLayouts, valueType: MirType, bits: Int) returns Layout effects [alloc]
+  do
+    match valueType
+      case MirTypeInteger(width)
+        let size = mirIntegerBits(width) as UInt64 / 8
+        return Layout(size, size)
+      case MirTypeBool
+        return Layout(1, 1)
+      case MirTypeFloat32
+        return Layout(4, 4)
+      case MirTypeUnit
+        return Layout(0, 1)
+      case MirTypeSlice(_)
+        return Layout(16, 8)
+      case MirTypeStringSlice
+        return Layout(16, 8)
+      case MirTypeContainer(name, _)
+        if name == "Memory"
+          if bits == 32
+            return Layout(8, 4)
+          end
+          return Layout(16, 8)
+        end
+        if ir::simd_operations::isSimdTypeName(name)
+          let bytes = ir::simd_operations::simdTypeBytes(name) as UInt64
+          let alignment = ir::simd_operations::simdTypeAlign(name) as UInt64
+          return Layout(bytes, alignment)
+        end
+        if name == "EmptySlot" or name == "InputRegister" or name == "OutputRegister" or name == "Uniform" or name == "StorageRead" or name == "StorageReadWrite" or name == "Workgroup"
+          if bits == 32
+            return Layout(4, 4)
+          end
+          return Layout(8, 8)
+        end
+        return Layout(8, 8)
+      case MirTypeArray(element, count)
+        let item = llvmMemoryForBits(edit layouts, unbox(element), bits)
+        return Layout(item.size * count as UInt64, item.align)
+      case MirTypeSecret(inner)
+        return llvmMemoryForBits(edit layouts, unbox(inner), bits)
+      case MirTypeRecord(name)
+        return namedMemoryForBits(edit layouts, NamedMemoryQuery(name, false, bits))
+      case MirTypeChoice(name)
+        return namedMemoryForBits(edit layouts, NamedMemoryQuery(name, true, bits))
+      else
+        -- Double and all runtime handles, including Own, occupy one word.
+        return Layout(8, 8)
+    end
+  end
+
+  function llvmMemory(edit layouts: LlvmLayouts, valueType: MirType) returns Layout effects [alloc]
+  do
+    return llvmMemoryForBits(edit layouts, valueType, 64)
+  end
+
+  function namedMemoryForBits(edit layouts: LlvmLayouts, query: NamedMemoryQuery) returns Layout effects [alloc]
+  do
+    let prefix = if query.bits == 32
+      "32:"
+    else
+      "64:"
+    end
+    let key = if query.isChoice
+      prefix + "choice:" + query.name
+    else
+      prefix + "record:" + query.name
+    end
+    match indexedName(layouts.sizes, key)
+      case Some(cached)
+        return cached
+      case None
+    end
+    var layout = Layout(0, 1)
+    if query.isChoice
+      match indexedName(layouts.choices, query.name)
+        case Some(item)
+          layout = choiceMemoryForBits(edit layouts, item.variants, query.bits)
+        case None
+          return layout
+      end
+    else
+      match indexedName(layouts.records, query.name)
+        case Some(item)
+          let fields = orderedRecordFieldsForBits(edit layouts, item, query.bits)
+          layout = structMemoryForBits(edit layouts, fields, query.bits)
+          if item.explicitAlign as UInt64 > layout.align
+            layout = Layout(ir::global_operations::alignUpPowerOfTwo(layout.size, item.explicitAlign as UInt64), item.explicitAlign as UInt64)
+          end
+        case None
+          return layout
+      end
+    end
+    indexName(edit layouts.sizes, key, own(layout))
+    return layout
+  end
+
+  record RankedFieldSlot
+    index: Int
+    align: UInt64
+  end
+
+  private function sortFieldSlotsByAlignment(edit ranked: List<RankedFieldSlot>) effects [alloc]
+  do
+    for index in 1..listLength(ranked)
+      let current = listGet(ranked, index)
+      var cursor = index
+      while cursor > 0 and listGet(ranked, cursor - 1).align < current.align
+        let updatedValue = listGet(ranked, cursor - 1)
+        listSet(edit ranked, cursor, updatedValue)
+        cursor = cursor - 1
+      end
+      listSet(edit ranked, cursor, current)
+    end
+  end
+
+  private function fieldAt(fields: MirSeq<MirField>, target: Int) returns Option<MirField> effects [alloc]
+  do
+    var cursor = fields
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          if position == target
+            return Some(unbox(head))
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- Compact records are physically ordered by descending emitted LLVM alignment while ties keep
+  -- source order. Non-compact records keep their source field order verbatim.
+  function orderedRecordFieldsForBits(
+    edit layouts: LlvmLayouts,
+    item: MirRecordDeclaration,
+    bits: Int
+  ) returns MirSeq<MirField>
+    effects [alloc]
+  do
+    if not item.compact
+      return item.fields
+    end
+    var ranked: List<RankedFieldSlot> = listNew()
+    var cursor = item.fields
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let fieldAlign = llvmMemoryForBits(edit layouts, field.valueType, bits).align
+          listPush(edit ranked, RankedFieldSlot(position, fieldAlign))
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    sortFieldSlotsByAlignment(edit ranked)
+    var reverse: MirSeq<MirField> = MirNil
+    for slot in 0..listLength(ranked)
+      match fieldAt(item.fields, listGet(ranked, slot).index)
+        case Some(field)
+          reverse = MirCons(own(field), own(reverse))
+        case None
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function structMemoryForBits(edit layouts: LlvmLayouts, fields: MirSeq<MirField>, bits: Int) returns Layout
+    effects [alloc]
+  do
+    var cursor = fields
+    var prefix = Layout(0, 1)
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = llvmMemoryForBits(edit layouts, unbox(head).valueType, bits)
+          let step = recordFieldStep(prefix, field)
+          prefix = Layout(step.nextSize, step.nextAlign)
+          cursor = unbox(tail)
+      end
+    end
+
+    -- LLVM permits empty structs and zero-length arrays.
+    return Layout(alignUp(prefix.size, prefix.align), prefix.align)
+  end
+
+  function structMemory(edit layouts: LlvmLayouts, fields: MirSeq<MirField>) returns Layout effects [alloc]
+  do
+    return structMemoryForBits(edit layouts, fields, 64)
+  end
+
+  function choiceMemoryForBits(
+    edit layouts: LlvmLayouts,
+    variants: MirSeq<MirVariantDeclaration>,
+    bits: Int
+  ) returns Layout
+    effects [alloc]
+  do
+    var cursor = variants
+    var largest = Layout(0, 1)
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let payload = structMemoryForBits(edit layouts, unbox(head).fields, bits)
+          if payload.size > largest.size
+            largest.size = payload.size
+          end
+          largest.align = maximumAlign(largest.align, payload.align)
+          cursor = unbox(tail)
+      end
+    end
+    let tag = Layout(8, 8)
+    if largest.size == 0
+      return tag
+    end
+    return choiceLayout(tag, largest)
+  end
+
+  record PhysicalField
+    name: String
+    valueType: MirType
+    llvmIndex: Int
+    padBefore: Int
+  end
+
+  record RecordPhysicalLayout
+    fields: MirSeq<PhysicalField>
+    tailPad: Int
+    size: UInt64
+    align: UInt64
+  end
+
+  function recordPhysicalLayoutForBits(
+    edit layouts: LlvmLayouts,
+    item: MirRecordDeclaration,
+    bits: Int
+  ) returns RecordPhysicalLayout
+    effects [alloc]
+  do
+    let ordered = orderedRecordFieldsForBits(edit layouts, item, bits)
+    let padded = namedMemoryForBits(edit layouts, NamedMemoryQuery(item.name, false, bits))
+    let explicitPadding = item.cLayout or item.explicitAlign > 0 or padded.align > 8
+    var reverse: MirSeq<PhysicalField> = MirNil
+    var cursor = ordered
+    var byteCursor: UInt64 = 0
+    var llvmIndex = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          var padBefore = 0
+          if explicitPadding
+            let fieldLayout = llvmMemoryForBits(edit layouts, field.valueType, bits)
+            let fieldOffset = alignUp(byteCursor, fieldLayout.align)
+            padBefore = (fieldOffset - byteCursor) as Int
+            if padBefore > 0
+              llvmIndex = llvmIndex + 1
+            end
+            byteCursor = fieldOffset + fieldLayout.size
+          end
+          reverse = MirCons(own(PhysicalField(field.name, field.valueType, llvmIndex, padBefore)), own(reverse))
+          llvmIndex = llvmIndex + 1
+          cursor = unbox(tail)
+      end
+    end
+    let tailPad = if explicitPadding and padded.size > byteCursor
+      (padded.size - byteCursor) as Int
+    else
+      0
+    end
+    return RecordPhysicalLayout(orderedMir(reverse), tailPad, padded.size, padded.align)
+  end
+end

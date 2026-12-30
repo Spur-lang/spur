@@ -1,0 +1,369 @@
+namespace prove.release_elision
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use kernels::elide
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::table
+
+  use ir::check_lower
+
+  use ir::elide_apply
+
+  use ir::fir_lower
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use ir::verify_state
+
+  use prove::driver
+
+  use prove::elision
+
+  use prove::hmac
+
+  use prove::invariant_elision
+
+  use prove::keys
+
+  use prove::types
+
+  -- Inputs for release-mode Tier 0 proof-based elision.
+  record ReleaseElisionRequest
+    entries: List<String>
+    target: TargetCapabilities
+    executable: MirModule
+  end
+
+  -- Prover version tag absorbed into object cache keys whenever elision is enabled.
+  function elisionProverVersion() returns String
+  do
+    return ir::elide_apply::elisionProverVersion()
+  end
+
+  private function elisionSecret() returns String
+  do
+    return "spur3-release-elision-v4"
+  end
+
+  private function hasProvedSite(sites: MirSeq<ProvedSite>, functionName: String, statementIndex: Int) returns Bool
+    effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if site.functionName == functionName and site.statementIndex == statementIndex
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function mergeInvariantFacts(base: ProvedFactSet, extraSites: MirSeq<ProvedSite>) returns ProvedFactSet effects [alloc]
+  do
+    match extraSites
+      case MirNil
+        return base
+      else
+    end
+    var sites = base.sites
+    var places: List<String> = listNew()
+    var existing = sites
+    while true
+      match existing
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          listPush(edit places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          existing = unbox(tail)
+      end
+    end
+    var cursor = extraSites
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let site = unbox(head)
+          if not hasProvedSite(sites, site.functionName, site.statementIndex)
+            sites = MirCons(own(site), own(sites))
+            listPush(edit places, framedField("site", site.functionName + "#" + integerText(site.statementIndex)))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(places) == 0
+      return base
+    end
+    let hash = if base.currentHash != ""
+      base.currentHash
+    else
+      framedField("invariant", "sealed")
+    end
+    let signature = hmacText(elisionSecret(), "SPURFACT-MAC\n" + hash + joinText(places, ""))
+    return ProvedFactSet(hash, hash, signature, Some(signature), sites)
+  end
+
+  private record ProvedReleaseModule
+    firModule: FirModule
+    report: ProveReport
+  end
+
+  private function proveReleaseModule(
+    edit program: CheckedFlatProgram,
+    entries: List<String>,
+    target: TargetCapabilities
+  ) returns Option<ProvedReleaseModule>
+    effects [alloc]
+  do
+    let request = prove::source::CheckedFirRequest(entries, target, true)
+    let prepared = prove::source::prepareFirFromChecked(edit program, request)
+    if listLength(prepared.errors) > 0 or listLength(prepared.skipped) > 0
+      return None
+    end
+    let report = proveTier0Module(prepared.moduleValue)
+    return Some(ProvedReleaseModule(prepared.moduleValue, report))
+  end
+
+  private function releaseFactsFor(index: FlatIndex, proved: ProvedReleaseModule, executable: MirModule) returns ProvedFactSet
+    effects [alloc]
+  do
+    let baseFacts = elisionFacts(ElisionInputs(proved.firModule, proved.report, executable), elisionSecret())
+    let invariantSites = collectInvariantElisionSites(InvariantElisionInputs(index, proved.firModule, proved.report, executable))
+    let withInvariants = mergeInvariantFacts(baseFacts, invariantSites)
+    let gpuSites = prove::gpu_elision::collectGpuBoundsSitesForIndex(index, executable)
+    return mergeInvariantFacts(withInvariants, gpuSites)
+  end
+
+  function proveReleaseFacts(edit program: CheckedFlatProgram, take request: ReleaseElisionRequest) returns ProvedFactSet
+    effects [alloc]
+  do
+    return match proveReleaseModule(edit program, request.entries, request.target)
+      case None
+        let gpuSites = prove::gpu_elision::collectGpuBoundsSitesForIndex(program.index, request.executable)
+        mergeInvariantFacts(noProvedFacts(), gpuSites)
+      case Some(proved)
+        releaseFactsFor(program.index, proved, request.executable)
+    end
+  end
+
+  private function hasOrigin(origins: MirSeq<String>, target: String) returns Bool effects [alloc]
+  do
+    var cursor = origins
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head) == target
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function routineCertifiedOrigins(concrete: FirFunction, facts: List<ProvedFact>) returns MirSeq<String> effects [alloc]
+  do
+    let isGeneric = concrete.isMonomorphized
+    let index = buildRoutineElisionIndex(facts, concrete.sites)
+    if listLength(facts) == 0 or isGeneric or not index.proofOnlyCertified
+      return MirNil
+    end
+    var origins: MirSeq<String> = MirNil
+    var cursor = concrete.sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let isArithOrCast = startsWith(site.origin, "arith:") or startsWith(site.origin, "cast:")
+          if isArithOrCast and not hasOrigin(origins, site.origin)
+            let certified = indexedOriginCertifiedCount(index, site.origin, Overflow) > 0 or indexedOriginCertifiedCount(index, site.origin, DivZero) > 0 or indexedOriginCertifiedCount(index, site.origin, Cast) > 0
+            if certified
+              origins = MirCons(head: own(site.origin), tail: own(origins))
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return origins
+  end
+
+  private function certifiedArithOrigins(moduleValue: FirModule, report: ProveReport) returns MirSeq<CertifiedFunctionOrigins>
+    effects [alloc]
+  do
+    var factCursor = FactCursor(listClone(report.facts), 0)
+    var entries: MirSeq<CertifiedFunctionOrigins> = MirNil
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          let ownedFacts = takeRoutineFacts(edit factCursor, concrete.name)
+          let origins = routineCertifiedOrigins(concrete, ownedFacts)
+          match origins
+            case MirCons(_, _)
+              entries = MirCons(head: own(CertifiedFunctionOrigins(concrete.name, origins)), tail: own(entries))
+            case MirNil
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return entries
+  end
+
+  -- Post-elision module paired with exact per-site raw-operation certificates.
+  record ElidedReleaseResult
+    module: MirModule
+    certificates: ir::verify_raw::CertifiedRawTable
+  end
+
+  private function elideWithProvedCertified(
+    index: FlatIndex,
+    proved: Option<ProvedReleaseModule>,
+    request: ReleaseElisionRequest
+  ) returns ElidedReleaseResult
+    effects [alloc]
+  do
+    return match proved
+      case None
+        let lowered = match lowerCheckedForCertifiedOrigins(request.executable, request.target, MirNil)
+          case Ok(checked)
+            checked
+          case Err(_)
+            request.executable
+        end
+        let gpuSites = prove::gpu_elision::collectGpuBoundsSitesForIndex(index, lowered)
+        let gpuFacts = mergeInvariantFacts(noProvedFacts(), gpuSites)
+        let certificates = prove::elision::collectProvedRawCertificates(lowered, gpuFacts, request.target)
+        let elided = applyElision(lowered, gpuFacts)
+        ElidedReleaseResult(elided, certificates)
+      case Some(ready)
+        let lowered = if request.target.id == TargetLlvm
+          let certified = certifiedArithOrigins(ready.firModule, ready.report)
+          match lowerCheckedForCertifiedOrigins(request.executable, request.target, certified)
+            case Ok(checked)
+              checked
+            case Err(_)
+              request.executable
+          end
+        else
+          request.executable
+        end
+        let facts = releaseFactsFor(index, ready, lowered)
+        let certificates = prove::elision::collectProvedRawCertificates(lowered, facts, request.target)
+        let elided = applyElision(lowered, facts)
+        ElidedReleaseResult(elided, certificates)
+    end
+  end
+
+  function elideReleaseModuleCertified(
+    edit program: CheckedFlatProgram,
+    take request: ReleaseElisionRequest
+  ) returns ElidedReleaseResult
+    effects [alloc]
+  do
+    let proved = proveReleaseModule(edit program, request.entries, request.target)
+    return elideWithProvedCertified(program.index, proved, request)
+  end
+
+  function elideReleaseModule(edit program: CheckedFlatProgram, take request: ReleaseElisionRequest) returns MirModule
+    effects [alloc]
+  do
+    let baseline = request.executable
+    let target = request.target
+    let proved = proveReleaseModule(edit program, request.entries, target)
+    let result = elideWithProvedCertified(program.index, proved, request)
+    let verifyRequest = ir::verify::StageElidedVerifyRequest(StageLowered, target, result.certificates)
+    let report = ir::verify::verifyRewrittenRoutinesAtStage(baseline, result.module, verifyRequest)
+    if listLength(report.errors) > 0
+      return baseline
+    end
+    return result.module
+  end
+
+  -- Lowers a checked program with Tier 0 proof-based elision enabled through the
+  -- full MIR pipeline, including post-`check_lower` arithmetic and cast elision.
+  -- Retains `VerifyStandard` for release builds and proportionally verifies every
+  -- routine rewritten by elision against its exact per-site raw certificates.
+  record ElidedMirRequest
+    entries: List<String>
+    target: TargetCapabilities
+    mode: VerifyMode
+  end
+
+  function lowerFlatMirElided(
+    edit program: CheckedFlatProgram,
+    entries: List<String>,
+    target: TargetCapabilities
+  ) returns PipelineMirResult
+    effects [alloc]
+  do
+    return lowerFlatMirElidedWithMode(edit program, ElidedMirRequest(entries, target, VerifyStandard))
+  end
+
+  function lowerFlatMirElidedWithMode(
+    edit program: CheckedFlatProgram,
+    request: ElidedMirRequest
+  ) returns PipelineMirResult
+    effects [alloc]
+  do
+    if listLength(program.diagnostics) > 0
+      return MirFailed(StageLowered, InputDiagnostics(program.diagnostics))
+    end
+    let asked = LowerRequest(listClone(request.entries), request.target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take asked)
+    return match acceptLoweredWithMode(lowered, request.target, request.mode)
+      case Err(errors)
+        MirFailed(StageLowered, errors)
+      case Ok(accepted)
+        let proved = proveReleaseModule(edit program, request.entries, request.target)
+        let facts = match proved
+          case None
+            noProvedFacts()
+          case Some(ready)
+            releaseFactsFor(program.index, ready, accepted.module)
+        end
+        match compileLoweredWithMode(accepted, PipelineRequest(listClone(request.entries), request.target, facts), request.mode)
+          case MirFailed(stage, errors)
+            MirFailed(stage, errors)
+          case MirReady(checked)
+            let postRequest = ReleaseElisionRequest(listClone(request.entries), request.target, checked)
+            let elided = elideWithProvedCertified(program.index, proved, postRequest)
+            if request.mode != VerifyDisabled
+              let verifyRequest = ir::verify::ElidedVerifyRequest(request.target, elided.certificates)
+              let postReport = ir::verify::verifyRewrittenRoutines(checked, elided.module, verifyRequest)
+              if listLength(postReport.errors) > 0
+                return MirFailed(StageChecked, VerificationErrors(postReport.errors))
+              end
+            end
+            MirReady(elided.module)
+        end
+    end
+  end
+end

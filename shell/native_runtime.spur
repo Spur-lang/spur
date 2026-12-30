@@ -1,0 +1,409 @@
+namespace shell.native_entry
+  use util::text
+
+  use shell::proc
+
+  use shell::standard_library
+
+  use shell::symbol_cache
+
+  -- The compiled test runtime is kept in this folder, if there is a safe one.
+  extern function nativeRuntimeCache() returns Int effects [ffi]
+
+  extern function nativeSourceHash(folder: StrSlice) returns Int effects [ffi]
+
+  extern function nativeKeptFile(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeKeepFile(source: StrSlice, path: StrSlice) returns Int effects [ffi]
+
+  -- A file of the runtime. `$SPUR_RUNTIME` names it, or it lies in the current
+  -- folder or beside the compiler. Empty when `fileName` is in none of them.
+  private function runtimeFile(executablePath: String, fileName: String) returns String effects [alloc, ffi]
+  do
+    var roots: List<String> = listNew()
+    let chosen = environmentText("SPUR_RUNTIME")
+    if chosen != ""
+      listPush(edit roots, chosen)
+    else
+      let folder = parentFolder(executablePath)
+      listPush(edit roots, "runtime")
+      listPush(edit roots, normalizePath(joinPath(folder, "../runtime")))
+      listPush(edit roots, normalizePath(joinPath(folder, "../share/spur/runtime")))
+    end
+    for index in 0..listLength(roots)
+      let path = joinPath(listGet(roots, index), fileName)
+      if nativeFileStamp(asStrSlice(path)) != 0
+        return path
+      end
+    end
+    return ""
+  end
+
+  -- Parameters for emitting a pure-SPUR runtime object.
+  record SlabEmitRequest
+    executablePath: String
+    triple: String
+    outputPath: String
+    verifyMode: ir::verify_state::VerifyMode
+    builtinRuntime: Bool
+  end
+
+  -- Metadata for one pure-SPUR runtime ABI module.
+  private record RuntimeAbiEntry
+    moduleName: String
+    objectName: String
+  end
+
+  -- Ordered list of all 10 pure-SPUR runtime ABI modules.
+  private function runtimeAbiEntries() returns List<RuntimeAbiEntry> effects [alloc]
+  do
+    var entries: List<RuntimeAbiEntry> = listNew()
+    listPush(edit entries, RuntimeAbiEntry("slab_abi", "spur_runtime_slab_spur"))
+    listPush(edit entries, RuntimeAbiEntry("glue_abi", "spur_runtime_glue_spur"))
+    listPush(edit entries, RuntimeAbiEntry("fiber_abi", "spur_runtime_fiber_spur"))
+    listPush(edit entries, RuntimeAbiEntry("containers_abi", "spur_runtime_containers_spur"))
+    listPush(edit entries, RuntimeAbiEntry("fiber_ctx_abi", "spur_runtime_fiber_ctx_spur"))
+    listPush(edit entries, RuntimeAbiEntry("channel_abi", "spur_runtime_channel_spur"))
+    listPush(edit entries, RuntimeAbiEntry("scope_abi", "spur_runtime_scope_spur"))
+    listPush(edit entries, RuntimeAbiEntry("reactor_abi", "spur_runtime_reactor_spur"))
+    listPush(edit entries, RuntimeAbiEntry("values_abi", "spur_runtime_values_spur"))
+    listPush(edit entries, RuntimeAbiEntry("slots_abi", "spur_runtime_slots_spur"))
+    return entries
+  end
+
+  -- Ordered list of the 4 grouped pure-SPUR runtime units.
+  private function runtimeGroupNames() returns List<String> effects [alloc]
+  do
+    return words("runtime_core runtime_collections runtime_values runtime_os")
+  end
+
+  -- Module names for one grouped pure-SPUR runtime unit.
+  private function runtimeGroupModules(triple: String, groupName: String) returns List<String> effects [alloc]
+  do
+    if groupName == "runtime_core"
+      return words("runtime_core_arena runtime_core_bridges runtime_core_counts runtime_core_format runtime_core_handles runtime_core_io runtime_core_lifecycle runtime_core_own runtime_core_reclaim runtime_core_release runtime_core_share runtime_core_slab runtime_core_state runtime_core_storage runtime_core_strings")
+    end
+    if groupName == "runtime_collections"
+      return words("runtime_collections_helpers runtime_collections_list runtime_collections_list_slots runtime_collections_map runtime_collections_map_index runtime_collections_ordered runtime_collections_str")
+    end
+    if groupName == "runtime_values"
+      return words("runtime_values_dec runtime_values_queue")
+    end
+    var osModules = words("epoch_wake host_interface runtime_os_blocking runtime_os_chan runtime_os_cli_fs runtime_os_handles runtime_os_net runtime_os_net_names runtime_os_net_wait runtime_os_platform runtime_os_process runtime_os_process_io runtime_os_process_wait runtime_os_reactor runtime_os_sanitizer runtime_os_sched runtime_os_scope runtime_os_select runtime_os_sockets runtime_os_stack runtime_os_start runtime_os_timer runtime_os_trim runtime_os_worker")
+    if containsText(triple, "apple") or containsText(triple, "darwin")
+      listPush(edit osModules, "runtime_os_poller_kqueue")
+    else
+      listPush(edit osModules, "runtime_os_poller_epoll")
+    end
+    return osModules
+  end
+
+  -- Parameters for resolving the sources of one grouped pure-SPUR runtime unit.
+  private record RuntimeGroupRequest
+    executablePath: String
+    triple: String
+    groupName: String
+  end
+
+  -- Resolves every module in a pure-SPUR runtime group, or empty if any file is missing.
+  private function runtimeGroupSources(request: RuntimeGroupRequest) returns List<String> effects [alloc, ffi]
+  do
+    let names = runtimeGroupModules(request.triple, request.groupName)
+    var paths: List<String> = listNew()
+    for index in 0..listLength(names)
+      let path = runtimeFile(request.executablePath, "spur/" + listGet(names, index) + ".spur")
+      if path == ""
+        return listNew()
+      end
+      listPush(edit paths, path)
+    end
+    return paths
+  end
+
+  -- Pure-SPUR runtime single-module source list for `moduleName`, or empty if absent.
+  private function abiRuntimeSources(executablePath: String, moduleName: String) returns List<String> effects [alloc, ffi]
+  do
+    let path = runtimeFile(executablePath, "spur/" + moduleName + ".spur")
+    if path == ""
+      return listNew()
+    end
+    return oneText(path)
+  end
+
+  -- Hash of the `runtime/spur` folder containing the pure-SPUR runtime sources, or 0 if absent.
+  private function slabSourceHash(sources: List<String>) returns Int effects [alloc, ffi]
+  do
+    if listLength(sources) == 0
+      return 0
+    end
+    let slabFolder = parentFolder(listGet(sources, 0))
+    return nativeSourceHash(asStrSlice(slabFolder))
+  end
+
+  -- Pure-SPUR runtime directory (`runtime/spur`), or empty if absent.
+  private function runtimeSpurFolder(executablePath: String) returns String effects [alloc, ffi]
+  do
+    let probe = runtimeFile(executablePath, "spur/slab_abi.spur")
+    if probe == ""
+      return ""
+    end
+    return parentFolder(probe)
+  end
+
+  -- CLI flag that propagates a resolved `VerifyMode` to runtime emit subprocesses.
+  private function slabVerifyFlag(mode: ir::verify_state::VerifyMode) returns String
+  do
+    if mode == ir::verify_state::VerifyDisabled
+      return "--no-verify"
+    else if mode == ir::verify_state::VerifyStrict
+      return "--verify-mir=strict"
+    end
+    return "--verify-mir=standard"
+  end
+
+  -- Resolves a `TestBuild`'s `VerifyMode` against an `SPUR_VERIFY_MIR` environment value.
+  function resolvedTestVerifyMode(build: TestBuild, environmentValue: String) returns ir::verify_state::VerifyMode
+  do
+    if build.verifyExplicit
+      return build.verifyMode
+    end
+    return ir::verify_state::parseVerifyMode(environmentValue, build.verifyMode)
+  end
+
+  -- Command words that compile a pure-SPUR runtime unit to LLVM IR.
+  function emitSlabIrWords(request: SlabEmitRequest, sources: List<String>) returns List<String> effects [alloc]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, request.executablePath)
+    listPush(edit command, "emit")
+    listPush(edit command, "llvm")
+    listPush(edit command, "--elide-proved")
+    if request.builtinRuntime
+      listPush(edit command, "--builtin-runtime")
+    end
+    listPush(edit command, slabVerifyFlag(request.verifyMode))
+    listPush(edit command, "--triple")
+    listPush(edit command, request.triple)
+    for index in 0..listLength(sources)
+      listPush(edit command, listGet(sources, index))
+    end
+    listPush(edit command, "-o")
+    listPush(edit command, request.outputPath)
+    return command
+  end
+
+  -- Shared command and output lists for staging pure-SPUR runtime objects.
+  private record AbiStageBatch
+    emits: List<HostCommand>
+    compiles: List<HostCommand>
+    outputs: List<String>
+    builtinRuntime: Bool
+  end
+
+  -- Source list and object basename for one pure-SPUR runtime unit.
+  private record AbiStageTarget
+    sources: List<String>
+    objectName: String
+  end
+
+  -- Parameters for queueing one pure-SPUR runtime emit+compile step.
+  private record RuntimeQueueTask
+    executablePath: String
+    triple: String
+    irFlags: String
+    irPath: String
+    objectPath: String
+    outputEntry: String
+    verifyMode: ir::verify_state::VerifyMode
+  end
+
+  private function queueRuntimeUnit(edit batch: AbiStageBatch, task: RuntimeQueueTask, sources: List<String>) effects [alloc]
+  do
+    let emitWords = emitSlabIrWords(SlabEmitRequest(task.executablePath, task.triple, task.irPath, task.verifyMode, batch.builtinRuntime), sources)
+    listPush(edit batch.emits, HostCommand(emitWords, "", "", 1200))
+    listPush(edit batch.compiles, compileStep(CompileTask(task.irFlags, task.irPath, task.objectPath)))
+    listPush(edit batch.outputs, task.outputEntry)
+  end
+
+  -- Resolves all ABI modules and pure-SPUR runtime groups, or None if any source is missing.
+  private function runtimeStageTargets(executablePath: String, triple: String) returns Option<List<AbiStageTarget>>
+    effects [alloc, ffi]
+  do
+    var targets: List<AbiStageTarget> = listNew()
+    let entries = runtimeAbiEntries()
+    for index in 0..listLength(entries)
+      let entry = listGet(entries, index)
+      let sources = abiRuntimeSources(executablePath, entry.moduleName)
+      if listLength(sources) == 0
+        return None
+      end
+      listPush(edit targets, AbiStageTarget(sources, entry.objectName))
+    end
+    let groups = runtimeGroupNames()
+    for index in 0..listLength(groups)
+      let groupName = listGet(groups, index)
+      let sources = runtimeGroupSources(RuntimeGroupRequest(executablePath, triple, groupName))
+      if listLength(sources) == 0
+        return None
+      end
+      listPush(edit targets, AbiStageTarget(sources, "spur_" + groupName))
+    end
+    return Some(targets)
+  end
+
+  -- Queues a pure-SPUR runtime unit into `batch` for `useRuntime`.
+  private function stageAbiObject(edit session: SymbolSession, edit batch: AbiStageBatch, target: AbiStageTarget) returns Bool
+    effects [alloc, ffi]
+  do
+    if listLength(target.sources) == 0
+      session.report.failure = "the build needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+      return false
+    end
+    let modulePart = stagedObject(session.store, target.objectName)
+    let task = RuntimeQueueTask(session.build.executablePath, session.target.triple, runtimeCompileFlags(session.build.sizeMode, not session.build.noDeadStrip, session.target.triple), modulePart + ".ll", modulePart, modulePart, symbolVerifyMode(session.build))
+    queueRuntimeUnit(edit batch, task, target.sources)
+    return true
+  end
+
+  -- Stages all ABI modules and pure-SPUR runtime groups into `batch` for `useRuntime`.
+  private function stageAllRuntimeObjects(edit session: SymbolSession, edit batch: AbiStageBatch) returns Bool
+    effects [alloc, ffi]
+  do
+    match runtimeStageTargets(session.build.executablePath, session.target.triple)
+      case None
+        session.report.failure = "the build needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+        return false
+      case Some(targets)
+        for index in 0..listLength(targets)
+          if not stageAbiObject(edit session, edit batch, listGet(targets, index))
+            return false
+          end
+        end
+        return true
+    end
+  end
+
+  -- Queues a pure-SPUR runtime unit into `batch` for `planRuntime`.
+  private function planAbiObject(edit build: TestBuild, edit batch: AbiStageBatch, target: AbiStageTarget) returns Bool
+    effects [alloc, ffi]
+  do
+    if listLength(target.sources) == 0
+      build.failure = "--native needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+      return false
+    end
+    let moduleIr = joinPath(build.folder, target.objectName + ".ll")
+    let moduleObject = joinPath(build.folder, target.objectName + ".o")
+    let verifyMode = resolvedTestVerifyMode(build, environmentText("SPUR_VERIFY_MIR"))
+    let task = RuntimeQueueTask(build.executablePath, build.triple, "-x ir -O2 --target=" + build.triple, moduleIr, moduleObject, moduleObject, verifyMode)
+    queueRuntimeUnit(edit batch, task, target.sources)
+    return true
+  end
+
+  -- Plans all ABI modules and pure-SPUR runtime groups into `batch` for `planRuntime`.
+  private function planAllRuntimeObjects(edit build: TestBuild, edit batch: AbiStageBatch) returns Bool effects [alloc, ffi]
+  do
+    match runtimeStageTargets(build.executablePath, build.triple)
+      case None
+        build.failure = "--native needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+        return false
+      case Some(targets)
+        for index in 0..listLength(targets)
+          if not planAbiObject(edit build, edit batch, listGet(targets, index))
+            return false
+          end
+        end
+        return true
+    end
+  end
+
+  -- One precompiled pure-SPUR runtime object when it is already kept, or the parts
+  -- that build it and the path where `keepRuntime` will save the joined result.
+  private record RuntimeObject
+    kept: String
+    parts: List<String>
+  end
+
+  -- Uses the kept pure-SPUR test runtime when its sources match, or plans the build.
+  private function planRuntime(edit build: TestBuild, edit commands: List<HostCommand>) returns RuntimeObject effects [alloc, ffi]
+  do
+    let folder = runtimeSpurFolder(build.executablePath)
+    let runnerSources = abiRuntimeSources(build.executablePath, "runtime_test_runner")
+    if folder == "" or listLength(runnerSources) == 0
+      build.failure = "--native needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+      return RuntimeObject("", listNew())
+    end
+    var planBatch = AbiStageBatch(listNew(), commands, listNew(), compilerSupportsBuiltinRuntime(build.executablePath, joinPath(folder, "slab_abi.spur")))
+    if not planAllRuntimeObjects(edit build, edit planBatch) or not planAbiObject(edit build, edit planBatch, AbiStageTarget(runnerSources, "spur_test_runner"))
+      return RuntimeObject("", listNew())
+    end
+    if not runBuildStep(edit build, planBatch.emits)
+      return RuntimeObject("", listNew())
+    end
+    commands = planBatch.compiles
+    return RuntimeObject("", planBatch.outputs)
+  end
+
+  -- Joins the parts and keeps the result. When that fails the parts still link.
+  private function keepRuntime(runtime: RuntimeObject, folder: String) effects [alloc, ffi]
+  do
+    if runtime.kept == ""
+      return
+    end
+    let joined = joinPath(folder, "spur_test_rt.o")
+    var command = words("clang -nostdlib -r -o")
+    listPush(edit command, joined)
+    for index in 0..listLength(runtime.parts)
+      listPush(edit command, listGet(runtime.parts, index))
+    end
+    let result = listGet(runHostCommands(oneCommand(command), 0), 0)
+    if result.exitCode == Some(0)
+      publishJoinedTestRuntime(joined, runtime.kept)
+    end
+  end
+
+  -- Adds the pure-SPUR runtime to the libraries, as one object keyed by `runtime/spur` and compiler stamp.
+  -- @sace-calls storeObjects
+  private function useRuntime(edit session: SymbolSession, label: String, includeTestRunner: Bool) returns Bool
+    effects [alloc, ffi]
+  do
+    let folder = runtimeSpurFolder(session.build.executablePath)
+    if folder == ""
+      session.report.failure = "the build needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+      return false
+    end
+    let runnerSources = if includeTestRunner
+      abiRuntimeSources(session.build.executablePath, "runtime_test_runner")
+    else
+      listNew()
+    end
+    if includeTestRunner and listLength(runnerSources) == 0
+      session.report.failure = "--native needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+      return false
+    end
+    let compiler = stampText(compilerStamp(session.build.executablePath))
+    let version = integerText(nativeSourceHash(asStrSlice(folder)))
+    let stripSuffix = if session.build.noDeadStrip
+      "-nostrip"
+    else
+      ""
+    end
+    let runnerSuffix = devRuntimeSuffix(includeTestRunner, session.build.sizeMode) + stripSuffix
+    let builtinRuntime = compilerSupportsBuiltinRuntime(session.build.executablePath, joinPath(folder, "slab_abi.spur"))
+    let key = label + "-" + session.target.triple + "-" + cacheDigest(version + "-" + compiler) + runnerSuffix
+    let cacheKey = devRuntimePolicyCacheKey(edit session, RuntimeCacheUnit("dev:" + label + runnerSuffix, builtinRuntime), runnerSources)
+    listPush(edit session.libraries, symbolObjectPath(session.build.cacheFolder, key))
+    if cacheKey != "" and reuseCachedRuntimeObject(edit session, key, cacheKey)
+      return true
+    end
+    var join = words("clang -nostdlib -r --target=" + session.target.triple + " -o")
+    listPush(edit join, stagedObject(session.store, key))
+    var stageBatch = AbiStageBatch(listNew(), listNew(), join, builtinRuntime)
+    if not stageAllRuntimeObjects(edit session, edit stageBatch) or includeTestRunner and not stageAbiObject(edit session, edit stageBatch, AbiStageTarget(runnerSources, "spur_test_runner"))
+      return false
+    end
+    if not runSymbolStep(edit session, stageBatch.emits) or not runSymbolStep(edit session, stageBatch.compiles) or not runSymbolStep(edit session, oneCommand(stageBatch.outputs))
+      return false
+    end
+    return storeAndPublishRuntimeObject(edit session, key, cacheKey)
+  end
+end

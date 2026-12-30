@@ -1,0 +1,203 @@
+namespace backends.text.c11_heap_tests
+  use util::text
+
+  use backends::text::c11
+
+  use backends::text::test_kit
+
+  private function mustEmitHeap(source: String, entries: String, enableHeap: Bool) returns C11HeapArtifacts effects [alloc]
+  do
+    return match emitC11WithHeapOptions(compiledModule(source, entries), c11HeapOptions(enableHeap))
+      case Ok(artifacts)
+        artifacts
+      case Err(reason)
+        assertEq("", reason)
+        C11HeapArtifacts("", "", "")
+    end
+  end
+
+  test "C11 default embedded mode stays 100 percent zero-malloc and rejects heap containers" effects [alloc]
+  do
+    let pureSource = "function step(value: Int32) returns Int32\ndo\n  return value + 1\nend\n"
+    let embedded = mustEmitHeap(pureSource, "step", false)
+    assertEq(embedded.heapRuntimeHeader, "")
+    assert(not containsText(embedded.source, "malloc"))
+    assert(not containsText(embedded.source, "<stdlib.h>"))
+    assert(not containsText(embedded.source, "spur_cow_rt.h"))
+
+    let heapSource = "function build() returns Int effects [alloc]\ndo\n  var items: List<Int> = listNew()\n  let _ = listPush(edit items, 7)\n  return listLength(items)\nend\n"
+    match emitC11WithHeapOptions(compiledModule(heapSource, "build"), c11HeapOptions(false))
+      case Err(reason)
+        assert(containsText(reason, "freestanding C11"))
+      case Ok(_)
+        assert(false)
+    end
+
+    -- Independent top-level rejections when --heap is off (Pool, Set, Queue, Id).
+    let poolSource = "function usePool() returns Int effects [alloc]\ndo\n  var pool: Pool<Int> = poolNew()\n  let slotId = poolAlloc(edit pool, 42)\n  return poolGet(pool, slotId)\nend\n"
+    match emitC11Source(compiledModule(poolSource, "usePool"))
+      case Err(reason)
+        assert(containsText(reason, "Pool"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(poolSource, "usePool", true).source, "spur_runtime_pool_alloc("))
+
+    let setSource = "function useSet() returns Int effects [alloc]\ndo\n  var items: Set<Int> = setNew()\n  let _ = setInsert(edit items, 1)\n  return setLength(items)\nend\n"
+    match emitC11Source(compiledModule(setSource, "useSet"))
+      case Err(reason)
+        assert(containsText(reason, "Set"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(setSource, "useSet", true).source, "spur_runtime_set_insert("))
+
+    let queueSource = "function useQueue() returns Int effects [alloc]\ndo\n  var queue: Queue<Int> = queueNew()\n  let _ = queuePush(edit queue, 2)\n  return queuePop(edit queue)\nend\n"
+    match emitC11Source(compiledModule(queueSource, "useQueue"))
+      case Err(reason)
+        assert(containsText(reason, "Queue"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(queueSource, "useQueue", true).source, "spur_runtime_queue_push("))
+
+    let idSource = "function keepId(token: Id<Int>) returns Id<Int>\ndo\n  return token\nend\n"
+    match emitC11Source(compiledModule(idSource, "keepId"))
+      case Err(reason)
+        assert(containsText(reason, "Id"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(idSource, "keepId", true).source, "spur_handle"))
+
+    -- Independent nested container rejections when --heap is off (MIR List<Pool<Int>>, Map<String, Set<Int>>, Own<Queue<Int>>, List<Option<Id<Int>>>).
+    let word = types::mir::MirTypeInteger(types::mir::MirInt64)
+    let poolType = types::mir::MirTypeContainer("Pool", types::mir::MirCons(own(word), own(types::mir::MirNil)))
+    let listPoolType = types::mir::MirTypeContainer("List", types::mir::MirCons(own(poolType), own(types::mir::MirNil)))
+    let zero = types::mir::MirExpression(types::mir::MirExpressionInteger(0), word)
+    let mirListPool = types::mir::MirModule(types::mir::MirNil, types::mir::MirNil, types::mir::MirNil, types::mir::MirCons(own(types::mir::MirFunction("takeListPool", types::mir::MirCons(own(types::mir::MirParameter("items", listPoolType, types::mir::MirModeRead)), own(types::mir::MirNil)), word, kernels::effect::effectNone(), types::mir::MirCons(own(types::mir::MirReturn(Some(zero))), own(types::mir::MirNil)), None, types::mir::mirOriginUser())), own(types::mir::MirNil)), listNew())
+    match emitC11Source(mirListPool)
+      case Err(reason)
+        assert(containsText(reason, "Pool"))
+      case Ok(_)
+        assert(false)
+    end
+    match emitC11WithHeapOptions(mirListPool, c11HeapOptions(true))
+      case Ok(artifacts)
+        assert(containsText(artifacts.source, "spur_handle"))
+      case Err(_)
+        assert(false)
+    end
+
+    let nestedMapSet = "function takeNested(table: Map<String, Set<Int>>) returns Int\ndo\n  return mapLength(table)\nend\n"
+    match emitC11Source(compiledModule(nestedMapSet, "takeNested"))
+      case Err(reason)
+        assert(containsText(reason, "Set"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(nestedMapSet, "takeNested", true).source, "spur_runtime_map_len("))
+
+    let nestedOwnQueue = "function takeNested(boxed: Own<Queue<Int>>) returns Int\ndo\n  return 0\nend\n"
+    match emitC11Source(compiledModule(nestedOwnQueue, "takeNested"))
+      case Err(reason)
+        assert(containsText(reason, "Queue"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(nestedOwnQueue, "takeNested", true).source, "spur_handle"))
+
+    let nestedOptionId = "function takeNested(items: List<Option<Id<Int>>>) returns Int\ndo\n  return listLength(items)\nend\n"
+    match emitC11Source(compiledModule(nestedOptionId, "takeNested"))
+      case Err(reason)
+        assert(containsText(reason, "Id"))
+      case Ok(_)
+        assert(false)
+    end
+    assert(containsText(mustEmitHeap(nestedOptionId, "takeNested", true).source, "spur_runtime_list_len("))
+  end
+
+  test "C11 opt-in --heap emits self-contained spur_cow_rt.h and CoW List, Map, Bytes, Set, Queue, and Pool" effects [alloc]
+  do
+    let source = "function exerciseHeap() returns Int effects [alloc]\ndo\n  var items: List<Int> = listNew()\n  let _ = listPush(edit items, 10)\n  var copiedList = items\n  let _ = listPush(edit copiedList, 11)\n  var table: Map<String, Int> = mapNew()\n  let _ = mapSet(edit table, \"alpha\", 20)\n  var copiedMap = table\n  let _ = mapSet(edit copiedMap, \"alpha\", 25)\n  var buffer = bytesNew()\n  let _ = bytesPush(edit buffer, 65)\n  var copiedBuffer = buffer\n  let _ = bytesPush(edit copiedBuffer, 66)\n  var unique: Set<Int> = setNew()\n  let _ = setInsert(edit unique, 5)\n  var copiedSet = unique\n  let _ = setInsert(edit copiedSet, 6)\n  var queue: Queue<Int> = queueNew()\n  let _ = queuePush(edit queue, 30)\n  var copiedQueue = queue\n  let front = queuePop(edit copiedQueue)\n  var pool: Pool<Int> = poolNewBounded(2)\n  let firstId = poolAlloc(edit pool, 40)\n  var copiedPool = pool\n  let _ = poolFree(edit copiedPool, firstId)\n  let aliveOriginal = poolIsLive(pool, firstId)\n  let aliveCopied = poolIsLive(copiedPool, firstId)\n  let secondId = poolAlloc(edit copiedPool, 50)\n  var total = listLength(items) + listLength(copiedList) + mapGet(table, \"alpha\") + mapGet(copiedMap, \"alpha\") + bytesLength(buffer) + bytesLength(copiedBuffer) + setLength(unique) + setLength(copiedSet) + front + queuePeek(queue) + poolGet(pool, firstId) + poolGet(copiedPool, secondId)\n  if aliveOriginal and not aliveCopied\n    total = total + 1\n  end\n  return total\nend\n"
+    let artifacts = mustEmitHeap(source, "exerciseHeap", true)
+    assert(containsText(artifacts.source, "#include \"spur_cow_rt.h\""))
+    assert(not containsText(artifacts.source, "#include \"spur_rt.h\""))
+    assert(containsText(artifacts.source, "spur_cow_list("))
+    assert(containsText(artifacts.source, "spur_cow_map("))
+    assert(containsText(artifacts.source, "spur_cow_bytes("))
+    assert(containsText(artifacts.source, "spur_cow_set("))
+    assert(containsText(artifacts.source, "spur_cow_queue("))
+    assert(containsText(artifacts.source, "spur_cow_pool("))
+    assert(containsText(artifacts.heapRuntimeHeader, "#ifndef SPUR_COW_RT_H"))
+    assert(containsText(artifacts.heapRuntimeHeader, "spur_cow_mul_size"))
+    assert(containsText(artifacts.heapRuntimeHeader, "spur_cow_add_size"))
+    assert(containsText(artifacts.heapRuntimeHeader, "UINT64_MAX"))
+    assert(containsText(artifacts.heapRuntimeHeader, "UINT32_MAX"))
+    assert(containsText(artifacts.heapRuntimeHeader, "spur_runtime_bytes_utf8_count"))
+    assert(containsText(artifacts.heapRuntimeHeader, "spur_runtime_str_from_i64"))
+    assert(containsText(artifacts.heapRuntimeHeader, "spur_runtime_str_from_u128"))
+  end
+
+  test "C11 --heap attaches hooks to bounded Pool, unboxes Queue pop, scrubs Secret Own safely, and rejects Decimal" effects [alloc]
+  do
+    let source = "record Packet\n  label: String\n  weight: Int\nend\n\nfunction exerciseOwnership() returns Int effects [alloc]\ndo\n  var pool: Pool<String> = poolNewBounded(2)\n  let slotId = poolAlloc(edit pool, \"alpha\")\n  var clonedPool = pool\n  let _ = poolSet(edit clonedPool, slotId, \"beta\")\n  var queue: Queue<Packet> = queueNew()\n  let _ = queuePush(edit queue, Packet(label: \"pkt\", weight: 9))\n  let popped = queuePop(edit queue)\n  let vault: Secret<Own<Packet>> = secret(own(Packet(label: \"top-secret\", weight: 77)))\n  let _ = vault\n  var raw = bytesFromString(\"ab\")\n  let rawCopy = raw\n  let _ = bytesAppend(edit raw, rawCopy)\n  let utf8Count = bytesUtf8CodepointCount(raw)\n  let formatted = intToString(popped.weight)\n  return stringLength(poolGet(pool, slotId)) + stringLength(poolGet(clonedPool, slotId)) + stringLength(popped.label) + utf8Count + stringLength(formatted)\nend\n"
+    let artifacts = mustEmitHeap(source, "exerciseOwnership", true)
+    assert(containsText(artifacts.source, "spur_pool_new_bounded_handle("))
+    assert(containsText(artifacts.source, "spur_unbox_take_"))
+    assert(not containsText(artifacts.source, "extern int64_t spur_runtime_str_from_i64"))
+
+    let decimalSource = "function money(units: Int) returns Decimal effects [alloc]\ndo\n  return (units as Decimal) * 1.25\nend\n"
+    match emitC11WithHeapOptions(compiledModule(decimalSource, "money"), c11HeapOptions(true))
+      case Err(reason)
+        assert(containsText(reason, "Decimal"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "C11 validates Slice and Array element types even after same-slug handle cache hit" effects [alloc]
+  do
+    let word = types::mir::MirTypeInteger(types::mir::MirInt64)
+    let wordList = types::mir::MirTypeContainer("List", types::mir::MirCons(own(word), own(types::mir::MirNil)))
+    let wordPool = types::mir::MirTypeContainer("Pool", types::mir::MirCons(own(word), own(types::mir::MirNil)))
+    let zero = types::mir::MirExpression(types::mir::MirExpressionInteger(0), word)
+    let returnZero = types::mir::MirCons(own(types::mir::MirReturn(Some(zero))), own(types::mir::MirNil))
+
+    -- 1. Slice<List<Int>> emitted BEFORE Slice<Pool<Int>> (both share C slug `slice_handle`).
+    let sliceList = types::mir::MirTypeSlice(own(wordList))
+    let slicePool = types::mir::MirTypeSlice(own(wordPool))
+    let sliceParameters = types::mir::MirCons(own(types::mir::MirParameter("first", sliceList, types::mir::MirModeRead)), own(types::mir::MirCons(own(types::mir::MirParameter("second", slicePool, types::mir::MirModeRead)), own(types::mir::MirNil))))
+    let sliceModule = types::mir::MirModule(types::mir::MirNil, types::mir::MirNil, types::mir::MirNil, types::mir::MirCons(own(types::mir::MirFunction("sliceCollide", sliceParameters, word, kernels::effect::effectNone(), returnZero, None, types::mir::mirOriginUser())), own(types::mir::MirNil)), listNew())
+    match emitC11Source(sliceModule)
+      case Err(reason)
+        assert(containsText(reason, "Pool"))
+      case Ok(_)
+        assert(false)
+    end
+    match emitC11WithHeapOptions(sliceModule, c11HeapOptions(true))
+      case Ok(artifacts)
+        assert(containsText(artifacts.source, "spur_slice_handle"))
+      case Err(_)
+        assert(false)
+    end
+
+    -- 2. Array<List<Int>, 2> emitted BEFORE Array<Pool<Int>, 2> (both share C slug `array_2_handle`).
+    let arrayList = types::mir::MirTypeArray(own(wordList), 2)
+    let arrayPool = types::mir::MirTypeArray(own(wordPool), 2)
+    let arrayParameters = types::mir::MirCons(own(types::mir::MirParameter("first", arrayList, types::mir::MirModeRead)), own(types::mir::MirCons(own(types::mir::MirParameter("second", arrayPool, types::mir::MirModeRead)), own(types::mir::MirNil))))
+    let arrayModule = types::mir::MirModule(types::mir::MirNil, types::mir::MirNil, types::mir::MirNil, types::mir::MirCons(own(types::mir::MirFunction("arrayCollide", arrayParameters, word, kernels::effect::effectNone(), returnZero, None, types::mir::mirOriginUser())), own(types::mir::MirNil)), listNew())
+    match emitC11Source(arrayModule)
+      case Err(reason)
+        assert(containsText(reason, "Pool"))
+      case Ok(_)
+        assert(false)
+    end
+    match emitC11WithHeapOptions(arrayModule, c11HeapOptions(true))
+      case Ok(artifacts)
+        assert(containsText(artifacts.source, "spur_arr2_handle"))
+      case Err(_)
+        assert(false)
+    end
+  end
+end

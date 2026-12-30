@@ -1,0 +1,327 @@
+namespace runtime.spur.runtime_core_storage
+  -- Pure-SPUR CoW detach, bounds checks, and buffer allocation helpers.
+  -- Zero traps (`@spur_runtime_has_arith_error`, `@spur_runtime_set_trap`), zero `spur_literals`.
+
+  extern function memcpy(destination: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function clone_keys(map: UInt64) returns Bool effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3aslab_5fabi_3a_3aslabCellHome(cellAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3aslots_5fabi_3a_3aslotsInBounds(index: UInt64, length: UInt64) returns UInt64
+    effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3aslots_5fabi_3a_3aslotsValidRange(
+    startIndex: UInt64,
+    endIndex: UInt64,
+    length: UInt64
+  ) returns UInt64
+    effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3aslots_5fabi_3a_3aslotsDetachBlocked(
+    isShared: UInt8,
+    aliases: UInt32,
+    references: UInt32
+  ) returns UInt64
+    effects [ffi]
+
+  extern function runtime_core_set_trap(code: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_thread_state() returns UInt64 effects [ffi]
+
+  extern function runtime_core_thread_state_peek() returns UInt64 effects [ffi]
+
+  extern function runtime_core_allocate_block(kind: UInt64, width: UInt64, byteCount: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_recycle(block: UInt64) effects [ffi]
+
+  extern function runtime_core_reserve(block: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_require_block(handle: UInt64, kind: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_bind_new(block: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_visit_payload(block: UInt64, visit: UInt64) effects [ffi]
+
+  extern function runtime_core_destroy_block(block: UInt64) effects [ffi]
+
+  extern function grow_buffer(block: UInt64, count: UInt64) returns Bool effects [ffi]
+
+  extern function last_shared_owner(countAddress: UInt64, lastCount: UInt32) returns Bool effects [ffi]
+
+  extern function last_shared_block_owner(countAddress: UInt64) returns Bool effects [ffi]
+
+  private function widenByteRuntimeCoreStorage(value: UInt8) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function widenWordRuntimeCoreStorage(value: UInt32) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function redirectHandle(handle: UInt64, copyBlock: UInt64) effects [ffi, hw]
+  do
+    let cell = wrappingSub(handle, 1 as UInt64)
+    unsafe do
+      ptrWrite<UInt64>(cell, copyBlock)
+      if ptrRead<UInt8>(wrappingAdd(cell, 13 as UInt64)) != 0 as UInt8
+        let slab = spur_fn_runtime_3a_3aspur_3a_3aslab_5fabi_3a_3aslabCellHome(cell)
+        let state = runtime_core_thread_state_peek()
+        if state != 0 as UInt64 and ptrRead<UInt64>(wrappingAdd(slab, 8 as UInt64)) == ptrRead<UInt64>(state)
+          ptrWrite<UInt8>(wrappingAdd(cell, 13 as UInt64), 0 as UInt8)
+        end
+      end
+    end
+  end
+
+  private function reclaimSharedBlock(handle: UInt64, block: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      let flags = atomicLoad<UInt8>(wrappingAdd(block, 46 as UInt64), Relaxed)
+      var marks: UInt8 = 4 as UInt8
+      let state = runtime_core_thread_state_peek()
+      let localOwner = if state != 0 as UInt64
+        ptrRead<UInt64>(state)
+      else
+        0 as UInt64
+      end
+      let homeOwner = if flags & 2 as UInt8 != 0 as UInt8
+        localOwner
+      else
+        let slab = spur_fn_runtime_3a_3aspur_3a_3aslab_5fabi_3a_3aslabCellHome(block)
+        ptrRead<UInt64>(wrappingAdd(slab, 8 as UInt64))
+      end
+      if homeOwner == localOwner
+        marks = marks | 8 as UInt8
+      end
+      atomicStore<UInt32>(wrappingAdd(block, 40 as UInt64), 1 as UInt32, Relaxed)
+      let _ = atomicFetchAnd<UInt8>(wrappingAdd(block, 46 as UInt64), wrappingSub(255 as UInt8, marks), Relaxed)
+      redirectHandle(handle, block)
+      block
+    end
+  end
+
+  private function finishDetachRelease(block: UInt64, shared: UInt64) effects [ffi, hw]
+  do
+    unsafe do
+      var isLast = false
+      if shared != 0 as UInt64
+        let result = if last_shared_block_owner(wrappingAdd(block, 40 as UInt64))
+          1 as UInt64
+        else
+          0 as UInt64
+        end
+        isLast = result & 255 as UInt64 != 0 as UInt64
+      else
+        let currentReferences = ptrRead<UInt32>(wrappingAdd(block, 40 as UInt64))
+        if currentReferences != 2147483648 as UInt32
+          let nextReferences = wrappingSub(currentReferences, 1 as UInt32)
+          ptrWrite<UInt32>(wrappingAdd(block, 40 as UInt64), nextReferences)
+          isLast = nextReferences == 0 as UInt32
+        end
+      end
+      if isLast
+        runtime_core_destroy_block(block)
+      end
+    end
+  end
+
+  export "detach_shared" function detachShared(handle: UInt64, block: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    -- @sace-calls finishDetachRelease
+    -- @sace-calls reclaimSharedBlock
+    -- @sace-calls redirectHandle
+    return unsafe do
+      let aliasesAddress = wrappingAdd(wrappingSub(handle, 1 as UInt64), 8 as UInt64)
+      let flags = atomicLoad<UInt8>(wrappingAdd(block, 46 as UInt64), Relaxed)
+      let shared = flags & 4 as UInt8 != 0 as UInt8
+      let aliasValue = if shared
+        atomicLoad<UInt32>(aliasesAddress, Acquire)
+      else
+        atomicLoad<UInt32>(aliasesAddress, Relaxed)
+      end
+      let referenceValue = if shared
+        0 as UInt32
+      else
+        ptrRead<UInt32>(wrappingAdd(block, 40 as UInt64))
+      end
+      let sharedFlag = if shared
+        1 as UInt64
+      else
+        0 as UInt64
+      end
+      if spur_fn_runtime_3a_3aspur_3a_3aslots_5fabi_3a_3aslotsDetachBlocked(sharedFlag as UInt8, widenWordRuntimeCoreStorage(aliasValue) as UInt32, widenWordRuntimeCoreStorage(referenceValue) as UInt32) != 0 as UInt64
+        let _ = runtime_core_set_trap(1 as UInt64)
+        0 as UInt64
+      else if shared and atomicLoad<UInt32>(wrappingAdd(block, 40 as UInt64), Acquire) == 4294967295 as UInt32
+        reclaimSharedBlock(handle, block)
+      else
+        let kind = widenByteRuntimeCoreStorage(ptrRead<UInt8>(wrappingAdd(block, 44 as UInt64)))
+        let length = ptrRead<UInt64>(wrappingAdd(block, 24 as UInt64))
+        let width = ptrRead<UInt64>(wrappingAdd(block, 32 as UInt64))
+        let count = if kind == 4 as UInt64 and length == 0 as UInt64
+          1 as UInt64
+        else
+          length
+        end
+        let inlineRequest = if kind == 4 as UInt64
+          count
+        else
+          0 as UInt64
+        end
+        let copy = runtime_core_allocate_block(kind, width, inlineRequest)
+        if copy == 0 as UInt64
+          0 as UInt64
+        else if runtime_core_reserve(copy, count) == 0 as UInt64
+          runtime_core_recycle(copy)
+          0 as UInt64
+        else
+          ptrWrite<UInt64>(wrappingAdd(copy, 24 as UInt64), length)
+          ptrWrite<UInt8>(wrappingAdd(copy, 47 as UInt64), ptrRead<UInt8>(wrappingAdd(block, 47 as UInt64)))
+          let subtypeBit = flags & 16 as UInt8
+          if subtypeBit != 0 as UInt8
+            let subtypeAddress = wrappingAdd(copy, 46 as UInt64)
+            ptrWrite<UInt8>(subtypeAddress, ptrRead<UInt8>(subtypeAddress) | subtypeBit)
+          end
+          if atomicLoad<UInt8>(wrappingAdd(block, 46 as UInt64), Relaxed) & 1 as UInt8 != 0 as UInt8
+            let copyFlagsAddress = wrappingAdd(copy, 46 as UInt64)
+            ptrWrite<UInt8>(copyFlagsAddress, ptrRead<UInt8>(copyFlagsAddress) | 1 as UInt8)
+            let state = runtime_core_thread_state()
+            let copyGroup = widenByteRuntimeCoreStorage(ptrRead<UInt8>(wrappingAdd(copy, 45 as UInt64)))
+            let arena = wrappingAdd(wrappingAdd(state, 48 as UInt64), wrappingMul(copyGroup, 24 as UInt64))
+            ptrWrite<UInt8>(wrappingAdd(arena, 16 as UInt64), 1 as UInt8)
+          end
+          if length != 0 as UInt64
+            let _ = memcpy(ptrRead<UInt64>(wrappingAdd(copy, 16 as UInt64)), ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64)), wrappingMul(length, width))
+          end
+          var keysCopied = true
+          if kind == 2 as UInt64
+            let cloned = if clone_keys(copy)
+              1 as UInt64
+            else
+              0 as UInt64
+            end
+            keysCopied = cloned & 255 as UInt64 != 0 as UInt64
+          end
+          if not keysCopied
+            runtime_core_recycle(copy)
+            0 as UInt64
+          else
+            let retainHook = ptrRead<UInt64>(block)
+            if retainHook != 0 as UInt64
+              ptrWrite<UInt64>(copy, retainHook)
+              ptrWrite<UInt64>(wrappingAdd(copy, 8 as UInt64), ptrRead<UInt64>(wrappingAdd(block, 8 as UInt64)))
+              runtime_core_visit_payload(copy, retainHook)
+            end
+            redirectHandle(handle, copy)
+            finishDetachRelease(block, sharedFlag)
+            copy
+          end
+        end
+      end
+    end
+  end
+
+  export "detach" function detachBlock(handle: UInt64, kind: UInt32) returns UInt64 effects [ffi, hw]
+  do
+    let block = runtime_core_require_block(handle, widenWordRuntimeCoreStorage(kind))
+    if block == 0 as UInt64
+      return 0 as UInt64
+    end
+    let writable = unsafe do
+      atomicLoad<UInt8>(wrappingAdd(block, 46 as UInt64), Relaxed) & 4 as UInt8 == 0 as UInt8 and ptrRead<UInt32>(wrappingAdd(block, 40 as UInt64)) == 1 as UInt32
+    end
+    if writable
+      return block
+    end
+    return detachShared(handle, block)
+  end
+
+  export "in_bounds" function inBounds(block: UInt64, index: UInt64) returns Bool effects [ffi, hw]
+  do
+    if block != 0 as UInt64
+      let valid = unsafe do
+        let length = ptrRead<UInt64>(wrappingAdd(block, 24 as UInt64))
+        spur_fn_runtime_3a_3aspur_3a_3aslots_5fabi_3a_3aslotsInBounds(index, length)
+      end
+      if valid != 0 as UInt64
+        return true
+      end
+    end
+    unsafe do
+      let _ = runtime_core_set_trap(5 as UInt64)
+    end
+    return false
+  end
+
+  export "valid_range" function validRange(block: UInt64, startIndex: UInt64, endIndex: UInt64) returns Bool effects [ffi, hw]
+  do
+    if block != 0 as UInt64
+      let valid = unsafe do
+        let length = ptrRead<UInt64>(wrappingAdd(block, 24 as UInt64))
+        spur_fn_runtime_3a_3aspur_3a_3aslots_5fabi_3a_3aslotsValidRange(startIndex, endIndex, length)
+      end
+      if valid != 0 as UInt64
+        return true
+      end
+    end
+    unsafe do
+      let _ = runtime_core_set_trap(5 as UInt64)
+    end
+    return false
+  end
+
+  export "runtime_core_sized_block" function coreSizedBlock(kind: UInt64, size: UInt64, bytes: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      let block = runtime_core_allocate_block(kind, 1 as UInt64, bytes)
+      if block == 0 as UInt64
+        0 as UInt64
+      else if ptrRead<UInt8>(wrappingAdd(block, 45 as UInt64)) == 0 as UInt8
+        let grown = if grow_buffer(block, bytes)
+          1 as UInt64
+        else
+          0 as UInt64
+        end
+        if grown & 255 as UInt64 == 0 as UInt64
+          runtime_core_recycle(block)
+          0 as UInt64
+        else
+          ptrWrite<UInt64>(wrappingAdd(block, 24 as UInt64), size)
+          block
+        end
+      else
+        ptrWrite<UInt64>(wrappingAdd(block, 24 as UInt64), size)
+        block
+      end
+    end
+  end
+
+  export "runtime_core_new_buffer" function coreNewBuffer(kind: UInt64, size: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let block = coreSizedBlock(kind, size, wrappingAdd(size, 1 as UInt64))
+    if block != 0 as UInt64
+      unsafe do
+        let data = ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64))
+        ptrWrite<UInt8>(wrappingAdd(data, size), 0 as UInt8)
+      end
+    end
+    return block
+  end
+
+  export "copy_buffer" function copyBuffer(kind: UInt32, source: UInt64, size: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if size & 9223372036854775808 as UInt64 != 0 as UInt64 or size != 0 as UInt64 and source == 0 as UInt64
+      return runtime_core_set_trap(5 as UInt64)
+    end
+    let block = coreNewBuffer(widenWordRuntimeCoreStorage(kind), size)
+    if block != 0 as UInt64 and size != 0 as UInt64
+      unsafe do
+        let _ = memcpy(ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64)), source, size)
+      end
+    end
+    return runtime_core_bind_new(block)
+  end
+end

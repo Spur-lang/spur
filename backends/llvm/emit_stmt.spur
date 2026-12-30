@@ -1,0 +1,430 @@
+namespace backends.llvm.emit_stmt
+  use types::mir
+
+  use util::text
+
+  use types::span
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_ops
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::runtime_scopes
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  use backends::llvm::list_spans
+
+  record LoopLabels
+    advance: String
+    finish: String
+    ownerFloor: Int
+  end
+
+  function localValue(edit builder: LlvmBuilder, name: String, value: LlvmValue) returns String effects [alloc]
+  do
+    let spelling = llvmTypeForModule(builder.module, value.valueType)
+    let address = allocateSlot(edit builder, spelling)
+    let slot = LlvmValue(value.valueType, address)
+    trackSlot(edit builder, slot, true)
+
+    -- These result temporaries have no active variant until an arm assigns one.
+    if value.operand == "zeroinitializer" and (startsWith(name, "branch$") or startsWith(name, "choice$") or startsWith(name, "try$"))
+      let cleared = clearSlot(builder.module, slot)
+      instruction(edit builder, cleared)
+    else
+      storeValue(edit builder, address, value)
+    end
+    bindDebugSlot(edit builder, name, slot)
+    return address
+  end
+
+  function leaveScope(edit builder: LlvmBuilder, floorIndex: Int) effects [alloc]
+  do
+    var index = floorIndex
+    while index < listLength(builder.locals)
+      listSet(edit builder.locals, index, "")
+      index = index + 1
+    end
+  end
+
+  function emitStatements(edit builder: LlvmBuilder, statements: MirSeq<MirStatement>, loop: LoopLabels) effects [alloc]
+  do
+    let floorIndex = listLength(builder.locals)
+    let ownerFloor = listLength(builder.owners)
+    var cursor = backends::llvm::debug_metadata::prepareStatementsForDebug(builder.debug, statements)
+    while not builder.terminated
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          cursor = unbox(tail)
+          if backends::llvm::debug_metadata::applyDebugLocationMarker(edit builder.debug, statement) or ir::memory_operations::isGhostStatement(statement) or backends::llvm::memory_range_lowering::isMemoryAtWriteback(statement)
+            continue
+          end
+          guardSpans(edit builder, statement)
+          backends::llvm::debug_metadata::enterStatementLocation(edit builder.debug, statement)
+          match statement
+            case MirLet(name, valueType, value)
+              if backends::llvm::memory_range_lowering::tryBindMemoryAt(edit builder, name, value)
+                continue
+              end
+              if aggregateParameter(valueType) and not containsSecret(builder.module, valueType) and returnedBinding(name, cursor)
+                initializeField(edit builder, "%result", value)
+                bindSlot(edit builder, name, "%result")
+                continue
+              end
+              match value.kind
+                case MirExpressionVariant(_, _, _)
+                  let variantSpelling = llvmTypeForModule(builder.module, valueType)
+                  let address = allocateSlot(edit builder, variantSpelling)
+                  initializeField(edit builder, address, value)
+                  if util::text_index::textPosition(builder.borrowed, name) != 2
+                    trackSlot(edit builder, LlvmValue(valueType, address), true)
+                  end
+                  bindSlot(edit builder, name, address)
+                  continue
+                else
+              end
+              if bindRead(edit builder, name, value)
+                continue
+              end
+              match copiedLocal(value)
+                case Some(source)
+                  match movedLocalRest(source, valueType, cursor)
+                    case Some(rest)
+                      if tryMoveLocal(edit builder, name, source)
+                        cursor = rest
+                        continue
+                      end
+                    case None
+                  end
+                  match withoutReadDrop(name, cursor)
+                    case Some(rest)
+                      let borrowed = expressionValue(edit builder, source)
+                      let slot = spillValue(edit builder, borrowed)
+                      bindSlot(edit builder, name, slot)
+                      cursor = rest
+                      continue
+                    case None
+                  end
+                case None
+              end
+            case MirAssign(place, value)
+              match cursor
+                case MirCons(next, rest)
+                  match movedResult(place, value, unbox(next))
+                    case Some(source)
+                      let destination = placeAddress(edit builder, place)
+                      let moved = returnOperand(edit builder, source)
+                      replaceValue(edit builder, destination, moved)
+                      cursor = unbox(rest)
+                      continue
+                    case None
+                  end
+                case MirNil
+              end
+            else
+          end
+          emitStatement(edit builder, statement, loop)
+      end
+    end
+    releaseSince(edit builder, ownerFloor, true)
+    leaveScope(edit builder, floorIndex)
+  end
+
+  function emitRange(edit builder: LlvmBuilder, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(name, valueType, start, finish, body)
+        let floorIndex = listLength(builder.locals)
+        let initial = expressionValue(edit builder, start)
+        let limit = expressionValue(edit builder, finish)
+        let address = localValue(edit builder, name, initial)
+        let header = freshName(edit builder)
+        let inside = freshName(edit builder)
+        let advance = freshName(edit builder)
+        let after = freshName(edit builder)
+        let spanFloor = openSpans(edit builder, body)
+        jumpTo(edit builder, header)
+        openBlock(edit builder, header)
+        let slot = LlvmValue(valueType, address)
+        let current = loadValue(edit builder, slot)
+        let comparison = LlvmPair(LlvmValue(valueType, current), limit)
+        let more = emitBinary(edit builder, MirOperatorLess, comparison)
+        finishBlock(edit builder, "br i1 " + more + ", label %" + inside + ", label %" + after)
+        openBlock(edit builder, inside)
+        let labels = LoopLabels(advance, after, listLength(builder.owners))
+        emitStatements(edit builder, body, labels)
+        jumpTo(edit builder, advance)
+        openBlock(edit builder, advance)
+        let previous = loadValue(edit builder, slot)
+        let increment = LlvmPair(LlvmValue(valueType, previous), LlvmValue(valueType, "1"))
+        let next = checkedArithmetic(edit builder, "add", increment)
+        storeValue(edit builder, address, LlvmValue(valueType, next))
+        jumpTo(edit builder, header)
+        openBlock(edit builder, after)
+        closeSpans(edit builder, spanFloor)
+        leaveScope(edit builder, floorIndex)
+      else
+        return
+    end
+  end
+
+  function armCondition(edit builder: LlvmBuilder, value: LlvmValue, pattern: MirPattern) returns String effects [alloc]
+  do
+    match pattern
+      case MirPatternWildcard
+        return "true"
+      case MirPatternInteger(number)
+        return registerValue(edit builder, "icmp eq " + typed(value) + ", " + llvmInteger(number))
+      case MirPatternBool(flag)
+        if flag
+          return value.operand
+        end
+        return registerValue(edit builder, "xor i1 " + value.operand + ", true")
+      case MirPatternVariant(_, tag, _)
+        return registerValue(edit builder, "icmp eq i64 " + value.operand + ", " + integerText(tag))
+    end
+  end
+
+  function bindPattern(edit builder: LlvmBuilder, target: PatternBindTarget, pattern: MirPattern) effects [alloc]
+  do
+    match pattern
+      case MirPatternVariant(_, tag, bindings)
+        let address = target.address
+        let payload = llvmPayload(builder.module, address.valueType, tag)
+        let slot = StructPointer(llvmType(address.valueType), address.operand)
+        let source = payloadPointer(edit builder, slot, payload)
+        var cursor = bindings
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let binding = unbox(head)
+              if ir::memory_operations::isGhostBinding(binding.local)
+                cursor = unbox(tail)
+                continue
+              end
+              let position = llvmFieldIndex(payload.fields, binding.field)
+              if position < 0 or payload.position < 0
+                let _ = llvmError(edit builder, "invalid payload field " + binding.field)
+                return
+              end
+              var field = "zeroinitializer"
+              if source.address != ""
+                let pointer = memberAddress(edit builder, source, position)
+                if not target.destructive and util::text_index::textPosition(builder.borrowed, binding.local) >= 0
+                  bindSlot(edit builder, binding.local, pointer)
+                  cursor = unbox(tail)
+                  continue
+                end
+                let fieldSlot = LlvmValue(binding.valueType, pointer)
+                field = loadValue(edit builder, fieldSlot)
+                if target.destructive
+                  let clearedField = clearSlot(builder.module, fieldSlot)
+                  instruction(edit builder, clearedField)
+                end
+              end
+              let bound = if target.destructive
+                LlvmValue(binding.valueType, field)
+              else
+                storedValue(edit builder, LlvmValue(binding.valueType, field))
+              end
+              let _ = localValue(edit builder, binding.local, bound)
+              cursor = unbox(tail)
+          end
+        end
+        if target.destructive
+          if not allFieldsBound(payload.fields, bindings)
+            dropAddress(edit builder, address)
+          end
+          let clearedChoice = clearSlot(builder.module, address)
+          instruction(edit builder, clearedChoice)
+        end
+      else
+        return
+    end
+  end
+
+  function emitMatch(edit builder: LlvmBuilder, statement: MirStatement, loop: LoopLabels) effects [alloc]
+  do
+    match statement
+      case MirMatch(scrutinee, arms)
+        var address = LlvmValue(scrutinee.valueType, "")
+        var value = address
+        match scrutinee.valueType
+          case MirTypeChoice(_)
+            address = expressionAddress(edit builder, scrutinee)
+            let slot = StructPointer(llvmType(address.valueType), address.operand)
+            let pointer = memberAddress(edit builder, slot, 0)
+            let tag = registerValue(edit builder, "load i64, ptr " + pointer)
+            value = LlvmValue(MirTypeInteger(MirInt64), tag)
+          else
+            value = expressionValue(edit builder, scrutinee)
+        end
+        let finish = freshName(edit builder)
+        var cursor = arms
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let arm = unbox(head)
+              let selected = freshName(edit builder)
+              let next = freshName(edit builder)
+              let condition = armCondition(edit builder, value, arm.pattern)
+              finishBlock(edit builder, "br i1 " + condition + ", label %" + selected + ", label %" + next)
+              openBlock(edit builder, selected)
+              let floorIndex = listLength(builder.locals)
+              let ownerFloor = listLength(builder.owners)
+              var armBody = arm.body
+              var destructive = false
+              match destructiveMatchBody(scrutinee, arm.body)
+                case Some(tailBody)
+                  armBody = tailBody
+                  destructive = true
+                case None
+              end
+              bindPattern(edit builder, PatternBindTarget(address, destructive), arm.pattern)
+              let bodyFloor = listLength(builder.owners)
+              emitStatements(edit builder, armBody, loop)
+              if ownerFloor != bodyFloor
+                releaseSince(edit builder, ownerFloor, true)
+              end
+              leaveScope(edit builder, floorIndex)
+              jumpTo(edit builder, finish)
+              openBlock(edit builder, next)
+              cursor = unbox(tail)
+          end
+        end
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, finish)
+      else
+        return
+    end
+  end
+
+  function emitStatement(edit builder: LlvmBuilder, statement: MirStatement, loop: LoopLabels) effects [alloc]
+  do
+    if ir::memory_operations::isGhostStatement(statement) or backends::llvm::storage::emitOwnershipStatement(edit builder, statement)
+      return
+    end
+    match statement
+      case MirLet(name, valueType, expression)
+        let value = ownedExpression(edit builder, expression)
+        if valueType != MirTypeUnit
+          let address = localValue(edit builder, name, value)
+          if entersScope(expression)
+            trackScope(edit builder, address)
+          end
+          trackMessage(edit builder, expression, address)
+        end
+      case MirAssign(place, expression)
+        match place
+          case PlaceLocal(name, _)
+            if util::text_index::textPosition(builder.borrowed, name) == 1
+              let child = expressionAddress(edit builder, expression)
+              let slot = bindingAddress(edit builder, name)
+              instruction(edit builder, "store ptr " + child.operand + ", ptr " + slot)
+              return
+            end
+          else
+        end
+        let address = placeAddress(edit builder, place)
+        match expression.kind
+          case MirExpressionZero
+            match address.valueType
+              case MirTypeChoice(_)
+                dropAddress(edit builder, address)
+                let clearedChoice = clearSlot(builder.module, address)
+                instruction(edit builder, clearedChoice)
+                return
+              else
+            end
+          else
+        end
+        let value = ownedExpression(edit builder, expression)
+        replaceValue(edit builder, address, value)
+      case MirArraySet(place, index, expression)
+        let address = placeAddress(edit builder, place)
+        let parts = sequenceParts(edit builder, address)
+        let offset = expressionValue(edit builder, index)
+        let value = ownedExpression(edit builder, expression)
+        let element = elementAddress(edit builder, parts, offset)
+        replaceValue(edit builder, element, value)
+      case MirIf(condition, thenBody, elseBody)
+        let flag = emitOperand(edit builder, condition)
+        let yes = freshName(edit builder)
+        let no = freshName(edit builder)
+        let finish = freshName(edit builder)
+        finishBlock(edit builder, "br i1 " + flag + ", label %" + yes + ", label %" + no)
+        openBlock(edit builder, yes)
+        emitStatements(edit builder, thenBody, loop)
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, no)
+        emitStatements(edit builder, elseBody, loop)
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, finish)
+      case MirWhile(condition, body)
+        let header = freshName(edit builder)
+        let inside = freshName(edit builder)
+        let finish = freshName(edit builder)
+        let spanFloor = openSpans(edit builder, body)
+        jumpTo(edit builder, header)
+        openBlock(edit builder, header)
+        resumeSpans(edit builder)
+        visitValue(edit builder, condition)
+        let ownerFloor = listLength(builder.owners)
+        let flag = emitOperand(edit builder, condition)
+        releaseSince(edit builder, ownerFloor, true)
+        finishBlock(edit builder, "br i1 " + flag + ", label %" + inside + ", label %" + finish)
+        openBlock(edit builder, inside)
+        let labels = LoopLabels(header, finish, listLength(builder.owners))
+        emitStatements(edit builder, body, labels)
+        jumpTo(edit builder, header)
+        openBlock(edit builder, finish)
+        closeSpans(edit builder, spanFloor)
+      case MirForRange(_, _, _, _, _)
+        emitRange(edit builder, statement)
+      case MirBreak
+        releaseSince(edit builder, loop.ownerFloor, true)
+        jumpTo(edit builder, loop.finish)
+      case MirContinue
+        releaseSince(edit builder, loop.ownerFloor, true)
+        jumpTo(edit builder, loop.advance)
+      case MirMatch(_, _)
+        emitMatch(edit builder, statement, loop)
+      case MirReturn(returned)
+        match returned
+          case Some(expression)
+            emitReturn(edit builder, expression)
+          case None
+            exitWith(edit builder, "")
+        end
+      case MirExpressionStatement(expression)
+        let _ = expressionValue(edit builder, expression)
+      case MirTrapIf(condition, code, _)
+        emitTrap(edit builder, condition, code)
+      case MirDrop(place)
+        let mode = util::text_index::textPosition(builder.borrowed, ir::verify_state::storageRoot(place).name)
+        if mode >= 0 and mode != 3
+          return
+        end
+        let address = placeAddress(edit builder, place)
+        dropAddress(edit builder, address)
+        let cleared = clearSlot(builder.module, address)
+        instruction(edit builder, cleared)
+    end
+  end
+end

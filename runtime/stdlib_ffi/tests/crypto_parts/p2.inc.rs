@@ -1,0 +1,51 @@
+// @sace-calls cr_lock
+// @sace-calls spur_std_crypto_aead_keygen
+// @sace-calls spur_std_crypto_nonce_new
+// @sace-calls spur_std_crypto_aead_seal
+// @sace-calls spur_std_crypto_aead_open
+// @sace-calls spur_std_crypto_nonce_discard
+// @sace-calls spur_std_crypto_open_count
+#[test]
+fn nonces_are_single_use_even_through_raw_ffi() {
+    let _guard = cr_lock();
+    for alg in [ALG_CHACHA20_POLY1305, ALG_AES256_GCM] {
+        let key = cr_out(|o| spur_std_crypto_aead_keygen(alg, o)).expect("key");
+        let nonce = cr_out(|o| spur_std_crypto_nonce_new(o)).expect("nonce");
+        let pt = cr_bytes(b"attack at dawn");
+        let aad = cr_bytes(b"header");
+        let wire = cr_read(|o| spur_std_crypto_aead_seal(alg, key, nonce, pt, aad, o)).expect("seal");
+        assert_eq!(wire.len(), 12 + 14 + 16);
+        let (n, ct) = wire.split_at(12);
+        assert_eq!(cr_read(|o| spur_std_crypto_aead_open(alg, key, cr_bytes(n), cr_bytes(ct), aad, o)), Ok(b"attack at dawn".to_vec()));
+        assert_eq!(cr_out(|o| spur_std_crypto_aead_seal(alg, key, nonce, pt, aad, o)), Err(ERR_INVALID_HANDLE), "nonce reuse");
+        assert_eq!(spur_std_crypto_nonce_discard(nonce), ERR_INVALID_HANDLE, "a used nonce cannot be discarded");
+        let burned = cr_out(|o| spur_std_crypto_nonce_new(o)).expect("nonce");
+        assert_eq!(cr_out(|o| spur_std_crypto_aead_seal(99, key, burned, pt, aad, o)), Err(ERR_POLICY), "unknown alg fails closed");
+        assert_eq!(spur_std_crypto_nonce_discard(burned), ERR_INVALID_HANDLE, "a failed seal still burns its nonce");
+        let unused = cr_out(|o| spur_std_crypto_nonce_new(o)).expect("nonce");
+        assert_eq!(spur_std_crypto_nonce_discard(unused), ERR_OK);
+        assert_eq!(spur_std_crypto_nonce_discard(unused), ERR_INVALID_HANDLE);
+    }
+    assert_eq!(cr_out(|o| spur_std_crypto_aead_keygen(0, o)), Err(ERR_POLICY));
+    assert_eq!(spur_std_crypto_open_count(), 0, "no nonce or ring leaked");
+}
+// @sace-calls spur_std_crypto_random_bytes
+// @sace-calls spur_std_crypto_ct_eq
+// @sace-calls spur_std_crypto_secret_eq
+#[test]
+fn random_bytes_and_constant_time_compare() {
+    let a = cr_read(|o| spur_std_crypto_random_bytes(64, o)).expect("random");
+    let b = cr_read(|o| spur_std_crypto_random_bytes(64, o)).expect("random");
+    assert_eq!(a.len(), 64);
+    assert_ne!(a, b, "two CSPRNG draws differ");
+    assert_eq!(cr_read(|o| spur_std_crypto_random_bytes(0, o)), Ok(Vec::new()));
+    assert_eq!(cr_out(|o| spur_std_crypto_random_bytes(-5, o)), Err(ERR_INVALID_ARG));
+    assert_eq!(cr_out(|o| spur_std_crypto_random_bytes((1 << 20) + 1, o)), Err(ERR_LIMIT));
+    assert_eq!(spur_std_crypto_ct_eq(cr_bytes(b"same"), cr_bytes(b"same")), 1);
+    assert_eq!(spur_std_crypto_ct_eq(cr_bytes(b"same"), cr_bytes(b"samf")), 0);
+    assert_eq!(spur_std_crypto_ct_eq(cr_bytes(b"same"), cr_bytes(b"sam")), 0);
+    assert_eq!(spur_std_crypto_ct_eq(cr_bytes(b""), cr_bytes(b"")), 1);
+    assert_eq!(spur_std_crypto_ct_eq(0, cr_bytes(b"")), 0, "invalid handle is never equal");
+    assert_eq!(spur_std_crypto_secret_eq(cr_secret(b"k"), cr_secret(b"k")), 1);
+    assert_eq!(spur_std_crypto_secret_eq(cr_secret(b"k"), cr_secret(b"j")), 0);
+}

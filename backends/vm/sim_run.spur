@@ -1,0 +1,131 @@
+namespace backends.vm.sim_run
+  use backends::vm::dispatch
+
+  use backends::vm::fiber_traps
+
+  use backends::vm::interp
+
+  use backends::vm::sim
+
+  use backends::vm::sim_faults
+
+  use backends::vm::stack
+
+  use backends::vm::step
+
+  use backends::vm::value
+
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  record VmSimRequest
+    arguments: List<VmValue>
+    seed: UInt64
+    budget: Int
+  end
+
+  record VmSimFaultRequest
+    arguments: List<VmValue>
+    seed: UInt64
+    budget: Int
+    faultConfig: SimFaultConfig
+  end
+
+  record VmSimExecution
+    outcome: VmResult
+    scrubs: Int
+    decisions: Int
+    finalClock: Int
+  end
+
+  record VmSimFaultExecution
+    outcome: VmResult
+    scrubs: Int
+    decisions: Int
+    finalClock: Int
+    faultCount: Int
+    faultTrace: String
+  end
+
+  function vmExecuteSimulatedWithFaults(
+    module: BytecodeModule,
+    take request: VmSimFaultRequest
+  ) returns VmSimFaultExecution
+    effects [alloc]
+  do
+    let functionCount = listLength(module.functions)
+    var machine = vmMachineNew(functionCount)
+    machine.fibers.simulation = vmSimulationSeededWithFaults(request.seed, request.faultConfig)
+    if not vmBootstrapMachine(edit machine, module, request.arguments)
+      let trace = vmSimulationFaultTrace(machine.fibers.simulation)
+      return VmSimFaultExecution(vmFault(Contract), 0, 0, 0, 0, trace)
+    end
+    let outcome = vmRun(edit machine, module, request.budget)
+    let decisions = machine.fibers.simulation.decisions
+    let finalClock = machine.fibers.clock
+    let faultCount = simFaultCount(machine.fibers.simulation.faults)
+    let faultTrace = vmSimulationFaultTrace(machine.fibers.simulation)
+    vmUnwindFibers(edit machine)
+    return VmSimFaultExecution(outcome, machine.scrubs, decisions, finalClock, faultCount, faultTrace)
+  end
+
+  function vmExecuteSimulatedWithBudget(module: BytecodeModule, take request: VmSimRequest) returns VmSimExecution
+    effects [alloc]
+  do
+    let faultRequest = VmSimFaultRequest(request.arguments, request.seed, request.budget, simFaultConfigZero())
+    let execution = vmExecuteSimulatedWithFaults(module, take faultRequest)
+    return VmSimExecution(execution.outcome, execution.scrubs, execution.decisions, execution.finalClock)
+  end
+
+  function vmExecuteSimulated(module: BytecodeModule, arguments: List<VmValue>, seed: UInt64) returns VmSimExecution
+    effects [alloc]
+  do
+    return vmExecuteSimulatedWithBudget(module, take VmSimRequest(listClone(arguments), seed, 20000000))
+  end
+
+  function executeBytecodeSimulated(module: BytecodeModule, arguments: List<VmValue>, seed: UInt64) returns VmResult
+    effects [alloc]
+  do
+    return vmExecuteSimulated(module, arguments, seed).outcome
+  end
+
+  function executeFunctionSimulated(module: BytecodeModule, functionName: String, seed: UInt64) returns VmResult
+    effects [alloc]
+  do
+    return executeFunctionSimulatedWithArguments(module, functionName, take VmSimRequest(listNew(), seed, 20000000))
+  end
+
+  function executeFunctionSimulatedWithArguments(
+    module: BytecodeModule,
+    functionName: String,
+    take request: VmSimRequest
+  ) returns VmResult
+    effects [alloc]
+  do
+    let index = vmFindFunctionIndex(module, functionName)
+    if index < 0
+      return vmFault(Contract)
+    end
+    let entry = BytecodeModule(module.functions, module.typeNames, Some(index as UInt32))
+    let budget = if vmIsTestFunction(functionName) and request.budget < 4000000000
+      4000000000
+    else
+      request.budget
+    end
+    return vmExecuteSimulatedWithBudget(entry, take VmSimRequest(request.arguments, request.seed, budget)).outcome
+  end
+
+  function formatSimFailureReport(execution: VmSimFaultExecution) returns String effects [alloc]
+  do
+    let status = match execution.outcome
+      case VmSuccess(_)
+        "ok"
+      case VmTrapped(trap)
+        trapShortName(trap.code) + ": " + trap.message
+    end
+    return "status=" + status + " decisions=" + integerText(execution.decisions) + " clock=" + integerText(execution.finalClock) + "\n" + execution.faultTrace
+  end
+end

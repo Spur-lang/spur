@@ -1,0 +1,328 @@
+namespace prove.source_skips
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use ir::fir_lower
+
+  use ir::lower_request
+
+  use ir::mono_layout
+
+  use prove::source_skips_ast
+
+  use util::text
+
+  private record SkipScanInput
+    parsed: ParsedSkipFile
+    moduleValue: FirModule
+    ghostNames: List<String>
+  end
+
+  private function hasInstantiatedFunction(moduleValue: FirModule, qualifiedName: String) returns Bool effects [alloc]
+  do
+    let monoPrefix = "__spur_m_" + encodedName(qualifiedName) + "_L"
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let routine = unbox(head)
+          let name = routine.name
+          if name == qualifiedName or startsWith(name, qualifiedName + "<") or startsWith(name, qualifiedName + "$")
+            return true
+          end
+          if routine.isMonomorphized and startsWith(name, monoPrefix) and endsWith(name, "_R")
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function isAttributedSkip(text: String) returns Bool
+  do
+    return startsWith(text, "function ") or startsWith(text, "law ")
+  end
+
+  private function hasBareLoweringError(errors: List<String>) returns Bool
+  do
+    for index in 0..listLength(errors)
+      if not isAttributedSkip(listGet(errors, index))
+        return true
+      end
+    end
+    return false
+  end
+
+  private function hasExactFunction(moduleValue: FirModule, targetName: String) returns Bool effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if unbox(head).name == targetName
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function spanLocationTag(spanOption: Option<Span>) returns String effects [alloc]
+  do
+    return match spanOption
+      case None
+        ""
+      case Some(span)
+        if span.line == 0
+          ""
+        else
+          " [at " + integerText(span.file as Int) + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int) + "]"
+        end
+    end
+  end
+
+  function attributeLoweringErrors(
+    program: LoweredProgram,
+    loweredModule: FirModule,
+    rawErrors: List<String>
+  ) returns List<String>
+    effects [alloc]
+  do
+    if not hasBareLoweringError(rawErrors)
+      return listClone(rawErrors)
+    end
+    var attributed: List<String> = listNew()
+    for index in 0..listLength(rawErrors)
+      let entry = listGet(rawErrors, index)
+      if isAttributedSkip(entry) and not listHas(attributed, entry)
+        listPush(edit attributed, entry)
+      end
+    end
+    var matchedBare = false
+    var cursor = program.module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let candidate = unbox(head)
+          if not hasExactFunction(loweredModule, candidate.name)
+            let singleModule = MirModule(program.module.records, program.module.choices, program.module.externs, MirCons(own(candidate), own(MirNil)), program.module.trapSites)
+            let single = lowerFirModule(singleModule, program.contracts)
+            for errorIndex in 0..listLength(single.errors)
+              let reason = listGet(single.errors, errorIndex)
+              if not isAttributedSkip(reason)
+                matchedBare = true
+                let message = "function " + candidate.name + " skipped (" + reason + ")" + spanLocationTag(candidate.span)
+                if not listHas(attributed, message)
+                  listPush(edit attributed, message)
+                end
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if not matchedBare
+      for index in 0..listLength(rawErrors)
+        let entry = listGet(rawErrors, index)
+        if not isAttributedSkip(entry) and not listHas(attributed, entry)
+          listPush(edit attributed, entry)
+        end
+      end
+    end
+    return attributed
+  end
+
+  private function parseNonNegativeInteger(text: String) returns Int
+  do
+    let length = stringLength(text)
+    if length == 0
+      return -1
+    end
+    var total = 0
+    for index in 0..length
+      let byte = stringByteAt(text, index)
+      if byte < 48 or byte > 57
+        return -1
+      end
+      total = total * 10 + (byte - 48)
+    end
+    return total
+  end
+
+  private function locationTagOffset(text: String) returns Int effects [alloc]
+  do
+    let marker = " [at "
+    let markerLength = stringLength(marker)
+    let textLength = stringLength(text)
+    if textLength <= markerLength + 1 or not endsWith(text, "]")
+      return -1
+    end
+    var position = textLength - markerLength - 1
+    while position >= 0
+      if stringSlice(text, position, position + markerLength) == marker
+        return position
+      end
+      position = position - 1
+    end
+    return -1
+  end
+
+  private function cleanedRelativePath(path: String) returns String effects [alloc]
+  do
+    var cleaned = path
+    while startsWith(cleaned, "./")
+      cleaned = stringSlice(cleaned, 2, stringLength(cleaned))
+    end
+    return cleaned
+  end
+
+  function skippedLocationText(text: String, sourcePaths: List<String>) returns String effects [alloc]
+  do
+    let offset = locationTagOffset(text)
+    if offset < 0
+      return "<unknown>"
+    end
+    let inner = stringSlice(text, offset + 5, stringLength(text) - 1)
+    let parts = splitText(inner, ":")
+    if listLength(parts) != 3
+      return "<unknown>"
+    end
+    let fileSlot = parseNonNegativeInteger(listGet(parts, 0))
+    let lineNumber = parseNonNegativeInteger(listGet(parts, 1))
+    let columnNumber = parseNonNegativeInteger(listGet(parts, 2))
+    if fileSlot < 0 or lineNumber <= 0 or columnNumber < 0
+      return "<unknown>"
+    end
+    let fileName = if fileSlot < listLength(sourcePaths)
+      cleanedRelativePath(listGet(sourcePaths, fileSlot))
+    else
+      "<file:" + integerText(fileSlot) + ">"
+    end
+    return fileName + ":" + integerText(lineNumber) + ":" + integerText(columnNumber)
+  end
+
+  function stripSkippedLocation(text: String) returns String effects [alloc]
+  do
+    let offset = locationTagOffset(text)
+    if offset < 0
+      return text
+    end
+    return stringSlice(text, 0, offset)
+  end
+
+  private function findFunctionLocationTag(sources: List<String>, qualifiedName: String) returns String effects [alloc]
+  do
+    var found = FunctionLookupMatch("", "", 0, false)
+    for fileIndex in 0..listLength(sources)
+      let parsed = parseSkipFile(listGet(sources, fileIndex), fileIndex)
+      scanFunctionLocation(parsed, FunctionLookupQuery(parsed.rootItems, "", qualifiedName, 0), edit found)
+      if found.exactTag != ""
+        return found.exactTag
+      end
+    end
+    if not found.depthExceeded and found.unqualifiedCount == 1
+      return found.unqualifiedTag
+    end
+    return ""
+  end
+
+  private function attachMissingLocations(sources: List<String>, edit skipped: List<String>) effects [alloc]
+  do
+    for index in 0..listLength(skipped)
+      let item = listGet(skipped, index)
+      if startsWith(item, "function ") and containsText(item, " skipped (") and not containsText(item, " [at ")
+        let parts = splitText(item, " ")
+        if listLength(parts) >= 2
+          let tag = findFunctionLocationTag(sources, listGet(parts, 1))
+          if tag != ""
+            listSet(edit skipped, index, item + tag)
+          end
+        end
+      end
+    end
+  end
+
+  private function collectSourceSkips(input: SkipScanInput, cursor: ItemCursor, edit skipped: List<String>) effects [alloc]
+  do
+    if cursor.itemList <= 0
+      return
+    end
+    if cursor.depth >= sourceSkipAstDepthLimit()
+      let message = "source skip scan exceeded namespace depth limit [at " + integerText(input.parsed.fileIndex) + ":1:1]"
+      if not listHas(skipped, message)
+        listPush(edit skipped, message)
+      end
+      return
+    end
+    let tree = input.parsed.parser.tree
+    let count = childListLength(tree, cursor.itemList)
+    for index in 0..count
+      let nodeId = childAt(tree, cursor.itemList, index)
+      if nodeId <= 0
+        continue
+      end
+      let node = nodeAt(tree, nodeId)
+      let tag = nodeTag(node)
+      if tag == tagNamespace()
+        let nextPrefix = nestedNamespacePrefix(input.parsed, node, cursor.prefix)
+        collectSourceSkips(input, ItemCursor(rightOf(node), nextPrefix, cursor.depth + 1), edit skipped)
+      else if tag == tagRecord()
+        let recordName = symbolText(input.parsed.parser.lexer.names, leftOf(node))
+        let qualified = cursor.prefix + recordName
+        let locationTag = firstGhostInvariantTag(input.parsed, RecordSkipQuery(nodeId, qualified, input.ghostNames))
+        if locationTag != ""
+          let message = "ghost invariant on " + qualified + " was skipped" + locationTag
+          if not listHas(skipped, message)
+            listPush(edit skipped, message)
+          end
+        end
+      else if tag == tagFunction()
+        let typeParameters = partOf(tree, rightOf(node), 1)
+        if typeParameters > 0 and childListLength(tree, typeParameters) > 0
+          let shortName = symbolText(input.parsed.parser.lexer.names, leftOf(node))
+          let qualified = cursor.prefix + shortName
+          let instantiated = hasInstantiatedFunction(input.moduleValue, qualified) or cursor.prefix == "" and hasInstantiatedFunction(input.moduleValue, shortName)
+          if not instantiated
+            let message = "uninstantiated generic function " + qualified + " was not proved" + nodeLineTag(input.parsed, nodeId)
+            if not listHas(skipped, message)
+              listPush(edit skipped, message)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  function appendSourceSkips(sources: List<String>, moduleValue: FirModule, edit skipped: List<String>) effects [alloc]
+  do
+    attachMissingLocations(sources, edit skipped)
+    var parsedFiles: List<ParsedSkipFile> = listNew()
+    var ghostNames: List<String> = listNew()
+    for fileIndex in 0..listLength(sources)
+      let parsed = parseSkipFile(listGet(sources, fileIndex), fileIndex)
+      collectGhostFunctions(parsed, ItemCursor(parsed.rootItems, "", 0), edit ghostNames)
+      listPush(edit parsedFiles, parsed)
+    end
+    for fileIndex in 0..listLength(parsedFiles)
+      let parsed = listGet(parsedFiles, fileIndex)
+      collectSourceSkips(SkipScanInput(parsed, moduleValue, ghostNames), ItemCursor(parsed.rootItems, "", 0), edit skipped)
+    end
+  end
+end

@@ -1,0 +1,237 @@
+namespace frontend.flat_check.mvs_handles
+  use kernels::mvs as mvsKernel
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::linear_scopes
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::mvs_views
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::program
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_targets
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- Containers are handles: a copy shares the storage. So a value that is, or was copied from, a
+  -- `read` parameter must not be changed, whatever name it goes by now.
+  -- A `let` that holds a container of its own may be filled: `let` fixes the name, not the contents.
+  -- Only `edit` and assignment need a `var`. The compiler and the standard library count on that.
+  -- `handleTypes` remembers, by type id, whether a value has such a handle inside.
+  function handleNo() returns Int
+  do
+    return 1
+  end
+
+  function handleYes() returns Int
+  do
+    return 2
+  end
+
+  function handlePending() returns Int
+  do
+    return 3
+  end
+
+  -- A generic type may grow with each level of itself. One with more parts than this counts as holding a
+  -- handle.
+  function partLimit() returns Int
+  do
+    return 1024
+  end
+
+  function holdsMutable(edit walk: SafetyWalk, id: Int) returns Bool effects [alloc]
+  do
+    while listLength(walk.handleTypes) < listLength(walk.index.types.rows)
+      listPush(edit walk.handleTypes, 0)
+    end
+    let known = listGet(walk.handleTypes, id)
+    if known != 0
+      return known == handleYes()
+    end
+    var pending: List<Int> = listNew()
+    addPart(edit walk, id, edit pending)
+    var isFound = false
+    var position = 0
+    while position < listLength(pending) and not isFound
+      let current = listGet(pending, position)
+      isFound = isHandle(walk, current) or position == partLimit()
+      if not isFound
+        addParts(edit walk, current, edit pending)
+      end
+      position = position + 1
+    end
+    let settled = if isFound
+      0
+    else
+      handleNo()
+    end
+    for place in 0..listLength(pending)
+      listSet(edit walk.handleTypes, listGet(pending, place), settled)
+    end
+    if isFound
+      listSet(edit walk.handleTypes, id, handleYes())
+    end
+    return isFound
+  end
+
+  function isHandle(walk: SafetyWalk, id: Int) returns Bool effects [alloc]
+  do
+    let kind = kindOf(walk.index.types, id)
+    if id == typeBytes() or kind == kindMapType() or kind >= kindListType() and kind <= kindPoolType()
+      return true
+    end
+    if kind == kindNamedType() and typeAt(walk.index.types, id).first > 0
+      let declared = declaredOf(walk.index.types, id)
+      if declared.kind == declaredRecord()
+        let ownerRow = listGet(walk.index.declarations, declared.declaration)
+        return frontend::flat_check::table::pathParent(walk.index, ownerRow.path) == 0 and declarationName(walk.index, declared.declaration) == "Shared"
+      end
+    end
+    return false
+  end
+
+  function addPart(edit walk: SafetyWalk, id: Int, edit pending: List<Int>) effects [alloc]
+  do
+    while listLength(walk.handleTypes) < listLength(walk.index.types.rows)
+      listPush(edit walk.handleTypes, 0)
+    end
+    let known = listGet(walk.handleTypes, id)
+    if known == 0
+      listSet(edit walk.handleTypes, id, handlePending())
+      listPush(edit pending, id)
+    else if known == handleYes()
+      listPush(edit pending, typeBytes())
+    end
+  end
+
+  -- The parts of a value that a copy of it shares: fields and type arguments of records, what the
+  -- variants of a choice carry, and what wrappers hold.
+  function addParts(edit walk: SafetyWalk, id: Int, edit pending: List<Int>) effects [alloc]
+  do
+    let row = typeAt(walk.index.types, id)
+    let kind = rowKind(row)
+    if kind == kindResultType()
+      addPart(edit walk, row.first, edit pending)
+      addPart(edit walk, row.second, edit pending)
+    else if kind == kindOwnType() or kind == kindSecretType() or kind == kindOptionType() or kind == kindArrayType()
+      addPart(edit walk, row.first, edit pending)
+    else if kind == kindNamedType() and row.first > 0
+      var rest = row.second
+      while rest != 0
+        let item = listItem(walk.index.types, rest)
+        addPart(edit walk, item, edit pending)
+        rest = listRest(walk.index.types, rest)
+      end
+      let declared = declaredOf(walk.index.types, id)
+      if declared.kind == declaredAlias()
+        let base = listGet(walk.index.declarations, declared.declaration).valueType
+        addPart(edit walk, base, edit pending)
+      else if declared.kind == declaredRecord() or declared.kind == declaredChoice()
+        let stored = instanceFields(edit walk.index, id)
+        for position in 0..listLength(stored)
+          addPart(edit walk, listGet(stored, position), edit pending)
+        end
+      end
+    end
+  end
+
+  -- Maps a live checker slot into the representation-independent kernel place binding.
+  function slotBinding(walk: SafetyWalk, slot: Int) returns mvsKernel::PlaceBinding
+  do
+    let mutability = if slotHas(walk, slot, bitMutable())
+      mvsKernel::BindingMutable
+    else
+      mvsKernel::BindingImmutable
+    end
+    let ownership = if slotHas(walk, slot, bitReadParameter())
+      mvsKernel::OwnershipRead
+    else if slotHas(walk, slot, bitEditParameter())
+      mvsKernel::OwnershipEdit
+    else
+      mvsKernel::OwnershipOwned
+    end
+    return mvsKernel::PlaceBinding(mutability, ownership)
+  end
+
+  function canEditSlot(walk: SafetyWalk, slot: Int) returns Bool
+  do
+    return mvsKernel::decidePlaceAccess(slotBinding(walk, slot), mvsKernel::ModeEdit) == mvsKernel::VerdictAllow
+  end
+
+  -- Leaves in `uses` the locals whose storage the value may share. A builtin that makes a new
+  -- container shares nothing.
+  function scanCopies(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    walk.useCount = 0
+    scanShared(edit walk, node)
+  end
+
+  function scanShared(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let tag = nodeTag(row)
+    if tag == tagCall()
+      let target = callTarget(edit walk, node)
+      if target.kind == targetFunction()
+        let builtin = target.builtin
+        if builtin == 0 or builtinHas(walk.index.builtins, builtin, traitFreshHandle())
+          return
+        end
+      end
+      for position in 0..argumentCount(walk, node)
+        let value = argumentValue(walk, argumentAt(walk, node, position))
+        scanShared(edit walk, value)
+      end
+    else if tag == tagFieldAccess()
+      scanShared(edit walk, leftOf(row))
+    else
+      scanUses(edit walk, node, 0)
+    end
+  end
+
+  -- Owned copies of borrowed values are independent under CoW and carry no read-only taint.
+
+  -- Marks what a `for` loop goes through until its scope ends.
+  function markIterated(edit walk: SafetyWalk, source: Int) effects [alloc]
+  do
+    scanCopies(edit walk, source)
+    for position in 0..walk.useCount
+      let root = listGet(walk.uses, position).root
+      markSlot(edit walk, root, bitIterated())
+    end
+  end
+
+  -- What a local must not be used for: `verb` stands before its name in the message, `suffix` behind.
+  record Refusal
+    node: Int
+    verb: String
+    suffix: String
+  end
+
+  function reportIterated(edit walk: SafetyWalk, slot: Int, node: Int) effects [alloc]
+  do
+    let message = "cannot mutate `" + slotName(walk, slot) + "` while it is actively iterated"
+    reportSafety(edit walk, Note(node, message, "collect updates separately or mutate after the `for` loop"))
+  end
+end

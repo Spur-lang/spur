@@ -1,0 +1,399 @@
+namespace kernels.conc
+  -- ROLE: Standalone bounded proof model (Lean 4 kernel-proved + Quint --mbt/replay; not imported by compiler/runtime).
+  -- Structured concurrency kernel: Scope join/cancellation, bounded Channel ring, and select claim.
+  function canCloseScope(activeChildren: Int) returns Bool
+    ensures result == (activeChildren == 0)
+  do
+    return activeChildren == 0
+  end
+
+  function childCancelled(parentCancelled: Bool, localCancelled: Bool) returns Bool
+    ensures (parentCancelled implies result) and result == (parentCancelled or localCancelled)
+  do
+    return parentCancelled or localCancelled
+  end
+
+  function canSendChannel(length: Int, capacity: Int, isClosed: Bool) returns Bool
+    ensures result == (not isClosed and capacity > 0 and length >= 0 and length < capacity)
+  do
+    return not isClosed and capacity > 0 and length >= 0 and length < capacity
+  end
+
+  function canRecvChannel(length: Int) returns Bool
+    ensures result == (length > 0)
+  do
+    return length > 0
+  end
+
+  function nextRingIndex(cursor: Int, capacity: Int) returns Int
+    requires capacity > 0 and cursor >= 0 and cursor < capacity
+    ensures result >= 0 and result < capacity and (cursor + 1 < capacity implies result == cursor + 1) and (cursor + 1 == capacity implies result == 0)
+  do
+    if cursor + 1 < capacity
+      return cursor + 1
+    end
+    return 0
+  end
+
+  function claimSelectArm(currentWinner: Int, candidateArm: Int) returns Int
+    requires candidateArm >= 0
+    ensures (currentWinner >= 0 implies result == currentWinner) and (currentWinner < 0 implies result == candidateArm)
+  do
+    if currentWinner >= 0
+      return currentWinner
+    end
+    return candidateArm
+  end
+
+  law cancellationReachesEveryDepth(rootCancelled: Bool, middleCancelled: Bool, leafCancelled: Bool)
+    ensures (rootCancelled implies childCancelled(childCancelled(rootCancelled, middleCancelled), leafCancelled)) and (middleCancelled implies childCancelled(childCancelled(rootCancelled, middleCancelled), leafCancelled))
+  end
+
+  law fullOrClosedChannelRefusesSend(length: Int, capacity: Int, isClosed: Bool)
+    ensures (length >= capacity implies not canSendChannel(length, capacity, isClosed)) and (isClosed implies not canSendChannel(length, capacity, isClosed))
+  end
+
+  law laterClaimNeverWins(currentWinner: Int, firstArm: Int, secondArm: Int)
+    requires firstArm >= 0 and secondArm >= 0
+    ensures claimSelectArm(claimSelectArm(currentWinner, firstArm), secondArm) == claimSelectArm(currentWinner, firstArm)
+  end
+
+  record ScopeState
+    activeChildren: Int
+    parentCancelled: Bool
+    childCancelled: Bool
+    scopeClosed: Bool
+    cancelledLive: Bool
+  end
+
+  record ChannelState
+    chanLength: Int
+    chanCapacity: Int
+    sendCursor: Int
+    recvCursor: Int
+    sentTotal: Int
+    recvTotal: Int
+    chanClosed: Bool
+    sentAtClose: Int
+    wasFull: Bool
+  end
+
+  record ConcState
+    scope: ScopeState
+    channel: ChannelState
+    selectWinner: Int
+  end
+
+  function counterLimit() returns Int
+    ensures result == 1000000000000000000
+  do
+    return 1000000000000000000
+  end
+
+  function invariantScope(scope: ScopeState) returns Bool
+    ensures result == (scope.activeChildren >= 0 and scope.activeChildren <= counterLimit() and (scope.scopeClosed implies scope.activeChildren == 0) and (scope.parentCancelled implies scope.childCancelled) and (scope.cancelledLive implies scope.parentCancelled))
+  do
+    return scope.activeChildren >= 0 and scope.activeChildren <= counterLimit() and (scope.scopeClosed implies scope.activeChildren == 0) and (scope.parentCancelled implies scope.childCancelled) and (scope.cancelledLive implies scope.parentCancelled)
+  end
+
+  private record ChannelRing
+    chanLength: Int
+    chanCapacity: Int
+    sendCursor: Int
+    recvCursor: Int
+  end
+
+  private record ChannelCounts
+    chanLength: Int
+    chanCapacity: Int
+    sentTotal: Int
+    recvTotal: Int
+  end
+
+  private function ringBounds(ring: ChannelRing) returns Bool
+  do
+    return ring.chanCapacity > 0 and ring.chanCapacity <= counterLimit() and 0 <= ring.chanLength and ring.chanLength <= ring.chanCapacity and 0 <= ring.sendCursor and ring.sendCursor < ring.chanCapacity and 0 <= ring.recvCursor and ring.recvCursor < ring.chanCapacity
+  end
+
+  private function ringAligned(ring: ChannelRing) returns Bool
+    requires ringBounds(ring)
+    ensures ring.recvCursor + ring.chanLength == ring.sendCursor implies result
+    ensures ring.recvCursor + ring.chanLength == ring.sendCursor + ring.chanCapacity implies result
+    ensures result implies ring.recvCursor + ring.chanLength == ring.sendCursor or ring.recvCursor + ring.chanLength == ring.sendCursor + ring.chanCapacity
+  do
+    return ring.recvCursor + ring.chanLength == ring.sendCursor or ring.recvCursor + ring.chanLength == ring.sendCursor + ring.chanCapacity
+  end
+
+  private function countsValid(counts: ChannelCounts) returns Bool
+    ensures result implies 0 <= counts.chanLength and counts.chanLength <= counts.chanCapacity and counts.recvTotal <= counts.sentTotal
+  do
+    return counts.chanCapacity > 0 and counts.chanCapacity <= counterLimit() and 0 <= counts.chanLength and counts.chanLength <= counts.chanCapacity and counts.recvTotal >= 0 and counts.recvTotal <= counts.sentTotal and counts.sentTotal <= counterLimit() and counts.sentTotal == counts.recvTotal + counts.chanLength
+  end
+
+  function invariantChannel(channel: ChannelState) returns Bool
+    ensures result == (ringBounds(ChannelRing(channel.chanLength, channel.chanCapacity, channel.sendCursor, channel.recvCursor)) and ringAligned(ChannelRing(channel.chanLength, channel.chanCapacity, channel.sendCursor, channel.recvCursor)) and countsValid(ChannelCounts(channel.chanLength, channel.chanCapacity, channel.sentTotal, channel.recvTotal)) and (channel.chanClosed implies channel.sentTotal == channel.sentAtClose))
+    ensures result implies 0 <= channel.chanLength and channel.chanLength <= channel.chanCapacity and channel.recvTotal <= channel.sentTotal
+  do
+    let ring = ChannelRing(channel.chanLength, channel.chanCapacity, channel.sendCursor, channel.recvCursor)
+    return ringBounds(ring) and ringAligned(ring) and countsValid(ChannelCounts(channel.chanLength, channel.chanCapacity, channel.sentTotal, channel.recvTotal)) and (channel.chanClosed implies channel.sentTotal == channel.sentAtClose)
+  end
+
+  function invariantAll(state: ConcState) returns Bool
+    ensures result == (invariantScope(state.scope) and invariantChannel(state.channel) and state.selectWinner >= -1)
+  do
+    return invariantScope(state.scope) and invariantChannel(state.channel) and state.selectWinner >= -1
+  end
+
+  function historyKept(before: ConcState, after: ConcState) returns Bool
+    ensures result == ((before.scope.parentCancelled implies after.scope.parentCancelled) and (before.scope.childCancelled implies after.scope.childCancelled) and (before.scope.scopeClosed implies after.scope.scopeClosed and after.scope.activeChildren == 0) and (before.channel.chanClosed implies after.channel.chanClosed and after.channel.sentTotal == before.channel.sentTotal) and after.channel.sentTotal >= before.channel.sentTotal and after.channel.recvTotal >= before.channel.recvTotal and (before.selectWinner >= 0 implies after.selectWinner == before.selectWinner) and after.channel.chanCapacity == before.channel.chanCapacity)
+  do
+    return (before.scope.parentCancelled implies after.scope.parentCancelled) and (before.scope.childCancelled implies after.scope.childCancelled) and (before.scope.scopeClosed implies after.scope.scopeClosed and after.scope.activeChildren == 0) and (before.channel.chanClosed implies after.channel.chanClosed and after.channel.sentTotal == before.channel.sentTotal) and after.channel.sentTotal >= before.channel.sentTotal and after.channel.recvTotal >= before.channel.recvTotal and (before.selectWinner >= 0 implies after.selectWinner == before.selectWinner) and after.channel.chanCapacity == before.channel.chanCapacity
+  end
+
+  function initialState() returns ConcState
+    ensures invariantAll(result) and result.scope.activeChildren == 0 and result.channel.chanLength == 0 and result.selectWinner == -1
+  do
+    return ConcState(ScopeState(0, false, false, false, false), ChannelState(0, 2, 0, 0, 0, 0, false, 0, false), -1)
+  end
+
+  function spawnChild(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.channel == state.channel and result.selectWinner == state.selectWinner and result.scope.parentCancelled == state.scope.parentCancelled and result.scope.childCancelled == state.scope.childCancelled and (state.scope.scopeClosed or state.scope.activeChildren >= counterLimit() implies result.scope == state.scope) and (not state.scope.scopeClosed and state.scope.activeChildren < counterLimit() implies result.scope.activeChildren == state.scope.activeChildren + 1)
+  do
+    if state.scope.scopeClosed or state.scope.activeChildren >= counterLimit()
+      return state
+    end
+    return ConcState(ScopeState(state.scope.activeChildren + 1, state.scope.parentCancelled, childCancelled(state.scope.parentCancelled, state.scope.childCancelled), state.scope.scopeClosed, state.scope.cancelledLive), state.channel, state.selectWinner)
+  end
+
+  function cancelScope(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.channel == state.channel and result.selectWinner == state.selectWinner and result.scope.activeChildren == state.scope.activeChildren and result.scope.scopeClosed == state.scope.scopeClosed and (state.scope.scopeClosed implies result.scope == state.scope) and (not state.scope.scopeClosed implies result.scope.parentCancelled and result.scope.childCancelled)
+  do
+    if state.scope.scopeClosed
+      return state
+    end
+    return ConcState(ScopeState(state.scope.activeChildren, true, childCancelled(true, state.scope.childCancelled), state.scope.scopeClosed, state.scope.cancelledLive or state.scope.activeChildren > 0), state.channel, state.selectWinner)
+  end
+
+  function finishChild(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.channel == state.channel and result.selectWinner == state.selectWinner and result.scope.parentCancelled == state.scope.parentCancelled and (state.scope.activeChildren == 0 implies result.scope == state.scope) and (state.scope.activeChildren > 0 implies result.scope.activeChildren + 1 == state.scope.activeChildren)
+  do
+    if state.scope.activeChildren == 0
+      return state
+    end
+    return ConcState(ScopeState(state.scope.activeChildren - 1, state.scope.parentCancelled, state.scope.childCancelled, state.scope.scopeClosed, state.scope.cancelledLive), state.channel, state.selectWinner)
+  end
+
+  function closeScope(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.channel == state.channel and result.selectWinner == state.selectWinner and result.scope.parentCancelled == state.scope.parentCancelled and (state.scope.activeChildren > 0 implies result.scope == state.scope and not result.scope.scopeClosed) and (state.scope.activeChildren == 0 implies result.scope.scopeClosed)
+  do
+    if not canCloseScope(state.scope.activeChildren)
+      return state
+    end
+    return ConcState(ScopeState(state.scope.activeChildren, state.scope.parentCancelled, state.scope.childCancelled, true, state.scope.cancelledLive), state.channel, state.selectWinner)
+  end
+
+  private function pushRingStay(ring: ChannelRing, nextLength: Int, nextSend: Int) returns Int
+    requires ringBounds(ring) and ring.chanLength < ring.chanCapacity and ring.recvCursor + ring.chanLength == ring.sendCursor and ring.sendCursor + 1 < ring.chanCapacity and nextLength == ring.chanLength + 1 and nextSend == ring.sendCursor + 1
+    ensures ringBounds(ChannelRing(nextLength, ring.chanCapacity, result, ring.recvCursor)) and ring.recvCursor + nextLength == result
+  do
+    return nextSend
+  end
+
+  private function pushRingRoll(ring: ChannelRing, nextLength: Int) returns Int
+    requires ringBounds(ring) and ring.chanLength < ring.chanCapacity and ring.recvCursor + ring.chanLength == ring.sendCursor and ring.sendCursor + 1 == ring.chanCapacity and nextLength == ring.chanLength + 1
+    ensures ringBounds(ChannelRing(nextLength, ring.chanCapacity, result, ring.recvCursor)) and ring.recvCursor + nextLength == result + ring.chanCapacity
+  do
+    return 0
+  end
+
+  private function pushRingWrap(ring: ChannelRing, nextLength: Int, nextSend: Int) returns Int
+    requires ringBounds(ring) and ring.chanLength < ring.chanCapacity and ring.recvCursor + ring.chanLength == ring.sendCursor + ring.chanCapacity and nextLength == ring.chanLength + 1 and nextSend == ring.sendCursor + 1
+    ensures ringBounds(ChannelRing(nextLength, ring.chanCapacity, result, ring.recvCursor)) and ring.recvCursor + nextLength == result + ring.chanCapacity
+  do
+    return nextSend
+  end
+
+  private function popRingNoWrap(ring: ChannelRing, nextLength: Int, nextRecv: Int) returns Int
+    requires ringBounds(ring) and ring.chanLength > 0 and ring.recvCursor + ring.chanLength == ring.sendCursor and nextLength == ring.chanLength - 1 and nextRecv == ring.recvCursor + 1
+    ensures ringBounds(ChannelRing(nextLength, ring.chanCapacity, ring.sendCursor, result)) and result + nextLength == ring.sendCursor
+  do
+    return nextRecv
+  end
+
+  private function popRingWrapStay(ring: ChannelRing, nextLength: Int, nextRecv: Int) returns Int
+    requires ringBounds(ring) and ring.chanLength > 0 and ring.recvCursor + ring.chanLength == ring.sendCursor + ring.chanCapacity and ring.recvCursor + 1 < ring.chanCapacity and nextLength == ring.chanLength - 1 and nextRecv == ring.recvCursor + 1
+    ensures ringBounds(ChannelRing(nextLength, ring.chanCapacity, ring.sendCursor, result)) and result + nextLength == ring.sendCursor + ring.chanCapacity
+  do
+    return nextRecv
+  end
+
+  private function popRingWrapRoll(ring: ChannelRing, nextLength: Int) returns Int
+    requires ringBounds(ring) and ring.chanLength > 0 and ring.recvCursor + ring.chanLength == ring.sendCursor + ring.chanCapacity and ring.recvCursor + 1 == ring.chanCapacity and nextLength == ring.chanLength - 1
+    ensures ringBounds(ChannelRing(nextLength, ring.chanCapacity, ring.sendCursor, result)) and result + nextLength == ring.sendCursor
+  do
+    return 0
+  end
+
+  private function pushSendCursor(ring: ChannelRing) returns Int
+    requires ringBounds(ring) and ringAligned(ring) and ring.chanLength < ring.chanCapacity
+    ensures ringBounds(ChannelRing(ring.chanLength + 1, ring.chanCapacity, result, ring.recvCursor))
+    ensures ringAligned(ChannelRing(ring.chanLength + 1, ring.chanCapacity, result, ring.recvCursor))
+  do
+    let nextLength = ring.chanLength + 1
+    if ring.recvCursor + ring.chanLength == ring.sendCursor
+      if ring.sendCursor + 1 < ring.chanCapacity
+        return pushRingStay(ring, nextLength, ring.sendCursor + 1)
+      end
+      return pushRingRoll(ring, nextLength)
+    end
+    return pushRingWrap(ring, nextLength, ring.sendCursor + 1)
+  end
+
+  private function popRecvCursor(ring: ChannelRing) returns Int
+    requires ringBounds(ring) and ringAligned(ring) and ring.chanLength > 0
+    ensures ringBounds(ChannelRing(ring.chanLength - 1, ring.chanCapacity, ring.sendCursor, result))
+    ensures ringAligned(ChannelRing(ring.chanLength - 1, ring.chanCapacity, ring.sendCursor, result))
+  do
+    let nextLength = ring.chanLength - 1
+    if ring.recvCursor + ring.chanLength == ring.sendCursor
+      return popRingNoWrap(ring, nextLength, ring.recvCursor + 1)
+    end
+    if ring.recvCursor + 1 < ring.chanCapacity
+      return popRingWrapStay(ring, nextLength, ring.recvCursor + 1)
+    end
+    return popRingWrapRoll(ring, nextLength)
+  end
+
+  private function pushSentTotal(counts: ChannelCounts) returns Int
+    requires countsValid(counts) and counts.chanLength < counts.chanCapacity and counts.sentTotal < counterLimit()
+    ensures result == counts.sentTotal + 1 and countsValid(ChannelCounts(counts.chanLength + 1, counts.chanCapacity, result, counts.recvTotal))
+  do
+    return counts.sentTotal + 1
+  end
+
+  private function popRecvTotal(counts: ChannelCounts, nextLength: Int, nextRecvTotal: Int) returns Int
+    requires countsValid(counts) and counts.chanLength > 0 and nextLength == counts.chanLength - 1 and nextRecvTotal == counts.recvTotal + 1
+    ensures result == nextRecvTotal and countsValid(ChannelCounts(nextLength, counts.chanCapacity, counts.sentTotal, result))
+  do
+    return nextRecvTotal
+  end
+
+  function pushMessage(channel: ChannelState) returns ChannelState
+    requires invariantChannel(channel) and canSendChannel(channel.chanLength, channel.chanCapacity, channel.chanClosed) and channel.sentTotal < counterLimit()
+    ensures invariantChannel(result)
+    ensures result.chanLength == channel.chanLength + 1 and result.sentTotal == channel.sentTotal + 1 and result.recvTotal == channel.recvTotal and result.chanClosed == channel.chanClosed and result.chanCapacity == channel.chanCapacity
+  do
+    let nextLength = channel.chanLength + 1
+    let nextSend = pushSendCursor(ChannelRing(channel.chanLength, channel.chanCapacity, channel.sendCursor, channel.recvCursor))
+    let nextSent = pushSentTotal(ChannelCounts(channel.chanLength, channel.chanCapacity, channel.sentTotal, channel.recvTotal))
+    return ChannelState(nextLength, channel.chanCapacity, nextSend, channel.recvCursor, nextSent, channel.recvTotal, channel.chanClosed, channel.sentAtClose, channel.wasFull or nextLength == channel.chanCapacity)
+  end
+
+  function popMessage(channel: ChannelState) returns ChannelState
+    requires invariantChannel(channel) and canRecvChannel(channel.chanLength)
+    ensures invariantChannel(result)
+    ensures result.chanLength + 1 == channel.chanLength and result.recvTotal == channel.recvTotal + 1 and result.sentTotal == channel.sentTotal and result.chanClosed == channel.chanClosed and result.chanCapacity == channel.chanCapacity
+  do
+    let nextLength = channel.chanLength - 1
+    let nextRecv = popRecvCursor(ChannelRing(channel.chanLength, channel.chanCapacity, channel.sendCursor, channel.recvCursor))
+    let nextRecvTotal = popRecvTotal(ChannelCounts(channel.chanLength, channel.chanCapacity, channel.sentTotal, channel.recvTotal), nextLength, channel.recvTotal + 1)
+    return ChannelState(nextLength, channel.chanCapacity, channel.sendCursor, nextRecv, channel.sentTotal, nextRecvTotal, channel.chanClosed, channel.sentAtClose, channel.wasFull)
+  end
+
+  function channelSend(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.scope == state.scope and result.selectWinner == state.selectWinner and result.channel.recvTotal == state.channel.recvTotal and (state.channel.chanClosed or state.channel.chanLength == state.channel.chanCapacity or state.channel.sentTotal >= counterLimit() implies result.channel == state.channel) and (not state.channel.chanClosed and state.channel.chanLength < state.channel.chanCapacity and state.channel.sentTotal < counterLimit() implies result.channel.chanLength == state.channel.chanLength + 1 and result.channel.sentTotal == state.channel.sentTotal + 1)
+  do
+    if not canSendChannel(state.channel.chanLength, state.channel.chanCapacity, state.channel.chanClosed) or state.channel.sentTotal >= counterLimit()
+      return state
+    end
+    return ConcState(state.scope, pushMessage(state.channel), state.selectWinner)
+  end
+
+  function channelRecv(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.scope == state.scope and result.selectWinner == state.selectWinner and result.channel.sentTotal == state.channel.sentTotal and (state.channel.chanLength == 0 implies result.channel == state.channel) and (state.channel.chanLength > 0 implies result.channel.chanLength + 1 == state.channel.chanLength and result.channel.recvTotal == state.channel.recvTotal + 1)
+  do
+    if not canRecvChannel(state.channel.chanLength)
+      return state
+    end
+    return ConcState(state.scope, popMessage(state.channel), state.selectWinner)
+  end
+
+  function channelClose(state: ConcState) returns ConcState
+    requires invariantAll(state)
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.scope == state.scope and result.selectWinner == state.selectWinner and result.channel.chanLength == state.channel.chanLength and result.channel.chanClosed and (state.channel.chanClosed implies result.channel == state.channel)
+  do
+    if state.channel.chanClosed
+      return state
+    end
+    return ConcState(state.scope, ChannelState(state.channel.chanLength, state.channel.chanCapacity, state.channel.sendCursor, state.channel.recvCursor, state.channel.sentTotal, state.channel.recvTotal, true, state.channel.sentTotal, state.channel.wasFull), state.selectWinner)
+  end
+
+  function selectClaim(state: ConcState, candidateArm: Int) returns ConcState
+    requires invariantAll(state) and candidateArm >= 0
+    ensures invariantAll(result) and historyKept(state, result)
+    ensures result.scope == state.scope and result.channel == state.channel and result.selectWinner == claimSelectArm(state.selectWinner, candidateArm) and (state.selectWinner >= 0 implies result == state)
+  do
+    if state.selectWinner >= 0
+      return state
+    end
+    return ConcState(state.scope, state.channel, claimSelectArm(state.selectWinner, candidateArm))
+  end
+
+  law closedChannelTakesNoSend(state: ConcState)
+    ensures invariantAll(state) implies channelSend(channelClose(state)).channel == channelClose(state).channel
+  end
+
+  law closedScopeTakesNoChild(state: ConcState)
+    ensures invariantAll(state) and state.scope.activeChildren == 0 implies spawnChild(closeScope(state)).scope == closeScope(state).scope
+  end
+
+  test "conc: decisions, scope lifecycle, channel ring wrap/close/drain, and select claim" effects none
+  do
+    assert(canCloseScope(0) and not canCloseScope(1) and not canCloseScope(-1))
+    assert(childCancelled(true, false) and childCancelled(false, true) and childCancelled(true, true) and not childCancelled(false, false))
+    assert(canSendChannel(0, 1, false) and canSendChannel(1, 2, false) and not canSendChannel(2, 2, false) and not canSendChannel(0, 2, true))
+    assert(not canSendChannel(0, 0, false) and not canSendChannel(-1, 2, false) and canRecvChannel(1) and not canRecvChannel(0))
+    assert(nextRingIndex(0, 3) == 1 and nextRingIndex(1, 3) == 2 and nextRingIndex(2, 3) == 0 and nextRingIndex(0, 1) == 0)
+    assert(claimSelectArm(-1, 0) == 0 and claimSelectArm(-1, 2) == 2 and claimSelectArm(0, 2) == 0 and claimSelectArm(2, 0) == 2)
+    let empty = initialState()
+    assert(invariantAll(empty) and finishChild(empty) == empty)
+    let busy = spawnChild(spawnChild(empty))
+    assert(busy.scope.activeChildren == 2 and not busy.scope.childCancelled and closeScope(busy) == busy)
+    let cancelled = cancelScope(busy)
+    assert(cancelled.scope.parentCancelled and cancelled.scope.childCancelled and cancelled.scope.cancelledLive and cancelled.scope.activeChildren == 2)
+    assert(cancelScope(cancelled) == cancelled and spawnChild(cancelled).scope.childCancelled and closeScope(finishChild(cancelled)).scope.activeChildren == 1)
+    let joined = closeScope(finishChild(finishChild(cancelled)))
+    assert(joined.scope.scopeClosed and joined.scope.activeChildren == 0 and invariantAll(joined) and historyKept(busy, joined))
+    assert(spawnChild(joined) == joined and cancelScope(joined) == joined and finishChild(joined) == joined and closeScope(joined) == joined)
+    assert(not cancelScope(empty).scope.cancelledLive and empty.channel == joined.channel)
+    let full = channelSend(channelSend(empty))
+    assert(channelRecv(empty) == empty and full.channel.chanLength == full.channel.chanCapacity and full.channel.wasFull and full.channel.sendCursor == 0 and channelSend(full) == full)
+    let wrapped = channelSend(channelRecv(full))
+    assert(wrapped.channel.sentTotal == 3 and wrapped.channel.recvTotal == 1 and wrapped.channel.sendCursor == 1 and wrapped.channel.recvCursor == 1 and invariantAll(wrapped))
+    let closed = channelClose(wrapped)
+    assert(closed.channel.chanClosed and closed.channel.sentAtClose == 3 and channelClose(closed) == closed and channelSend(channelRecv(closed)) == channelRecv(closed))
+    let drained = channelRecv(channelRecv(closed))
+    assert(drained.channel.chanLength == 0 and drained.channel.recvTotal == 3 and channelRecv(drained) == drained and invariantAll(drained) and empty.scope == drained.scope)
+    let claimed = selectClaim(empty, 1)
+    assert(claimed.selectWinner == 1 and selectClaim(claimed, 0) == claimed and selectClaim(claimed, 2) == claimed and invariantAll(claimed))
+    let broken = ConcState(claimed.scope, claimed.channel, 0)
+    assert(invariantAll(broken) and not historyKept(claimed, broken))
+    let spawned = spawnChild(empty)
+    assert(not invariantAll(ConcState(ScopeState(spawned.scope.activeChildren, false, false, true, false), spawned.channel, -1)))
+    let sent = channelSend(empty)
+    assert(not invariantAll(ConcState(sent.scope, ChannelState(0, 2, sent.channel.sendCursor, 0, sent.channel.sentTotal, 0, false, 0, false), -1)))
+  end
+end

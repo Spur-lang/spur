@@ -1,0 +1,426 @@
+namespace backends.llvm.ir_emit
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  record LlvmSections
+    header: String
+    hooks: String
+    wrapper: String
+    entryName: String
+    shardCount: Int
+    omitExportUsed: Bool
+  end
+
+  record LlvmDebugTrailer
+    preamble: String
+    routineNodes: List<String>
+    wrapperNodes: String
+  end
+
+  -- LLVM inlines a runtime helper only into a caller that has all of its CPU
+  -- features. Clang compiles the C runtime, so name its baseline for the target.
+  function targetFeatures(triple: String) returns String
+  do
+    let apple = isDarwinTriple(triple)
+    if startsWith(triple, "arm64-") or startsWith(triple, "aarch64-")
+      if apple
+        return " \"target-cpu\"=\"apple-m1\" \"target-features\"=\"+aes,+altnzcv,+bti,+ccdp,+ccidx,+ccpp,+complxnum,+crc,+dit,+dotprod,+flagm,+fp-armv8,+fp16fml,+fptoint,+fullfp16,+jsconv,+lse,+neon,+pauth,+perfmon,+predres,+ras,+rcpc,+rdm,+sb,+sha2,+sha3,+specrestrict,+ssbs,+v8.1a,+v8.2a,+v8.3a,+v8.4a,+v8.5a,+v8a\""
+      end
+      return " \"target-cpu\"=\"generic\" \"target-features\"=\"+fp-armv8,+neon,+v8a,-fmv\""
+    end
+    if startsWith(triple, "x86_64-")
+      if apple
+        return " \"target-cpu\"=\"penryn\" \"target-features\"=\"+cmov,+cx16,+cx8,+fxsr,+mmx,+sahf,+sse,+sse2,+sse3,+sse4.1,+ssse3,+x87\" \"tune-cpu\"=\"generic\""
+      end
+      return " \"target-cpu\"=\"x86-64\" \"target-features\"=\"+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87\" \"tune-cpu\"=\"generic\""
+    end
+    return backends::llvm::embedded_targets::embeddedTargetFeatures(triple)
+  end
+
+  private function filterExportedDeclarations(text: String, shadowed: util::text_index::TextIndex) returns String effects [alloc]
+  do
+    if text == ""
+      return text
+    end
+    let lines = splitText(text, "\n")
+    var kept: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      var dropped = false
+      if startsWith(line, "declare ")
+        let afterAt = splitText(line, "@")
+        if listLength(afterAt) >= 2
+          let beforeParen = splitText(listGet(afterAt, 1), "(")
+          if listLength(beforeParen) >= 2
+            dropped = util::text_index::textPosition(shadowed, "@" + listGet(beforeParen, 0) + "(") >= 0
+          end
+        end
+      end
+      if not dropped
+        listPush(edit kept, line)
+      end
+    end
+    return joinText(kept, "\n")
+  end
+
+  -- Attribute group 0 covers every definition. SPUR code reports faults through
+  -- the sticky trap, so it never unwinds.
+  function llvmSections(edit builder: LlvmBuilder, module: MirModule, options: LlvmOutput) returns LlvmSections
+    effects [alloc]
+  do
+    builder.sharded = options.shardCount > 1
+    let targetBits = pointerBits(options.triple)
+    let cachedLayouts = if builder.module.triple == options.triple and builder.module.pointerBits == targetBits
+      ir::mir_util::indexedName(builder.module.choiceStorage, "$cached_layouts")
+    else
+      None
+    end
+    let layouts = match cachedLayouts
+      case Some(saved)
+        saved
+      case None
+        builder.module.triple = options.triple
+        builder.module.pointerBits = targetBits
+        setLayouts(edit builder, module)
+    end
+    var header = ""
+    if options.triple != ""
+      header = "target triple = \"" + options.triple + "\"\n"
+    end
+    let dataLayout = if builder.module.pointerBits == 32
+      "e-p:32:32-i64:64-i128:128"
+    else
+      "e-i64:64-i128:128"
+    end
+    header = header + "target datalayout = \"" + dataLayout + "\"\n"
+    let unwindAttributes = if builder.debug.enabled
+      " uwtable \"frame-pointer\"=\"all\""
+    else
+      ""
+    end
+    header = header + "attributes #0 = { nounwind" + unwindAttributes + targetFeatures(options.triple) + " }\n"
+    header = header + backends::llvm::llvm_total::totalAttributesSection(builder.module.totalFunctions, unwindAttributes, targetFeatures(options.triple))
+    if builder.debug.enabled
+      header = header + backends::llvm::debug_metadata::debugHeaderDeclarations()
+    end
+    let freestanding = backends::llvm::embedded_targets::isEmbeddedTarget(options.triple) and listLength(backends::llvm::embedded_targets::validateEmbeddedEffects(module, options.triple)) == 0
+    let declarations = if freestanding
+      backends::llvm::embedded_targets::freestandingLlvmDeclarations(builder.declarations)
+    else
+      builder.declarations
+    end
+    header = header + layouts + declarations + llvmExternals(edit builder, module.externs)
+    let hooks = if freestanding
+      ""
+    else
+      backends::llvm::storage::guardedHooks()
+    end
+    return LlvmSections(header, hooks, "", "", options.shardCount, false)
+  end
+
+  function llvmRoutine(edit builder: LlvmBuilder, item: MirFunction, definition: String) returns LlvmRoutine
+    effects [alloc]
+  do
+    var prototype = ""
+    if builder.sharded
+      if ir::global_operations::isGlobalInitializerFunction(item.name)
+        prototype = backends::llvm::global_lowering::llvmGlobalExternal(builder.module, item)
+      else
+        let isExported = isSome(ir::mir_util::indexedName(builder.module.exports, item.name))
+        let parameterContext = if isExported
+          ExportedPrototype
+        else
+          FunctionPrototype
+        end
+        let parameters = llvmParameters(edit builder, item.parameters, parameterContext)
+        let returnAttribute = if isExported
+          backends::llvm::calls::cAbiExtendAttribute(item.returnType)
+        else
+          ""
+        end
+        prototype = "declare " + returnAttribute + passedType(builder.module, item.returnType) + " @" + llvmSymbolName(builder.module, item.name) + parameters + "\n"
+      end
+    end
+    return LlvmRoutine(definition, prototype, item.name, builder.demands)
+  end
+
+  record LlvmShardPlan
+    sections: LlvmSections
+    routines: List<LlvmRoutine>
+    owners: List<Int>
+    apple: Bool
+  end
+
+  record LlvmShard
+    index: Int
+    marked: Bool
+  end
+
+  function planLlvmShards(sections: LlvmSections, routines: List<LlvmRoutine>) returns LlvmShardPlan effects [alloc]
+  do
+    let shardCount = if sections.shardCount > 0
+      sections.shardCount
+    else
+      1
+    end
+    var owners: List<Int> = listNew()
+    for index in 0..listLength(routines)
+      let name = listGet(routines, index).name
+      var digest: UInt64 = 14695981039346656037
+      for position in 0..stringLength(name)
+        digest = wrappingMul(digest ^ stringByteAt(name, position) as UInt64, 1099511628211)
+      end
+      listPush(edit owners, (digest % shardCount as UInt64) as Int)
+    end
+    let firstLine = if containsText(sections.header, "\n")
+      listGet(splitText(sections.header, "\n"), 0)
+    else
+      sections.header
+    end
+    return LlvmShardPlan(sections, routines, owners, isDarwinTriple(firstLine))
+  end
+
+  record LlvmShardBuffer
+    shard: LlvmShard
+    output: Bytes
+  end
+
+  -- Each shard replays requests and emits declarations in canonical routine order.
+  function llvmShardPrefix(edit local: LlvmBuilder, plan: LlvmShardPlan, edit buffer: LlvmShardBuffer) effects [alloc]
+  do
+    let sections = plan.sections
+    let shard = buffer.shard
+    for index in 0..listLength(plan.routines)
+      if listGet(plan.owners, index) == shard.index
+        replayDemands(edit local, listGet(plan.routines, index).demands)
+      end
+    end
+    if listLength(local.errors) > 0
+      return
+    end
+    var shadowed = util::text_index::newTextIndex()
+    var hasShadowed = false
+    for position in 0..listLength(plan.routines)
+      let routine = listGet(plan.routines, position)
+      let inShard = listGet(plan.owners, position) == shard.index or shard.index == 0 and routine.name == sections.entryName or util::text_index::textPosition(local.callees, routine.name) >= 0
+      if inShard
+        let symbol = if ir::global_operations::isGlobalInitializerFunction(routine.name)
+          backends::llvm::global_lowering::llvmGlobalSymbol(local.module, ir::global_operations::globalNameFromInitializer(routine.name), ir::global_operations::isTlsInitializerFunction(routine.name))
+        else
+          llvmSymbolName(local.module, routine.name)
+        end
+        let _ = util::text_index::indexFirstText(edit shadowed, "@" + symbol + "(", 1)
+        hasShadowed = true
+      end
+    end
+    var globalsText = bytesToString(local.globals)
+    if hasShadowed and globalsText != ""
+      globalsText = filterExportedDeclarations(globalsText, shadowed)
+    end
+    if globalsText != ""
+      let globalLines = splitText(globalsText, "\n")
+      for lineIndex in 0..listLength(globalLines)
+        let line = listGet(globalLines, lineIndex)
+        if startsWith(line, "declare ")
+          let afterAt = splitText(line, "@")
+          if listLength(afterAt) >= 2
+            let beforeParen = splitText(listGet(afterAt, 1), "(")
+            if listLength(beforeParen) >= 2
+              let _ = util::text_index::indexFirstText(edit shadowed, "@" + listGet(beforeParen, 0) + "(", 1)
+              hasShadowed = true
+            end
+          end
+        end
+      end
+    end
+    var output = buffer.output
+    if shard.marked
+      appendLlvmText(edit output, "; === SPUR_LLVM_SHARD " + integerText(shard.index) + "/" + integerText(sections.shardCount) + " ===\n")
+    end
+    let baseHeaderText = if hasShadowed
+      filterExportedDeclarations(sections.header, shadowed)
+    else
+      sections.header
+    end
+    let hasSharedReads = util::text_index::textPosition(local.callees, backends::llvm::element_reads::readMarker()) >= 0
+    let shared = if hasSharedReads
+      if hasShadowed
+        filterExportedDeclarations(backends::llvm::element_reads::sharedText(), shadowed)
+      else
+        backends::llvm::element_reads::sharedText()
+      end
+    else
+      ""
+    end
+    var trapUsage = backends::llvm::llvm_total::TrapUsage(false, false, false, true)
+    backends::llvm::llvm_total::recordTrapUsage(edit trapUsage, sections.hooks)
+    backends::llvm::llvm_total::recordTrapUsage(edit trapUsage, globalsText)
+    backends::llvm::llvm_total::recordTrapUsage(edit trapUsage, shared)
+    if shard.index == 0
+      backends::llvm::llvm_total::recordTrapUsage(edit trapUsage, sections.wrapper)
+    end
+    var ownedCount = 0
+    var exported: List<String> = listNew()
+    for position in 0..listLength(plan.routines)
+      if listGet(plan.owners, position) == shard.index
+        ownedCount = ownedCount + 1
+        let routine = listGet(plan.routines, position)
+        let routineTotal = backends::llvm::llvm_total::isFunctionTotal(local.module.totalFunctions, routine.name)
+        backends::llvm::llvm_total::recordOwnedRoutineTraps(edit trapUsage, routine.definition, routineTotal)
+        -- Pin user C-ABI exports; omit @llvm.used only when emitting verified built-in runtime units.
+        if not plan.sections.omitExportUsed
+          match ir::mir_util::indexedName(local.module.exports, routine.name)
+            case Some(exportedName)
+              listPush(edit exported, "ptr @" + exportedName)
+            case None
+          end
+        end
+      end
+    end
+    if ownedCount == 0
+      trapUsage.allOwnedTotal = false
+    end
+    let headerText = backends::llvm::llvm_total::stripUnusedTrapDeclarations(baseHeaderText, trapUsage)
+    appendLlvmText(edit output, headerText)
+    appendLlvmText(edit output, sections.hooks)
+    appendLlvmText(edit output, globalsText)
+    appendLiteralTable(edit output, local, plan.apple)
+    if shared != ""
+      appendLlvmText(edit output, shared)
+    end
+    if listLength(exported) > 0
+      let countText = integerText(listLength(exported))
+      appendLlvmText(edit output, "@llvm.used = appending global [" + countText + " x ptr] [" + joinText(exported, ", ") + "], section \"llvm.metadata\"\n")
+    end
+    buffer.output = output
+  end
+
+  -- A positive position selects the definition, a negative one its prototype.
+  -- The native writer uses the same order to read definitions from disk.
+  function llvmShardParts(local: LlvmBuilder, plan: LlvmShardPlan, index: Int) returns List<Int> effects [alloc]
+  do
+    var parts: List<Int> = listNew()
+    for position in 0..listLength(plan.routines)
+      let routine = listGet(plan.routines, position)
+      if listGet(plan.owners, position) == index
+        listPush(edit parts, position + 1)
+      else if index == 0 and routine.name == plan.sections.entryName or util::text_index::textPosition(local.callees, routine.name) >= 0
+        listPush(edit parts, 0 - position - 1)
+      end
+    end
+    return parts
+  end
+
+  function renderLlvmShard(edit local: LlvmBuilder, plan: LlvmShardPlan, shard: LlvmShard) returns Bytes effects [alloc]
+  do
+    var buffer = LlvmShardBuffer(shard, bytesNew())
+    llvmShardPrefix(edit local, plan, edit buffer)
+    var output = buffer.output
+    if listLength(local.errors) > 0
+      return output
+    end
+    let parts = llvmShardParts(local, plan, shard.index)
+    for index in 0..listLength(parts)
+      let part = listGet(parts, index)
+      if part > 0
+        let routine = listGet(plan.routines, part - 1)
+        appendLlvmText(edit output, routine.definition)
+      else
+        appendLlvmText(edit output, listGet(plan.routines, 0 - part - 1).prototype)
+      end
+    end
+    if shard.index == 0
+      appendLlvmText(edit output, plan.sections.wrapper)
+    end
+    return output
+  end
+
+  function appendShardDebug(edit output: Bytes, plan: LlvmShardPlan, trailer: LlvmDebugTrailer) effects [alloc]
+  do
+    if trailer.preamble == ""
+      return
+    end
+    appendLlvmText(edit output, trailer.preamble)
+    for position in 0..listLength(trailer.routineNodes)
+      let chunk = listGet(trailer.routineNodes, position)
+      if chunk != ""
+        appendLlvmText(edit output, chunk)
+      end
+    end
+    if trailer.wrapperNodes != ""
+      appendLlvmText(edit output, trailer.wrapperNodes)
+    end
+  end
+
+  function unitDebugOutput(output: Bytes, builder: LlvmBuilder) returns String effects [alloc]
+  do
+    if not builder.debug.enabled
+      return bytesToString(output)
+    end
+    let preamble = backends::llvm::debug_metadata::unitDebugPreamble(builder.debug, builder.module.pointerBits)
+    return bytesToString(output) + preamble + backends::llvm::debug_metadata::debugNodesText(builder.debug)
+  end
+
+  function shardDebugTrailer(plan: LlvmShardPlan, shardIndex: Int, trailer: LlvmDebugTrailer) returns LlvmDebugTrailer
+    effects [alloc]
+  do
+    var owned: List<String> = listNew()
+    for position in 0..listLength(plan.owners)
+      if listGet(plan.owners, position) == shardIndex and position < listLength(trailer.routineNodes)
+        listPush(edit owned, listGet(trailer.routineNodes, position))
+      end
+    end
+    let wrapperText = if shardIndex == 0
+      trailer.wrapperNodes
+    else
+      ""
+    end
+    return LlvmDebugTrailer(trailer.preamble, owned, wrapperText)
+  end
+
+  function assembleLlvm(
+    take builder: LlvmBuilder,
+    sections: LlvmSections,
+    routines: List<LlvmRoutine>
+  ) returns LlvmEmitResult
+    effects [alloc]
+  do
+    var output = bytesNew()
+    let plan = planLlvmShards(sections, routines)
+    for index in 0..sections.shardCount
+      var local = indexedBuilder(builder.module, "")
+      let part = renderLlvmShard(edit local, plan, LlvmShard(index, builder.sharded))
+      if listLength(local.errors) > 0
+        return LlvmEmitResult("", local.errors)
+      end
+      bytesAppend(edit output, part)
+    end
+    return LlvmEmitResult(bytesToString(output), builder.errors)
+  end
+
+  function assembleLlvmDebug(
+    take builder: LlvmBuilder,
+    plan: LlvmShardPlan,
+    trailer: LlvmDebugTrailer
+  ) returns LlvmEmitResult
+    effects [alloc]
+  do
+    var output = bytesNew()
+    for index in 0..plan.sections.shardCount
+      var local = indexedBuilder(builder.module, "")
+      let part = renderLlvmShard(edit local, plan, LlvmShard(index, builder.sharded))
+      if listLength(local.errors) > 0
+        return LlvmEmitResult("", local.errors)
+      end
+      bytesAppend(edit output, part)
+      let shardTrailer = shardDebugTrailer(plan, index, trailer)
+      appendShardDebug(edit output, plan, shardTrailer)
+    end
+    return LlvmEmitResult(bytesToString(output), builder.errors)
+  end
+end

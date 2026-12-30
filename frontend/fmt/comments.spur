@@ -1,0 +1,237 @@
+namespace frontend.fmt.comments
+  use util::text
+
+  use frontend::flat::lexer
+
+  use frontend::flat::spans
+
+  use frontend::flat::tokens
+
+  -- `--` comments of a source file and their anchors (Stage 0 `fmt_cmd/comments.rs`). The lexer
+  -- skips comments, so each one is read back from the gap in front of the token that follows it.
+  -- `tokensBefore` counts the program tokens in front of the comment.
+  record SourceComment
+    text: String
+    tokensBefore: Int
+    isTrailing: Bool
+    blankBefore: Bool
+    blankAfter: Bool
+  end
+
+  -- The tokens of one text. `count` leaves out the end markers around them: token 0 stands at 1 on
+  -- the tape. Names and wide integers of all texts share the parser's tables.
+  record TokenStream
+    source: String
+    tape: List<Int>
+    wides: List<UInt128>
+    count: Int
+  end
+
+  -- Two token streams compared from one position in each.
+  record StreamPair
+    source: TokenStream
+    output: TokenStream
+  end
+
+  record StreamPosition
+    sourceIndex: Int
+    outputIndex: Int
+  end
+
+  -- The text that was lexed last. Its tape has to be replaced before the lexer goes on.
+  function streamOf(lexer: Lexer) returns TokenStream
+  do
+    return TokenStream(lexer.source, lexer.tape, lexer.wides, lexer.count - 2)
+  end
+
+  -- White space of every script. The line breaks among it end a comment, so they never stand here.
+  function isSpace(codePoint: Int) returns Bool
+  do
+    if codePoint < 160
+      return codePoint == 32 or codePoint >= 9 and codePoint <= 13
+    end
+    if codePoint < 8192
+      return codePoint == 160 or codePoint == 5760
+    end
+    return codePoint <= 8202 or codePoint == 8239 or codePoint == 8287 or codePoint == 12288
+  end
+
+  -- `start..finish` of the source without the white space at its end.
+  function trimmedText(source: String, start: Int, finish: Int) returns String effects [alloc]
+  do
+    var keep = finish
+    while keep > start
+      var character = keep - 1
+      while character > start and stringByteAt(source, character) >= 128 and stringByteAt(source, character) < 192
+        character = character - 1
+      end
+      if not isSpace(codePointAt(source, character))
+        break
+      end
+      keep = character
+    end
+    return stringSlice(source, start, keep)
+  end
+
+  -- Source between two tokens. `tokensBefore` is as in `SourceComment`.
+  record TokenGap
+    start: Int
+    finish: Int
+    tokensBefore: Int
+  end
+
+  -- Adds the comments of a gap. It is a row of lines: the rest of the line of the token before it,
+  -- full lines, and the start of the line of the token behind it, which holds no comment.
+  function scanGap(edit comments: List<SourceComment>, source: String, gap: TokenGap) effects [alloc]
+  do
+    var isTrailing = gap.tokensBefore > 0
+    var afterBlank = false
+    var pending: Option<SourceComment> = None
+    var start = gap.start
+    while start < gap.finish
+      var finish = start
+      var comment = -1
+      var width = 0
+      while finish < gap.finish
+        width = breakWidthAt(source, finish)
+        if width > 0
+          break
+        end
+        if comment < 0 and stringByteAt(source, finish) == 45
+          comment = finish
+        end
+        finish = finish + 1
+      end
+      let isBlank = width > 0 and comment < 0 and not isTrailing
+      match pending
+        case Some(earlier)
+          var known = earlier
+          known.blankAfter = isBlank and not known.isTrailing
+          listPush(edit comments, known)
+          pending = None
+        case None
+      end
+      if comment >= 0
+        let text = trimmedText(source, comment, finish)
+        pending = Some(SourceComment(text, gap.tokensBefore, isTrailing, afterBlank, false))
+      end
+      afterBlank = isBlank
+      isTrailing = false
+      start = finish + max(width, 1)
+    end
+    match pending
+      case Some(last)
+        listPush(edit comments, last)
+      case None
+    end
+  end
+
+  -- Only a line break or the end of the file ends a comment, so no other gap can hold one.
+  function scanComments(stream: TokenStream) returns List<SourceComment> effects [alloc]
+  do
+    var comments: List<SourceComment> = listNew()
+    for index in 1..stream.count + 2
+      let token = listGet(stream.tape, index)
+      if token & newlineBit() != 0 or index > stream.count
+        let start = tokenEnd(stream.source, listGet(stream.tape, index - 1))
+        if tokenOffset(token) > start + 1
+          scanGap(edit comments, stream.source, TokenGap(start, tokenOffset(token), index - 1))
+        end
+      end
+    end
+    return comments
+  end
+
+  function integerOf(stream: TokenStream, token: Int) returns UInt128
+  do
+    if hasMark(token)
+      return listGet(stream.wides, tokenPayload(token))
+    end
+    return tokenPayload(token) as UInt128
+  end
+
+  -- Integers are equal by value (`0xFF` prints as `255`); names and literals by their text.
+  function isSameToken(streams: StreamPair, position: StreamPosition) returns Bool effects [alloc]
+  do
+    let left = listGet(streams.source.tape, position.sourceIndex + 1)
+    let right = listGet(streams.output.tape, position.outputIndex + 1)
+    let kind = tokenKind(left)
+    if kind != tokenKind(right)
+      return false
+    end
+    if kind <= kindIdentifier()
+      return tokenPayload(left) == tokenPayload(right)
+    end
+    if kind > kindInterpolatedString()
+      return true
+    end
+    if kind == kindInteger()
+      return integerOf(streams.source, left) == integerOf(streams.output, right)
+    end
+    return literalText(streams.source.source, left) == literalText(streams.output.source, right)
+  end
+
+  -- True when both streams agree for three tokens from `position`, or up to both their ends.
+  function hasAgreement(streams: StreamPair, position: StreamPosition) returns Bool effects [alloc]
+  do
+    let sourceLeft = streams.source.count - position.sourceIndex
+    let outputLeft = streams.output.count - position.outputIndex
+    if min(sourceLeft, outputLeft) < 3 and sourceLeft != outputLeft
+      return false
+    end
+    for ahead in 0..min(3, sourceLeft)
+      if not isSameToken(streams, StreamPosition(position.sourceIndex + ahead, position.outputIndex + ahead))
+        return false
+      end
+    end
+    return true
+  end
+
+  -- The nearest later position where the streams agree again, within 64 skipped tokens.
+  function agreementAfter(streams: StreamPair, position: StreamPosition) returns Option<StreamPosition> effects [alloc]
+  do
+    for distance in 1..65
+      for sourceSkip in 0..distance + 1
+        let next = StreamPosition(position.sourceIndex + sourceSkip, position.outputIndex + distance - sourceSkip)
+        if next.sourceIndex < streams.source.count and next.outputIndex < streams.output.count and hasAgreement(streams, next)
+          return Some(next)
+        end
+      end
+    end
+    return None
+  end
+
+  -- For each source token, the 0-based output row of the equal output token, or -1 for a token the
+  -- canonical text leaves out (grouping parentheses, an `effects none`). `rowStarts` ends with the
+  -- length of the output.
+  function alignedRows(streams: StreamPair, rowStarts: List<Int>) returns List<Int> effects [alloc]
+  do
+    var partners: List<Int> = listNew()
+    var position = StreamPosition(0, 0)
+    var row = 0
+    while position.sourceIndex < streams.source.count and position.outputIndex < streams.output.count
+      if isSameToken(streams, position)
+        let offset = tokenOffset(listGet(streams.output.tape, position.outputIndex + 1))
+        while listGet(rowStarts, row + 1) <= offset
+          row = row + 1
+        end
+        listPush(edit partners, row)
+        position = StreamPosition(position.sourceIndex + 1, position.outputIndex + 1)
+        continue
+      end
+      match agreementAfter(streams, position)
+        case Some(next)
+          position = next
+        case None
+          break
+      end
+      while listLength(partners) < position.sourceIndex
+        listPush(edit partners, -1)
+      end
+    end
+    while listLength(partners) < streams.source.count
+      listPush(edit partners, -1)
+    end
+    return partners
+  end
+end

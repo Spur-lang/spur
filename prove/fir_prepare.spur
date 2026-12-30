@@ -1,0 +1,230 @@
+namespace prove.source
+  use types::fir
+
+  use types::mir
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::table
+
+  use ir::fir_lower
+
+  use ir::flat_lower
+
+  use ir::gpu_mir
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use prove::fn_contracts
+
+  use prove::refined_params
+
+  use prove::source_skips
+
+  use prove::source_verify
+
+  use backends::formal::laws
+
+  -- Request for lazy FIR construction from an already type-checked flat program.
+  -- Ordinary `check` never invokes this path; FIR is built only when proof/elision/formal
+  -- verification explicitly requests it.
+  record CheckedFirRequest
+    entries: List<String>
+    target: TargetCapabilities
+    failClosedOnErrors: Bool
+  end
+
+  -- Canonical output of unified lazy FIR preparation.
+  record PreparedFir
+    moduleValue: FirModule
+    errors: List<String>
+    skipped: List<String>
+  end
+
+  private function emptyPreparedModule() returns FirModule
+  do
+    return FirModule(FirNil, FirNil, FirNil, FirNil)
+  end
+
+  private function prefixPrepareMessages(prefix: String, items: List<String>) returns List<String> effects [alloc]
+  do
+    var messages: List<String> = listNew()
+    for index in 0..listLength(items)
+      listPush(edit messages, prefix + listGet(items, index))
+    end
+    return messages
+  end
+
+  private function hasProofContract(proofs: MirSeq<ProofInput>, functionName: String) returns Bool effects [alloc]
+  do
+    var cursor = proofs
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == functionName
+            match item.predicates
+              case MirNil
+              else
+                return true
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function isExactGpuShaderName(shaders: MirSeq<GpuShaderDescriptor>, functionName: String) returns Bool effects [alloc]
+  do
+    var cursor = shaders
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head).name == functionName
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- GPU stage entrypoints (`gpu compute|vertex|fragment`) without CPU `requires`/`ensures`
+  -- contracts are proved by `prove::gpu_elision` rather than CPU FIR. Contracted GPU shaders
+  -- stay in `lowered` so unproved contracts still fail closed.
+  private function stripContractFreeGpuShaders(index: FlatIndex, lowered: LoweredProgram) returns LoweredProgram effects [alloc]
+  do
+    let shaders = extractGpuShaders(index, lowered.module)
+    match shaders
+      case MirNil
+        return lowered
+      else
+    end
+    var keptFunctions: MirSeq<MirFunction> = MirNil
+    var cursor = lowered.module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          let isGpuEntry = isExactGpuShaderName(shaders, routine.name)
+          if not isGpuEntry or hasProofContract(lowered.contracts, routine.name)
+            keptFunctions = MirCons(head, own(keptFunctions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var updatedModule = lowered.module
+    updatedModule.functions = orderedMir(keptFunctions)
+    var updatedLowered = lowered
+    updatedLowered.module = updatedModule
+    return updatedLowered
+  end
+
+  private function stripContractFreeGpuFromSources(sources: List<String>, lowered: LoweredProgram) returns LoweredProgram
+    effects [alloc]
+  do
+    var files: List<diag::render::SourceFile> = listNew()
+    for index in 0..listLength(sources)
+      listPush(edit files, diag::render::SourceFile("source_" + util::text::integerText(index) + ".spur", listGet(sources, index)))
+    end
+    let checked = checkFlatSources(files, false)
+    if listLength(checked.diagnostics) > 0
+      return lowered
+    end
+    return stripContractFreeGpuShaders(checked.index, lowered)
+  end
+
+  -- Shared lazy FIR builder for checked programs (used by `release_elision` and proof consumers).
+  -- Normalizes closures, verifies proof MIR, lowers canonical FIR, rejects `fir.errors` when
+  -- `failClosedOnErrors` is set, and attaches parameter/field/variant/cast refinements.
+  function prepareFirFromChecked(edit program: CheckedFlatProgram, request: CheckedFirRequest) returns PreparedFir
+    effects [alloc]
+  do
+    let proofRequest = LowerRequest(listClone(request.entries), request.target, ProofMir)
+    let proofLowered = lowerFlatCheckedProgram(edit program, take proofRequest)
+    if listLength(proofLowered.errors) > 0
+      return PreparedFir(emptyPreparedModule(), proofLowered.errors, listNew())
+    end
+    let hostLowered = stripContractFreeGpuShaders(program.index, proofLowered)
+    let normalized = normalizeClosureMir(hostLowered)
+    let rejected = rejectedFunctionsForTarget(normalized, request.target)
+    if listLength(rejected) > 0
+      return PreparedFir(emptyPreparedModule(), prefixPrepareMessages("MIR verification failed: ", rejected), listNew())
+    end
+    let fir = prepareCanonicalFir(normalized)
+    if request.failClosedOnErrors and listLength(fir.errors) > 0
+      return PreparedFir(emptyPreparedModule(), fir.errors, listNew())
+    end
+    let refined = applyCheckedRefinements(fir.module, program)
+    if request.failClosedOnErrors and listLength(refined.skipped) > 0
+      return PreparedFir(emptyPreparedModule(), refined.skipped, refined.skipped)
+    end
+    return PreparedFir(refined.moduleValue, listNew(), refined.skipped)
+  end
+
+  private function finishPreparedSources(
+    sources: List<String>,
+    lowered: LoweredProgram,
+    laws: List<LawOutline>
+  ) returns ProofSource
+    effects [alloc]
+  do
+    let loaded = proofSourceOf(lowered, laws)
+    if listLength(loaded.errors) > 0
+      return loaded
+    end
+    var skipped = listClone(loaded.skipped)
+    appendSourceSkips(sources, loaded.module, edit skipped)
+    let refined = applySourceRefinementsChecked(loaded.module, sources)
+    for index in 0..listLength(refined.skipped)
+      listPush(edit skipped, listGet(refined.skipped, index))
+    end
+    let withContracts = applyFunctionContractsChecked(refined.moduleValue, sources)
+    for index in 0..listLength(withContracts.skipped)
+      listPush(edit skipped, listGet(withContracts.skipped, index))
+    end
+    return ProofSource(withContracts.moduleValue, loaded.errors, skipped)
+  end
+
+  -- Shared lazy FIR builder for source-level proof entrypoints (excludes contract-free GPU
+  -- stage shaders, whose bounds are verified by `prove::gpu_elision`).
+  function prepareProofFirFromSources(sources: List<String>) returns ProofSource effects [alloc]
+  do
+    let program = lowerCarrierProgram(sources)
+    let hostLowered = stripContractFreeGpuFromSources(sources, program.lowered)
+    return finishPreparedSources(sources, hostLowered, program.laws)
+  end
+
+  -- Shared lazy FIR builder for formal verification entrypoints.
+  function prepareFirFromSources(sources: List<String>) returns ProofSource effects [alloc]
+  do
+    let program = lowerCarrierProgram(sources)
+    return finishPreparedSources(sources, program.lowered, program.laws)
+  end
+
+  -- Formal export FIR builder unifying law lifting, refinements, and Fn contracts.
+  -- Fails closed on both lowering errors and any skipped proof obligations so incomplete
+  -- FIR is never exported as a clean formal module.
+  function prepareFormalFirFromSources(sources: List<String>) returns FirResult effects [alloc]
+  do
+    let prepared = prepareFirFromSources(sources)
+    if listLength(prepared.errors) > 0
+      return FirResult(emptyPreparedModule(), prepared.errors)
+    end
+    if listLength(prepared.skipped) > 0
+      return FirResult(emptyPreparedModule(), prefixPrepareMessages("skipped formal obligation: ", prepared.skipped))
+    end
+    return FirResult(prepared.module, listNew())
+  end
+end

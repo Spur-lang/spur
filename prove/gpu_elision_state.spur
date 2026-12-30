@@ -1,0 +1,383 @@
+namespace prove.gpu_elision_state
+  use types::fir
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::gpu_stages
+
+  use frontend::flat_check::gpu_types
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use prove::atoms
+
+  use prove::entail
+
+  use prove::formula
+
+  use prove::terms
+
+  use prove::gpu_elision_types
+
+  -- Read-only shader metadata shared across the bounds walk.
+  record GpuShaderContext
+    index: FlatIndex
+    functionName: String
+    stageKind: Int
+    workgroup: GpuWorkgroupSize
+  end
+
+  -- Mutable linear-arithmetic state for proving GPU storage, workgroup, and fixed-array bounds.
+  record GpuWalkState
+    table: TermTable
+    facts: PathFacts
+    variableNames: List<String>
+    variableTerms: List<Linear>
+    vectorNames: List<String>
+    vectorKinds: List<Int>
+    uniformAliasNames: List<String>
+    uniformAliasSources: List<String>
+    bufferNames: List<String>
+    bufferBounds: List<Linear>
+    obligations: List<GpuBoundsObligation>
+    nextAccessIndex: Int
+  end
+
+  -- Complete snapshot of flow-sensitive maps for sound branch and 0-iteration loop joins.
+  record GpuWalkSnapshot
+    facts: PathFacts
+    variableNames: List<String>
+    variableTerms: List<Linear>
+    vectorNames: List<String>
+    vectorKinds: List<Int>
+    uniformAliasNames: List<String>
+    uniformAliasSources: List<String>
+  end
+
+  record VectorLaneQuery
+    vectorKind: Int
+    lane: Int
+  end
+
+  function snapshotWalkState(state: GpuWalkState) returns GpuWalkSnapshot effects [alloc]
+  do
+    return GpuWalkSnapshot(state.facts, listClone(state.variableNames), listClone(state.variableTerms), listClone(state.vectorNames), listClone(state.vectorKinds), listClone(state.uniformAliasNames), listClone(state.uniformAliasSources))
+  end
+
+  function restoreWalkState(edit state: GpuWalkState, snapshot: GpuWalkSnapshot) effects [alloc]
+  do
+    state.facts = snapshot.facts
+    state.variableNames = listClone(snapshot.variableNames)
+    state.variableTerms = listClone(snapshot.variableTerms)
+    state.vectorNames = listClone(snapshot.vectorNames)
+    state.vectorKinds = listClone(snapshot.vectorKinds)
+    state.uniformAliasNames = listClone(snapshot.uniformAliasNames)
+    state.uniformAliasSources = listClone(snapshot.uniformAliasSources)
+  end
+
+  function integerLiteralValue(index: FlatIndex, node: AstNode) returns Int128
+  do
+    let magnitude = if hasFlag(node, flagWide())
+      listGet(index.wides, node.links) as Int128
+    else
+      node.links as Int128
+    end
+    return if hasFlag(node, flagNegative())
+      0 - magnitude
+    else
+      magnitude
+    end
+  end
+
+  function isIntegerTypeName(name: String) returns Bool
+  do
+    return name == "Int" or name == "Int8" or name == "Int16" or name == "Int32" or name == "Int64" or name == "Int128" or name == "UInt8" or name == "UInt16" or name == "UInt32" or name == "UInt64" or name == "UInt128"
+  end
+
+  function setVariableTerm(edit state: GpuWalkState, name: String, terms: Linear) effects [alloc]
+  do
+    for index in 0..listLength(state.variableNames)
+      if listGet(state.variableNames, index) == name
+        listSet(edit state.variableTerms, index, terms)
+        return
+      end
+    end
+    listPush(edit state.variableNames, name)
+    listPush(edit state.variableTerms, terms)
+  end
+
+  function getVariableTerm(state: GpuWalkState, name: String) returns Option<Linear>
+  do
+    for index in 0..listLength(state.variableNames)
+      if listGet(state.variableNames, index) == name
+        return Some(listGet(state.variableTerms, index))
+      end
+    end
+    return None
+  end
+
+  function setVectorKind(edit state: GpuWalkState, name: String, kind: Int) effects [alloc]
+  do
+    for index in 0..listLength(state.vectorNames)
+      if listGet(state.vectorNames, index) == name
+        listSet(edit state.vectorKinds, index, kind)
+        return
+      end
+    end
+    listPush(edit state.vectorNames, name)
+    listPush(edit state.vectorKinds, kind)
+  end
+
+  function getVectorKind(state: GpuWalkState, name: String) returns Int
+  do
+    for index in 0..listLength(state.vectorNames)
+      if listGet(state.vectorNames, index) == name
+        return listGet(state.vectorKinds, index)
+      end
+    end
+    return 0
+  end
+
+  function setUniformAlias(edit state: GpuWalkState, aliasName: String, sourceName: String) effects [alloc]
+  do
+    for index in 0..listLength(state.uniformAliasNames)
+      if listGet(state.uniformAliasNames, index) == aliasName
+        listSet(edit state.uniformAliasSources, index, sourceName)
+        return
+      end
+    end
+    listPush(edit state.uniformAliasNames, aliasName)
+    listPush(edit state.uniformAliasSources, sourceName)
+  end
+
+  function clearVariableMetadata(edit state: GpuWalkState, name: String) effects [alloc]
+  do
+    setVectorKind(edit state, name, 0)
+    setUniformAlias(edit state, name, "")
+  end
+
+  function havocVariable(edit state: GpuWalkState, name: String) effects [alloc]
+  do
+    clearVariableMetadata(edit state, name)
+    let fresh = atomLinear(freshAtom(edit state.table))
+    setVariableTerm(edit state, name, fresh)
+  end
+
+  function setBufferBound(edit state: GpuWalkState, name: String, bound: Linear) effects [alloc]
+  do
+    for index in 0..listLength(state.bufferNames)
+      if listGet(state.bufferNames, index) == name
+        listSet(edit state.bufferBounds, index, bound)
+        return
+      end
+    end
+    listPush(edit state.bufferNames, name)
+    listPush(edit state.bufferBounds, bound)
+  end
+
+  function getBufferBound(state: GpuWalkState, name: String) returns Option<Linear>
+  do
+    for index in 0..listLength(state.bufferNames)
+      if listGet(state.bufferNames, index) == name
+        return Some(listGet(state.bufferBounds, index))
+      end
+    end
+    return None
+  end
+
+  function uniformSourceOf(state: GpuWalkState, aliasName: String) returns String
+  do
+    for index in 0..listLength(state.uniformAliasNames)
+      if listGet(state.uniformAliasNames, index) == aliasName
+        return listGet(state.uniformAliasSources, index)
+      end
+    end
+    return ""
+  end
+
+  function resolveUniformFieldTerm(edit state: GpuWalkState, key: String) returns Linear effects [alloc]
+  do
+    match getVariableTerm(state, key)
+      case Some(existing)
+        return existing
+      case None
+        let atom = atomLinear(freshAtom(edit state.table))
+        setVariableTerm(edit state, key, atom)
+        return atom
+    end
+  end
+
+  function scalarRangeFormulas(scalar: Int, terms: Linear) returns List<Formula> effects [alloc]
+  do
+    var formulas: List<Formula> = listNew()
+    if scalar == typeUInt8() or scalar == typeUInt16() or scalar == typeUInt32() or scalar == typeUInt64() or scalar == typeUInt128()
+      listPush(edit formulas, atMost(constantLinear(0), terms))
+      if scalar == typeUInt8()
+        listPush(edit formulas, atMost(terms, constantLinear(255)))
+      else if scalar == typeUInt16()
+        listPush(edit formulas, atMost(terms, constantLinear(65535)))
+      else if scalar == typeUInt32()
+        listPush(edit formulas, atMost(terms, constantLinear(4294967295)))
+      end
+    else if scalar == typeInt32()
+      listPush(edit formulas, atMost(constantLinear(-2147483648), terms))
+      listPush(edit formulas, atMost(terms, constantLinear(2147483647)))
+    end
+    return formulas
+  end
+
+  -- Initializes shader parameter bounds soundly:
+  -- * `Array<T, N>` has exact static length `N`.
+  -- * `Workgroup<T>` in a valid compute stage has static capacity `workgroup.totalInvocations`.
+  -- * `StorageRead<T>` / `StorageReadWrite<T>` ALWAYS receive an opaque non-negative length atom
+  --   (never guessed from arbitrary parameter or uniform field names).
+  function initializeShaderParameters(context: GpuShaderContext, edit state: GpuWalkState, row: DeclarationRow)
+    effects [alloc]
+  do
+    for offset in 0..row.memberCount
+      let parameter = listGet(context.index.parameters, row.firstMember + offset)
+      let name = symbolText(context.index.types.names, parameter.symbol)
+      let canonical = canonicalOf(context.index.types, parameter.valueType)
+      if canonical < scalarTypeCount() and isIntegerScalar(canonical)
+        let terms = atomLinear(freshAtom(edit state.table))
+        let formulas = scalarRangeFormulas(canonical, terms)
+        for slot in 0..listLength(formulas)
+          state.facts = assume(edit state.table, state.facts, listGet(formulas, slot))
+        end
+        setVariableTerm(edit state, name, terms)
+      else if kindOf(context.index.types, canonical) == kindArrayType()
+        setBufferBound(edit state, name, constantLinear(typeAt(context.index.types, canonical).second as Int128))
+      else
+        let spaceKind = gpuAddressSpaceKind(context.index.types, canonical)
+        if spaceKind == gpuAddressWorkgroup()
+          if context.stageKind == gpuStageCompute() and context.workgroup.isValid
+            setBufferBound(edit state, name, constantLinear(context.workgroup.totalInvocations as Int128))
+          else
+            let unknown = atomLinear(freshAtom(edit state.table))
+            state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), unknown))
+            setBufferBound(edit state, name, unknown)
+          end
+        else if spaceKind == gpuAddressStorageRead() or spaceKind == gpuAddressStorageReadWrite()
+          let dynamicLength = atomLinear(freshAtom(edit state.table))
+          state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), dynamicLength))
+          setBufferBound(edit state, name, dynamicLength)
+        end
+      end
+    end
+  end
+
+  function calleeShortName(index: FlatIndex, callNodeId: Int) returns String effects [alloc]
+  do
+    let calleeNode = nodeAt(index.tree, leftOf(nodeAt(index.tree, callNodeId)))
+    if nodeTag(calleeNode) == tagName()
+      if hasFlag(calleeNode, flagQualified())
+        let parts = splitText(pathName(index.types, rightOf(calleeNode), "::"), "::")
+        return listGet(parts, listLength(parts) - 1)
+      end
+      return symbolText(index.types.names, rightOf(calleeNode))
+    end
+    return ""
+  end
+
+  function unwrapArgumentNode(tree: SyntaxTree, nodeId: Int) returns Int
+  do
+    if nodeId == 0
+      return 0
+    end
+    let node = nodeAt(tree, nodeId)
+    if nodeTag(node) == tagArgument() or nodeTag(node) == tagGroup()
+      return unwrapArgumentNode(tree, leftOf(node))
+    end
+    return nodeId
+  end
+
+  function callArgumentId(tree: SyntaxTree, callNodeId: Int, position: Int) returns Int
+  do
+    let node = nodeAt(tree, callNodeId)
+    let list = rightOf(node)
+    let slot = nodeExtra(node) + position
+    if slot < childListLength(tree, list)
+      return unwrapArgumentNode(tree, childAt(tree, list, slot))
+    end
+    return 0
+  end
+
+  function identifierTextOf(index: FlatIndex, nodeId: Int) returns String effects [alloc]
+  do
+    let inner = unwrapArgumentNode(index.tree, nodeId)
+    if inner == 0
+      return ""
+    end
+    let node = nodeAt(index.tree, inner)
+    if nodeTag(node) == tagName()
+      return symbolText(index.types.names, rightOf(node))
+    end
+    return ""
+  end
+
+  function vectorKindOfNode(context: GpuShaderContext, state: GpuWalkState, nodeId: Int) returns Int effects [alloc]
+  do
+    let inner = unwrapArgumentNode(context.index.tree, nodeId)
+    if inner == 0
+      return 0
+    end
+    let node = nodeAt(context.index.tree, inner)
+    if nodeTag(node) == tagName()
+      return getVectorKind(state, symbolText(context.index.types.names, rightOf(node)))
+    end
+    if nodeTag(node) == tagCall()
+      let name = calleeShortName(context.index, inner)
+      if name == "localInvocationId"
+        return 1
+      end
+      if name == "globalInvocationId"
+        return 2
+      end
+      if name == "workgroupId"
+        return 3
+      end
+      if name == "numWorkgroups"
+        return 4
+      end
+    end
+    return 0
+  end
+
+  function vectorLaneLinear(context: GpuShaderContext, edit state: GpuWalkState, query: VectorLaneQuery) returns Linear
+    effects [alloc]
+  do
+    let atom = atomLinear(freshAtom(edit state.table))
+    if query.vectorKind == 1 and context.stageKind == gpuStageCompute() and context.workgroup.isValid
+      let dimension = if query.lane == 0
+        context.workgroup.width
+      else if query.lane == 1
+        context.workgroup.height
+      else
+        context.workgroup.depth
+      end
+      state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), atom))
+      state.facts = assume(edit state.table, state.facts, lessThan(atom, constantLinear(dimension as Int128)))
+      return atom
+    end
+    if query.vectorKind == 4
+      state.facts = assume(edit state.table, state.facts, atMost(constantLinear(1), atom))
+      return atom
+    end
+    state.facts = assume(edit state.table, state.facts, atMost(constantLinear(0), atom))
+    return atom
+  end
+end

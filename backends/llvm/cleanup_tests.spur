@@ -1,0 +1,113 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::emit_stmt
+
+  use backends::llvm::ir_emit
+
+  use kernels::effect
+
+  test "LLVM moves only private ownership results followed by their own drop" effects [alloc]
+  do
+    let place = PlaceLocal("destination", MirTypeString)
+    let saved = MirExpression(MirExpressionLocal("$owner7"), MirTypeString)
+    let copy = MirExpression(MirExpressionRuntime("spur_runtime_str_clone", llvmOne(saved), false), MirTypeString)
+    let cleanup = MirDrop(PlaceLocal("$owner7", MirTypeString))
+    assert(isSome(movedResult(place, copy, cleanup)))
+    assert(not isSome(movedResult(place, copy, MirDrop(place))))
+    assert(not isSome(movedResult(place, copy, MirReturn(None))))
+    let local = MirExpression(MirExpressionLocal("original"), MirTypeString)
+    let ordinary = MirExpression(MirExpressionRuntime("spur_runtime_str_clone", llvmOne(local), false), MirTypeString)
+    assert(not isSome(movedResult(place, ordinary, MirDrop(PlaceLocal("original", MirTypeString)))))
+  end
+
+  test "LLVM skips the sticky branch only for a known nontrapping runtime call" effects [alloc]
+  do
+    let word = llvmLiteral(0).valueType
+    let hash = MirExpression(MirExpressionRuntime("spur_runtime_hash_init", MirNil, true), word)
+    var module = probeLayouts()
+    module.functions = llvmOne(probeFunction("hash", hash))
+    let result = emitMirModuleToLlvm(module)
+    assertEq(listLength(result.errors), 0)
+    assert(containsText(result.llvmText, "call i64 @spur_runtime_hash_init()"))
+    assert(not containsText(result.llvmText, "call i64 @spur_runtime_has_arith_error()"))
+  end
+
+  test "LLVM clears a dropped local slot after explicit runtime drop" effects [alloc]
+  do
+    let make = MirExpression(MirExpressionRuntime("spur_runtime_bytes_new", MirNil, true), MirTypeBytes)
+    let readLocal = MirExpression(MirExpressionLocal("buffer"), MirTypeBytes)
+    let dropCall = MirExpression(MirExpressionRuntime("spur_runtime_bytes_drop", llvmOne(readLocal), true), MirTypeBool)
+    let returned = llvmPrepend(MirExpressionStatement(dropCall), llvmOne(MirReturn(Some(llvmLiteral(1)))))
+    let statements = llvmPrepend(MirLet("buffer", MirTypeBytes, make), returned)
+    var module = probeLayouts()
+    module.functions = llvmOne(MirFunction("dropper", MirNil, llvmLiteral(1).valueType, effectSingle(EffectAllocate), statements, None, mirOriginUser()))
+    let result = emitMirModuleToLlvm(module)
+    assertEq(listLength(result.errors), 0)
+    assert(containsText(result.llvmText, "call i64 @spur_runtime_bytes_drop(i64"))
+    assert(containsText(result.llvmText, "store i64 0, ptr %spur"))
+  end
+
+  test "LLVM releases a transferred list element on the sticky trap path" effects [alloc]
+  do
+    let listLocal = MirExpression(MirExpressionLocal("items"), MirTypeContainer("List", llvmOne(MirTypeString)))
+    let text = MirExpression(MirExpressionLocal("label"), MirTypeString)
+    let arguments = llvmPrepend(listLocal, llvmOne(text))
+    let pushCall = MirExpression(MirExpressionRuntime("spur_runtime_list_push", arguments, true), llvmLiteral(0).valueType)
+    let body = llvmPrepend(MirExpressionStatement(pushCall), llvmOne(MirReturn(Some(llvmLiteral(0)))))
+    let parameters = llvmPrepend(MirParameter("items", MirTypeContainer("List", llvmOne(MirTypeString)), MirModeRead), llvmOne(MirParameter("label", MirTypeString, MirModeRead)))
+    var module = probeLayouts()
+    module.functions = llvmOne(MirFunction("pusher", parameters, llvmLiteral(0).valueType, effectSingle(EffectAllocate), body, None, mirOriginUser()))
+    let result = emitMirModuleToLlvm(module)
+    assertEq(listLength(result.errors), 0)
+    assert(containsText(result.llvmText, "call i64 @spur_runtime_list_push(i64"))
+    assert(containsText(result.llvmText, "call i64 @spur_runtime_handle_release(i64"))
+  end
+
+  test "LLVM scrubs managed secret aggregates with volatile memset on normal return" effects [alloc]
+  do
+    let secretWord = MirTypeSecret(own(llvmLiteral(0).valueType))
+    let ticketFields = llvmPrepend(MirField("pin", secretWord, 0), llvmOne(MirField("label", MirTypeString, 8)))
+    let ticketType = MirTypeRecord("Ticket")
+    let zeroTicket = MirExpression(MirExpressionZero, ticketType)
+    let body = llvmPrepend(MirLet("ticket", ticketType, zeroTicket), llvmOne(MirReturn(Some(llvmLiteral(0)))))
+    var module = probeLayouts()
+    module.records = llvmOne(MirRecordDeclaration("Ticket", ticketFields, 16, 8, false, false, 0))
+    module.functions = llvmOne(MirFunction("normalExit", MirNil, llvmLiteral(0).valueType, effectSingle(EffectAllocate), body, None, mirOriginUser()))
+    let result = emitMirModuleToLlvm(module)
+    assertEq(listLength(result.errors), 0)
+    let halves = splitText(result.llvmText, "define i64 @spur_fn_normalExit()")
+    assert(listLength(halves) >= 2)
+    let functionBody = listGet(splitText(listGet(halves, 1), "\n}\n"), 0)
+    let cleanupHalves = splitText(functionBody, "cleanup:\n")
+    assert(listLength(cleanupHalves) >= 2)
+    let cleanupBlock = listGet(cleanupHalves, 1)
+    assert(containsText(cleanupBlock, "call void @__spur_drop_record_Ticket(ptr "))
+    assert(containsText(cleanupBlock, "call void @llvm.memset.p0.i64(ptr "))
+    assert(containsText(cleanupBlock, ", i1 true)"))
+  end
+
+  test "LLVM scrubs managed secret aggregates on explicit drop and reassignment" effects [alloc]
+  do
+    let secretWord = MirTypeSecret(own(llvmLiteral(0).valueType))
+    let ticketFields = llvmPrepend(MirField("pin", secretWord, 0), llvmOne(MirField("label", MirTypeString, 8)))
+    let ticketType = MirTypeRecord("Ticket")
+    let zeroTicket = MirExpression(MirExpressionZero, ticketType)
+    let place = PlaceLocal("ticket", ticketType)
+    let step3 = llvmOne(MirReturn(Some(llvmLiteral(0))))
+    let step2 = llvmPrepend(MirDrop(place), step3)
+    let step1 = llvmPrepend(MirAssign(place, zeroTicket), step2)
+    let body = llvmPrepend(MirLet("ticket", ticketType, zeroTicket), step1)
+    var module = probeLayouts()
+    module.records = llvmOne(MirRecordDeclaration("Ticket", ticketFields, 16, 8, false, false, 0))
+    module.functions = llvmOne(MirFunction("replaceAndDrop", MirNil, llvmLiteral(0).valueType, effectSingle(EffectAllocate), body, None, mirOriginUser()))
+    let result = emitMirModuleToLlvm(module)
+    assertEq(listLength(result.errors), 0)
+    let halves = splitText(result.llvmText, "define i64 @spur_fn_replaceAndDrop()")
+    assert(listLength(halves) >= 2)
+    let functionBody = listGet(splitText(listGet(halves, 1), "\n}\n"), 0)
+    assert(listLength(splitText(functionBody, "call void @llvm.memset.p0.i64(ptr ")) >= 4)
+  end
+end

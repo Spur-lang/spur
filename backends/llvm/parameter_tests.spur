@@ -1,0 +1,96 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::emit_stmt
+
+  use kernels::effect
+
+  test "LLVM passes borrowed records by address and leaves foreign declarations by value" effects [alloc]
+  do
+    var module = probeLayouts()
+    let cell = MirTypeRecord("Cell")
+    let parameters = llvmOne(MirParameter("item", cell, MirModeRead))
+    let local = MirExpression(MirExpressionLocal("item"), cell)
+    let word = llvmLiteral(0).valueType
+    let field = MirExpression(MirExpressionField(own(local), "value"), word)
+    let reader = MirFunction("reader", parameters, word, effectNone(), llvmOne(MirReturn(Some(field))), None, mirOriginUser())
+    let saved = MirExpression(MirExpressionLocal("saved$1"), cell)
+    let checked = MirExpression(MirExpressionLocal("$checked.2"), cell)
+    let call = MirExpression(MirExpressionCall("reader", llvmOne(MirArgumentValue(checked))), word)
+    let body = llvmPrepend(MirLet("$checked.2", cell, saved), llvmOne(MirReturn(Some(call))))
+    let wrapper = MirFunction("forward", parameters, word, effectNone(), llvmPrepend(MirLet("saved$1", cell, local), body), None, mirOriginUser())
+    module.functions = llvmPrepend(reader, llvmOne(wrapper))
+    module.externs = llvmOne(MirExtern("foreign", parameters, word, false))
+    let emitted = emitMirModuleToLlvm(module)
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "declare i64 @foreign({ i64 })"))
+    assert(containsText(emitted.llvmText, "@spur_fn_reader(ptr readonly %"))
+    assert(containsText(emitted.llvmText, "call i64 @spur_fn_reader(ptr %"))
+    assert(not containsText(emitted.llvmText, "alloca %spur_rec_Cell"))
+    assert(not containsText(emitted.llvmText, "load %spur_rec_Cell"))
+    let owned = llvmOne(MirParameter("input", MirTypeString, MirModeTake))
+    let consumer = MirFunction("consume", owned, MirTypeUnit, effectSingle(EffectAllocate), MirNil, None, mirOriginUser())
+    var builder = freshBuilder()
+    let definition = llvmDefinition(edit builder, consumer)
+    assert(containsText(definition, "store i64 %spur"))
+    assert(not containsText(definition, "store i64 0, ptr"))
+    assert(containsText(definition, "call void @__spur_drop_value"))
+  end
+
+  test "LLVM passes every aggregate in the layout of its type, without names" effects [alloc]
+  do
+    var builder = freshBuilder()
+    let _ = setLayouts(edit builder, probeLayouts())
+    let cell = MirTypeRecord("Cell")
+    let possible = MirTypeChoice("Maybe")
+    assertEq(passedType(builder.module, cell), "{ i64 }")
+    assertEq(passedType(builder.module, possible), "{ i64, [1 x i64] }")
+    assertEq(passedType(builder.module, MirTypeArray(own(possible), 3)), "[3 x { i64, [1 x i64] }]")
+    assertEq(passedType(builder.module, MirTypeSecret(own(cell))), "{ i64 }")
+    assertEq(passedType(builder.module, MirTypeOwn(own(cell))), "i64")
+    assertEq(passedType(builder.module, MirTypeUnit), "void")
+  end
+
+  test "LLVM snapshots survive intervening writes through a second alias" effects [alloc]
+  do
+    let cell = MirTypeRecord("Cell")
+    let source = MirExpression(MirExpressionLocal("source"), cell)
+    let saved = MirExpression(MirExpressionLocal("saved$1"), cell)
+    let checked = MirExpression(MirExpressionLocal("$checked.2"), cell)
+    let first = MirLet("saved$1", cell, source)
+    let second = MirLet("$checked.2", cell, saved)
+    let write = MirAssign(PlaceLocal("source", cell), MirExpression(MirExpressionZero, cell))
+    let access = MirExpressionStatement(checked)
+    let before = llvmPrepend(second, llvmPrepend(write, llvmOne(access)))
+    let after = llvmPrepend(second, llvmPrepend(access, llvmOne(write)))
+    let guarded = borrowedSlots(llvmPrepend(first, before), MirNil)
+    let direct = borrowedSlots(llvmPrepend(first, after), MirNil)
+    assert(util::text_index::textPosition(guarded, "saved$1") < 0)
+    assert(util::text_index::textPosition(direct, "saved$1") >= 0)
+  end
+
+  test "LLVM lends no container across a write to its source" effects [alloc]
+  do
+    let word = llvmLiteral(0).valueType
+    let numbers = MirTypeContainer("List", llvmOne(word))
+    let source = MirExpression(MirExpressionLocal("source"), numbers)
+    let checked = MirExpression(MirExpressionLocal("$checked.2"), numbers)
+    let first = MirLet("saved$1", numbers, source)
+    let second = MirLet("$checked.2", numbers, MirExpression(MirExpressionLocal("saved$1"), numbers))
+    let arguments = llvmPrepend(source, llvmOne(llvmLiteral(3)))
+    let write = MirExpressionStatement(MirExpression(MirExpressionRuntime("spur_runtime_list_push", arguments, true), word))
+    let access = MirExpressionStatement(checked)
+    let before = llvmPrepend(second, llvmPrepend(write, llvmOne(access)))
+    let after = llvmPrepend(second, llvmPrepend(access, llvmOne(write)))
+    let guarded = borrowedSlots(llvmPrepend(first, before), MirNil)
+    let direct = borrowedSlots(llvmPrepend(first, after), MirNil)
+    assert(util::text_index::textPosition(guarded, "saved$1") < 0)
+    assert(util::text_index::textPosition(direct, "saved$1") >= 0)
+  end
+end

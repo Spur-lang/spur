@@ -1,0 +1,118 @@
+namespace backends.wasm.interface_plan
+  use types::mir
+
+  use util::text
+
+
+  use backends::caps
+
+  use backends::wasm::layout
+
+  use backends::wasm::values
+
+  function isInternalWasmExtern(name: String) returns Bool
+  do
+    return startsWith(name, "spur_runtime_") or startsWith(name, "$") or name == "print_text" or name == "print_int"
+  end
+
+  function isTextImportType(valueType: MirType) returns Bool effects [alloc]
+  do
+    let stored = storedType(valueType)
+    return stored == MirTypeString or stored == MirTypeStringSlice
+  end
+
+  function isReservedWasmLoaderName(name: String) returns Bool
+  do
+    return name == "memory" or name == "exports" or name == "hasJspi" or name == "asyncSuspendPoints" or startsWith(name, "spur_")
+  end
+
+  function validateWasmLoaderExports(module: MirModule) returns String effects [alloc]
+  do
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if not startsWith(routine.name, "__spur") and isReservedWasmLoaderName(routine.name)
+            return unsupportedFeatureDiagnostic(TargetWasm, "reserved WASM loader export name `" + routine.name + "`")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ""
+  end
+
+  function externNeedsTextAdapter(external: MirExtern) returns Bool effects [alloc]
+  do
+    if isInternalWasmExtern(external.name)
+      return false
+    end
+    var cursor = external.parameters
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          if parameter.mode != MirModeEdit and isTextImportType(parameter.valueType)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function singleImportAdapterScript(external: MirExtern, hostObject: String) returns String effects [alloc]
+  do
+    var rawNames: List<String> = listNew()
+    var callArguments: List<String> = listNew()
+    var cursor = external.parameters
+    var index = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let prefix = "p" + integerText(index)
+          if parameter.mode != MirModeEdit and isTextImportType(parameter.valueType)
+            let pointerName = prefix + "_ptr"
+            let lengthName = prefix + "_len"
+            listPush(edit rawNames, pointerName)
+            listPush(edit rawNames, lengthName)
+            listPush(edit callArguments, "new TextDecoder().decode(new Uint8Array(raw.memory.buffer, " + pointerName + ", " + lengthName + "))")
+          else if valueKind(parameter.valueType) != KindNone or parameter.mode == MirModeEdit
+            listPush(edit rawNames, prefix)
+            listPush(edit callArguments, prefix)
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    let quoted = "\"" + external.name + "\""
+    return "    ...(typeof " + hostObject + "[" + quoted + "] === \"function\" ? { " + quoted + ": (" + joinText(rawNames, ", ") + ") => " + hostObject + "[" + quoted + "](" + joinText(callArguments, ", ") + ") } : {}),\n"
+  end
+
+  function hostImportAdaptersScript(module: MirModule, hostObject: String) returns String effects [alloc]
+  do
+    var chunks: List<String> = listNew()
+    var cursor = module.externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let external = unbox(head)
+          if externNeedsTextAdapter(external)
+            listPush(edit chunks, singleImportAdapterScript(external, hostObject))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return joinText(chunks, "")
+  end
+
+end

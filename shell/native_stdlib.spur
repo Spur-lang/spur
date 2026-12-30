@@ -1,0 +1,272 @@
+namespace shell.native_entry
+  use diag::render
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::standard_library
+
+  use util::text
+
+  use util::text_index
+
+  private function cleanSlashPath(rawPath: String) returns String effects [alloc]
+  do
+    var buffer = bytesNew()
+    for index in 0..stringLength(rawPath)
+      let code = stringByteAt(rawPath, index)
+      if code == 92
+        bytesPush(edit buffer, 47 as UInt8)
+      else
+        bytesPush(edit buffer, code as UInt8)
+      end
+    end
+    var clean = bytesToString(buffer)
+    while stringLength(clean) > 1 and endsWith(clean, "/")
+      clean = stringSlice(clean, 0, stringLength(clean) - 1)
+    end
+    return clean
+  end
+
+  private function hasParentSegment(path: String) returns Bool
+  do
+    return path == ".." or startsWith(path, "../") or endsWith(path, "/..") or containsText(path, "/../")
+  end
+
+  private record LogicalPathRule
+    root: String
+    logicalPrefix: String
+  end
+
+  private function canonicalPrefixedPath(rule: LogicalPathRule, diskPath: String) returns String effects [alloc]
+  do
+    if rule.root == ""
+      return diskPath
+    end
+    let cleanRoot = cleanSlashPath(rule.root)
+    let cleanDisk = cleanSlashPath(diskPath)
+    let prefix = cleanRoot + "/"
+    if not startsWith(cleanDisk, prefix)
+      return diskPath
+    end
+    let relative = stringSlice(cleanDisk, stringLength(prefix), stringLength(cleanDisk))
+    if relative == "" or hasParentSegment(relative)
+      return diskPath
+    end
+    return rule.logicalPrefix + relative
+  end
+
+  -- Maps a file discovered inside the explicitly configured `--stdlib` root to its canonical
+  -- logical path `stdlib/<relative>` while leaving all other paths untouched.
+  function canonicalStdlibLogicalPath(stdlibRoot: String, diskPath: String) returns String effects [alloc]
+  do
+    return canonicalPrefixedPath(LogicalPathRule(stdlibRoot, "stdlib/"), diskPath)
+  end
+
+  private function executableSiblingRoots(executablePath: String, folderName: String) returns List<String> effects [alloc]
+  do
+    var roots: List<String> = listNew()
+    if executablePath == ""
+      return roots
+    end
+    let executableFolder = parentFolder(cleanSlashPath(executablePath))
+    if executableFolder == "" or executableFolder == "/" or hasParentSegment(executableFolder)
+      return roots
+    end
+    listPush(edit roots, executableFolder + "/" + folderName)
+    let executableParent = parentFolder(executableFolder)
+    let canWalkParent = executableParent != "" and executableParent != "/" or not startsWith(executableFolder, "/") and executableFolder != "." and executableFolder != ".."
+    if canWalkParent
+      listPush(edit roots, executableFolder + "/../" + folderName)
+      listPush(edit roots, executableFolder + "/../share/spur/" + folderName)
+      if executableParent != "" and executableParent != "/"
+        listPush(edit roots, executableParent + "/" + folderName)
+        listPush(edit roots, executableParent + "/share/spur/" + folderName)
+      end
+    end
+    return roots
+  end
+
+  private function canonicalExecutableSiblingPath(rule: LogicalPathRule, diskPath: String) returns String effects [alloc]
+  do
+    let roots = executableSiblingRoots(rule.root, rule.logicalPrefix)
+    let prefix = rule.logicalPrefix + "/"
+    for index in 0..listLength(roots)
+      let mapped = canonicalPrefixedPath(LogicalPathRule(listGet(roots, index), prefix), diskPath)
+      if mapped != diskPath
+        return mapped
+      end
+    end
+    return diskPath
+  end
+
+  -- Maps a file residing inside the compiler binary's own sibling runtime tree (`<executableFolder>/runtime`,
+  -- `<executableFolder>/../runtime`, or `<executableFolder>/../share/spur/runtime`) to `runtime/<relative>`. Strictly
+  -- derived from `executablePath` alone (never from `SPUR_RUNTIME`) and rejects any `..` escape.
+  function canonicalRuntimeLogicalPath(executablePath: String, diskPath: String) returns String effects [alloc]
+  do
+    return canonicalExecutableSiblingPath(LogicalPathRule(executablePath, "runtime"), diskPath)
+  end
+
+  -- Maps a file residing inside the compiler binary's own sibling stdlib tree (`<executableFolder>/stdlib`,
+  -- `<executableFolder>/../stdlib`, or `<executableFolder>/../share/spur/stdlib`) to `stdlib/<relative>`. Strictly
+  -- derived from `executablePath` alone (never from `SPUR_STDLIB`) and rejects any `..` escape.
+  function canonicalExecutableStdlibLogicalPath(executablePath: String, diskPath: String) returns String effects [alloc]
+  do
+    return canonicalExecutableSiblingPath(LogicalPathRule(executablePath, "stdlib"), diskPath)
+  end
+
+  function canonicalCommandLogicalPath(command: ShellCommand, diskPath: String) returns String effects [alloc]
+  do
+    let fromStdlib = canonicalStdlibLogicalPath(command.standardLibraryPath, diskPath)
+    if fromStdlib != diskPath
+      return fromStdlib
+    end
+    let fromExecutableStdlib = canonicalExecutableStdlibLogicalPath(command.executablePath, diskPath)
+    if fromExecutableStdlib != diskPath
+      return fromExecutableStdlib
+    end
+    return canonicalRuntimeLogicalPath(command.executablePath, diskPath)
+  end
+
+  private function stampSeen(stamps: List<Int>, stamp: Int) returns Bool
+  do
+    if stamp == 0
+      return false
+    end
+    for index in 0..listLength(stamps)
+      let existing = listGet(stamps, index)
+      if existing == stamp or existing == 0 - stamp
+        return true
+      end
+    end
+    return false
+  end
+
+  private function nativeCollectStandardLibrary(root: String, includeTests: Bool) returns List<String> effects [alloc, ffi]
+  do
+    let manifest = if includeTests
+      standardLibraryAllManifest()
+    else
+      standardLibraryManifest()
+    end
+    var discovered: List<String> = listNew()
+    for index in 0..listLength(manifest)
+      let candidate = joinPath(root, listGet(manifest, index))
+      if nativeFileStamp(asStrSlice(candidate)) != 0
+        listPush(edit discovered, candidate)
+      end
+    end
+    return discovered
+  end
+
+  private function nativeReadSourceList(paths: List<String>) returns Option<List<SourceFile>> effects [alloc, ffi]
+  do
+    var loaded: List<SourceFile> = listNew()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        return None
+      end
+      listPush(edit loaded, SourceFile(path, nativeText(handle)))
+    end
+    return Some(loaded)
+  end
+
+  private function nativePruneStandardLibrary(command: ShellCommand, discovered: List<String>) returns List<String>
+    effects [alloc, ffi]
+  do
+    if command.kind == CommandProve or listLength(command.inputPaths) == 0
+      return discovered
+    end
+    match nativeReadSourceList(command.inputPaths)
+      case None
+        return discovered
+      case Some(explicitFiles)
+        match standardLibraryUserRoots(explicitFiles)
+          case None
+            return discovered
+          case Some(roots)
+            if listLength(roots) == 0
+              return listNew()
+            end
+            match nativeReadSourceList(discovered)
+              case None
+                return discovered
+              case Some(discoveredFiles)
+                return pruneStandardLibraryWithRoots(roots, discoveredFiles)
+            end
+        end
+    end
+  end
+
+  -- Merges selected stdlib files after explicit inputs and records `testTargetCount`
+  -- for `CommandTest` so native test planning stays scoped to explicit user test inputs.
+  private function nativeMergeStandardLibrary(edit command: ShellCommand, discovered: List<String>) effects [alloc, ffi]
+  do
+    let explicitCount = listLength(command.inputPaths)
+    var merged: List<String> = listNew()
+    var seen = newTextIndex()
+    var stamps: List<Int> = listNew()
+    var candidates = listClone(command.inputPaths)
+    for index in 0..listLength(discovered)
+      listPush(edit candidates, listGet(discovered, index))
+    end
+    var mergedExplicitCount = 0
+    for index in 0..listLength(candidates)
+      let path = listGet(candidates, index)
+      let normalized = normalizePath(path)
+      let stamp = nativeFileStamp(asStrSlice(path))
+      if indexFirstText(edit seen, normalized, 0) < 0 and not stampSeen(stamps, stamp)
+        listPush(edit merged, path)
+        if index < explicitCount
+          mergedExplicitCount = mergedExplicitCount + 1
+        end
+        if stamp != 0
+          listPush(edit stamps, stamp)
+        end
+      end
+    end
+    if command.kind == CommandTest and command.testTargetCount == 0 and mergedExplicitCount > 0
+      command.testTargetCount = mergedExplicitCount
+    end
+    command.inputPaths = merged
+    command.includeStandardLibrary = false
+  end
+
+  function nativeResolveStandardLibrary(edit command: ShellCommand, executablePath: String) returns Bool
+    effects [alloc, ffi]
+  do
+    if not command.includeStandardLibrary
+      return true
+    end
+    let includeTests = command.kind == CommandTest and listLength(command.inputPaths) == 0
+    if command.standardLibraryPath != ""
+      let discovered = nativeCollectStandardLibrary(command.standardLibraryPath, includeTests)
+      if listLength(discovered) == 0
+        let message = "--stdlib: no .spur files found under " + command.standardLibraryPath
+        nativeErrorLine(asStrSlice(message))
+        return false
+      end
+      let selected = nativePruneStandardLibrary(command, discovered)
+      nativeMergeStandardLibrary(edit command, selected)
+      return true
+    end
+    let candidates = standardLibraryCandidates(executablePath)
+    for index in 0..listLength(candidates)
+      let candidateRoot = listGet(candidates, index)
+      let discovered = nativeCollectStandardLibrary(candidateRoot, includeTests)
+      if listLength(discovered) > 0
+        command.standardLibraryPath = candidateRoot
+        let selected = nativePruneStandardLibrary(command, discovered)
+        nativeMergeStandardLibrary(edit command, selected)
+        return true
+      end
+    end
+    let message = "--stdlib: no stdlib directory found (pass --stdlib=PATH or run beside ./stdlib)"
+    nativeErrorLine(asStrSlice(message))
+    return false
+  end
+end

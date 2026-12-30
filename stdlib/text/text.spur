@@ -1,0 +1,404 @@
+namespace stdlib.text
+  -- One decoded Unicode scalar value together with the byte offset of the following character.
+  record CodepointStep
+    codepoint: UInt32
+    nextOffset: Int
+  end
+
+  -- Splits text into lines, stripping optional carriage returns before newlines.
+  function lines(text: String) returns List<String> effects [alloc]
+  do
+    return splitLines(text)
+  end
+
+  -- Converts ASCII uppercase bytes in text to lowercase.
+  function toLowerAscii(text: String) returns String
+    effects [alloc]
+    ensures stringLength(result) == stringLength(text)
+  do
+    return toAsciiLower(text)
+  end
+
+  -- Converts ASCII lowercase bytes in text to uppercase.
+  function toUpperAscii(text: String) returns String
+    effects [alloc]
+    ensures stringLength(result) == stringLength(text)
+  do
+    return toAsciiUpper(text)
+  end
+
+  -- Returns the number of Unicode scalar values in a valid UTF-8 string.
+  function charCount(text: String) returns Int
+    ensures result >= 0
+  do
+    return stdlib::utf8::codepointCount(text)
+  end
+
+  -- Decodes the UTF-8 scalar value starting at `byteOffset` and returns the next offset.
+  function nextCodepoint(text: String, byteOffset: Int) returns Option<CodepointStep>
+  do
+    let totalLength = stringLength(text)
+    if byteOffset < 0 or byteOffset >= totalLength
+      return None
+    end
+    let leadByte = stringByteAt(text, byteOffset) as UInt8
+    let width = stdlib::utf8::leadWidth(leadByte)
+    if width == 1
+      return Some(CodepointStep(codepoint: leadByte as UInt32, nextOffset: byteOffset + 1))
+    end
+    if width == 2 and byteOffset + 1 < totalLength
+      let secondByte = stringByteAt(text, byteOffset + 1) as UInt8
+      let scalar = stdlib::utf8::decode2(leadByte, secondByte)
+      return Some(CodepointStep(codepoint: scalar, nextOffset: byteOffset + 2))
+    end
+    if width == 3 and byteOffset + 2 < totalLength
+      let secondByte = stringByteAt(text, byteOffset + 1) as UInt8
+      let thirdByte = stringByteAt(text, byteOffset + 2) as UInt8
+      let scalar = stdlib::utf8::decode3(leadByte, secondByte, thirdByte)
+      return Some(CodepointStep(codepoint: scalar, nextOffset: byteOffset + 3))
+    end
+    if width == 4 and byteOffset + 3 < totalLength
+      let secondByte = stringByteAt(text, byteOffset + 1) as UInt8
+      let thirdByte = stringByteAt(text, byteOffset + 2) as UInt8
+      let fourthByte = stringByteAt(text, byteOffset + 3) as UInt8
+      let scalar = stdlib::utf8::decode4(leadByte, secondByte, thirdByte, fourthByte)
+      return Some(CodepointStep(codepoint: scalar, nextOffset: byteOffset + 4))
+    end
+    return Some(CodepointStep(codepoint: 65533, nextOffset: byteOffset + 1))
+  end
+
+  -- Collects all Unicode scalar values in `text` into a list.
+  function codepoints(text: String) returns List<UInt32> effects [alloc]
+  do
+    var points: List<UInt32> = listNew()
+    var cursor = 0
+    while cursor < stringLength(text)
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          listPush(edit points, step.codepoint)
+          cursor = step.nextOffset
+        case None
+          break
+      end
+    end
+    return points
+  end
+
+  private function pushCodepoint(edit output: Bytes, codepoint: UInt32) effects [alloc]
+  do
+    let units = stdlib::utf8::encodeUnits(codepoint)
+    if units.len == 0
+      bytesPush(edit output, 239)
+      bytesPush(edit output, 191)
+      bytesPush(edit output, 189)
+      return
+    end
+    bytesPush(edit output, units.b0)
+    if units.len >= 2
+      bytesPush(edit output, units.b1)
+    end
+    if units.len >= 3
+      bytesPush(edit output, units.b2)
+    end
+    if units.len == 4
+      bytesPush(edit output, units.b3)
+    end
+  end
+
+  -- Encodes a list of Unicode scalar values into a UTF-8 string (invalid scalars map to U+FFFD).
+  function fromCodepoints(points: List<UInt32>) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    for index in 0..listLength(points)
+      pushCodepoint(edit output, listGet(points, index))
+    end
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+
+  -- Extracts a substring by 0-based Unicode codepoint indices `[startIndex, endIndex)`.
+  function codepointSlice(text: String, startIndex: Int, endIndex: Int) returns String effects [alloc]
+  do
+    if endIndex <= startIndex or endIndex <= 0
+      return ""
+    end
+    var clampedStart = startIndex
+    if clampedStart < 0
+      clampedStart = 0
+    end
+    var output = bytesNew()
+    var cursor = 0
+    var charIndex = 0
+    while cursor < stringLength(text) and charIndex < endIndex
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          if charIndex >= clampedStart
+            for byteIndex in cursor..step.nextOffset
+              bytesPush(edit output, stringByteAt(text, byteIndex) as UInt8)
+            end
+          end
+          cursor = step.nextOffset
+          charIndex = charIndex + 1
+        case None
+          break
+      end
+    end
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+
+  -- Reports whether a Unicode scalar value is White_Space (ASCII + common Unicode spaces).
+  function isUnicodeWhitespace(codepoint: UInt32) returns Bool
+  do
+    if codepoint == 32 or codepoint >= 9 and codepoint <= 13
+      return true
+    end
+    if codepoint == 133 or codepoint == 160 or codepoint == 5760
+      return true
+    end
+    if codepoint >= 8192 and codepoint <= 8202
+      return true
+    end
+    return codepoint == 8232 or codepoint == 8233 or codepoint == 8239 or codepoint == 8287 or codepoint == 12288
+  end
+
+  -- Trims leading Unicode whitespace characters.
+  function trimStartUnicode(text: String) returns String effects [alloc]
+  do
+    var cursor = 0
+    while cursor < stringLength(text)
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          if not isUnicodeWhitespace(step.codepoint)
+            break
+          end
+          cursor = step.nextOffset
+        case None
+          break
+      end
+    end
+    return stringSlice(text, cursor, stringLength(text))
+  end
+
+  -- Trims trailing Unicode whitespace characters.
+  function trimEndUnicode(text: String) returns String effects [alloc]
+  do
+    var lastNonSpaceEnd = 0
+    var cursor = 0
+    while cursor < stringLength(text)
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          if not isUnicodeWhitespace(step.codepoint)
+            lastNonSpaceEnd = step.nextOffset
+          end
+          cursor = step.nextOffset
+        case None
+          break
+      end
+    end
+    return stringSlice(text, 0, lastNonSpaceEnd)
+  end
+
+  -- Trims both leading and trailing Unicode whitespace characters.
+  function trimUnicode(text: String) returns String effects [alloc]
+  do
+    return trimEndUnicode(trimStartUnicode(text))
+  end
+
+  -- Simple 1:1 Unicode lowercase mapping for ASCII, Latin-1, Latin Extended-A/B, Greek, and Cyrillic.
+  function toLowerCodepoint(codepoint: UInt32) returns UInt32
+  do
+    if codepoint >= 65 and codepoint <= 90 or codepoint >= 192 and codepoint <= 214 or codepoint >= 216 and codepoint <= 222 or codepoint >= 913 and codepoint <= 929 or codepoint >= 931 and codepoint <= 939 or codepoint >= 1040 and codepoint <= 1071
+      return codepoint + 32
+    else if (codepoint >= 256 and codepoint <= 302 or codepoint >= 306 and codepoint <= 310 or codepoint >= 330 and codepoint <= 374 or codepoint >= 386 and codepoint <= 388 or codepoint >= 416 and codepoint <= 420 or codepoint >= 478 and codepoint <= 494 or codepoint >= 498 and codepoint <= 500 or codepoint >= 504 and codepoint <= 542 or codepoint >= 546 and codepoint <= 562 or codepoint >= 582 and codepoint <= 590 or codepoint >= 880 and codepoint <= 882 or codepoint >= 984 and codepoint <= 1006 or codepoint >= 1120 and codepoint <= 1152 or codepoint >= 1162 and codepoint <= 1214 or codepoint >= 1232 and codepoint <= 1278) and codepoint % 2 == 0
+      return codepoint + 1
+    else if (codepoint >= 313 and codepoint <= 327 or codepoint >= 377 and codepoint <= 381 or codepoint >= 435 and codepoint <= 437 or codepoint >= 461 and codepoint <= 475 or codepoint >= 1217 and codepoint <= 1229) and codepoint % 2 == 1
+      return codepoint + 1
+    else if codepoint == 391 or codepoint == 395 or codepoint == 401 or codepoint == 408 or codepoint == 423 or codepoint == 428 or codepoint == 431 or codepoint == 440 or codepoint == 444 or codepoint == 453 or codepoint == 456 or codepoint == 459 or codepoint == 571 or codepoint == 577 or codepoint == 886 or codepoint == 1015 or codepoint == 1018
+      return codepoint + 1
+    else if codepoint == 452 or codepoint == 455 or codepoint == 458 or codepoint == 497
+      return codepoint + 2
+    else if codepoint >= 1024 and codepoint <= 1039
+      return codepoint + 80
+    else if codepoint >= 904 and codepoint <= 906
+      return codepoint + 37
+    else if codepoint == 910 or codepoint == 911
+      return codepoint + 63
+    else if codepoint >= 1021 and codepoint <= 1023
+      return codepoint - 130
+    else if codepoint == 304
+      return 105
+    else if codepoint == 376
+      return 255
+    else if codepoint == 902
+      return 940
+    else if codepoint == 908
+      return 972
+    else if codepoint == 975
+      return 983
+    else if codepoint == 1216
+      return 1231
+    end
+    return codepoint
+  end
+
+  -- Simple 1:1 Unicode uppercase mapping for ASCII, Latin-1, Latin Extended-A/B, Greek, and Cyrillic.
+  function toUpperCodepoint(codepoint: UInt32) returns UInt32
+  do
+    if codepoint >= 97 and codepoint <= 122 or codepoint >= 224 and codepoint <= 246 or codepoint >= 248 and codepoint <= 254 or codepoint >= 945 and codepoint <= 961 or codepoint >= 963 and codepoint <= 971 or codepoint >= 1072 and codepoint <= 1103
+      return codepoint - 32
+    else if (codepoint >= 257 and codepoint <= 303 or codepoint >= 307 and codepoint <= 311 or codepoint >= 331 and codepoint <= 375 or codepoint >= 387 and codepoint <= 389 or codepoint >= 417 and codepoint <= 421 or codepoint >= 479 and codepoint <= 495 or codepoint >= 505 and codepoint <= 543 or codepoint >= 547 and codepoint <= 563 or codepoint >= 583 and codepoint <= 591 or codepoint >= 881 and codepoint <= 883 or codepoint >= 985 and codepoint <= 1007 or codepoint >= 1121 and codepoint <= 1153 or codepoint >= 1163 and codepoint <= 1215 or codepoint >= 1233 and codepoint <= 1279) and codepoint % 2 == 1
+      return codepoint - 1
+    else if (codepoint >= 314 and codepoint <= 328 or codepoint >= 378 and codepoint <= 382 or codepoint >= 436 and codepoint <= 438 or codepoint >= 462 and codepoint <= 476 or codepoint >= 1218 and codepoint <= 1230) and codepoint % 2 == 0
+      return codepoint - 1
+    else if codepoint == 392 or codepoint == 396 or codepoint == 402 or codepoint == 409 or codepoint == 424 or codepoint == 429 or codepoint == 432 or codepoint == 441 or codepoint == 445 or codepoint == 453 or codepoint == 456 or codepoint == 459 or codepoint == 498 or codepoint == 501 or codepoint == 572 or codepoint == 578 or codepoint == 887 or codepoint == 1016 or codepoint == 1019
+      return codepoint - 1
+    else if codepoint == 454 or codepoint == 457 or codepoint == 460 or codepoint == 499
+      return codepoint - 2
+    else if codepoint >= 1104 and codepoint <= 1119
+      return codepoint - 80
+    else if codepoint >= 941 and codepoint <= 943
+      return codepoint - 37
+    else if codepoint == 973 or codepoint == 974
+      return codepoint - 63
+    else if codepoint >= 891 and codepoint <= 893
+      return codepoint + 130
+    else if codepoint == 181
+      return 924
+    else if codepoint == 255
+      return 376
+    else if codepoint == 305
+      return 73
+    else if codepoint == 383
+      return 83
+    else if codepoint == 940
+      return 902
+    else if codepoint == 962
+      return 931
+    else if codepoint == 972
+      return 908
+    else if codepoint == 983
+      return 975
+    else if codepoint == 1231
+      return 1216
+    end
+    return codepoint
+  end
+
+  -- Converts text to Unicode lowercase across ASCII, Latin-1, Latin Extended-A/B, Greek, and Cyrillic.
+  function toLowerUnicode(text: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    var cursor = 0
+    while cursor < stringLength(text)
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          pushCodepoint(edit output, toLowerCodepoint(step.codepoint))
+          cursor = step.nextOffset
+        case None
+          break
+      end
+    end
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+
+  -- Converts text to Unicode uppercase across ASCII, Latin-1, Latin Extended-A/B, Greek, and Cyrillic.
+  function toUpperUnicode(text: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    var cursor = 0
+    while cursor < stringLength(text)
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          pushCodepoint(edit output, toUpperCodepoint(step.codepoint))
+          cursor = step.nextOffset
+        case None
+          break
+      end
+    end
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+
+  -- Unicode case-folding helper (folds sharp-s `ß` to `ss`, final sigma `ς` to `σ`, `µ` to `μ`, and `ſ` to `s`).
+  function caseFold(text: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    var cursor = 0
+    while cursor < stringLength(text)
+      match nextCodepoint(text, cursor)
+        case Some(step)
+          if step.codepoint == 223
+            bytesPush(edit output, 115)
+            bytesPush(edit output, 115)
+          else if step.codepoint == 962
+            pushCodepoint(edit output, 963)
+          else if step.codepoint == 181
+            pushCodepoint(edit output, 956)
+          else if step.codepoint == 383
+            bytesPush(edit output, 115)
+          else
+            pushCodepoint(edit output, toLowerCodepoint(step.codepoint))
+          end
+          cursor = step.nextOffset
+        case None
+          break
+      end
+    end
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+
+  -- Case-insensitive Unicode equality via `caseFold`.
+  function equalsIgnoreCase(left: String, right: String) returns Bool effects [alloc]
+  do
+    return stringEquals(caseFold(left), caseFold(right))
+  end
+
+  private function pushRepeatedChars(edit output: Bytes, fillText: String, charLimit: Int) effects [alloc]
+  do
+    let fillLength = stringLength(fillText)
+    if charLimit <= 0 or fillLength == 0
+      return
+    end
+    var remaining = charLimit
+    var cursor = 0
+    while remaining > 0
+      if cursor >= fillLength
+        cursor = 0
+      end
+      match nextCodepoint(fillText, cursor)
+        case Some(step)
+          for byteIndex in cursor..step.nextOffset
+            bytesPush(edit output, stringByteAt(fillText, byteIndex) as UInt8)
+          end
+          cursor = step.nextOffset
+          remaining = remaining - 1
+        case None
+          break
+      end
+    end
+  end
+
+  -- Left-pads `text` with `fillText` until its Unicode codepoint count reaches `targetWidth`.
+  function padLeftChars(text: String, targetWidth: Int, fillText: String) returns String effects [alloc]
+  do
+    let currentWidth = charCount(text)
+    if currentWidth >= targetWidth or stringLength(fillText) == 0
+      return text
+    end
+    var output = bytesNew()
+    pushRepeatedChars(edit output, fillText, targetWidth - currentWidth)
+    stdlib::bytes::bytesPushString(edit output, text)
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+
+  -- Right-pads `text` with `fillText` until its Unicode codepoint count reaches `targetWidth`.
+  function padRightChars(text: String, targetWidth: Int, fillText: String) returns String effects [alloc]
+  do
+    let currentWidth = charCount(text)
+    if currentWidth >= targetWidth or stringLength(fillText) == 0
+      return text
+    end
+    var output = bytesNew()
+    stdlib::bytes::bytesPushString(edit output, text)
+    pushRepeatedChars(edit output, fillText, targetWidth - currentWidth)
+    return stdlib::bytes::bytesIntoString(take output)
+  end
+end

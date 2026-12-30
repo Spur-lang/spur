@@ -1,0 +1,200 @@
+namespace frontend.flat_check.parallel
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::program
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::run_join
+
+  use frontend::flat_check::run_resolve
+
+  use frontend::flat_check::run_rows
+
+  use frontend::flat_check::run_scan
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::wellformed
+
+  use types::span
+
+  -- Checks a program with many threads that share nothing they write to:
+  --   1. each parses a run of files and gives their declarations rows (`run_scan`);
+  --   2. one thread joins the names and entries of the runs in file order (`run_join`);
+  --   3. each moves the rows of a run to their place in the program (`run_rows`);
+  --   4. each resolves the signatures of a run, and one thread adds them in order (`run_resolve`);
+  --   5. each checks whole files with a copy of the index.
+  -- The result of a step depends on the order of the runs and never on that of the threads. Threads
+  -- only count errors: a program that has any is checked again on one thread, which reports them.
+  -- `later` are the runs of the files behind these.
+  record HeaderRun
+    parser: FlatParser
+    sources: List<String>
+    filePaths: List<String>
+    fileOrigins: List<SourceOrigin>
+    later: List<HeaderRun>
+  end
+
+  function newHeaderRun() returns HeaderRun effects [alloc]
+  do
+    return HeaderRun(newProgramParser(), listNew(), listNew(), listNew(), listNew())
+  end
+
+  function readHeader(edit run: HeaderRun, source: String, fileId: UInt32) effects [alloc]
+  do
+    listPush(edit run.sources, source)
+    let _ = parseFile(edit run.parser, source, fileId)
+  end
+
+  function addHeaderPath(edit run: HeaderRun, path: String) effects [alloc]
+  do
+    listPush(edit run.filePaths, path)
+  end
+
+  function addHeaderOrigin(edit run: HeaderRun, origin: SourceOrigin) effects [alloc]
+  do
+    listPush(edit run.fileOrigins, origin)
+  end
+
+  -- Appends the files of `later`.
+  function joinRun(edit run: HeaderRun, later: HeaderRun) effects [alloc]
+  do
+    listPush(edit run.later, later)
+  end
+
+  -- The second to the fourth step on one thread. The index has reports if there may be errors.
+  function indexRun(take run: HeaderRun, strictImports: Bool) returns FlatIndex effects [alloc]
+  do
+    var join = newProgramJoin(strictImports)
+    let runs = run.later
+    var parser = run.parser
+    var scan = scanRun(take parser, run.sources, listLength(runs) == 0)
+    if listLength(run.filePaths) > 0 and listLength(run.filePaths) != listLength(run.sources)
+      scan.isBroken = true
+    else if listLength(run.filePaths) == listLength(run.sources)
+      scan.index.filePaths = listClone(run.filePaths)
+    end
+    if listLength(run.fileOrigins) > 0 and listLength(run.fileOrigins) != listLength(run.sources)
+      scan.isBroken = true
+    else if listLength(run.fileOrigins) == listLength(run.sources)
+      scan.index.fileOrigins = listClone(run.fileOrigins)
+    end
+    joinScan(edit join, edit scan)
+    for position in 0..listLength(runs)
+      let nextRun = listGet(runs, position)
+      var later = nextRun.parser
+      let isLast = position == listLength(runs) - 1
+      scan = scanRun(take later, nextRun.sources, isLast)
+      if listLength(nextRun.filePaths) > 0 and listLength(nextRun.filePaths) != listLength(nextRun.sources)
+        scan.isBroken = true
+      else if listLength(nextRun.filePaths) == listLength(nextRun.sources)
+        scan.index.filePaths = listClone(nextRun.filePaths)
+      end
+      if listLength(nextRun.fileOrigins) > 0 and listLength(nextRun.fileOrigins) != listLength(nextRun.sources)
+        scan.isBroken = true
+      else if listLength(nextRun.fileOrigins) == listLength(nextRun.sources)
+        scan.index.fileOrigins = listClone(nextRun.fileOrigins)
+      end
+      joinScan(edit join, edit scan)
+    end
+    var resolved: List<ResolvedRun> = listNew()
+    for position in 0..listLength(join.runs)
+      let rows = movedRows(join, position)
+      placeRows(edit join.index, rows)
+    end
+    if not join.isBroken
+      for position in 0..listLength(join.runs)
+        listPush(edit resolved, resolveRun(join, position))
+      end
+    end
+    for position in 0..listLength(resolved)
+      addResolved(edit join, position, listGet(resolved, position))
+    end
+    return finishJoin(edit join)
+  end
+
+  -- The index that all workers start from.
+  function finishJoin(edit join: ProgramJoin) returns FlatIndex effects [alloc]
+  do
+    if listLength(join.index.filePaths) > 0 and listLength(join.index.filePaths) != join.index.programFiles
+      join.isBroken = true
+      join.index.filePaths = listNew()
+    end
+    if listLength(join.index.fileOrigins) > 0 and listLength(join.index.fileOrigins) != join.index.programFiles
+      join.isBroken = true
+      join.index.fileOrigins = listNew()
+    end
+    if join.isBroken
+      listPush(edit join.index.reports.keys, 0)
+    else
+      settleSignatures(edit join.index)
+    end
+    return join.index
+  end
+
+  -- `hints` are those for the files that it has checked, unless there was an error.
+  record FileWorker
+    files: FileChecker
+    hints: List<HintRow>
+  end
+
+  function newFileWorker(shared: FlatIndex) returns FileWorker effects [alloc]
+  do
+    var copies: List<FlatIndex> = listNew()
+    listPush(edit copies, privateIndex(shared))
+    var index = listGet(copies, 0)
+    return FileWorker(newFileChecker(edit index), listNew())
+  end
+
+  -- Checks one file by its position. Gives the number of errors that this worker has seen so far.
+  function checkWholeFile(edit worker: FileWorker, file: Int) returns Int effects [alloc]
+  do
+    checkDeclarations(edit worker.files.checker.index, file)
+    narrowToFile(edit worker.files, file)
+    checkFile(edit worker.files, file)
+    addFileHints(edit worker.files, edit worker.hints, file)
+    return listLength(worker.files.checker.index.reports.keys)
+  end
+
+  -- A copy with lists of its own wherever checking a file writes. The syntax and the declarations
+  -- stay shared.
+  function privateIndex(shared: FlatIndex) returns FlatIndex effects [alloc]
+  do
+    var index = shared
+    index.types = privateTypes(shared.types)
+    index.importScopes = ImportScopes(
+      rows: listClone(shared.importScopes.rows),
+      aliases: listClone(shared.importScopes.aliases),
+      opens: listClone(shared.importScopes.opens),
+      known: listClone(shared.importScopes.known),
+    )
+    index.memory.typeMarks = listClone(shared.memory.typeMarks)
+    index.memory.nameStamps = listClone(shared.memory.nameStamps)
+    index.reports = newReportLog()
+    return index
+  end
+
+  function privateTypes(shared: TypeTable) returns TypeTable effects [alloc]
+  do
+    var types = shared
+    types.rows = listClone(shared.rows)
+    types.slots = listClone(shared.slots)
+    types.lists = pairsOver(shared.lists)
+    types.declared = listClone(shared.declared)
+    types.flows = listClone(shared.flows)
+    types.names = pairsOver(shared.names)
+    types.paths = pairsOver(shared.paths)
+    return types
+  end
+
+  use frontend::flat_check::driver_hints
+end

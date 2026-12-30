@@ -1,0 +1,357 @@
+namespace frontend.flat_check.calls_named
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_names
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::calls_arguments
+
+  use frontend::flat_check::calls_builtins
+
+  use frontend::flat_check::calls_constructors
+
+  use frontend::flat_check::calls_gpu_embed
+
+  use frontend::flat_check::calls_matching
+
+  use frontend::flat_check::calls_methods
+
+  use frontend::flat_check::calls_payloads
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::expr_access
+
+  use frontend::flat_check::expr_core
+
+  use frontend::flat_check::generics_instantiate
+
+  use frontend::flat_check::imports
+
+  use frontend::flat_check::locals_scope
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::units_rules
+
+  -- `row` is what is called, in `declarations` or `variants`.
+  record CallUse
+    row: Int
+    expected: Int
+  end
+
+  -- Recursively verifies that a type and every inline component (record fields,
+  -- choice variant payloads, Option/Result/Array/Secret inner types) is plain POD
+  -- without String/Bytes/Decimal, managed handles (including Shared), linear `must` values, or borrows.
+  private function isUnsafePodType(edit index: FlatIndex, root: Int) returns Bool effects [alloc]
+  do
+    var walk = walkFrom(index.types, root)
+    while walk.steps < typeWalkStepLimit()
+      let raw = nextType(edit walk)
+      if raw < 0
+        return false
+      end
+      let current = peeledType(index, raw)
+      if current == typeString() or current == typeBytes() or current == typeStringSlice() or current == typeScope() or current == typeDecimal() or hasFact(index.types, current, factMust()) or hasFact(index.types, current, factHoldsParameter()) or hasFact(index.types, current, factHoldsHandle()) or hasFact(index.types, current, factNeedsDrop()) or hasFact(index.types, current, factHoldsOwn()) or hasFact(index.types, current, factHoldsFunction()) or hasFact(index.types, current, factContainsBorrow()) or not hasFact(index.types, current, factCopyable())
+        return true
+      end
+      if kindOf(index.types, current) == kindNamedType()
+        if typeAt(index.types, current).first > 0
+          let declared = declaredOf(index.types, current)
+          if declared.kind == declaredRecord()
+            let ownerRow = listGet(index.declarations, declared.declaration)
+            if pathParent(index, ownerRow.path) == 0 and frontend::flat_check::notes::declarationName(index, declared.declaration) == "Shared"
+              return true
+            end
+          end
+        end
+        if isVisited(walk, current)
+          continue
+        end
+        if typeDepth(index.types, current) > walk.depthLimit or listLength(walk.visited) >= typeWalkVisitedLimit()
+          return true
+        end
+        listPush(edit walk.visited, current)
+      end
+      pushInline(edit index, current, edit walk.stack)
+    end
+    return walk.stack.count > 0
+  end
+
+  -- `callee<types>(arguments)`: a name, a method, or a value that is a function.
+  function checkCall(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    for position in 0..nodeExtra(node)
+      let child = childAt(checker.index.tree, rightOf(node), position)
+      let _ = checkTypeNode(edit checker, child)
+    end
+    let callee = leftOf(node)
+    let tag = nodeTag(bodyNode(checker, callee))
+    if tag == tagFieldAccess()
+      return checkMethodCall(edit checker, id)
+    end
+    if tag == tagName()
+      return checkNamedCall(edit checker, id, expected)
+    end
+    let signature = checkExpression(edit checker, callee, 0)
+    return checkValueCall(edit checker, id, signature)
+  end
+
+  function checkNamedCall(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
+  do
+    let callee = leftOf(bodyNode(checker, id))
+    let position = localOf(checker, callee)
+    if position >= 0
+      let signature = localAt(checker.locals, position).valueType
+      if kindOf(checker.index.types, plainType(checker, signature)) == kindFunctionType()
+        setNodeType(edit checker, callee, signature)
+        if nodeExtra(bodyNode(checker, id)) > 0
+          let report = "function value `" + nodeName(checker, callee) + "` takes no type arguments"
+          reportBody(edit checker, id, report)
+        end
+        return checkValueCall(edit checker, id, signature)
+      end
+    end
+    var meaning = meaningOf(edit checker, callee, wantsAny())
+    if meaning.kind == meansType()
+      let row = listGet(checker.index.declarations, meaning.row)
+      if declarationKind(row) == declaredRecord()
+        setNodeTarget(edit checker, id, meaning.row)
+        setNodeTarget(edit checker, callee, meaning.row)
+        return checkRecordCall(edit checker, id, CallUse(meaning.row, expected))
+      end
+      meaning = valueMeaning(entryAt(checker.index, row.path))
+    end
+    let target = targetOf(checker, meaning)
+    setNodeTarget(edit checker, id, target)
+    setNodeTarget(edit checker, callee, target)
+    if meaning.kind == meansFunction()
+      let targetRow = listGet(checker.index.declarations, meaning.row)
+      if declarationKind(targetRow) == declaredGlobal()
+        checkLooseArguments(edit checker, id)
+        let name = frontend::flat_check::notes::declarationName(checker.index, meaning.row)
+        if nodeTag(bodyNode(checker, targetRow.node)) == tagConst()
+          reportBody(edit checker, id, "cannot call constant `" + name + "` as a function")
+        else
+          reportBody(edit checker, id, "cannot call global variable `" + name + "` as a function")
+        end
+        return typeUnit()
+      end
+      let result = checkFunctionCall(edit checker, id, CallUse(meaning.row, expected))
+      if meaning.row < checker.index.builtins.firstDeclaration and frontend::flat_check::driver_hints_writes::isContainer(checker, result)
+        noteHintNode(edit checker, id)
+      end
+      return result
+    end
+    if meaning.kind == meansVariant()
+      return checkVariantCall(edit checker, id, CallUse(meaning.row, expected))
+    end
+    if meaning.kind == meansBuiltin()
+      if meaning.row >= builtinSome() and meaning.row <= builtinFailure()
+        return checkPayloadCall(edit checker, id, CallUse(meaning.row, expected))
+      end
+      return checkBuiltinCall(edit checker, id, CallUse(meaning.row, expected))
+    end
+    checkLooseArguments(edit checker, id)
+    let message = "unknown function `" + resolvedName(edit checker, callee, wantsAny()) + "`"
+    reportBody(edit checker, id, message)
+    return typeUnit()
+  end
+
+  -- A choice, a unit or an alias cannot be called, but a function may share its name.
+  function valueMeaning(entry: PathEntry) returns NameMeaning
+  do
+    if entry.variantRow != 0
+      return NameMeaning(meansVariant(), entry.variantRow)
+    end
+    if entry.functionRow != 0
+      return NameMeaning(meansFunction(), entry.functionRow)
+    end
+    return NameMeaning(meansNothing(), 0)
+  end
+
+  function checkFunctionCall(edit checker: BodyChecker, id: Int, use: CallUse) returns Int effects [alloc]
+  do
+    if use.row == checker.index.site.declaration
+      checker.calledSelf = true
+    end
+    checkFunctionAccess(edit checker, id, use.row)
+    if use.row >= checker.index.builtins.firstDeclaration + frontend::flat_check::builtin_names::builtinCount()
+      let builtinRow = listGet(checker.index.declarations, use.row)
+      let specialName = frontend::flat_check::notes::symbolName(checker.index, pathSymbol(checker.index, builtinRow.path))
+      if specialName == "functionAddress"
+        return checkFunctionAddressCall(edit checker, id)
+      end
+      if frontend::flat_check::flags_calls::isFlagsBuiltin(specialName)
+        return frontend::flat_check::flags_calls::checkFlagsBuiltinCall(edit checker, id, specialName)
+      end
+      if gpuShaderEmbedArity(specialName) > 0
+        return checkGpuShaderEmbedCall(edit checker, id, specialName)
+      end
+      if specialName == "unreachable"
+        var plan = planCall(checker, id, use.row)
+        if nodeExtra(bodyNode(checker, id)) > 0
+          reportBody(edit checker, id, "`unreachable` takes no type arguments")
+        end
+        checkArguments(edit checker, edit plan)
+        checkCount(edit checker, plan)
+        return typeNever()
+      end
+    end
+    var plan = planCall(checker, id, use.row)
+    if plan.typeParameters != 0
+      bindExplicit(checker, edit plan)
+      if plan.next == 0 and use.expected != 0
+        let returned = listGet(checker.index.declarations, use.row).valueType
+        let _ = unifyOrRestore(checker, TypePair(returned, use.expected), edit plan.bindings)
+      end
+    end
+    checkArguments(edit checker, edit plan)
+    let result = finishCall(edit checker, plan)
+    if use.row >= checker.index.builtins.firstDeclaration + frontend::flat_check::builtin_names::builtinCount()
+      let row = listGet(checker.index.declarations, use.row)
+      let builtinName = frontend::flat_check::notes::symbolName(checker.index, pathSymbol(checker.index, row.path))
+      if builtinName == "memoryRead"
+        if hasFact(checker.index.types, result, factMust()) or hasFact(checker.index.types, result, factHoldsParameter()) or not hasFact(checker.index.types, result, factCopyable())
+          let message = "`memoryRead` requires a copyable element type, got " + quotedType(checker, result) + " (use `memoryTake` instead)"
+          reportBody(edit checker, id, message)
+        end
+      end
+      if builtinName == "sharedNew" and listLength(plan.bindings.values) > 0
+        let element = plainType(checker, listGet(plan.bindings.values, 0))
+        if hasFact(checker.index.types, element, factMust()) or hasFact(checker.index.types, element, factHoldsParameter()) or not hasFact(checker.index.types, element, factCopyable())
+          let message = "`sharedNew` requires a copyable non-`must` element type, got " + quotedType(checker, element)
+          reportBody(edit checker, id, message)
+        end
+      end
+      if builtinName == "sharedRead" or builtinName == "sharedSwap"
+        if hasFact(checker.index.types, result, factMust()) or hasFact(checker.index.types, result, factHoldsParameter()) or not hasFact(checker.index.types, result, factCopyable())
+          let message = "`" + builtinName + "` requires a copyable non-`must` element type, got " + quotedType(checker, result)
+          reportBody(edit checker, id, message)
+        end
+      end
+      if builtinName == "memoryFree" and listLength(plan.bindings.values) > 0
+        let element = plainType(checker, listGet(plan.bindings.values, 0))
+        if hasFact(checker.index.types, element, factMust()) or hasFact(checker.index.types, element, factHoldsParameter()) or not hasFact(checker.index.types, element, factCopyable())
+          let message = "`memoryFree` requires a copyable non-`must` element type, got " + quotedType(checker, element) + " (empty elements first or use `unsafe do memoryForget(...) end`)"
+          reportBody(edit checker, id, message)
+        end
+      end
+      if (builtinName == "zeroMemory" or builtinName == "sliceLend" or builtinName == "memoryCopy" or builtinName == "memoryReallocate" or builtinName == "ptrRead" or builtinName == "ptrWrite") and listLength(plan.bindings.values) > 0
+        let element = plainType(checker, listGet(plan.bindings.values, 0))
+        if isUnsafePodType(edit checker.index, element)
+          let message = "`" + builtinName + "` requires a plain copyable non-`must` element type without managed handles, got " + quotedType(checker, element)
+          reportBody(edit checker, id, message)
+        else if builtinName == "memoryReallocate" and hasFact(checker.index.types, element, factSecret())
+          let message = "`memoryReallocate` cannot reallocate `Secret` element type, got " + quotedType(checker, element)
+          reportBody(edit checker, id, message)
+        end
+      end
+      if (builtinName == "readRegister" or builtinName == "writeRegister" or builtinName == "deviceFromAddress" or builtinName == "deviceOutputFromAddress") and listLength(plan.bindings.values) > 0
+        let element = plainType(checker, listGet(plan.bindings.values, 0))
+        let isScalar = element == typeBool() or element >= typeInt8() and element <= typeUInt64() or element == typeFloat32() or element == typeFloat64()
+        if element != typeUnknown() and not isScalar
+          let message = "`" + builtinName + "` requires a fixed-width hardware scalar element type (Bool, 8/16/32/64-bit Int/UInt, Float32, or Float64), got " + quotedType(checker, element)
+          reportBody(edit checker, id, message)
+        end
+      end
+      if (builtinName == "mmioAt" or builtinName == "mmioRead" or builtinName == "mmioWrite") and listLength(plan.bindings.values) > 0
+        let element = listGet(plan.bindings.values, 0)
+        if not frontend::flat_check::wellformed_types::isMmioScalarType(element)
+          let message = "`" + builtinName + "` requires a fixed-width integer register type (Int8..Int64 or UInt8..UInt64), got " + quotedType(checker, element)
+          reportBody(edit checker, id, message)
+        end
+      end
+    end
+    return result
+  end
+
+  private function checkFunctionAddressCall(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    if nodeExtra(node) > 0
+      reportBody(edit checker, id, "`functionAddress` takes no type arguments")
+    end
+    let list = rightOf(node)
+    let argumentStart = nodeExtra(node)
+    let argumentCount = childListLength(checker.index.tree, list) - argumentStart
+    if argumentCount != 1
+      reportBody(edit checker, id, "`functionAddress` expects 1 function argument")
+      return typeUInt64()
+    end
+    let valueNode = argumentValue(checker, childAt(checker.index.tree, list, argumentStart))
+    if nodeTag(bodyNode(checker, valueNode)) != tagName()
+      reportBody(edit checker, valueNode, "`functionAddress` requires a concrete function identifier")
+      return typeUInt64()
+    end
+    if localOf(checker, valueNode) >= 0
+      reportBody(edit checker, valueNode, "`functionAddress` requires a concrete function identifier, not a local variable")
+      return typeUInt64()
+    end
+    let meaning = meaningOf(edit checker, valueNode, wantsValue())
+    if meaning.kind != meansFunction()
+      reportBody(edit checker, valueNode, "`functionAddress` requires a concrete function identifier")
+      return typeUInt64()
+    end
+    let targetRow = listGet(checker.index.declarations, meaning.row)
+    if declarationKind(targetRow) != declaredFunction()
+      reportBody(edit checker, valueNode, "`functionAddress` requires a concrete function identifier, not a global variable")
+      return typeUInt64()
+    end
+    if meaning.row >= checker.index.builtins.firstDeclaration
+      reportBody(edit checker, valueNode, "`functionAddress` cannot take the address of a builtin function")
+      return typeUInt64()
+    end
+    if hasFlag(bodyNode(checker, targetRow.node), flagGhost())
+      reportBody(edit checker, valueNode, "`functionAddress` cannot take the address of a ghost function")
+      return typeUInt64()
+    end
+    if childListLength(checker.index.tree, targetRow.typeParameters) > 0
+      reportBody(edit checker, valueNode, "`functionAddress` requires a non-generic function")
+      return typeUInt64()
+    end
+    let target = targetOf(checker, meaning)
+    setNodeTarget(edit checker, valueNode, target)
+    let functionType = declaredFunctionType(edit checker, meaning.row)
+    setNodeType(edit checker, valueNode, functionType)
+    return typeUInt64()
+  end
+
+  -- Calls a value whose type is `signature`.
+  function checkValueCall(edit checker: BodyChecker, id: Int, signature: Int) returns Int effects [alloc]
+  do
+    let row = typeAt(checker.index.types, plainType(checker, signature))
+    if rowKind(row) != kindFunctionType()
+      let message = "cannot call a value of non-function type " + quotedType(checker, signature)
+      reportBody(edit checker, id, message)
+      return typeUnit()
+    end
+    var plan = planCall(checker, id, 0)
+    plan.parameter = row.first
+    plan.parameterEnd = typeListLength(checker.index.types, row.first)
+    if rowFacts(row) & factHoldsParameter() != 0
+      plan.bindings = emptyBindings()
+    end
+    checkArguments(edit checker, edit plan)
+    checkCount(edit checker, plan)
+    return row.second
+  end
+end

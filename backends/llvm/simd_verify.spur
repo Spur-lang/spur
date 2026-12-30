@@ -1,0 +1,128 @@
+namespace backends.llvm.simd_verify
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use kernels::layout
+
+  use backends::llvm::abi
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::hw_verify
+
+  test "LLVM lowers Vec4f, Vec4i, Vec8i, and Vec16u8 to native vector types and instructions with zero traps on arithmetic" effects [alloc]
+  do
+    var layouts = LlvmLayouts(MirNameEmpty, MirNameEmpty, MirNameEmpty)
+    assert(llvmMemory(edit layouts, MirTypeContainer("Vec4f", MirNil)) == Layout(16, 16))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Vec4i", MirNil)) == Layout(16, 16))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Vec8i", MirNil)) == Layout(32, 32))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Vec16u8", MirNil)) == Layout(16, 16))
+
+    let source = "namespace demo\nfunction simdMath(x: Float32, y: Float32, n: Int32, b: UInt8) returns Float32\ndo\n  let a = vec4fNew(x, y, 2.0, 3.0)\n  let s = vec4fSplat(y)\n  let fma = vec4fFma(vec4fAdd(a, s), vec4fSub(a, s), vec4fMul(a, s))\n  let mm = vec4fMin(vec4fMax(fma, s), vec4fDiv(a, s))\n  let dot = vec4fDot(mm, a) + vec4fSum(mm)\n  let iv = vec4iAdd(vec4iNew(n, 2, 3, 4), vec4iSplat(n))\n  let im = vec4iBitXor(vec4iBitOr(vec4iBitAnd(vec4iMul(iv, iv), iv), iv), vec4iSub(iv, iv))\n  let isum = vec4iSum(im)\n  let wv = vec8iMul(vec8iSub(vec8iAdd(vec8iSplat(n), vec8iSplat(1)), vec8iSplat(2)), vec8iSplat(3))\n  let wsum = vec8iSum(wv)\n  let bv = vec16u8BitXor(vec16u8BitOr(vec16u8BitAnd(vec16u8Add(vec16u8Splat(b), vec16u8Splat(1)), vec16u8Splat(255)), vec16u8Splat(0)), vec16u8Splat(b))\n  let eq = vec16u8EqMask(bv, vec16u8Splat(b))\n  return dot + (isum as Float32) + (wsum as Float32) + (eq as Float32)\nend\nend\n"
+    let module = compileSourceToMir(source)
+    let mac = emitMirForTriple(module, "", "arm64-apple-darwin")
+    assertEq(listLength(mac.errors), 0)
+    let body = functionSlice(mac.llvmText, "simdMath(")
+    assert(containsText(body, "insertelement <4 x float>"))
+    assert(containsText(body, "shufflevector <4 x float>"))
+    assert(containsText(body, "fadd <4 x float>"))
+    assert(containsText(body, "fsub <4 x float>"))
+    assert(containsText(body, "fmul <4 x float>"))
+    assert(containsText(body, "fdiv <4 x float>"))
+    assert(containsText(body, "@llvm.minnum.v4f32"))
+    assert(containsText(body, "@llvm.maxnum.v4f32"))
+    assert(containsText(body, "@llvm.fma.v4f32"))
+    assert(containsText(body, "add <4 x i32>"))
+    assert(containsText(body, "mul <4 x i32>"))
+    assert(containsText(body, "@llvm.vector.reduce.add.v4i32"))
+    assert(containsText(body, "add <8 x i32>"))
+    assert(containsText(body, "@llvm.vector.reduce.add.v8i32"))
+    assert(containsText(body, "add <16 x i8>"))
+    assert(containsText(body, "icmp eq <16 x i8>"))
+    assert(containsText(body, "bitcast <16 x i1>"))
+    assert(containsText(body, "zext i16"))
+    assert(not containsText(body, "spur_runtime_has_arith_error"))
+    assert(not containsText(body, "spur_runtime_set_trap"))
+  end
+
+  test "LLVM lowers SIMD lane getters with bounds traps and supports POD Memory and raw pointers" effects [alloc]
+  do
+    let source = "namespace demo\nfunction simdGetAndPod(lane: Int64) returns Float32 effects [alloc, hw]\ndo\n  let v = vec4fNew(1.0, 2.0, 3.0, 4.0)\n  let laneVal = vec4fGet(v, lane)\n  match memoryAllocate<Vec4f>(4)\n    case Some(buf)\n      var buf = take buf\nmemoryWrite(edit buf, 0, take v)\n      let addr = unsafe do\n        memoryAsRawPtr(buf)\n      end\n      let viaPtr = unsafe do\n        ptrRead<Vec4f>(addr)\n      end\n      unsafe do\n        ptrWrite(addr, vec4fAdd(viaPtr, vec4fSplat(1.0)))\n      end\n      let back = memoryRead(buf, 0)\n      memoryFree(take buf)\n      match memoryAllocate<Vec8i>(2)\n        case Some(wbuf)\n          var wbuf = take wbuf\nlet w7 = vec8iSplat(7)\n          memoryWrite(edit wbuf, 0, take w7)\n          let wval = vec8iGet(memoryRead(wbuf, 0), 0)\n          memoryFree(take wbuf)\n          return laneVal + vec4fGet(back, 3) + (wval as Float32)\n        case None\n          return laneVal\n      end\n    case None\n      return laneVal\n  end\nend\nend\n"
+    let module = compileSourceToMir(source)
+    let mac = emitMirForTriple(module, "", "arm64-apple-darwin")
+    assertEq(listLength(mac.errors), 0)
+    let body = functionSlice(mac.llvmText, "simdGetAndPod(")
+    assert(containsText(body, "icmp uge i64 "))
+    assert(containsText(body, "extractelement <4 x float>"))
+    assert(containsText(body, "extractelement <8 x i32>"))
+    assert(containsText(body, "load <4 x float>, ptr "))
+    assert(containsText(body, "store <4 x float> "))
+    assert(containsText(body, "align 16"))
+    assert(containsText(body, "@posix_memalign"))
+  end
+
+  test "LLVM copies over-aligned Own unbox into an aligned stack slot and lowers vec8iSet and vec16u8Set" effects [alloc]
+  do
+    let source = "namespace demo\nrecord RowWithVec8i\n  tag: Int64\n  lanes: Vec8i\nend\nfunction readRow(row: RowWithVec8i) returns Int32\ndo\n  return vec8iGet(row.lanes, 0)\nend\nfunction unboxOverAligned(boxed: Own<RowWithVec8i>, lane: Int64) returns Int32\ndo\n  let updated = vec8iSet(vec8iSplat(1), lane, 42)\n  let bytes = vec16u8Set(vec16u8Splat(0), lane, 7)\n  return readRow(unbox(boxed)) + vec8iGet(updated, 0) + (vec16u8Get(bytes, 0) as Int32)\nend\nend\n"
+    let module = compileSourceToMir(source)
+    let mac = emitMirForTriple(module, "", "arm64-apple-darwin")
+    assertEq(listLength(mac.errors), 0)
+    let body = functionSlice(mac.llvmText, "unboxOverAligned(")
+    let recordType = "%spur_rec_" + llvmName("demo::RowWithVec8i")
+    assert(containsText(body, "alloca " + recordType + ", align 32"))
+    assert(containsText(body, "load " + recordType + ", ptr "))
+    assert(containsText(body, ", align 1"))
+    assert(containsText(body, "store " + recordType + " "))
+    assert(containsText(body, ", align 32"))
+    assert(containsText(body, "insertelement <8 x i32>"))
+    assert(containsText(body, "insertelement <16 x i8>"))
+  end
+
+  test "LLVM lowers unified G0 math types Float16, Vec2f, Vec3f, Vec4u, and Mat4f to native LLVM IR" effects [alloc]
+  do
+    var layouts = LlvmLayouts(MirNameEmpty, MirNameEmpty, MirNameEmpty)
+    assertEq(llvmType(MirTypeContainer("Float16", MirNil)), "half")
+    assertEq(llvmType(MirTypeContainer("Vec2f", MirNil)), "<2 x float>")
+    assertEq(llvmType(MirTypeContainer("Vec3f", MirNil)), "<3 x float>")
+    assertEq(llvmType(MirTypeContainer("Vec2h", MirNil)), "<2 x half>")
+    assertEq(llvmType(MirTypeContainer("Vec4h", MirNil)), "<4 x half>")
+    assertEq(llvmType(MirTypeContainer("Vec2i", MirNil)), "<2 x i32>")
+    assertEq(llvmType(MirTypeContainer("Vec3i", MirNil)), "<3 x i32>")
+    assertEq(llvmType(MirTypeContainer("Vec2u", MirNil)), "<2 x i32>")
+    assertEq(llvmType(MirTypeContainer("Vec3u", MirNil)), "<3 x i32>")
+    assertEq(llvmType(MirTypeContainer("Vec4u", MirNil)), "<4 x i32>")
+    assertEq(llvmType(MirTypeContainer("Mat2f", MirNil)), "[2 x <2 x float>]")
+    assertEq(llvmType(MirTypeContainer("Mat3f", MirNil)), "[3 x <3 x float>]")
+    assertEq(llvmType(MirTypeContainer("Mat4f", MirNil)), "[4 x <4 x float>]")
+    assert(llvmMemory(edit layouts, MirTypeContainer("Float16", MirNil)) == Layout(2, 2))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Vec2f", MirNil)) == Layout(8, 8))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Vec3f", MirNil)) == Layout(16, 16))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Mat2f", MirNil)) == Layout(16, 8))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Mat3f", MirNil)) == Layout(48, 16))
+    assert(llvmMemory(edit layouts, MirTypeContainer("Mat4f", MirNil)) == Layout(64, 16))
+
+    let declarations = "extern function float16FromFloat32(value: Float32) returns Float16 effects [ffi]\n" + "extern function float16ToFloat32(value: Float16) returns Float32 effects [ffi]\n" + "extern function float16Add(left: Float16, right: Float16) returns Float16 effects [ffi]\n" + "extern function float16Mul(left: Float16, right: Float16) returns Float16 effects [ffi]\n" + "extern function vec2fAdd(left: Vec2f, right: Vec2f) returns Vec2f effects [ffi]\n" + "extern function vec2fDot(left: Vec2f, right: Vec2f) returns Float32 effects [ffi]\n" + "extern function vec2fNormalize(value: Vec2f) returns Vec2f effects [ffi]\n" + "extern function vec3fCross(left: Vec3f, right: Vec3f) returns Vec3f effects [ffi]\n" + "extern function vec3fLength(value: Vec3f) returns Float32 effects [ffi]\n" + "extern function vec4uAdd(left: Vec4u, right: Vec4u) returns Vec4u effects [ffi]\n" + "extern function mat4fNew(first: Vec4f, second: Vec4f, third: Vec4f, fourth: Vec4f) returns Mat4f effects [ffi]\n" + "extern function mat4fCol(matrix: Mat4f, column: Int64) returns Vec4f effects [ffi]\n" + "extern function mat4fMulVec4f(matrix: Mat4f, vector: Vec4f) returns Vec4f effects [ffi]\n"
+    let source = "namespace demo\n" + declarations + "function unifiedMath(first: Float32, second: Float32, lane: Int64) returns Float32 effects [ffi]\n" + "do\n" + "  let halfA = float16FromFloat32(first)\n" + "  let halfB = float16Mul(float16Add(halfA, halfA), halfA)\n" + "  let pair = vec2fNormalize(vec2fAdd(vec2fNew(first, second), vec2fNew(1.0, 2.0)))\n" + "  let triple = vec3fCross(vec3fNew(first, second, 1.0), vec3fNew(0.0, 1.0, 0.0))\n" + "  let unsignedQuad = vec4uAdd(vec4uNew(1, 2, 3, 4), vec4uNew(5, 6, 7, 8))\n" + "  let col = vec4fNew(first, second, 1.0, 0.0)\n" + "  let matrix = mat4fNew(col, col, col, col)\n" + "  let transformed = mat4fMulVec4f(matrix, mat4fCol(matrix, lane))\n" + "  return float16ToFloat32(halfB) + vec2fDot(pair, pair) + vec3fLength(triple) + vec4fGet(transformed, 0) + (vec4uGet(unsignedQuad, 0) as Float32)\n" + "end\n" + "end\n"
+    let module = compileSourceToMir(source)
+    let mac = emitMirForTriple(module, "", "arm64-apple-darwin")
+    assertEq(listLength(mac.errors), 0)
+    let body = functionSlice(mac.llvmText, "unifiedMath(")
+    assert(containsText(body, "fptrunc float "))
+    assert(containsText(body, " to half"))
+    assert(containsText(body, "fadd half "))
+    assert(containsText(body, "fmul half "))
+    assert(containsText(body, "fpext half "))
+    assert(containsText(body, "insertelement <2 x float>"))
+    assert(containsText(body, "fadd <2 x float>"))
+    assert(containsText(body, "fdiv <2 x float>"))
+    assert(containsText(body, "insertelement <3 x float>"))
+    assert(containsText(body, "@llvm.sqrt.f32"))
+    assert(containsText(body, "add <4 x i32>"))
+    assert(containsText(body, "insertvalue [4 x <4 x float>]"))
+    assert(containsText(body, "extractvalue [4 x <4 x float>]"))
+    assert(containsText(body, "icmp uge i64 "))
+  end
+end

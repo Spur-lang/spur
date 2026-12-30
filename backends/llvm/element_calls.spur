@@ -1,0 +1,214 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::storage
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::element_reads
+
+  use backends::llvm::inline_headers
+
+  function storeElement(edit builder: LlvmBuilder, slot: String, value: LlvmValue) effects [alloc]
+  do
+    let address = registerValue(edit builder, "inttoptr i64 " + slot + " to ptr")
+    if value.valueType == MirTypeBool
+      let byte = packedOperand(edit builder, value, "i8")
+      instruction(edit builder, "store i8 " + byte + ", ptr " + address + ", align 1")
+      return
+    end
+    let spelling = llvmTypeForModule(builder.module, value.valueType)
+    instruction(edit builder, "store " + spelling + " " + value.operand + ", ptr " + address + ", align 1")
+  end
+
+  -- Evaluate the element before asking for its slot, because it may read or
+  -- edit the same list. Like the boxed calls, a set outside the list returns
+  -- zero without a trap.
+  function writeElement(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    match fixedOperands(arguments)
+      case TwoOperands(source, element)
+        let changed = changedContainer(edit builder, source)
+        let value = ownedExpression(edit builder, element)
+        let list = detachedContainer(edit builder, changed)
+        let size = llvmSize(builder.module, value.valueType)
+        let slot = listSlot(edit builder, "append_slot", typed(list) + ", i64 " + size)
+        let failed = registerValue(edit builder, "icmp eq i64 " + slot + ", 0")
+        trapWhen(edit builder, failed, 0)
+        storeElement(edit builder, slot, value)
+        if request.target == MirTypeUnit
+          return ""
+        end
+        let length = emitInvocation(edit builder, "i64", "spur_runtime_list_len(" + typed(list) + ")")
+        return fromWord(edit builder, length, request.target)
+      case ThreeOperands(source, index, element)
+        let changed = changedContainer(edit builder, source)
+        let place = expressionValue(edit builder, index)
+        let position = wordOperand(edit builder, place)
+        let value = ownedExpression(edit builder, element)
+        let list = detachedContainer(edit builder, changed)
+        let size = llvmSize(builder.module, value.valueType)
+        let slot = listSlot(edit builder, "edit_slot", typed(list) + ", i64 " + position + ", i64 " + size)
+        let found = registerValue(edit builder, "icmp ne i64 " + slot + ", 0")
+        let write = freshName(edit builder)
+        let finish = freshName(edit builder)
+        finishBlock(edit builder, "br i1 " + found + ", label %" + write + ", label %" + finish)
+        openBlock(edit builder, write)
+        storeElement(edit builder, slot, value)
+        jumpTo(edit builder, finish)
+        openBlock(edit builder, finish)
+        if request.checkError
+          checkSticky(edit builder)
+        end
+        if request.target == MirTypeUnit
+          return ""
+        end
+        let outcome = registerValue(edit builder, "zext i1 " + found + " to i64")
+        return fromWord(edit builder, outcome, request.target)
+      else
+        return llvmError(edit builder, "expected a list and an element")
+    end
+  end
+
+  private function heldInPlace(edit builder: LlvmBuilder, source: MirExpression, element: MirExpression) returns Bool
+    effects [alloc]
+  do
+    return elementMemory(source.valueType, element.valueType) == "i8" or inlineElement(edit builder, element.valueType)
+  end
+
+  private function readsFlag(request: RuntimeCall, arguments: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    return match fixedOperands(arguments)
+      case TwoOperands(source, _)
+        request.symbol == "spur_runtime_list_get" and elementMemory(source.valueType, request.target) == "i8"
+      else
+        false
+    end
+  end
+
+  function writesInline(edit builder: LlvmBuilder, symbol: String, arguments: MirSeq<MirExpression>) returns Bool
+    effects [alloc]
+  do
+    let pushing = symbol == "spur_runtime_list_push" or symbol == "spur_runtime_list_push_unique"
+    let setting = symbol == "spur_runtime_list_set" or symbol == "spur_runtime_list_set_unique"
+    if not pushing and not setting
+      return false
+    end
+    match fixedOperands(arguments)
+      case TwoOperands(source, element)
+        return pushing and heldInPlace(edit builder, source, element)
+      case ThreeOperands(source, _, element)
+        return setting and heldInPlace(edit builder, source, element)
+      else
+        return false
+    end
+  end
+
+  -- Lists of aggregates and of Bools have their own access paths, and reads need no call in
+  -- the common case. Every other runtime call passes words, and so do reads of
+  -- secret words and of words whose traps nobody checks.
+  function emitListCall(edit builder: LlvmBuilder, request: RuntimeCall, arguments: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    if ir::memory_operations::isGhostSymbol(request.symbol)
+      return ""
+    end
+    if ir::memory_operations::isMemoryOperation(request.symbol)
+      return backends::llvm::memory_lowering::emitMemoryOperation(edit builder, request, arguments)
+    end
+    if ir::device_operations::isDeviceOperation(request.symbol)
+      return backends::llvm::device_lowering::emitDeviceOperation(edit builder, request, arguments)
+    end
+    if ir::hw_operations::isHwOperation(request.symbol)
+      return backends::llvm::atomic_lowering::emitHardwareOperation(edit builder, request, arguments)
+    end
+    if ir::simd_operations::isSimdOperation(request.symbol)
+      return backends::llvm::simd_lowering::emitSimdOperation(edit builder, request, arguments)
+    end
+    if ir::mir_operations::isListMutationOperation(request.symbol)
+      return emitListMutationOperation(edit builder, request, arguments)
+    end
+    if ir::mir_operations::isFloatBitsOperation(request.symbol)
+      return match fixedOperands(arguments)
+        case OneOperand(argument)
+          let operand = expressionValue(edit builder, argument).operand
+          if request.symbol == ir::mir_operations::float64ToBitsSymbol()
+            registerValue(edit builder, "bitcast double " + operand + " to i64")
+          else if request.symbol == ir::mir_operations::float64FromBitsSymbol()
+            registerValue(edit builder, "bitcast i64 " + operand + " to double")
+          else if request.symbol == ir::mir_operations::float32ToBitsSymbol()
+            registerValue(edit builder, "bitcast float " + operand + " to i32")
+          else
+            registerValue(edit builder, "bitcast i32 " + operand + " to float")
+          end
+        else
+          llvmError(edit builder, "expected one float bit-conversion argument")
+      end
+    end
+    if request.symbol == ir::global_operations::globalLoadSymbol() or request.symbol == ir::global_operations::globalStoreSymbol()
+      return backends::llvm::global_lowering::emitGlobalOperation(edit builder, request, arguments)
+    end
+    let reading = request.symbol == "spur_runtime_list_get"
+    if reading and boxedListElement(request.target)
+      let address = listElement(edit builder, request.target, arguments)
+      let targetSpelling = llvmTypeForModule(builder.module, request.target)
+      let loaded = registerValue(edit builder, "load " + targetSpelling + ", ptr " + address + ", align 1")
+      return storedValue(edit builder, LlvmValue(request.target, loaded)).operand
+    end
+    if readsSpan(builder, request, arguments)
+      return readSpan(edit builder, request, arguments)
+    end
+    if readsFlag(request, arguments)
+      return flagElement(edit builder, request.target, arguments)
+    end
+    let inlined = not builder.callsRuntime and request.target != MirTypeUnit
+    if inlined and reading and request.checkError and not ir::verify_state::secretStorage(request.target)
+      return wordElement(edit builder, request.target, arguments)
+    end
+    match fixedOperands(arguments)
+      case OneOperand(source)
+        if inlined and request.symbol == "spur_runtime_list_len"
+          return lengthValue(edit builder, request, source)
+        end
+        if supportsInlineHeaders(builder) and request.target != MirTypeUnit and request.symbol == "spur_runtime_str_len" and not ir::verify_state::secretStorage(source.valueType)
+          let textValue = expressionValue(edit builder, readArgument(source, MirNil))
+          let length = callReadHelper(edit builder, "str_length", typed(textValue))
+          if request.checkError
+            checkSticky(edit builder)
+          end
+          return fromWord(edit builder, length, request.target)
+        end
+      case TwoOperands(source, _)
+        if supportsInlineHeaders(builder) and request.target != MirTypeUnit and request.symbol == "spur_runtime_str_byte_at" and not ir::verify_state::secretStorage(source.valueType)
+          let operands = elementOperands(edit builder, arguments)
+          let byteValue = callReadHelper(edit builder, "str_byte_at", operands)
+          if request.checkError
+            checkSticky(edit builder)
+          end
+          return fromWord(edit builder, byteValue, request.target)
+        end
+      else
+    end
+    if writesWord(builder, request, arguments)
+      return writeWord(edit builder, request, arguments)
+    end
+    if pushesSpan(edit builder, request, arguments)
+      return pushSpan(edit builder, request, arguments)
+    end
+    if writesInline(edit builder, request.symbol, arguments)
+      return writeElement(edit builder, request, arguments)
+    end
+    return emitRuntime(edit builder, request, arguments)
+  end
+end

@@ -1,0 +1,58 @@
+namespace backends.llvm.llvm_tests
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::builder
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  use util::text
+
+  test "out of order shard bodies equal marked output without separators" effects [alloc]
+  do
+    let sections = LlvmSections("header\n", "hooks\n", "wrapper\n", "entry", 4, false)
+    var routines: List<LlvmRoutine> = listNew()
+    var demands: List<LlvmDemand> = listNew()
+    listPush(edit demands, LlvmDemand(-4, "entry"))
+    listPush(edit routines, LlvmRoutine("caller body\n", "caller prototype\n", "caller", demands))
+    listPush(edit routines, LlvmRoutine("entry body\n", "entry prototype\n", "entry", listNew()))
+    let plan = planLlvmShards(sections, routines)
+    var builder = freshBuilder()
+    builder.sharded = true
+    let marked = assembleLlvm(take builder, sections, routines)
+    assertEq(listLength(marked.errors), 0)
+    let parts = splitText(marked.llvmText, "; === SPUR_LLVM_SHARD ")
+    assertEq(listLength(parts), 5)
+    for offset in 0..4
+      let index = 3 - offset
+      var local = freshBuilder()
+      let body = renderLlvmShard(edit local, plan, LlvmShard(index, false))
+      assertEq(listLength(local.errors), 0)
+      assertEq(listGet(parts, index + 1), integerText(index) + "/4 ===\n" + bytesToString(body))
+    end
+  end
+
+  test "LLVM omits @llvm.used only when verified built-in runtime provenance is true" effects [alloc]
+  do
+    let source = "namespace runtime.spur.runtime_core_io\n  export \"nativeWidget\" function widget(value: Int64) returns Int64\n  do\n    return value\n  end\n  export \"user_api\" function api(value: Int64) returns Int64\n  do\n    return value\n  end\n  export \"spur_runtime_direct_sample\" function sample(value: Int64) returns Int64\n  do\n    return value\n  end\nend\n"
+    var program = checkFlatSource(source)
+    let request = PipelineRequest(listNew(), capabilitiesFor(TargetLlvm), noProvedFacts())
+    let lowered = lowerFlatMir(edit program, take request)
+    match lowered
+      case MirReady(module)
+        let userIr = emitLlvmShardsWithProvenance(module, "", LlvmProvenanceOutput(LlvmOutput("", 1, false, false), false)).llvmText
+        assert(containsText(userIr, "@llvm.used = appending global [3 x ptr] [") and containsText(userIr, "ptr @nativeWidget") and containsText(userIr, "ptr @user_api") and containsText(userIr, "ptr @spur_runtime_direct_sample"))
+        let runtimeIr = emitLlvmShardsWithProvenance(module, "", LlvmProvenanceOutput(LlvmOutput("", 1, false, false), true)).llvmText
+        assert(containsText(runtimeIr, "define i64 @spur_runtime_direct_sample(") and containsText(runtimeIr, "define i64 @nativeWidget(") and not containsText(runtimeIr, "@llvm.used"))
+      else
+        assert(false)
+    end
+  end
+end

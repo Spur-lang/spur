@@ -1,0 +1,183 @@
+namespace shell.native_law_shapes
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use shell::native_law_numbers
+
+  -- How a law's inputs are built from a flat list of numbers. `setup` holds the
+  -- statements that come first, one for each choice.
+  record InputBuild
+    leafCount: Int
+    setup: List<String>
+    isSupported: Bool
+    depth: Int
+  end
+
+  -- `shape` shows the value and says what each number may be. An integer is
+  -- `<i64>`, and a choice `[Red|Green(weight: <u8>)]`. `value` is SPUR source.
+  record InputText
+    shape: String
+    value: String
+  end
+
+  function newInputBuild() returns InputBuild effects [alloc]
+  do
+    return InputBuild(0, listNew(), true, 0)
+  end
+
+  private function unsupported(edit build: InputBuild) returns InputText
+  do
+    build.isSupported = false
+    return InputText("", "")
+  end
+
+  private function nextNumber(edit build: InputBuild) returns String effects [alloc]
+  do
+    let position = build.leafCount
+    build.leafCount = position + 1
+    if position >= 64
+      build.isSupported = false
+    end
+    return "listGet(spurNumbers, " + integerText(position) + ")"
+  end
+
+  private function scalarInput(edit build: InputBuild, valueType: Int) returns InputText effects [alloc]
+  do
+    let number = nextNumber(edit build)
+    if isFloatNumber(valueType)
+      let value = "salnativelaws::float64(" + number + ")"
+      if valueType == typeFloat32()
+        return InputText("<f32>", "(" + value + " as Float32)")
+      end
+      return InputText("<f64>", value)
+    end
+    if valueType == typeInt128()
+      return InputText("<i128>", number)
+    end
+    if valueType == typeUInt128()
+      return InputText("<u128>", "salnativelaws::unsigned128(" + number + ")")
+    end
+    let sign = if isSignedInteger(valueType)
+      "<i"
+    else
+      "<u"
+    end
+    let shape = sign + integerText(scalarWidth(valueType)) + ">"
+    return InputText(shape, "(" + number + " as " + scalarName(valueType) + ")")
+  end
+
+  -- What a record or variant is called in counterexamples and in source, and its fields.
+  private record Constructor
+    shownName: String
+    fullName: String
+    fields: MemberRun
+  end
+
+  -- `Name(first: ..., second: ...)`, or the bare name without fields.
+  private function fieldsInput(edit build: InputBuild, index: FlatIndex, owner: Constructor) returns InputText effects [alloc]
+  do
+    var shapes: List<String> = listNew()
+    var values: List<String> = listNew()
+    for position in owner.fields.first..owner.fields.first + owner.fields.count
+      let field = listGet(index.fields, position)
+      let input = inputText(edit build, index, field.valueType)
+      listPush(edit shapes, symbolName(index, field.symbol) + ": " + input.shape)
+      listPush(edit values, input.value)
+    end
+    if listLength(shapes) == 0
+      return InputText(owner.shownName, owner.fullName)
+    end
+    return InputText(owner.shownName + "(" + joinText(shapes, ", ") + ")", owner.fullName + "(" + joinText(values, ", ") + ")")
+  end
+
+  -- `if number == 0 ... else ... end`, which picks one of `values`.
+  private function selectionText(number: String, values: List<String>) returns String effects [alloc]
+  do
+    let last = listLength(values) - 1
+    if last == 0
+      return listGet(values, 0)
+    end
+    var text = ""
+    for index in 0..last
+      text = text + "if " + number + " == " + integerText(index) + "\n      " + listGet(values, index) + "\n    else "
+    end
+    return stringSlice(text, 0, stringLength(text) - 1) + "\n      " + listGet(values, last) + "\n    end"
+  end
+
+  -- Every variant's fields get numbers of their own, whichever is chosen. The path goes through the
+  -- choice, because two choices of a namespace may share the name of a variant.
+  private function choiceInput(edit build: InputBuild, index: FlatIndex, row: DeclarationRow) returns InputText effects [alloc]
+  do
+    if row.memberCount == 0
+      return unsupported(edit build)
+    end
+    let name = "spurPart" + integerText(build.leafCount)
+    let number = nextNumber(edit build)
+    let owner = pathName(index.types, row.path, "::")
+    var shapes: List<String> = listNew()
+    var values: List<String> = listNew()
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let variant = listGet(index.variants, position)
+      let shown = symbolName(index, variant.symbol)
+      let input = fieldsInput(edit build, index, Constructor(shown, owner + "::" + shown, variantFields(variant)))
+      listPush(edit shapes, input.shape)
+      listPush(edit values, input.value)
+    end
+    listPush(edit build.setup, "    let " + name + " = " + selectionText(number, values) + "\n")
+    return InputText("[" + joinText(shapes, "|") + "]", name)
+  end
+
+  private function namedInput(edit build: InputBuild, index: FlatIndex, valueType: Int) returns InputText effects [alloc]
+  do
+    let row = listGet(index.declarations, declaredOf(index.types, valueType).declaration)
+    let kind = declarationKind(row)
+    if kind == declaredUnit()
+      let inner = inputText(edit build, index, row.valueType)
+      return InputText(inner.shape, "(" + inner.value + " as " + pathName(index.types, row.path, "::") + ")")
+    end
+    if declarationHas(row, declarationMust()) or childListLength(index.tree, row.typeParameters) > 0
+      return unsupported(edit build)
+    end
+    if kind == declaredChoice()
+      return choiceInput(edit build, index, row)
+    end
+    if kind != declaredRecord() or row.memberCount == 0
+      return unsupported(edit build)
+    end
+    let shown = symbolName(index, pathSymbol(index, row.path))
+    let fields = MemberRun(row.firstMember, row.memberCount)
+    return fieldsInput(edit build, index, Constructor(shown, pathName(index.types, row.path, "::"), fields))
+  end
+
+  -- How to build one value of `valueType`. Clears `build.isSupported` for a
+  -- type that isn't made of numbers, `Bool`, records and choices.
+  function inputText(edit build: InputBuild, index: FlatIndex, valueType: Int) returns InputText effects [alloc]
+  do
+    if build.depth > 6 or not build.isSupported
+      return unsupported(edit build)
+    end
+    build.depth = build.depth + 1
+    let input = if valueType == typeBool()
+      InputText("[false|true]", "(" + nextNumber(edit build) + " == 1)")
+    else if isIntegerScalar(valueType) or isFloatNumber(valueType)
+      scalarInput(edit build, valueType)
+    else
+      namedInput(edit build, index, valueType)
+    end
+    build.depth = build.depth - 1
+    return input
+  end
+end

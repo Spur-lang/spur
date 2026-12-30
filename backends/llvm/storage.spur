@@ -1,0 +1,346 @@
+namespace backends.llvm.storage
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  use backends::llvm::conversion
+
+  use backends::llvm::runtime_decls
+
+  function globalBytes(edit builder: LlvmBuilder, text: String, decimal: Bool) returns String effects [alloc]
+  do
+    let length = integerText(stringLength(text))
+
+    let symbol = literalGlobal(edit builder, text, false)
+    var constructor = "spur_runtime_str_from_utf8_owned"
+    if decimal
+      constructor = "spur_runtime_dec_from_str"
+    end
+    var argument = "i64 ptrtoint (ptr " + symbol + " to i64)"
+    if decimal
+      argument = "ptr " + symbol
+    end
+    let result = emitInvocation(edit builder, "i64", constructor + "(" + argument + ", i64 " + length + ")")
+    if decimal
+      checkSticky(edit builder)
+    end
+    return result
+  end
+
+  -- The runtime gets zero for Unit, which has no value of its own.
+  function wordOperand(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let raw = unwrapSecret(value.valueType)
+    if raw == MirTypeUnit
+      return "0"
+    end
+    if raw == MirTypeFloat32
+      let bits = registerValue(edit builder, "bitcast float " + value.operand + " to i32")
+      return registerValue(edit builder, "zext i32 " + bits + " to i64")
+    end
+    if raw == MirTypeFloat64
+      return registerValue(edit builder, "bitcast double " + value.operand + " to i64")
+    end
+    return integerResize(edit builder, value, MirTypeInteger(MirInt64))
+  end
+
+  function runtimeOperand(edit builder: LlvmBuilder, value: LlvmValue, pointer: Bool) returns String effects [alloc]
+  do
+    if pointer
+      if llvmType(value.valueType) != "i64"
+        return "ptr " + spillValue(edit builder, value)
+      end
+      return "ptr " + registerValue(edit builder, "inttoptr " + typed(value) + " to ptr")
+    end
+    return "i64 " + wordOperand(edit builder, value)
+  end
+
+  function fromWord(edit builder: LlvmBuilder, operand: String, target: MirType) returns String effects [alloc]
+  do
+    let raw = unwrapSecret(target)
+    if raw == MirTypeFloat32
+      let bits = registerValue(edit builder, "trunc i64 " + operand + " to i32")
+      return registerValue(edit builder, "bitcast i32 " + bits + " to float")
+    end
+    if raw == MirTypeFloat64
+      return registerValue(edit builder, "bitcast i64 " + operand + " to double")
+    end
+    return integerResize(edit builder, LlvmValue(MirTypeInteger(MirInt64), operand), raw)
+  end
+
+  function llvmSize(module: LlvmIndex, valueType: MirType) returns String effects [alloc]
+  do
+    return "ptrtoint (ptr getelementptr (" + llvmTypeForModule(module, valueType) + ", ptr null, i64 1) to i64)"
+  end
+
+  function llvmTypeAlignment(module: LlvmIndex, valueType: MirType) returns Int effects [alloc]
+  do
+    return match unwrapSecret(valueType)
+      case MirTypeContainer(name, _)
+        if ir::simd_operations::isSimdTypeName(name)
+          ir::simd_operations::simdTypeAlign(name)
+        else
+          8
+        end
+      case MirTypeRecord(_)
+        match ir::mir_util::indexedName(module.recordAligns, llvmTypeForModule(module, valueType))
+          case Some(alignment)
+            alignment
+          case None
+            8
+        end
+      case MirTypeChoice(_)
+        match ir::mir_util::indexedName(module.recordAligns, llvmTypeForModule(module, valueType))
+          case Some(alignment)
+            alignment
+          case None
+            8
+        end
+      case MirTypeArray(element, _)
+        llvmTypeAlignment(module, unbox(element))
+      case MirTypeSecret(inner)
+        llvmTypeAlignment(module, unbox(inner))
+      else
+        8
+    end
+  end
+
+  -- The bootstrap shim boxes a byte span. Only LLVM computes aggregate
+  -- sizes; no host-side guess about alignment or variant padding is needed.
+  function boxValue(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    var handle = ""
+    if llvmTypeForModule(builder.module, value.valueType) == "i64"
+      handle = emitInvocation(edit builder, "i64", "spur_runtime_own_new(" + typed(value) + ")")
+    else
+      let address = spillValue(edit builder, value)
+      let pointer = registerValue(edit builder, "ptrtoint ptr " + address + " to i64")
+      let size = llvmSize(builder.module, value.valueType)
+      handle = emitInvocation(edit builder, "i64", "spur_runtime_own_new_bytes(i64 " + pointer + ", i64 " + size + ")")
+    end
+    installHooks(edit builder, handle, value.valueType)
+    return handle
+  end
+
+  function unboxValue(edit builder: LlvmBuilder, value: LlvmValue, consume: Bool) returns String effects [alloc]
+  do
+    match value.valueType
+      case MirTypeOwn(inner)
+        let data = emitInvocation(edit builder, "i64", "spur_runtime_own_data(" + typed(value) + ")")
+        let address = checkedDataAddress(edit builder, data)
+        let innerSpelling = llvmTypeForModule(builder.module, unbox(inner))
+        let result = registerValue(edit builder, "load " + innerSpelling + ", ptr " + address + ", align 1")
+        let saved = storedValue(edit builder, LlvmValue(unbox(inner), result))
+        if consume
+          instruction(edit builder, "call i64 @spur_runtime_own_drop(" + typed(value) + ")")
+        end
+        return saved.operand
+      else
+        return llvmError(edit builder, "unbox requires Own")
+    end
+  end
+
+  function handleGroup(valueType: MirType) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeContainer(name, _)
+        if name == "Id" or name == "Memory" or name == "EmptySlot" or name == "InputRegister" or name == "OutputRegister" or ir::simd_operations::isSimdTypeName(name) or ir::mir_util::mirGpuRecordKind(valueType) != MirGpuRecordNone
+          return ""
+        end
+        if name == "Shared"
+          return "own"
+        end
+        return asciiLower(name)
+      case MirTypeBytes
+        return "bytes"
+      case MirTypeString
+        return "str"
+      case MirTypeOwn(_)
+        return "own"
+      case MirTypeDecimal
+        return "dec"
+      case MirTypeSecret(inner)
+        return handleGroup(unbox(inner))
+      else
+        return ""
+    end
+  end
+
+  -- A Secret may wrap a shared handle or literal, so its text and bytes are
+  -- copied into a buffer that its scrub can clear.
+  function cloneValue(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let group = handleGroup(value.valueType)
+    if group == "map"
+      return emitInvocation(edit builder, "i64", "spur_runtime_map_retain(" + typed(value) + ")")
+    end
+
+    if group == "str" and value.valueType != MirTypeString
+      let length = emitInvocation(edit builder, "i64", "spur_runtime_str_len(" + typed(value) + ")")
+      let data = emitInvocation(edit builder, "i64", "spur_runtime_str_data(" + typed(value) + ")")
+      return emitInvocation(edit builder, "i64", "spur_runtime_str_from_utf8_owned(i64 " + data + ", i64 " + length + ")")
+    end
+    if group == "bytes" and value.valueType != MirTypeBytes
+      let prefix = "spur_runtime_" + group
+      let length = emitInvocation(edit builder, "i64", prefix + "_len(" + typed(value) + ")")
+      return emitInvocation(edit builder, "i64", prefix + "_slice(" + typed(value) + ", i64 0, i64 " + length + ")")
+    end
+    if group == "" or group == "dec" or group == "bytes" or group == "set" or group == "queue" or group == "pool"
+      return retainedCopy(edit builder, value)
+    end
+    let operation = if group == "own"
+      "_retain("
+    else
+      "_clone("
+    end
+    return emitInvocation(edit builder, "i64", "spur_runtime_" + group + operation + typed(value) + ")")
+  end
+
+  -- Tolerate a generation already released by explicit bytesDrop. For strict
+  -- handle drops, skip zero-initialized match and if slots on first assignment.
+  function dropAddress(edit builder: LlvmBuilder, address: LlvmValue) effects [alloc]
+  do
+    let group = handleGroup(address.valueType)
+    var value = ""
+    if group != ""
+      value = loadValue(edit builder, address)
+    end
+    let arguments = "(i64 " + value + ")"
+    match address.valueType
+      case MirTypeSecret(_)
+        if group == ""
+          let name = valueHooks(edit builder, address.valueType)
+          if name != ""
+            instruction(edit builder, hookCall(name, "drop", address))
+          end
+        end
+        if group == "bytes" or group == "str"
+          instruction(edit builder, "call void @spur_runtime_secret_scrub_" + group + arguments)
+        end
+        if group == "own"
+          instruction(edit builder, "call void @spur_runtime_own_scrub" + arguments)
+        end
+        let zeroLine = volatileZeroInstruction(edit builder, address)
+        instruction(edit builder, zeroLine)
+      else
+        if group == ""
+          let name = valueHooks(edit builder, address.valueType)
+          if name != ""
+            instruction(edit builder, hookCall(name, "drop", address))
+          end
+          if containsSecret(builder.module, address.valueType)
+            let zeroLine = volatileZeroInstruction(edit builder, address)
+            instruction(edit builder, zeroLine)
+          end
+          return
+        end
+    end
+
+    if group != ""
+      let live = registerValue(edit builder, "icmp sgt i64 " + value + ", 0")
+      let release = freshName(edit builder)
+      let finish = freshName(edit builder)
+      finishBlock(edit builder, "br i1 " + live + ", label %" + release + ", label %" + finish)
+      openBlock(edit builder, release)
+      instruction(edit builder, "call i64 @spur_runtime_handle_release(i64 " + value + ", i64 0)")
+      jumpTo(edit builder, finish)
+      openBlock(edit builder, finish)
+    end
+  end
+
+  -- Lists store one word per element, or one byte if it is a Bool. Larger values use immutable arena
+  -- snapshots, shared by list clones and replaced (never mutated) by set.
+  function boxedListElement(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeRecord(_)
+        true
+      case MirTypeChoice(_)
+        true
+      case MirTypeArray(_, _)
+        true
+      case MirTypeInteger(width)
+        width == MirInt128 or width == MirUInt128
+      case MirTypeContainer(name, _)
+        ir::simd_operations::isSimdTypeName(name)
+      case MirTypeSecret(inner)
+        boxedListElement(unbox(inner))
+      else
+        false
+    end
+  end
+
+  -- Inline aggregates borrow arena handles, but the originating local or
+  -- a newly bound pattern can be dropped independently of that aggregate.
+  function storedValue(edit builder: LlvmBuilder, value: LlvmValue) returns LlvmValue effects [alloc]
+  do
+    let group = handleGroup(value.valueType)
+    if group == "list"
+      let alias = emitInvocation(edit builder, "i64", "spur_runtime_list_retain(" + typed(value) + ")")
+      return LlvmValue(value.valueType, alias)
+    end
+    return LlvmValue(value.valueType, cloneValue(edit builder, value))
+  end
+
+  record TokenQuery
+    line: String
+    token: String
+  end
+
+  private function isRegisterByte(byteValue: Int) returns Bool
+  do
+    let isDigit = byteValue >= 48 and byteValue <= 57
+    let isUpper = byteValue >= 65 and byteValue <= 90
+    let isLower = byteValue >= 97 and byteValue <= 122
+    return isDigit or isUpper or isLower or byteValue == 95 or byteValue == 46
+  end
+
+  function lineRegisters(line: String) returns List<String> effects [alloc]
+  do
+    var tokens: List<String> = listNew()
+    let total = stringLength(line)
+    var position = 0
+    while position < total
+      if byteAt(line, position) == 37
+        var finish = position + 1
+        while finish < total and isRegisterByte(byteAt(line, finish))
+          finish = finish + 1
+        end
+        if finish > position + 1
+          listPush(edit tokens, stringSlice(line, position, finish))
+        end
+        position = finish
+      else
+        position = position + 1
+      end
+    end
+    return tokens
+  end
+
+  function countTokenInList(tokens: List<String>, token: String) returns Int
+  do
+    var count = 0
+    for index in 0..listLength(tokens)
+      if listGet(tokens, index) == token
+        count = count + 1
+      end
+    end
+    return count
+  end
+
+  function assignedRegister(query: TokenQuery) returns String effects [alloc]
+  do
+    if not startsWith(query.line, "  %") or not endsWith(query.line, query.token)
+      return ""
+    end
+    let finish = stringLength(query.line) - stringLength(query.token)
+    if finish <= 3
+      return ""
+    end
+    return stringSlice(query.line, 2, finish)
+  end
+end

@@ -1,0 +1,412 @@
+namespace kernels.seq
+  -- ROLE: Wired decision API (backends/vm/{lists,byte_lists,containers,ordered,pool_ops,snapshots}.spur).
+  -- Wave 1 microkernel: slice/sequence bounds (`sliceWithin(parent, bounds)` half-open `low..high`
+  -- views, `slice[index]` index checks, list capacity growth). Every bound is overflow-free Int
+  -- math: `length <= totalLength - start` after `start <= totalLength`, never `start + length`.
+  record SliceSpan
+    start: Int
+    length: Int
+  end
+
+  -- Half-open request `low..high`: base offsets for `makeSlice`, parent-relative for `sliceWithin`.
+  record SeqRange
+    low: Int
+    high: Int
+  end
+
+  -- A `width`-element window at parent-relative `offset`.
+  record SeqWindow
+    offset: Int
+    width: Int
+  end
+
+  record SliceOutcome
+    isValid: Bool
+    error: SeqError
+    span: SliceSpan
+  end
+
+  record SplitOutcome
+    isValid: Bool
+    error: SeqError
+    left: SliceSpan
+    right: SliceSpan
+  end
+
+  function sliceValid(totalLength: Int, slice: SliceSpan) returns Bool
+  do
+    return totalLength >= 0 and slice.start >= 0 and slice.length >= 0 and slice.start <= totalLength and slice.length <= totalLength - slice.start
+  end
+
+  function sliceEnd(totalLength: Int, slice: SliceSpan) returns Int
+    requires sliceValid(totalLength, slice)
+    ensures result == slice.start + slice.length
+    ensures result >= slice.start
+    ensures result <= totalLength
+  do
+    return slice.start + slice.length
+  end
+
+  function indexInBounds(length: Int, index: Int) returns Bool
+  do
+    return length >= 0 and index >= 0 and index < length
+  end
+
+  -- Relative index `index` of view `slice` addresses base element `slice.start + index`.
+  function resolveIndex(totalLength: Int, slice: SliceSpan, index: Int) returns Int
+    requires sliceValid(totalLength, slice)
+    requires indexInBounds(slice.length, index)
+    ensures result == slice.start + index
+    ensures result >= slice.start
+    ensures result < slice.start + slice.length
+    ensures indexInBounds(totalLength, result)
+  do
+    return slice.start + index
+  end
+
+  -- Half-open `low..high`: rejects negative bounds first, then reversed or past-the-end bounds.
+  function makeSlice(totalLength: Int, bounds: SeqRange) returns SliceOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (bounds.low >= 0 and bounds.low <= bounds.high and bounds.high <= totalLength)
+    ensures result.error == ErrorNegativeBound == (bounds.low < 0 or bounds.high < 0)
+    ensures result.isValid implies result.span.start == bounds.low and result.span.length == bounds.high - bounds.low
+    ensures not result.isValid implies result.span.start == 0 and result.span.length == 0
+  do
+    if bounds.low < 0 or bounds.high < 0
+      return SliceOutcome(false, ErrorNegativeBound, SliceSpan(start: 0, length: 0))
+    end
+    if bounds.low > bounds.high or bounds.high > totalLength
+      return SliceOutcome(false, ErrorOutOfBounds, SliceSpan(start: 0, length: 0))
+    end
+    return SliceOutcome(true, SeqValid, SliceSpan(start: bounds.low, length: bounds.high - bounds.low))
+  end
+
+  -- Exact adjacent partition `slice = left ++ right` at relative `splitIndex`.
+  function splitSlice(totalLength: Int, slice: SliceSpan, splitIndex: Int) returns SplitOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (sliceValid(totalLength, slice) and splitIndex >= 0 and splitIndex <= slice.length)
+    ensures result.error == ErrorNegativeBound == (sliceValid(totalLength, slice) and splitIndex < 0)
+    ensures result.isValid implies result.left.start == slice.start and result.left.length == splitIndex
+    ensures result.isValid implies result.right.start == slice.start + splitIndex and result.right.length == slice.length - splitIndex
+    ensures result.isValid implies result.left.start + result.left.length == result.right.start
+    ensures result.isValid implies result.left.length + result.right.length == slice.length
+    ensures result.isValid implies sliceValid(totalLength, result.left) and sliceValid(totalLength, result.right)
+    ensures not result.isValid implies result.left.start == 0 and result.left.length == 0
+    ensures not result.isValid implies result.right.start == 0 and result.right.length == 0
+  do
+    let zero = SliceSpan(start: 0, length: 0)
+    if not sliceValid(totalLength, slice)
+      return SplitOutcome(isValid: false, error: ErrorOutOfBounds, left: zero, right: zero)
+    end
+    if splitIndex < 0
+      return SplitOutcome(isValid: false, error: ErrorNegativeBound, left: zero, right: zero)
+    end
+    if splitIndex > slice.length
+      return SplitOutcome(isValid: false, error: ErrorOutOfBounds, left: zero, right: zero)
+    end
+    return SplitOutcome(
+      isValid: true,
+      error: SeqValid,
+      left: SliceSpan(start: slice.start, length: splitIndex),
+      right: SliceSpan(start: slice.start + splitIndex, length: slice.length - splitIndex),
+    )
+  end
+
+  -- Checked `slice[0..count]`: `count` past the end is rejected, never clamped.
+  function takePrefix(totalLength: Int, slice: SliceSpan, count: Int) returns SliceOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (sliceValid(totalLength, slice) and count >= 0 and count <= slice.length)
+    ensures result.isValid implies result.span.start == slice.start and result.span.length == count
+    ensures not result.isValid implies result.span.start == 0 and result.span.length == 0
+  do
+    return sliceWithin(totalLength, slice, SeqRange(low: 0, high: count))
+  end
+
+  -- Checked `slice[count..slice.length]`.
+  function dropPrefix(totalLength: Int, slice: SliceSpan, count: Int) returns SliceOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (sliceValid(totalLength, slice) and count >= 0 and count <= slice.length)
+    ensures result.isValid implies result.span.start == slice.start + count and result.span.length == slice.length - count
+    ensures not result.isValid implies result.span.start == 0 and result.span.length == 0
+  do
+    return sliceWithin(totalLength, slice, SeqRange(low: count, high: slice.length))
+  end
+
+  -- A non-empty `width` window at relative `offset`; the width check runs before the bounds.
+  function windowAt(totalLength: Int, slice: SliceSpan, window: SeqWindow) returns SliceOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (sliceValid(totalLength, slice) and window.width >= 1 and window.offset >= 0 and window.offset <= slice.length and window.width <= slice.length - window.offset)
+    ensures result.error == ErrorZeroWindow == (sliceValid(totalLength, slice) and window.width < 1)
+    ensures result.error == ErrorEmptySlice == (sliceValid(totalLength, slice) and window.width >= 1 and slice.length == 0)
+    ensures result.error == ErrorNegativeBound == (sliceValid(totalLength, slice) and window.width >= 1 and slice.length > 0 and window.offset < 0)
+    ensures result.isValid implies result.span.start == slice.start + window.offset and result.span.length == window.width
+    ensures result.isValid implies sliceValid(totalLength, result.span)
+    ensures not result.isValid implies result.span.start == 0 and result.span.length == 0
+  do
+    let zero = SliceSpan(start: 0, length: 0)
+    if not sliceValid(totalLength, slice)
+      return SliceOutcome(isValid: false, error: ErrorOutOfBounds, span: zero)
+    end
+    if window.width < 1
+      return SliceOutcome(isValid: false, error: ErrorZeroWindow, span: zero)
+    end
+    if slice.length == 0
+      return SliceOutcome(isValid: false, error: ErrorEmptySlice, span: zero)
+    end
+    if window.offset < 0
+      return SliceOutcome(isValid: false, error: ErrorNegativeBound, span: zero)
+    end
+    if window.offset > slice.length
+      return SliceOutcome(isValid: false, error: ErrorOutOfBounds, span: zero)
+    end
+    if window.width > slice.length - window.offset
+      return SliceOutcome(isValid: false, error: ErrorOutOfBounds, span: zero)
+    end
+    return SliceOutcome(isValid: true, error: SeqValid, span: SliceSpan(start: slice.start + window.offset, length: window.width))
+  end
+
+  law makeSliceSound(totalLength: Int, low: Int, high: Int)
+    let bounds = SeqRange(low: low, high: high)
+    ensures makeSlice(totalLength, bounds).isValid implies low >= 0 and low <= high and high <= totalLength
+    ensures makeSlice(totalLength, bounds).isValid implies makeSlice(totalLength, bounds).span.start == low
+    ensures makeSlice(totalLength, bounds).isValid implies makeSlice(totalLength, bounds).span.length == high - low
+  end
+
+  -- Complete over every valid `0 <= low <= high <= totalLength`. Here and below, each `requires` only drops negative
+  -- inputs that no valid view or request has. The rest of the domain is an `implies` premise, so `spur test` discards few cases.
+  law makeSliceComplete(totalLength: Int, low: Int, high: Int)
+    requires totalLength >= 0
+    requires low >= 0
+    requires high >= 0
+    let bounds = SeqRange(low: low, high: high)
+    ensures low <= high and high <= totalLength implies makeSlice(totalLength, bounds).isValid
+    ensures low <= high and high <= totalLength implies makeSlice(totalLength, bounds).span.start == low
+    ensures low <= high and high <= totalLength implies makeSlice(totalLength, bounds).span.length == high - low
+  end
+
+  law splitReconstructsParent(totalLength: Int, start: Int, length: Int, leftLength: Int)
+    requires totalLength >= 0
+    requires start >= 0
+    requires length >= 0
+    requires leftLength >= 0
+    let parent = SliceSpan(start: start, length: length)
+    ensures sliceValid(totalLength, parent) and leftLength <= length implies splitSlice(totalLength, parent, leftLength).isValid
+    ensures sliceValid(totalLength, parent) and leftLength <= length implies splitSlice(totalLength, parent, leftLength).left.start == start
+    ensures sliceValid(totalLength, parent) and leftLength <= length implies splitSlice(totalLength, parent, leftLength).left.length == leftLength
+    ensures sliceValid(totalLength, parent) and leftLength <= length implies splitSlice(totalLength, parent, leftLength).right.start == start + leftLength
+    ensures sliceValid(totalLength, parent) and leftLength <= length implies splitSlice(totalLength, parent, leftLength).right.length == length - leftLength
+  end
+
+  -- `firstIndex < secondIndex < length` (the `secondIndex == length - 1` boundary included) stay ordered inside `[start, start + length)`.
+  law resolveIndexPreservesOrder(totalLength: Int, start: Int, length: Int, firstIndex: Int, secondIndex: Int)
+    requires totalLength >= 0
+    requires start >= 0
+    requires length >= 0
+    requires firstIndex >= 0
+    requires secondIndex >= 0
+    let slice = SliceSpan(start: start, length: length)
+    ensures sliceValid(totalLength, slice) and firstIndex < secondIndex and secondIndex < length implies resolveIndex(totalLength, slice, firstIndex) < resolveIndex(totalLength, slice, secondIndex)
+    ensures sliceValid(totalLength, slice) and firstIndex < secondIndex and secondIndex < length implies resolveIndex(totalLength, slice, firstIndex) >= start
+    ensures sliceValid(totalLength, slice) and firstIndex < secondIndex and secondIndex < length implies resolveIndex(totalLength, slice, secondIndex) < start + length
+  end
+
+  -- Fixtures over a 10-element base: empty `0..0` / `10..10` views, index probes at `0`, `length - 1`,
+  -- `length` and `-1`, nested sub-slices, splits at `0` / middle / `length`, windows of width `0` / `1` / `length`.
+  test "slice bounds, sub-slices, splits, prefixes and windows match Stage 0 and fail closed" effects none
+  do
+    let empty = SliceSpan(start: 0, length: 0)
+    let whole = SliceSpan(start: 0, length: 10)
+    let middle = SliceSpan(start: 2, length: 5)
+    assert(sliceValid(10, whole) and sliceValid(10, middle) and sliceValid(0, empty) and sliceValid(10, SliceSpan(start: 10, length: 0)))
+    assert(not sliceValid(10, SliceSpan(start: 11, length: 0)) and not sliceValid(10, SliceSpan(start: 3, length: 8)))
+    assert(not sliceValid(10, SliceSpan(start: -1, length: 2)) and not sliceValid(10, SliceSpan(start: 0, length: -1)))
+    assert(not sliceValid(-1, empty) and sliceEnd(10, middle) == 7 and sliceEnd(10, whole) == 10 and sliceEnd(0, empty) == 0)
+    assert(indexInBounds(5, 0) and indexInBounds(5, 4) and not indexInBounds(5, 5) and not indexInBounds(5, -1) and not indexInBounds(0, 0) and not indexInBounds(-1, -1))
+    assert(resolveIndex(10, middle, 0) == 2 and resolveIndex(10, middle, 4) == 6 and resolveIndex(10, whole, 9) == 9)
+    let emptyAtStart = makeSlice(10, SeqRange(0, 0))
+    let emptyAtEnd = makeSlice(10, SeqRange(10, 10))
+    assert(emptyAtStart.isValid and emptyAtStart.error == SeqValid and emptyAtStart.span == empty and emptyAtEnd.isValid and emptyAtEnd.span == SliceSpan(start: 10, length: 0) and makeSlice(10, SeqRange(0, 10)) == SliceOutcome(isValid: true, error: SeqValid, span: whole))
+    assert(makeSlice(10, SeqRange(2, 7)) == SliceOutcome(isValid: true, error: SeqValid, span: middle) and makeSlice(10, SeqRange(-1, 3)) == SliceOutcome(isValid: false, error: ErrorNegativeBound, span: empty))
+    assert(makeSlice(10, SeqRange(3, -1)).error == ErrorNegativeBound and makeSlice(10, SeqRange(4, 3)).error == ErrorOutOfBounds)
+    assert(makeSlice(10, SeqRange(0, 11)) == SliceOutcome(isValid: false, error: ErrorOutOfBounds, span: empty))
+    assert(makeSlice(10, SeqRange(11, 11)).error == ErrorOutOfBounds and makeSlice(-1, SeqRange(0, 0)).error == ErrorOutOfBounds)
+    let inner = sliceWithin(10, middle, SeqRange(1, 4))
+    assert(inner == SliceOutcome(isValid: true, error: SeqValid, span: SliceSpan(start: 3, length: 3)))
+    let deeper = sliceWithin(10, inner.span, SeqRange(1, 2))
+    assert(deeper.isValid and deeper.span == SliceSpan(start: 4, length: 1) and deeper.span == makeSlice(10, SeqRange(4, 5)).span)
+    assert(sliceWithin(10, middle, SeqRange(0, 5)).span == middle and sliceWithin(10, middle, SeqRange(5, 5)).span == SliceSpan(start: 7, length: 0))
+    assert(sliceWithin(10, middle, SeqRange(0, 6)) == SliceOutcome(isValid: false, error: ErrorOutOfBounds, span: empty))
+    assert(sliceWithin(10, middle, SeqRange(-1, 2)).error == ErrorNegativeBound and sliceWithin(10, middle, SeqRange(3, 2)).error == ErrorOutOfBounds)
+    assert(sliceWithin(10, SliceSpan(start: 8, length: 3), SeqRange(0, 1)).error == ErrorOutOfBounds and sliceWithin(10, SliceSpan(start: -1, length: 3), SeqRange(-1, 1)).error == ErrorOutOfBounds)
+    let splitAtStart = splitSlice(10, middle, 0)
+    assert(splitAtStart.isValid and splitAtStart.left == SliceSpan(start: 2, length: 0) and splitAtStart.right == middle)
+    let splitAtTwo = splitSlice(10, middle, 2)
+    assert(splitAtTwo.isValid and splitAtTwo.error == SeqValid and splitAtTwo.left == SliceSpan(start: 2, length: 2) and splitAtTwo.right == SliceSpan(start: 4, length: 3))
+    let splitAtEnd = splitSlice(10, middle, 5)
+    assert(splitAtEnd.isValid and splitAtEnd.left == middle and splitAtEnd.right == SliceSpan(start: 7, length: 0))
+    assert(splitSlice(10, middle, 6) == SplitOutcome(isValid: false, error: ErrorOutOfBounds, left: empty, right: empty))
+    assert(splitSlice(10, middle, -1) == SplitOutcome(isValid: false, error: ErrorNegativeBound, left: empty, right: empty))
+    assert(splitSlice(10, SliceSpan(start: 6, length: 5), 1).error == ErrorOutOfBounds)
+    assert(splitSlice(0, empty, 0).isValid and splitSlice(0, empty, 0).left == empty and splitSlice(0, empty, 0).right == empty)
+    assert(takePrefix(10, middle, 3) == SliceOutcome(isValid: true, error: SeqValid, span: SliceSpan(start: 2, length: 3)))
+    assert(dropPrefix(10, middle, 3) == SliceOutcome(isValid: true, error: SeqValid, span: SliceSpan(start: 5, length: 2)))
+    assert(takePrefix(10, middle, 0).span == SliceSpan(start: 2, length: 0) and dropPrefix(10, middle, 0).span == middle)
+    assert(takePrefix(10, middle, 5).span == middle and dropPrefix(10, middle, 5).span == SliceSpan(start: 7, length: 0))
+    assert(takePrefix(10, middle, 6).error == ErrorOutOfBounds and dropPrefix(10, middle, 6).error == ErrorOutOfBounds)
+    assert(takePrefix(10, middle, -1).error == ErrorNegativeBound and dropPrefix(10, middle, -1).error == ErrorNegativeBound)
+    assert(windowAt(10, middle, SeqWindow(0, 1)) == SliceOutcome(isValid: true, error: SeqValid, span: SliceSpan(start: 2, length: 1)))
+    assert(windowAt(10, middle, SeqWindow(4, 1)).span == SliceSpan(start: 6, length: 1) and windowAt(10, middle, SeqWindow(0, 5)).span == middle)
+    assert(windowAt(10, middle, SeqWindow(1, 3)).span == SliceSpan(start: 3, length: 3))
+    assert(windowAt(10, middle, SeqWindow(0, 0)) == SliceOutcome(isValid: false, error: ErrorZeroWindow, span: empty))
+    assert(windowAt(10, middle, SeqWindow(1, -2)).error == ErrorZeroWindow and windowAt(10, SliceSpan(start: 4, length: 0), SeqWindow(0, 1)).error == ErrorEmptySlice)
+    assert(windowAt(10, middle, SeqWindow(-1, 1)).error == ErrorNegativeBound and windowAt(10, middle, SeqWindow(5, 1)).error == ErrorOutOfBounds)
+    assert(windowAt(10, middle, SeqWindow(6, 1)).error == ErrorOutOfBounds and windowAt(10, middle, SeqWindow(1, 5)).error == ErrorOutOfBounds)
+    assert(windowAt(10, SliceSpan(start: 9, length: 2), SeqWindow(0, 1)).error == ErrorOutOfBounds)
+  end
+
+  -- `growCapacity` inputs: current capacity, required minimum, hard limit.
+  record CapacityRequest
+    currentCapacity: Int
+    minimumNeeded: Int
+    maximumCapacity: Int
+  end
+
+  choice SeqError
+    SeqValid
+    ErrorNegativeBound
+    ErrorOutOfBounds
+    ErrorEmptySlice
+    ErrorZeroWindow
+    ErrorCapacityLimit
+  end
+
+  record CapacityOutcome
+    isValid: Bool
+    error: SeqError
+    nextCapacity: Int
+  end
+
+  -- `sliceWithin(parent, bounds.low..bounds.high)` composed into base coordinates; an invalid parent fails closed.
+  function sliceWithin(totalLength: Int, parent: SliceSpan, bounds: SeqRange) returns SliceOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (sliceValid(totalLength, parent) and bounds.low >= 0 and bounds.low <= bounds.high and bounds.high <= parent.length)
+    ensures result.error == ErrorNegativeBound == (sliceValid(totalLength, parent) and (bounds.low < 0 or bounds.high < 0))
+    ensures result.isValid implies result.span.start == parent.start + bounds.low
+    ensures result.isValid implies result.span.length == bounds.high - bounds.low
+    ensures result.isValid implies sliceValid(totalLength, result.span)
+    ensures not result.isValid implies result.span.start == 0 and result.span.length == 0
+  do
+    if not sliceValid(totalLength, parent)
+      return SliceOutcome(false, ErrorOutOfBounds, SliceSpan(start: 0, length: 0))
+    end
+    if bounds.low < 0 or bounds.high < 0
+      return SliceOutcome(false, ErrorNegativeBound, SliceSpan(start: 0, length: 0))
+    end
+    if bounds.low > bounds.high or bounds.high > parent.length
+      return SliceOutcome(false, ErrorOutOfBounds, SliceSpan(start: 0, length: 0))
+    end
+    return SliceOutcome(
+      isValid: true,
+      error: SeqValid,
+      span: SliceSpan(start: parent.start + bounds.low, length: bounds.high - bounds.low),
+    )
+  end
+
+  -- Amortized growth: keep `currentCapacity` if it suffices, else `max(minimumNeeded, 2 * currentCapacity)`
+  -- clamped to `maximumCapacity`; doubling is guarded by `current <= maximum - current`, never overflowing.
+  function growCapacity(request: CapacityRequest) returns CapacityOutcome
+    ensures result.isValid == (result.error == SeqValid)
+    ensures result.isValid == (request.currentCapacity >= 0 and request.minimumNeeded >= 0 and request.minimumNeeded <= request.maximumCapacity and request.currentCapacity <= request.maximumCapacity)
+    ensures result.error == ErrorNegativeBound == (request.currentCapacity < 0 or request.minimumNeeded < 0 or request.maximumCapacity < 0)
+    ensures result.error == ErrorCapacityLimit == (request.currentCapacity >= 0 and request.minimumNeeded >= 0 and request.maximumCapacity >= 0 and request.minimumNeeded > request.maximumCapacity)
+    ensures not result.isValid implies result.nextCapacity == 0
+    ensures result.isValid implies result.nextCapacity >= request.currentCapacity and result.nextCapacity >= request.minimumNeeded and result.nextCapacity <= request.maximumCapacity
+    ensures result.isValid and request.currentCapacity >= request.minimumNeeded implies result.nextCapacity == request.currentCapacity
+    ensures result.isValid and request.currentCapacity < request.minimumNeeded and request.currentCapacity > request.maximumCapacity - request.currentCapacity implies result.nextCapacity == request.maximumCapacity
+    ensures result.isValid and request.currentCapacity < request.minimumNeeded and request.currentCapacity <= request.maximumCapacity - request.currentCapacity and request.minimumNeeded <= request.currentCapacity + request.currentCapacity implies result.nextCapacity == request.currentCapacity + request.currentCapacity
+    ensures result.isValid and request.currentCapacity < request.minimumNeeded and request.currentCapacity <= request.maximumCapacity - request.currentCapacity and request.minimumNeeded > request.currentCapacity + request.currentCapacity implies result.nextCapacity == request.minimumNeeded
+  do
+    if request.currentCapacity < 0 or request.minimumNeeded < 0 or request.maximumCapacity < 0
+      return CapacityOutcome(isValid: false, error: ErrorNegativeBound, nextCapacity: 0)
+    end
+    if request.minimumNeeded > request.maximumCapacity
+      return CapacityOutcome(isValid: false, error: ErrorCapacityLimit, nextCapacity: 0)
+    end
+    if request.currentCapacity > request.maximumCapacity
+      return CapacityOutcome(isValid: false, error: ErrorOutOfBounds, nextCapacity: 0)
+    end
+    if request.currentCapacity >= request.minimumNeeded
+      return CapacityOutcome(isValid: true, error: SeqValid, nextCapacity: request.currentCapacity)
+    end
+    if request.currentCapacity > request.maximumCapacity - request.currentCapacity
+      return CapacityOutcome(isValid: true, error: SeqValid, nextCapacity: request.maximumCapacity)
+    end
+    if request.minimumNeeded > request.currentCapacity + request.currentCapacity
+      return CapacityOutcome(isValid: true, error: SeqValid, nextCapacity: request.minimumNeeded)
+    end
+    return CapacityOutcome(true, SeqValid, request.currentCapacity + request.currentCapacity)
+  end
+
+  -- Sub-slicing the parent `outerLow..outerHigh` (exactly the `makeSlice` span of `outerLow..outerHigh`) at `innerLow..innerHigh`
+  -- is the direct base slice `outerLow + innerLow..outerLow + innerHigh`, for every parent and every range inside it.
+  law sliceWithinComposesExactly(totalLength: Int, outerLow: Int, outerHigh: Int, innerLow: Int, innerHigh: Int)
+    requires totalLength >= 0
+    requires outerLow >= 0
+    requires outerHigh >= 0
+    requires innerLow >= 0
+    requires innerHigh >= 0
+    let outer = SeqRange(low: outerLow, high: outerHigh)
+    let parent = SliceSpan(start: outerLow, length: outerHigh - outerLow)
+    let inner = SeqRange(low: innerLow, high: innerHigh)
+    ensures makeSlice(totalLength, outer).isValid implies makeSlice(totalLength, outer).span == parent
+    ensures makeSlice(totalLength, outer).isValid and innerLow <= innerHigh and innerHigh <= outerHigh - outerLow implies sliceWithin(totalLength, parent, inner).isValid
+    ensures makeSlice(totalLength, outer).isValid and innerLow <= innerHigh and innerHigh <= outerHigh - outerLow implies sliceWithin(totalLength, parent, inner).span.start == makeSlice(totalLength, SeqRange(low: outerLow + innerLow, high: outerLow + innerHigh)).span.start
+    ensures makeSlice(totalLength, outer).isValid and innerLow <= innerHigh and innerHigh <= outerHigh - outerLow implies sliceWithin(totalLength, parent, inner).span.length == makeSlice(totalLength, SeqRange(low: outerLow + innerLow, high: outerLow + innerHigh)).span.length
+  end
+
+  law sliceWithinIdentity(totalLength: Int, start: Int, length: Int)
+    requires totalLength >= 0
+    requires start >= 0
+    requires length >= 0
+    let parent = SliceSpan(start: start, length: length)
+    let whole = SeqRange(low: 0, high: length)
+    ensures sliceWithin(totalLength, parent, whole).isValid == sliceValid(totalLength, parent)
+    ensures sliceValid(totalLength, parent) implies sliceWithin(totalLength, parent, whole).span.start == start
+    ensures sliceValid(totalLength, parent) implies sliceWithin(totalLength, parent, whole).span.length == length
+  end
+
+  law growCapacityMonotonicAndBounded(current: Int, needed: Int, capacity: Int)
+    requires current >= 0
+    requires needed >= 0
+    requires capacity >= 0
+    let request = CapacityRequest(current, needed, capacity)
+    ensures growCapacity(request).isValid == (current <= capacity and needed <= capacity)
+    ensures growCapacity(request).isValid implies growCapacity(request).nextCapacity >= current
+    ensures growCapacity(request).isValid implies growCapacity(request).nextCapacity >= needed
+    ensures growCapacity(request).isValid implies growCapacity(request).nextCapacity <= capacity
+  end
+
+  law growCapacityRejectsOverMaximum(current: Int, needed: Int, capacity: Int)
+    requires current >= 0
+    requires needed >= 0
+    requires capacity >= 0
+    let request = CapacityRequest(current, needed, capacity)
+    ensures needed > capacity implies not growCapacity(request).isValid
+    ensures needed > capacity implies growCapacity(request).error == ErrorCapacityLimit
+  end
+
+  test "growCapacity keeps, doubles, jumps to the minimum, clamps at the maximum and rejects over-maximum" effects none
+  do
+    assert(growCapacity(CapacityRequest(0, 0, 0)) == CapacityOutcome(isValid: true, error: SeqValid, nextCapacity: 0) and growCapacity(CapacityRequest(0, 1, 64)) == CapacityOutcome(isValid: true, error: SeqValid, nextCapacity: 1))
+    assert(growCapacity(CapacityRequest(8, 5, 64)).nextCapacity == 8 and growCapacity(CapacityRequest(8, 8, 64)).nextCapacity == 8 and growCapacity(CapacityRequest(8, 9, 64)) == CapacityOutcome(isValid: true, error: SeqValid, nextCapacity: 16))
+    assert(growCapacity(CapacityRequest(8, 16, 64)).nextCapacity == 16 and growCapacity(CapacityRequest(8, 17, 64)).nextCapacity == 17)
+    assert(growCapacity(CapacityRequest(32, 33, 64)).nextCapacity == 64 and growCapacity(CapacityRequest(40, 41, 64)).nextCapacity == 64)
+    assert(growCapacity(CapacityRequest(40, 64, 64)).nextCapacity == 64 and growCapacity(CapacityRequest(33, 34, 65)).nextCapacity == 65)
+    assert(growCapacity(CapacityRequest(8, 65, 64)) == CapacityOutcome(isValid: false, error: ErrorCapacityLimit, nextCapacity: 0))
+    assert(growCapacity(CapacityRequest(70, 10, 64)) == CapacityOutcome(isValid: false, error: ErrorOutOfBounds, nextCapacity: 0))
+    assert(growCapacity(CapacityRequest(-1, 1, 64)).error == ErrorNegativeBound and growCapacity(CapacityRequest(1, -1, 64)).error == ErrorNegativeBound)
+    assert(growCapacity(CapacityRequest(0, 0, -1)).error == ErrorNegativeBound and not growCapacity(CapacityRequest(0, 0, -1)).isValid)
+    assert(growCapacity(CapacityRequest(4611686018427387903, 4611686018427387904, 9223372036854775807)).nextCapacity == 9223372036854775806)
+    assert(growCapacity(CapacityRequest(4611686018427387904, 4611686018427387905, 9223372036854775807)).nextCapacity == 9223372036854775807)
+  end
+end

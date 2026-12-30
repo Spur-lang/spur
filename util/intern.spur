@@ -1,0 +1,137 @@
+namespace util.intern
+  use util::text
+
+  -- IDs are insertion ordinals. Buckets encode ordinal + 1 so zero is empty.
+  record SymbolId
+    value: UInt32
+  end
+
+  record StringInterner
+    names: List<String>
+    buckets: List<UInt32>
+  end
+
+  function emptyInterner() returns StringInterner effects [alloc]
+  do
+    return StringInterner(listNew(), listNew())
+  end
+
+  function symbolHash(name: String) returns Int
+  do
+    let length = stringLength(name)
+    var fingerprint = 2166136261 ^ length
+    if length <= 7
+      for index in 0..length
+        fingerprint = wrappingMul(fingerprint ^ stringByteAt(name, index), 16777619)
+      end
+      return fingerprint
+    end
+    let view = asStrSlice(name)
+    var index = 0
+    while index <= length - 4
+      fingerprint = wrappingMul(fingerprint ^ strSliceByteAt(view, index), 16777619)
+      fingerprint = wrappingMul(fingerprint ^ strSliceByteAt(view, index + 1), 16777619)
+      fingerprint = wrappingMul(fingerprint ^ strSliceByteAt(view, index + 2), 16777619)
+      fingerprint = wrappingMul(fingerprint ^ strSliceByteAt(view, index + 3), 16777619)
+      index = index + 4
+    end
+    while index < length
+      fingerprint = wrappingMul(fingerprint ^ strSliceByteAt(view, index), 16777619)
+      index = index + 1
+    end
+    return fingerprint
+  end
+
+  -- Power-of-two buckets. Visit each slot at most once and return -1 if none
+  -- matches or is free. Compare the entire name on a hit, even if two
+  -- spellings have identical fingerprints.
+  private function probeSymbol(table: StringInterner, name: String, fingerprint: Int) returns Int
+  do
+    let capacity = listLength(table.buckets)
+    let mask = capacity - 1
+    var slot = fingerprint & mask
+    for _ in 0..capacity
+      let encoded = listGet(table.buckets, slot) as Int
+      if encoded == 0 or listGet(table.names, encoded - 1) == name
+        return slot
+      end
+      slot = slot + 1 & mask
+    end
+    return -1
+  end
+
+  -- Frozen readers never reserve space or install a negative lookup.
+  function tryInternId(table: StringInterner, name: String) returns Option<SymbolId>
+  do
+    if listLength(table.buckets) == 0
+      return None
+    end
+    let slot = probeSymbol(table, name, symbolHash(name))
+    if slot < 0
+      return None
+    end
+    let encoded = listGet(table.buckets, slot)
+    if encoded == 0
+      return None
+    end
+    return Some(SymbolId(encoded - 1))
+  end
+
+  -- A copy of an interner has names and buckets of its own, so the two grow
+  -- together. Size for the names all the same: a table that was put together from
+  -- other lists can hold far more names than twice its buckets would fit.
+  private function growInterner(edit table: StringInterner) effects [alloc]
+  do
+    let count = listLength(table.names)
+    var capacity = max(16, listLength(table.buckets) * 2)
+    while count * 3 >= capacity * 2
+      capacity = capacity * 2
+    end
+    var buckets: List<UInt32> = listNew()
+    for index in 0..capacity
+      listPush(edit buckets, 0)
+    end
+    for index in 0..count
+      var slot = symbolHash(listGet(table.names, index)) & capacity - 1
+      while listGet(buckets, slot) != 0
+        slot = slot + 1 & capacity - 1
+      end
+      listSet(edit buckets, slot, (index + 1) as UInt32)
+    end
+    table.buckets = buckets
+  end
+
+  -- Single writer during construction. Growth never reorders existing IDs.
+  function internName(edit table: StringInterner, name: String) returns SymbolId effects [alloc]
+  do
+    let count = listLength(table.names)
+    if count * 3 >= listLength(table.buckets) * 2
+      growInterner(edit table)
+    end
+    let fingerprint = symbolHash(name)
+    var slot = probeSymbol(table, name, fingerprint)
+    if slot < 0
+      growInterner(edit table)
+      slot = probeSymbol(table, name, fingerprint)
+    end
+    let encoded = listGet(table.buckets, slot)
+    if encoded != 0
+      return SymbolId(encoded - 1)
+    end
+    assert(count < 4294967295)
+    listPush(edit table.names, name)
+    listSet(edit table.buckets, slot, (count + 1) as UInt32)
+    return SymbolId(count as UInt32)
+  end
+
+  -- Append only. Keep the prefix stable across compiler runs and modules.
+  function seededInterner() returns StringInterner effects [alloc]
+  do
+    var table = emptyInterner()
+    let names = words("Int Bool String Unit UInt32 UInt64 Int32 Int64 Bytes StrSlice Float Decimal Option Result List Map Own Set Queue Pool Id Array Slice Secret Some None Ok Err alloc io log net hw ffi function returns effects do end let var if else match case while for return record choice use namespace read edit take true false and or not as try listGet listSet listPush listLength listNew stringLength stringByteAt unbox own")
+    for index in 0..listLength(names)
+      let _ = internName(edit table, listGet(names, index))
+    end
+    return table
+  end
+end

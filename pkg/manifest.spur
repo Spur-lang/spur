@@ -1,0 +1,312 @@
+namespace pkg.manifest
+  use types::span
+
+  use types::diag
+
+  use types::targets
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use pkg::manifest_fields
+
+  use pkg::manifest_paths
+
+  use pkg::manifest_web
+
+  use util::text
+
+  -- `spur.manifest.json` schema (Stage 0 `crates/spur-cli/source/manifest.rs` `Manifest` / `DepSpec`).
+  choice ManifestTarget
+    MtNative
+    MtWasm
+    MtC11
+    MtWgsl
+  end
+
+  -- One `dependencies` entry; `namespace` is canonical `a::b`, `rawKey` the JSON key as written.
+  record DependencyEntry
+    namespace: String
+    rawKey: String
+    path: String
+    contentKey: Option<String>
+    sha256: Option<String>
+    span: Span
+  end
+
+  -- `dependencies` is sorted by canonical namespace (Stage 0 `BTreeMap` order); `targets` is deduplicated.
+  record PackageManifest
+    name: String
+    version: Option<String>
+    sources: List<String>
+    targets: List<ManifestTarget>
+    entries: List<String>
+    linkFlags: List<String>
+    dependencies: List<DependencyEntry>
+    web: Option<WebConfig>
+    span: Span
+  end
+
+  record ManifestResult
+    manifest: Option<PackageManifest>
+    diagnostics: List<Diagnostic>
+  end
+
+  function manifestFileName() returns String
+  do
+    return "spur.manifest.json"
+  end
+
+  function targetName(target: ManifestTarget) returns String
+  do
+    return match target
+      case MtNative
+        "native"
+      case MtWasm
+        "wasm"
+      case MtC11
+        "c"
+      case MtWgsl
+        "wgsl"
+    end
+  end
+
+  -- Stage 0 `ResolvedManifest::display_label`: `name@version` or bare `name`.
+  function displayLabel(manifest: PackageManifest) returns String effects [alloc]
+  do
+    return match manifest.version
+      case Some(version)
+        manifest.name + "@" + version
+      case None
+        manifest.name
+    end
+  end
+
+  -- Stage 0 target ids, including the `c11` and `plc` aliases, via `types::targets`.
+  function parseTargetId(raw: String) returns Option<ManifestTarget>
+  do
+    let canonical = canonicalManifestTargetName(raw)
+    if canonical == ""
+      return None
+    end
+    for target in [MtNative, MtWasm, MtC11, MtWgsl]
+      if targetName(target) == canonical
+        return Some(target)
+      end
+    end
+    return None
+  end
+
+  -- Stage 0 `parse_dep_spec` for member node `at` (`rawKey` is the JSON key as written).
+  function parseDependencyEntry(
+    nodes: List<JsonNode>,
+    at: Int,
+    canonical: String
+  ) returns Result<DependencyEntry, Diagnostic>
+    effects [alloc]
+  do
+    let node = listGet(nodes, at)
+    let dependencyLabel = "dependency `" + node.key + "`"
+    try checkObject(nodes, at, ObjectShape(context: dependencyLabel, allowed: "path content_key sha256"))
+    let pathNode = memberOf(nodes, at, "path")
+    if pathNode < 0 or listGet(nodes, pathNode).kind != JsonString or isBlankText(listGet(nodes, pathNode).text)
+      return Err(schemaError(node, dependencyLabel + " missing non-empty string field `path`"))
+    end
+    var digests: List<String> = listNew()
+    for field in ["content_key", "sha256"]
+      let digestNode = memberOf(nodes, at, field)
+      if digestNode < 0
+        listPush(edit digests, "")
+      else
+        let dn = listGet(nodes, digestNode)
+        if dn.kind != JsonString
+          return Err(schemaError(dn, dependencyLabel + " field `" + field + "` must be a string"))
+        end
+        match normalizeHexDigest(FieldText(raw: dn.text, context: field))
+          case Ok(hex)
+            listPush(edit digests, hex)
+          case Err(message)
+            return Err(schemaError(dn, dependencyLabel + ": " + message))
+        end
+      end
+    end
+    return Ok(DependencyEntry(
+      namespace: canonical,
+      rawKey: node.key,
+      path: listGet(nodes, pathNode).text,
+      contentKey: someText(listGet(digests, 0)),
+      sha256: someText(listGet(digests, 1)),
+      span: node.span,
+    ))
+  end
+
+  function someText(text: String) returns Option<String>
+  do
+    if stringLength(text) == 0
+      return None
+    end
+    return Some(text)
+  end
+
+  -- `dependencies` in key order; duplicates after `a.b` -> `a::b` canonicalization are rejected.
+  function parseDependencies(nodes: List<JsonNode>, root: Int) returns Result<List<DependencyEntry>, Diagnostic>
+    effects [alloc]
+  do
+    var out: List<DependencyEntry> = listNew()
+    let at = memberOf(nodes, root, "dependencies")
+    if at < 0
+      return Ok(out)
+    end
+    if listGet(nodes, at).kind != JsonObject
+      return Err(schemaError(listGet(nodes, at), "field `dependencies` must be a JSON object"))
+    end
+    let kids = sortedMembers(nodes, at)
+    for childIndex in 0..listLength(kids)
+      let node = listGet(nodes, listGet(kids, childIndex))
+      let segments = match parseNamespaceSegments(node.key)
+        case Ok(parts)
+          parts
+        case Err(message)
+          return Err(schemaError(node, message))
+      end
+      let canonical = joinText(segments, "::")
+      for entryIndex in 0..listLength(out)
+        if listGet(out, entryIndex).namespace == canonical
+          return Err(schemaError(node, "duplicate dependency namespace `" + canonical + "` (from `" + node.key + "`)"))
+        end
+      end
+      listPush(edit out, try parseDependencyEntry(nodes, listGet(kids, childIndex), canonical))
+    end
+    return Ok(sortDependencies(out))
+  end
+
+  function sortDependencies(dependencies: List<DependencyEntry>) returns List<DependencyEntry> effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    for dependencyIndex in 0..listLength(dependencies)
+      listPush(edit keys, listGet(dependencies, dependencyIndex).namespace)
+    end
+    let order = sortIndicesByText(keys)
+    var out: List<DependencyEntry> = listNew()
+    for orderIndex in 0..listLength(order)
+      listPush(edit out, listGet(dependencies, listGet(order, orderIndex)))
+    end
+    return out
+  end
+
+  function isValidName(text: String) returns Bool
+  do
+    return isValidVersion(text) and not hasByte(text, 47) and not hasByte(text, 92)
+  end
+
+  -- Stage 0 `version`: non-blank, without NUL, CR or LF.
+  function isValidVersion(text: String) returns Bool
+  do
+    return not isBlankText(text) and not hasByte(text, 0) and not hasByte(text, 13) and not hasByte(text, 10)
+  end
+
+  function parseTargets(nodes: List<JsonNode>, root: Int) returns Result<List<ManifestTarget>, Diagnostic> effects [alloc]
+  do
+    var out: List<ManifestTarget> = listNew()
+    let raws = try stringListField(nodes, root, FieldContext(key: "targets", context: ""))
+    for rawIndex in 0..listLength(raws)
+      let raw = listGet(raws, rawIndex)
+      let expected = " (expected: native, wasm, c, wgsl)"
+      match parseTargetId(raw)
+        case Some(target)
+          var seen = false
+          for targetIndex in 0..listLength(out)
+            if listGet(out, targetIndex) == target
+              seen = true
+              break
+            end
+          end
+          if not seen
+            listPush(edit out, target)
+          end
+        case None
+          let tn = listGet(nodes, memberOf(nodes, root, "targets"))
+          return Err(schemaError(tn, "unknown manifest target `" + raw + "`" + expected))
+      end
+    end
+    return Ok(out)
+  end
+
+  -- Stage 0 `parse_manifest_str` over a checked JSON arena (fail-fast, Stage 0 field order).
+  function parseManifestNodes(nodes: List<JsonNode>) returns Result<PackageManifest, Diagnostic> effects [alloc]
+  do
+    let root = listGet(nodes, 0)
+    if root.kind != JsonObject
+      return Err(schemaError(root, "manifest root must be a JSON object"))
+    end
+    let allowed = "name version sources targets entries link_flags dependencies web"
+    let bad = firstUnknownMember(nodes, 0, allowed)
+    if bad >= 0
+      return Err(schemaError(listGet(nodes, bad), "unknown manifest field `" + listGet(nodes, bad).key + "`"))
+    end
+    let nm = memberOf(nodes, 0, "name")
+    if nm < 0 or listGet(nodes, nm).kind != JsonString or not isValidName(listGet(nodes, nm).text)
+      return Err(schemaError(root, "manifest missing valid non-empty string field `name`"))
+    end
+    let vn = memberOf(nodes, 0, "version")
+    var version: Option<String> = None
+    if vn >= 0
+      if listGet(nodes, vn).kind != JsonString or not isValidVersion(listGet(nodes, vn).text)
+        return Err(schemaError(listGet(nodes, vn), "field `version` must be a non-empty string"))
+      end
+      version = Some(listGet(nodes, vn).text)
+    end
+    if memberOf(nodes, 0, "sources") < 0
+      return Err(schemaError(root, "manifest missing required field `sources`"))
+    end
+    let sources = try stringListField(nodes, 0, FieldContext(key: "sources", context: ""))
+    if listLength(sources) == 0
+      let sn = listGet(nodes, memberOf(nodes, 0, "sources"))
+      return Err(schemaError(sn, "field `sources` must contain at least one source path"))
+    end
+    let targets = try parseTargets(nodes, 0)
+    let entries = try stringListField(nodes, 0, FieldContext(key: "entries", context: ""))
+    let linkFlags = try stringListField(nodes, 0, FieldContext(key: "link_flags", context: ""))
+    for linkFlagIndex in 0..listLength(linkFlags)
+      try failAt(linkFlagError(listGet(linkFlags, linkFlagIndex)), listGet(nodes, memberOf(nodes, 0, "link_flags")))
+    end
+    let dependencies = try parseDependencies(nodes, 0)
+    let wn = memberOf(nodes, 0, "web")
+    var web: Option<WebConfig> = None
+    if wn >= 0
+      web = Some(try parseWeb(nodes, wn))
+    end
+    return Ok(PackageManifest(
+      name: listGet(nodes, nm).text,
+      version: version,
+      sources: sources,
+      targets: targets,
+      entries: entries,
+      linkFlags: linkFlags,
+      dependencies: dependencies,
+      web: web,
+      span: root.span,
+    ))
+  end
+
+  -- Parses raw `spur.manifest.json` text; on failure `diagnostics` holds Stage 0's single error.
+  function parseManifestJson(source: String, fileId: UInt32) returns ManifestResult effects [alloc]
+  do
+    var diagnostics: List<Diagnostic> = listNew()
+    let doc = parseJsonDoc(source, fileId)
+    match doc.error
+      case Some(failure)
+        listPush(edit diagnostics, failure)
+        return ManifestResult(manifest: None, diagnostics: diagnostics)
+      case None
+        match parseManifestNodes(doc.nodes)
+          case Ok(manifest)
+            return ManifestResult(manifest: Some(manifest), diagnostics: diagnostics)
+          case Err(failure)
+            listPush(edit diagnostics, failure)
+            return ManifestResult(manifest: None, diagnostics: diagnostics)
+        end
+    end
+  end
+end

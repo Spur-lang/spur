@@ -1,0 +1,169 @@
+namespace shell.native_entry
+  use util::text
+
+  -- The rows of `check.manifest`. A digest speeds up a comparison and finds damage; whether a file is
+  -- the one that was checked is up to its stamp and the bytes of its copy.
+  --   stamp     = the file when it was checked, `copyStamp` its copy in the cache
+  --   digest    = of the whole text, `header` of what is outside of bodies
+  --   summary   = `shell::cache_outline::moduleSummary`
+  record CacheRow
+    stamp: String
+    digest: String
+    header: String
+    copyStamp: String
+    summary: String
+  end
+
+  function fileContentHash(source: String) returns UInt64
+  do
+    var digest: UInt64 = 14695981039346656037
+    for index in 0..stringLength(source)
+      digest = wrappingMul(digest ^ stringByteAt(source, index) as UInt64, 1099511628211)
+    end
+    return digest
+  end
+
+  function cacheDigest(text: String) returns String effects [alloc]
+  do
+    return unsignedText(fileContentHash(text) as UInt128)
+  end
+
+  function cacheFrame(value: String) returns String effects [alloc]
+  do
+    return integerText(stringLength(value)) + ":" + value
+  end
+
+  -- A frame length is bounded before arithmetic and before any UTF-8 slice.
+  -- A negative cursor invalidates the whole snapshot, including earlier rows.
+  function readCacheFrame(text: String, edit cursor: Int) returns String effects [alloc]
+  do
+    let start = cursor
+    var length = 0
+    while cursor >= 0 and cursor < stringLength(text)
+      let byte = stringByteAt(text, cursor)
+      cursor = cursor + 1
+      if byte == 58 and cursor > start + 1 and length <= stringLength(text) - cursor
+        let finish = cursor + length
+        let nextByte = byteAt(text, finish)
+        if nextByte >= 128 and nextByte < 192
+          break
+        end
+        cursor = finish
+        return stringSlice(text, finish - length, finish)
+      end
+      if byte < 48 or byte > 57 or length > 922337203685477579
+        break
+      end
+      length = length * 10 + (byte - 48)
+    end
+    cursor = -1
+    return ""
+  end
+
+  -- Compiler semantic fingerprint bumped whenever type, effect, secrecy, ownership, or policy rules tighten.
+  function compilerSemanticStamp() returns String
+  do
+    return "spur3-semantic-v2026-w2"
+  end
+
+  -- Policy digest combining active `spur.toml` and `spur.lock` content so policy changes invalidate caches.
+  function policyStamp(tomlText: String, lockText: String) returns String effects [alloc]
+  do
+    return cacheDigest(cacheFrame(tomlText) + cacheFrame(lockText))
+  end
+
+  -- Combined mode and semantic/policy stamp keying a cached acceptance manifest.
+  record ManifestStampKey
+    strictImports: Bool
+    stamp: String
+  end
+
+  function manifestVersionWithStamp(key: ManifestStampKey) returns String effects [alloc]
+  do
+    let prefix = if key.strictImports
+      "SPURSTRICT-4:"
+    else
+      "SPURINDEX-4:"
+    end
+    return prefix + key.stamp + "\n"
+  end
+
+  -- Both ways to check have rows of their own, stamped with the compiler semantic fingerprint.
+  function manifestVersion(strictImports: Bool) returns String effects [alloc]
+  do
+    return manifestVersionWithStamp(ManifestStampKey(strictImports, compilerSemanticStamp()))
+  end
+
+  -- The order of the paths gives files their numbers, so rows count only for the very same list.
+  function encodeManifestForKey(
+    saved: SavedCheck,
+    paths: List<String>,
+    key: ManifestStampKey
+  ) returns String
+    effects [alloc]
+  do
+    var buffer = bytesFromString(manifestVersionWithStamp(key))
+    for index in 0..listLength(paths)
+      let row = listGet(saved.rows, index)
+      let metadata = cacheFrame(listGet(paths, index)) + cacheFrame(row.stamp) + cacheFrame(row.digest) + cacheFrame(row.header)
+      bytesAppend(edit buffer, bytesFromString(metadata + cacheFrame(row.copyStamp) + cacheFrame(row.summary)))
+    end
+    bytesAppend(edit buffer, bytesFromString(cacheFrame(saved.hints)))
+    let payload = bytesToString(buffer)
+    return cacheFrame(cacheDigest(payload)) + payload
+  end
+
+  function encodeManifest(saved: SavedCheck, paths: List<String>, strictImports: Bool) returns String effects [alloc]
+  do
+    return encodeManifestForKey(saved, paths, ManifestStampKey(strictImports, compilerSemanticStamp()))
+  end
+
+  -- No rows at all for a manifest that is damaged or not for this command, stamp, or policy.
+  function decodeManifestForKey(
+    saved: String,
+    paths: List<String>,
+    key: ManifestStampKey
+  ) returns SavedCheck
+    effects [alloc]
+  do
+    let nothing = SavedCheck(listNew(), "")
+    var rows: List<CacheRow> = listNew()
+    var cursor = 0
+    let seal = readCacheFrame(saved, edit cursor)
+    let version = manifestVersionWithStamp(key)
+    if cursor < 0 or not matchAt(saved, cursor, version)
+      return nothing
+    end
+    if seal != cacheDigest(stringSlice(saved, cursor, stringLength(saved)))
+      return nothing
+    end
+    cursor = cursor + stringLength(version)
+    for index in 0..listLength(paths)
+      if readCacheFrame(saved, edit cursor) != listGet(paths, index)
+        return nothing
+      end
+      let stamp = readCacheFrame(saved, edit cursor)
+      let digest = readCacheFrame(saved, edit cursor)
+      let header = readCacheFrame(saved, edit cursor)
+      let copyStamp = readCacheFrame(saved, edit cursor)
+      let summary = readCacheFrame(saved, edit cursor)
+      listPush(edit rows, CacheRow(stamp, digest, header, copyStamp, summary))
+    end
+    let hints = readCacheFrame(saved, edit cursor)
+    if cursor != stringLength(saved)
+      return nothing
+    end
+    return SavedCheck(rows, hints)
+  end
+
+  function decodeManifest(saved: String, paths: List<String>, strictImports: Bool) returns SavedCheck effects [alloc]
+  do
+    return decodeManifestForKey(saved, paths, ManifestStampKey(strictImports, compilerSemanticStamp()))
+  end
+
+  -- What the last accepted check left: a row for each file, and the hints for them all.
+  record SavedCheck
+    rows: List<CacheRow>
+    hints: String
+  end
+end

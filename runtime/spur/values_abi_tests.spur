@@ -1,0 +1,107 @@
+namespace runtime.spur.values_abi
+  -- Unit tests for pure-SPUR values_abi decimal, queue, share, and idle-list helpers.
+
+  private function readWordAt(address: UInt64) returns UInt64 effects [hw]
+  do
+    return unsafe do
+      -- Safety: Test buffer is live and 8-byte aligned.
+      atomicLoad<UInt64>(address, Relaxed)
+    end
+  end
+
+  private function readByteAt(address: UInt64) returns UInt8 effects [hw]
+  do
+    return unsafe do
+      -- Safety: Test buffer is live and readable.
+      atomicLoad<UInt8>(address, Relaxed)
+    end
+  end
+
+  private function takeOwned<t>(take value: t) returns t
+  do
+    return value
+  end
+
+  test "values_abi decimal parse combine multiply and format" effects [alloc, hw]
+  do
+    match memoryAllocate<UInt8>(256 as Int64)
+      case None
+        assert(false)
+      case Some(slab)
+        var slab = takeOwned(take slab)
+        let baseAddress = unsafe do
+          -- Safety: `slab` is a live 256-byte allocation.
+          memoryAsRawPtr(slab)
+        end
+        let leftAddress = baseAddress
+        let rightAddress = wrappingAdd(baseAddress, 32 as UInt64)
+        let resultAddress = wrappingAdd(baseAddress, 64 as UInt64)
+        let textAddress = wrappingAdd(baseAddress, 96 as UInt64)
+        let formatAddress = wrappingAdd(baseAddress, 160 as UInt64)
+
+        -- Parse "1" into leftAddress
+        memoryWrite(edit slab, 96 as Int64, take 49 as UInt8)
+        assertEq(valuesDecimalParseString(textAddress, 1 as UInt64, leftAddress), 1 as UInt64)
+        assertEq(readWordAt(leftAddress), 1 as UInt64)
+        assertEq(readWordAt(wrappingAdd(leftAddress, 8 as UInt64)), 0 as UInt64)
+        assertEq(readByteAt(wrappingAdd(leftAddress, 16 as UInt64)), 0 as UInt8)
+
+        -- Parse "-0.50" into rightAddress -> mantissa = -5, scale = 1
+        memoryWrite(edit slab, 96 as Int64, take 45 as UInt8)
+        memoryWrite(edit slab, 97 as Int64, take 48 as UInt8)
+        memoryWrite(edit slab, 98 as Int64, take 46 as UInt8)
+        memoryWrite(edit slab, 99 as Int64, take 53 as UInt8)
+        memoryWrite(edit slab, 100 as Int64, take 48 as UInt8)
+        assertEq(valuesDecimalParseString(textAddress, 5 as UInt64, rightAddress), 1 as UInt64)
+        assertEq(readWordAt(rightAddress), wrappingSub(0 as UInt64, 5 as UInt64))
+        assertEq(readWordAt(wrappingAdd(rightAddress, 8 as UInt64)), 18446744073709551615 as UInt64)
+        assertEq(readByteAt(wrappingAdd(rightAddress, 16 as UInt64)), 1 as UInt8)
+
+        -- Combine: 1 + (-0.5) = 0.5 (mantissa = 5, scale = 1)
+        assertEq(valuesDecimalCombine(leftAddress, rightAddress, 0 as UInt64, resultAddress), 1 as UInt64)
+        assertEq(readWordAt(resultAddress), 5 as UInt64)
+        assertEq(readWordAt(wrappingAdd(resultAddress, 8 as UInt64)), 0 as UInt64)
+        assertEq(readByteAt(wrappingAdd(resultAddress, 16 as UInt64)), 1 as UInt8)
+
+        -- Combine: 1 - (-0.5) = 1.5 (mantissa = 15, scale = 1)
+        assertEq(valuesDecimalCombine(leftAddress, rightAddress, 1 as UInt64, resultAddress), 1 as UInt64)
+        assertEq(readWordAt(resultAddress), 15 as UInt64)
+        assertEq(readByteAt(wrappingAdd(resultAddress, 16 as UInt64)), 1 as UInt8)
+
+        -- Multiply: (-0.5) * (-0.5) = 0.25 (mantissa = 25, scale = 2)
+        assertEq(valuesDecimalMultiply(rightAddress, rightAddress, resultAddress), 1 as UInt64)
+        assertEq(readWordAt(resultAddress), 25 as UInt64)
+        assertEq(readWordAt(wrappingAdd(resultAddress, 8 as UInt64)), 0 as UInt64)
+        assertEq(readByteAt(wrappingAdd(resultAddress, 16 as UInt64)), 2 as UInt8)
+
+        -- Format scientific: -0.5 -> "-5e-1\0"
+        let startOffset = valuesDecimalFormatScientific(rightAddress, formatAddress)
+        assertEq(readByteAt(wrappingAdd(formatAddress, startOffset)), 45 as UInt8)
+        assertEq(readByteAt(wrappingAdd(formatAddress, wrappingAdd(startOffset, 1 as UInt64))), 53 as UInt8)
+        assertEq(readByteAt(wrappingAdd(formatAddress, wrappingAdd(startOffset, 2 as UInt64))), 101 as UInt8)
+        assertEq(readByteAt(wrappingAdd(formatAddress, wrappingAdd(startOffset, 3 as UInt64))), 45 as UInt8)
+        assertEq(readByteAt(wrappingAdd(formatAddress, wrappingAdd(startOffset, 4 as UInt64))), 49 as UInt8)
+        assertEq(readByteAt(wrappingAdd(formatAddress, wrappingAdd(startOffset, 5 as UInt64))), 0 as UInt8)
+
+        -- Reject invalid strings: ".", "1e", ""
+        memoryWrite(edit slab, 96 as Int64, take 46 as UInt8)
+        assertEq(valuesDecimalParseString(textAddress, 1 as UInt64, resultAddress), 0 as UInt64)
+        memoryWrite(edit slab, 96 as Int64, take 49 as UInt8)
+        memoryWrite(edit slab, 97 as Int64, take 101 as UInt8)
+        assertEq(valuesDecimalParseString(textAddress, 2 as UInt64, resultAddress), 0 as UInt64)
+        assertEq(valuesDecimalParseString(textAddress, 0 as UInt64, resultAddress), 0 as UInt64)
+
+        -- Overflow: 10^34 (35 digits) rejected
+        var fillIndex: Int64 = 0 as Int64
+        while fillIndex < 35 as Int64
+          memoryWrite(edit slab, 96 as Int64 + fillIndex, take 57 as UInt8)
+          fillIndex = fillIndex + 1 as Int64
+        end
+        assertEq(valuesDecimalParseString(textAddress, 35 as UInt64, resultAddress), 0 as UInt64)
+        -- 34 nines accepted, and squaring it overflows
+        assertEq(valuesDecimalParseString(textAddress, 34 as UInt64, leftAddress), 1 as UInt64)
+        assertEq(valuesDecimalMultiply(leftAddress, leftAddress, resultAddress), 0 as UInt64)
+        memoryFree(take slab)
+    end
+  end
+end

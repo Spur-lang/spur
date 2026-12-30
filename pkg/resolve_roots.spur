@@ -1,0 +1,133 @@
+namespace pkg.resolve
+  use util::text
+
+  use types::span
+
+  use pkg::manifest
+
+  -- Ids of the stdlib modules reachable from `userImports` (build them with `syntaxStdlibRoots`
+  -- so `stdlib::count::f()` calls without a `use` count), in canonical (nsPath, filePath, id)
+  -- order; invalid paths are ignored and import cycles inside the stdlib terminate.
+  function selectReachableStdlib(userImports: List<String>, stdlibNodes: List<ModuleNode>) returns List<Int>
+    effects [alloc]
+  do
+    let count = listLength(stdlibNodes)
+    var canonical: List<String> = listNew()
+    var picked: List<Bool> = listNew()
+    for index in 0..count
+      listPush(edit canonical, normalizeModulePath(listGet(stdlibNodes, index).namespacePath))
+      listPush(edit picked, false)
+    end
+    var work: List<String> = listNew()
+    for index in 0..listLength(userImports)
+      let imp = normalizeModulePath(listGet(userImports, index))
+      if imp != "" and not listHas(work, imp)
+        listPush(edit work, imp)
+      end
+    end
+    var cursor = 0
+    while cursor < listLength(work)
+      let imp = listGet(work, cursor)
+      cursor = cursor + 1
+      for index in 0..count
+        let candidate = listGet(canonical, index)
+        if not listGet(picked, index) and candidate != "" and (hasPrefixSegment(candidate, imp) or hasPrefixSegment(imp, candidate))
+          listSet(edit picked, index, true)
+          let node = listGet(stdlibNodes, index)
+          for importIndex in 0..listLength(node.imports)
+            let dependency = normalizeModulePath(listGet(node.imports, importIndex))
+            if dependency != "" and not listHas(work, dependency)
+              listPush(edit work, dependency)
+            end
+          end
+        end
+      end
+    end
+    let permutation = canonicalOrder(stdlibNodes, canonical)
+    var out: List<Int> = listNew()
+    var seenIds: Set<Int> = setNew()
+    for position in 0..count
+      let nodeIndex = listGet(permutation, position)
+      if listGet(picked, nodeIndex)
+        let nodeId = listGet(stdlibNodes, nodeIndex).id
+        if setInsert(edit seenIds, nodeId) == 1
+          listPush(edit out, nodeId)
+        end
+      end
+    end
+    return out
+  end
+
+  -- Rust `Path` order on `/`-separated paths: component-wise, so `/` sorts below every byte.
+  function pathLess(left: String, right: String) returns Bool
+  do
+    let leftLength = stringLength(left)
+    let rightLength = stringLength(right)
+    for offset in 0..leftLength
+      if offset >= rightLength
+        return false
+      end
+      var leftByte = stringByteAt(left, offset) as Int
+      var rightByte = stringByteAt(right, offset) as Int
+      if leftByte == 47
+        leftByte = -1
+      end
+      if rightByte == 47
+        rightByte = -1
+      end
+      if leftByte != rightByte
+        return leftByte < rightByte
+      end
+    end
+    return leftLength < rightLength
+  end
+
+  -- Stage 0 `--stdlib` (`extend_with_stdlib`): every stdlib file joins the input set, a
+  -- `BTreeSet<PathBuf>`, so ids come back in `Path` order of `filePath` (ties by id) with each
+  -- file once, whatever the modules import or reference.
+  function selectAllStdlib(stdlibNodes: List<ModuleNode>) returns List<Int> effects [alloc]
+  do
+    var permutation: List<Int> = listNew()
+    for index in 0..listLength(stdlibNodes)
+      let node = listGet(stdlibNodes, index)
+      listPush(edit permutation, index)
+      var slot = listLength(permutation) - 1
+      while slot > 0 and nodePathBefore(node, listGet(stdlibNodes, listGet(permutation, slot - 1)))
+        let updatedValue = listGet(permutation, slot - 1)
+        listSet(edit permutation, slot, updatedValue)
+        slot = slot - 1
+      end
+      listSet(edit permutation, slot, index)
+    end
+    var out: List<Int> = listNew()
+    for position in 0..listLength(permutation)
+      let node = listGet(stdlibNodes, listGet(permutation, position))
+      if position == 0 or listGet(stdlibNodes, listGet(permutation, position - 1)).filePath != node.filePath
+        listPush(edit out, node.id)
+      end
+    end
+    return out
+  end
+
+  function nodePathBefore(left: ModuleNode, right: ModuleNode) returns Bool
+  do
+    if left.filePath != right.filePath
+      return pathLess(left.filePath, right.filePath)
+    end
+    return left.id < right.id
+  end
+
+  -- Canonical sorted unique namespaces of a manifest's local dependencies (Stage 0
+  -- `ResolvedDep.namespace`): the roots a shell/ loader satisfies from dependency files.
+  function manifestDependencyNamespaces(manifest: PackageManifest) returns List<String> effects [alloc]
+  do
+    var out: List<String> = listNew()
+    for index in 0..listLength(manifest.dependencies)
+      let namespaceName = normalizeModulePath(listGet(manifest.dependencies, index).namespace)
+      if namespaceName != ""
+        insertSortedUnique(edit out, namespaceName)
+      end
+    end
+    return out
+  end
+end

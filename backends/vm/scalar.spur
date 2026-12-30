@@ -1,0 +1,346 @@
+namespace backends.vm.scalar
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::decimal_math
+
+  use types::bc
+
+  use types::span
+
+  use kernels::decimal
+
+  function vmCompare(comparison: BytecodeComparison, less: Bool, equal: Bool) returns VmResult
+  do
+    let answer = match comparison
+      case BytecodeCompareEqual
+        equal
+      case BytecodeCompareNotEqual
+        not equal
+      case BytecodeCompareLess
+        less
+      case BytecodeCompareLessEqual
+        less or equal
+      case BytecodeCompareGreater
+        not less and not equal
+      case BytecodeCompareGreaterEqual
+        not less
+    end
+    return VmSuccess(VmBool(answer))
+  end
+
+  function vmFloatValue(value: VmValue) returns Float64
+  do
+    return match value
+      case VmFloat(number, _, _)
+        number
+      else
+        0.0
+    end
+  end
+
+  function vmFloatResult(number: Float64, width: BytecodeFloatWidth) returns VmResult
+  do
+    if width == BytecodeFloat32
+      return VmSuccess(VmFloat(number as Float32 as Float64, width, None))
+    end
+    return VmSuccess(VmFloat(number, width, None))
+  end
+
+  function vmFloatCast(value: VmValue, sourceWidth: BytecodeFloatWidth, targetWidth: BytecodeFloatWidth) returns VmResult
+  do
+    match value
+      case VmFloat(number, _, exactBits)
+        if sourceWidth == targetWidth
+          return VmSuccess(VmFloat(number, targetWidth, exactBits))
+        end
+        match exactBits
+          case Some(saved)
+            if sourceWidth == BytecodeFloat32 and targetWidth == BytecodeFloat64
+              let bits = saved & 4294967295
+              let sign = bits >> 31 & 1
+              let exponent = bits >> 23 & 255
+              let fraction = bits & 8388607
+              if exponent == 255 and fraction != 0
+                let quietBits = sign << 63 | 9221120237041090560 | fraction << 29
+                return VmSuccess(VmFloat(number, BytecodeFloat64, Some(quietBits)))
+              end
+            else if sourceWidth == BytecodeFloat64 and targetWidth == BytecodeFloat32
+              let sign = saved >> 63 & 1
+              let exponent = saved >> 52 & 2047
+              let fraction = saved & 4503599627370495
+              if exponent == 2047 and fraction != 0
+                let quietBits = sign << 31 | 2143289344 | fraction >> 29 & 8388607
+                return VmSuccess(VmFloat(number as Float32 as Float64, BytecodeFloat32, Some(quietBits)))
+              end
+            end
+          case None
+        end
+        return vmFloatResult(number, targetWidth)
+      else
+        return vmFloatResult(vmFloatValue(value), targetWidth)
+    end
+  end
+
+  function vmToFloat(magnitude: UInt128, width: BytecodeFloatWidth) returns Float64
+  do
+    var precision = 53
+    if width == BytecodeFloat32
+      precision = 24
+    end
+    let distance = 128 - leadingZeros(magnitude) as Int - precision
+    if distance <= 0
+      return magnitude as UInt64 as Float64
+    end
+    let shift = distance as UInt32
+    let one: UInt128 = 1
+    let divisor = one << shift
+    let remainder = magnitude % divisor
+    var significant = magnitude >> shift
+    if remainder > divisor / 2 or remainder == divisor / 2 and significant % 2 == 1
+      significant = significant + 1
+    end
+    return significant as UInt64 as Float64 * f64Pow(2.0, distance as Float64)
+  end
+
+  function vmFloatInteger(number: Float64, width: BytecodeIntegerWidth) returns VmResult
+  do
+    let truncated = f64Trunc(number)
+    let magnitude = f64Abs(truncated)
+    let base = 18446744073709551616.0
+    if not (magnitude < base * base)
+      return vmFault(Cast)
+    end
+    let upper = f64Floor(magnitude / base)
+    let lower = magnitude - upper * base
+    let bits = upper as UInt64 as UInt128 << 64 | lower as UInt64 as UInt128
+    if bits > vmLimit(width, truncated < 0.0)
+      return vmFault(Cast)
+    end
+    return VmSuccess(vmFromMagnitude(bits, truncated < 0.0, width))
+  end
+
+  function vmIntrinsic32(intrinsic: BytecodeFloatIntrinsic, first: Float32, second: Float32) returns Float32
+  do
+    return match intrinsic
+      case BytecodeIntrinsicSquareRoot
+        f32Sqrt(second)
+      case BytecodeIntrinsicAbsolute
+        f32Abs(second)
+      case BytecodeIntrinsicFloor
+        f32Floor(second)
+      case BytecodeIntrinsicCeiling
+        f32Ceil(second)
+      case BytecodeIntrinsicTruncate
+        f32Trunc(second)
+      case BytecodeIntrinsicMinimum
+        f32Min(first, second)
+      case BytecodeIntrinsicMaximum
+        f32Max(first, second)
+      case BytecodeIntrinsicSine
+        f32Sin(second)
+      case BytecodeIntrinsicCosine
+        f32Cos(second)
+      case BytecodeIntrinsicTangent
+        f32Tan(second)
+      case BytecodeIntrinsicExponential
+        f32Exp(second)
+      case BytecodeIntrinsicNaturalLog
+        f32Ln(second)
+      case BytecodeIntrinsicArcTangent2
+        f32Atan2(first, second)
+      case BytecodeIntrinsicPower
+        f32Pow(first, second)
+    end
+  end
+
+  function vmIntrinsic64(intrinsic: BytecodeFloatIntrinsic, first: Float64, second: Float64) returns Float64
+  do
+    return match intrinsic
+      case BytecodeIntrinsicSquareRoot
+        f64Sqrt(second)
+      case BytecodeIntrinsicAbsolute
+        f64Abs(second)
+      case BytecodeIntrinsicFloor
+        f64Floor(second)
+      case BytecodeIntrinsicCeiling
+        f64Ceil(second)
+      case BytecodeIntrinsicTruncate
+        f64Trunc(second)
+      case BytecodeIntrinsicMinimum
+        f64Min(first, second)
+      case BytecodeIntrinsicMaximum
+        f64Max(first, second)
+      case BytecodeIntrinsicSine
+        f64Sin(second)
+      case BytecodeIntrinsicCosine
+        f64Cos(second)
+      case BytecodeIntrinsicTangent
+        f64Tan(second)
+      case BytecodeIntrinsicExponential
+        f64Exp(second)
+      case BytecodeIntrinsicNaturalLog
+        f64Ln(second)
+      case BytecodeIntrinsicArcTangent2
+        f64Atan2(first, second)
+      case BytecodeIntrinsicPower
+        f64Pow(first, second)
+    end
+  end
+
+  function vmFloatOperation(operation: BytecodeOperation, first: Float64, second: Float64) returns VmResult
+  do
+    return match operation
+      case BytecodeFloatAdd(width)
+        if width == BytecodeFloat32
+          vmFloatResult((first as Float32 + second as Float32) as Float64, width)
+        else
+          vmFloatResult(first + second, width)
+        end
+      case BytecodeFloatSubtract(width)
+        if width == BytecodeFloat32
+          vmFloatResult((first as Float32 - second as Float32) as Float64, width)
+        else
+          vmFloatResult(first - second, width)
+        end
+      case BytecodeFloatMultiply(width)
+        if width == BytecodeFloat32
+          vmFloatResult((first as Float32 * second as Float32) as Float64, width)
+        else
+          vmFloatResult(first * second, width)
+        end
+      case BytecodeFloatDivide(width)
+        if width == BytecodeFloat32
+          vmFloatResult((first as Float32 / second as Float32) as Float64, width)
+        else
+          vmFloatResult(first / second, width)
+        end
+      case BytecodeFloatNegate(width)
+        vmFloatResult(-second, width)
+      case BytecodeFloatMath(intrinsic, width)
+        if width == BytecodeFloat32
+          vmFloatResult(vmIntrinsic32(intrinsic, first as Float32, second as Float32) as Float64, width)
+        else
+          vmFloatResult(vmIntrinsic64(intrinsic, first, second), width)
+        end
+      case BytecodeFloatToInteger(_, width)
+        vmFloatInteger(second, width)
+      case BytecodeFloatCast(_, width)
+        vmFloatResult(second, width)
+      case BytecodeCompareFloat(comparison, _)
+        if first != first or second != second
+          VmSuccess(VmBool(comparison == BytecodeCompareNotEqual))
+        else
+          vmCompare(comparison, first < second, first == second)
+        end
+      else
+        vmFault(Contract)
+    end
+  end
+
+  function vmText(value: VmValue) returns String effects [alloc]
+  do
+    return match value
+      case VmString(text)
+        text
+      case VmStringSlice(text, offset, length)
+        stringSlice(text, offset, offset + length)
+      else
+        ""
+    end
+  end
+
+  -- Buffers order as strings do: by unsigned byte, then by length.
+  function vmCompareBuffers(comparison: BytecodeComparison, left: List<UInt8>, right: List<UInt8>) returns VmResult
+  do
+    for index in 0..min(listLength(left), listLength(right))
+      let first = listGet(left, index)
+      let second = listGet(right, index)
+      if first != second
+        return vmCompare(comparison, first < second, false)
+      end
+    end
+    return vmCompare(comparison, listLength(left) < listLength(right), listLength(left) == listLength(right))
+  end
+
+  function vmCompareText(comparison: BytecodeComparison, left: VmValue, right: VmValue) returns VmResult effects [alloc]
+  do
+    return match left
+      case VmBytes(data)
+        match right
+          case VmBytes(other)
+            vmCompareBuffers(comparison, data, other)
+          else
+            vmFault(Contract)
+        end
+      case VmUnit
+        vmFault(Contract)
+      else
+        let first = vmText(left)
+        let second = vmText(right)
+        vmCompare(comparison, first < second, first == second)
+    end
+  end
+
+  function vmScalar(operation: BytecodeOperation, left: VmValue, right: VmValue) returns VmResult effects [alloc]
+  do
+    return match operation
+      case BytecodeCompareInteger(comparison, _)
+        let less = if vmNegative(left) == vmNegative(right)
+          vmBits(left) < vmBits(right)
+        else
+          vmNegative(left)
+        end
+        vmCompare(comparison, less, vmBits(left) == vmBits(right))
+      case BytecodeIntegerToFloat(_, width)
+        match right
+          case VmDecimal(number)
+            vmFloatResult(vmDecimalFloat(number), width)
+          else
+            let amount = vmToFloat(vmMagnitude(right), width)
+            if vmNegative(right)
+              vmFloatResult(-amount, width)
+            else
+              vmFloatResult(amount, width)
+            end
+        end
+      case BytecodeCastInteger(_, width)
+        match right
+          case VmDecimal(number)
+            vmDecimalInteger(number, width)
+          else
+            vmCast(right, width)
+        end
+      case BytecodeIntegerToDecimal(_)
+        vmDecimalConvert(right)
+      case BytecodeDecimalAdd
+        vmDecimalSum(vmCoefficient(left), vmCoefficient(right), false)
+      case BytecodeDecimalSubtract
+        vmDecimalSum(vmCoefficient(left), vmCoefficient(right), true)
+      case BytecodeDecimalNegate
+        let number = vmCoefficient(right)
+        vmDecimalFinish(VmCoefficient(number.digits, number.scale, not number.negative), false)
+      case BytecodeDecimalMultiply
+        vmDecimalProduct(vmCoefficient(left), vmCoefficient(right))
+      case BytecodeCompareDecimal(comparison)
+        let order = vmDecimalOrder(vmCoefficient(left), vmCoefficient(right))
+        vmCompare(comparison, order == DecimalLess, order == DecimalEqual)
+      case BytecodeCompareBool(comparison)
+        vmCompare(comparison, not vmTruth(left) and vmTruth(right), vmTruth(left) == vmTruth(right))
+      case BytecodeCompareString(comparison)
+        vmCompareText(comparison, left, right)
+      case BytecodeNot
+        VmSuccess(VmBool(not vmTruth(right)))
+      case BytecodeFloatCast(sourceWidth, targetWidth)
+        vmFloatCast(right, sourceWidth, targetWidth)
+      else
+        match right
+          case VmFloat(_, _, _)
+            vmFloatOperation(operation, vmFloatValue(left), vmFloatValue(right))
+          else
+            vmIntegerOperation(operation, IntegerPair(left, right))
+        end
+    end
+  end
+end

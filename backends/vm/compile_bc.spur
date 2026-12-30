@@ -1,0 +1,311 @@
+namespace backends.vm.compile_bc
+  use backends::vm::borrows
+
+  use backends::vm::emission
+
+  use backends::vm::expressions
+
+  use backends::vm::selection
+
+  use types::mir
+
+  use types::bc
+
+  use types::span
+
+  use util::intern
+
+  use kernels::effect
+
+  function vmBlock(edit emitter: VmEmitter, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    let floor = listLength(emitter.locals)
+    let owned = listLength(emitter.owned)
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          cursor = unbox(tail)
+          vmStatement(edit emitter, unbox(head), cursor)
+          vmRetire(edit emitter, owned)
+      end
+    end
+    vmEndOwned(edit emitter, owned)
+    vmEndScope(edit emitter, floor)
+  end
+
+  -- Retire names, not slots: jumps can bypass the end of a block and
+  -- previously emitted instructions must retain stable frame offsets.
+  function vmEndScope(edit emitter: VmEmitter, floor: Int) effects [alloc]
+  do
+    var index = floor
+    while index < listLength(emitter.locals)
+      listSet(edit emitter.locals, index, "")
+      index = index + 1
+    end
+  end
+
+  function vmLoopBody(edit emitter: VmEmitter, body: MirSeq<MirStatement>, resume: UInt32) effects [alloc]
+  do
+    let outerBreak = emitter.breakTarget
+    let outerContinue = emitter.continueTarget
+    let outerFloor = emitter.loopFloor
+    emitter.loopFloor = listLength(emitter.owned)
+    let branch = vmPosition(emitter)
+    vmEmit(edit emitter, BytecodeBranchIfFalse(0))
+
+    vmEmit(edit emitter, BytecodeJump(branch + 3))
+    emitter.breakTarget = branch + 2
+    emitter.continueTarget = resume
+    vmEmit(edit emitter, BytecodeJump(0))
+    vmBlock(edit emitter, body)
+    vmEmit(edit emitter, BytecodeJump(resume))
+    vmPatch(edit emitter, branch)
+    vmPatch(edit emitter, branch + 2)
+    emitter.breakTarget = outerBreak
+    emitter.continueTarget = outerContinue
+    emitter.loopFloor = outerFloor
+  end
+
+  function vmRange(edit emitter: VmEmitter, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirForRange(name, valueType, start, finish, body)
+        let width = vmWidth(valueType)
+        vmExpression(edit emitter, start)
+        vmExpression(edit emitter, finish)
+        let limit = vmAllocate(edit emitter, "")
+        let slot = vmAllocate(edit emitter, name)
+        vmEmit(edit emitter, BytecodeStore(limit))
+        vmEmit(edit emitter, BytecodeStore(slot))
+        let initial = vmPosition(emitter)
+        vmEmit(edit emitter, BytecodeJump(0))
+        let advance = vmPosition(emitter)
+        vmEmit(edit emitter, BytecodeLoad(slot))
+        vmEmit(edit emitter, BytecodeConstantInteger(1, width))
+        vmEmit(edit emitter, BytecodeAdd(width))
+        vmEmit(edit emitter, BytecodeStore(slot))
+        vmPatch(edit emitter, initial)
+        vmEmit(edit emitter, BytecodeLoad(slot))
+        vmEmit(edit emitter, BytecodeLoad(limit))
+        vmEmit(edit emitter, BytecodeCompareInteger(BytecodeCompareLess, width))
+        vmLoopBody(edit emitter, body, advance)
+        vmEndScope(edit emitter, slot as Int)
+      else
+        return
+    end
+  end
+
+  function vmMatch(edit emitter: VmEmitter, scrutinee: MirExpression, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    vmExpression(edit emitter, scrutinee)
+    let slot = vmAllocate(edit emitter, "")
+    vmEmit(edit emitter, BytecodeStore(slot))
+    let subject = VmSubject(slot, scrutinee.valueType)
+    let isOwned = vmHolds(emitter.tables, scrutinee.valueType) and not vmBorrows(scrutinee)
+    var exits: List<UInt32> = listNew()
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          vmPattern(edit emitter, subject, arm.pattern)
+          let branch = vmPosition(emitter)
+          vmEmit(edit emitter, BytecodeBranchIfFalse(0))
+          let floor = listLength(emitter.locals)
+          let owned = listLength(emitter.owned)
+          vmBindings(edit emitter, subject, arm.pattern)
+          if isOwned
+            vmEmit(edit emitter, BytecodeScrub(slot))
+          end
+          vmBlock(edit emitter, arm.body)
+          vmEndOwned(edit emitter, owned)
+          vmEndScope(edit emitter, floor)
+          listPush(edit exits, vmPosition(emitter))
+          vmEmit(edit emitter, BytecodeJump(0))
+          vmPatch(edit emitter, branch)
+          cursor = unbox(tail)
+      end
+    end
+    vmEmit(edit emitter, BytecodeTrap(Contract))
+    for index in 0..listLength(exits)
+      vmPatch(edit emitter, listGet(exits, index))
+    end
+    vmEmit(edit emitter, BytecodeDrop(slot))
+  end
+
+  function vmDiscard(edit emitter: VmEmitter, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, _, _)
+        if symbol == ir::ownership_plan::installHooksSymbol()
+          return
+        end
+      else
+    end
+    vmExpression(edit emitter, expression)
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "spur_runtime_slice_set"
+          match arguments
+            case MirCons(head, _)
+              match unbox(head).kind
+                case MirExpressionLocal(name)
+                  let slot = vmLocalIndex(emitter, name)
+                  vmEmit(edit emitter, BytecodeStore(slot))
+                  return
+                else
+              end
+            case MirNil
+          end
+        end
+      else
+    end
+    vmEmit(edit emitter, BytecodePop)
+  end
+
+  function vmStatement(edit emitter: VmEmitter, statement: MirStatement, rest: MirSeq<MirStatement>) effects [alloc]
+  do
+    match statement
+      case MirLet(_, _, _)
+        vmLet(edit emitter, statement, rest)
+      case MirAssign(place, value)
+        vmOwnedValue(edit emitter, value)
+        if vmHolds(emitter.tables, vmPlaceType(place))
+          vmReleasePlace(edit emitter, place)
+        end
+        vmStorePlace(edit emitter, place)
+      case MirArraySet(place, index, value)
+        vmLoadPlace(edit emitter, place)
+        vmExpression(edit emitter, index)
+        vmOwnedValue(edit emitter, value)
+        vmChecked(edit emitter, BytecodeArraySet)
+        vmStorePlace(edit emitter, place)
+      case MirIf(condition, thenBody, elseBody)
+        vmExpression(edit emitter, condition)
+        let branch = vmPosition(emitter)
+        vmEmit(edit emitter, BytecodeBranchIfFalse(0))
+        vmBlock(edit emitter, thenBody)
+        let finish = vmPosition(emitter)
+        vmEmit(edit emitter, BytecodeJump(0))
+        vmPatch(edit emitter, branch)
+        vmBlock(edit emitter, elseBody)
+        vmPatch(edit emitter, finish)
+      case MirWhile(condition, body)
+        let start = vmPosition(emitter)
+        vmExpression(edit emitter, condition)
+        vmLoopBody(edit emitter, body, start)
+      case MirForRange(_, _, _, _, _)
+        vmRange(edit emitter, statement)
+      case MirBreak
+        let floor = emitter.loopFloor
+        vmEmitReleases(edit emitter, floor, 4294967295)
+        let target = emitter.breakTarget
+        vmEmit(edit emitter, BytecodeJump(target))
+      case MirContinue
+        let floor = emitter.loopFloor
+        vmEmitReleases(edit emitter, floor, 4294967295)
+        let target = emitter.continueTarget
+        vmEmit(edit emitter, BytecodeJump(target))
+      case MirMatch(scrutinee, arms)
+        vmMatch(edit emitter, scrutinee, arms)
+      case MirReturn(value)
+        vmReturn(edit emitter, value)
+      case MirExpressionStatement(expression)
+        vmDiscard(edit emitter, expression)
+      case MirTrapIf(condition, code, _)
+        vmExpression(edit emitter, condition)
+        vmChecked(edit emitter, BytecodeTrapIf(code))
+      case MirDrop(place)
+        vmDropPlace(edit emitter, place)
+    end
+  end
+
+  function vmCompileFunction(
+    edit tables: VmTables,
+    declaration: MirFunction,
+    take localSites: List<TrapSite>
+  ) returns BytecodeFunction
+    effects [alloc]
+  do
+    var locals: List<String> = listNew()
+    var outputs: List<UInt32> = listNew()
+    var lent: List<String> = listNew()
+    var parameters = declaration.parameters
+    while true
+      match parameters
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).mode == MirModeEdit
+            listPush(edit outputs, listLength(locals) as UInt32)
+          end
+          if unbox(head).mode != MirModeTake
+            listPush(edit lent, unbox(head).name)
+          end
+          listPush(edit locals, unbox(head).name)
+          parameters = unbox(tail)
+      end
+    end
+    let arity = listLength(locals) as UInt32
+    var emitter = VmEmitter(tables, locals, listNew(), localSites, 0, 0, 0, outputs, listNew(), 0, lent)
+    vmTakeParameters(edit emitter, declaration.parameters)
+    vmBlock(edit emitter, declaration.body)
+    vmEmitReleases(edit emitter, 0, 4294967295)
+    vmEmit(edit emitter, BytecodeConstantUnit)
+    vmEmitReturn(edit emitter)
+    tables = emitter.tables
+    var debugSites: Option<List<TrapSite>> = None
+    if listLength(localSites) > 0
+      debugSites = Some(localSites)
+    end
+    return BytecodeFunction(declaration.name, arity, listLength(emitter.locals) as UInt32, effectIsPure(declaration.effectMask), emitter.code, debugSites)
+  end
+
+  function compileMirToBytecode(module: MirModule, entryName: String) returns BytecodeModule effects [alloc]
+  do
+    var tables = VmTables(emptyInterner(), listNew(), listNew(), listNew(), emptyInterner(), listNew())
+    vmTables(edit tables, module)
+    vmFindHolding(edit tables, module)
+
+    -- Group once, in source order, so every function sees its own ordered
+    -- diagnostics without a full scan of the module for each routine.
+    var groups: List<List<TrapSite>> = listNew()
+    for index in 0..listLength(tables.functions.names)
+      let bucket: List<TrapSite> = listNew()
+      listPush(edit groups, bucket)
+    end
+    for index in 0..listLength(module.trapSites)
+      let site = listGet(module.trapSites, index)
+      let position = vmSymbolIndex(tables.functions, site.functionName)
+      if position >= 0
+        var bucket = listGet(groups, position)
+        listPush(edit bucket, site)
+        listSet(edit groups, position, bucket)
+      end
+    end
+    var functions: List<BytecodeFunction> = listNew()
+    var cursor = module.functions
+    var entry: Option<UInt32> = None
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.name == entryName
+            entry = Some(listLength(functions) as UInt32)
+          end
+          let position = vmSymbolIndex(tables.functions, declaration.name)
+          let localSites = listGet(groups, position)
+          listPush(edit functions, vmCompileFunction(edit tables, declaration, take localSites))
+          cursor = unbox(tail)
+      end
+    end
+    return BytecodeModule(functions, tables.typesByName.names, entry)
+  end
+end

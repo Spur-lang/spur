@@ -1,0 +1,290 @@
+namespace frontend.flat_check.calls_matching
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::calls_arguments
+
+  use frontend::flat_check::expr_core
+
+  use frontend::flat_check::units_rules
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::types
+
+  record ArgumentMatch
+    placed: PlacedArgument
+    parameter: Int
+    actual: Int
+  end
+
+  -- Unifies the type of an argument with that of its parameter, and binds type parameters.
+  function matchArgument(edit checker: BodyChecker, edit plan: CallPlan, given: ArgumentMatch) effects [alloc]
+  do
+    let builtin = plan.declaration - checker.index.builtins.firstDeclaration + 1
+    let isBuiltin = plan.declaration != 0 and builtin > 0
+    var actual = plainType(checker, given.actual)
+    if isBuiltin and plan.ordinal == 2 and (actual == typeInt32() or actual == typeUInt32())
+      if builtinHas(checker.index.builtins, builtin, traitWideIndex())
+        return
+      end
+    end
+    if kindOf(checker.index.types, actual) == kindFunctionType() and not (isBuiltin and builtinHas(checker.index.builtins, builtin, traitStoresArguments()))
+      actual = clampEffects(edit checker, given, actual)
+    end
+    let parameter = plainType(checker, given.parameter)
+    if unifyOrRestore(checker, TypePair(parameter, actual), edit plan.bindings) or sameType(checker.index.types, parameter, actual)
+      return
+    end
+    plan.hasMismatch = true
+    let symbol = given.placed.wanted.symbol
+    let label = if symbol != 0
+      "argument `" + symbolName(checker.index, symbol) + "` to `"
+    else
+      "argument " + integerText(plan.ordinal) + " of `"
+    end
+    let expected = quotedType(checker, given.parameter)
+    let message = label + calleeName(checker, plan) + "` expects " + expected + ", got " + quotedType(checker, given.actual)
+    reportBody(edit checker, given.placed.node, message)
+  end
+
+  -- Unifies, and takes back what a failure bound.
+  function unifyOrRestore(checker: BodyChecker, pair: TypePair, edit bindings: TypeBindings) returns Bool effects [alloc]
+  do
+    let count = listLength(bindings.symbols)
+    if unifyTypes(checker.index.types, pair, edit bindings)
+      return true
+    end
+    if listLength(bindings.symbols) > count
+      var kept = emptyBindings()
+      for position in 0..count
+        bindType(edit kept, listGet(bindings.symbols, position), listGet(bindings.values, position))
+      end
+      bindings = kept
+    end
+    return false
+  end
+
+  -- A callback may have more effects than its parameter says: those become effects of the caller,
+  -- and the effect checks look at them.
+  function clampEffects(edit checker: BodyChecker, given: ArgumentMatch, actual: Int) returns Int effects [alloc]
+  do
+    let wanted = typeAt(checker.index.types, given.parameter)
+    let mode = given.placed.wanted.mode
+    if rowKind(wanted) != kindFunctionType() or mode != 0 and (mode != 2 or not rowIsOnce(wanted))
+      return actual
+    end
+    let row = typeAt(checker.index.types, actual)
+    let extra = rowEffects(row) & ~rowEffects(wanted)
+    if extra == 0
+      return actual
+    end
+    let once = if rowIsOnce(row)
+      onceBit()
+    else
+      0
+    end
+    let effectBits = rowEffects(row) & rowEffects(wanted)
+    return functionType(edit checker.index.types, effectBits << 6 | once, frontend::flat::interner::PairRow(row.first, row.second))
+  end
+
+  -- The function as messages name it.
+  function calleeName(checker: BodyChecker, plan: CallPlan) returns String effects [alloc]
+  do
+    if plan.declaration != 0
+      return declarationName(checker.index, plan.declaration)
+    end
+    let callee = bodyNode(checker, leftOf(bodyNode(checker, plan.node)))
+    if nodeTag(callee) == tagFieldAccess()
+      return symbolName(checker.index, rightOf(callee))
+    end
+    if nodeTag(callee) == tagName()
+      return writtenName(checker.index, callee)
+    end
+    return "closure value"
+  end
+
+  -- Reports a wrong number of arguments. A function value has its number in `parameterEnd`, and the
+  -- receiver of a method counts as an argument.
+  private function findNamedParameter(checker: BodyChecker, row: DeclarationRow, symbol: Int) returns Int
+  do
+    for slot in 0..row.memberCount
+      if listGet(checker.index.parameters, row.firstMember + slot).symbol == symbol
+        return slot
+      end
+    end
+    return -1
+  end
+
+  private function parameterWanted(edit checker: BodyChecker, plan: CallPlan, position: Int) returns WantedArgument
+    effects [alloc]
+  do
+    let row = listGet(checker.index.parameters, position)
+    let valueType = parameterValueType(edit checker, row)
+    let symbol = if namesParameters(checker, plan.declaration)
+      row.symbol
+    else
+      0
+    end
+    return WantedArgument(valueType, row.mode, symbol)
+  end
+
+  -- Checks calls using named arguments, allowing any defaulted parameter to be omitted.
+  function checkNamedArguments(edit checker: BodyChecker, edit plan: CallPlan) effects [alloc]
+  do
+    let row = listGet(checker.index.declarations, plan.declaration)
+    let total = row.memberCount
+    var supplied: List<Bool> = listNew()
+    for _ in 0..total
+      listPush(edit supplied, false)
+    end
+    var positional = 0
+    var seenNamed = false
+    let count = childListLength(checker.index.tree, plan.list)
+    while plan.next < count
+      let id = childAt(checker.index.tree, plan.list, plan.next)
+      let node = bodyNode(checker, id)
+      if nodeTag(node) == tagArgument() and rightOf(node) != 0
+        seenNamed = true
+        let symbol = rightOf(node)
+        let slot = findNamedParameter(checker, row, symbol)
+        if slot < 0
+          let message = "`" + calleeName(checker, plan) + "` has no parameter `" + symbolName(checker.index, symbol) + "`"
+          reportBody(edit checker, id, message)
+          checkArgument(edit checker, edit plan, PlacedArgument(id, WantedArgument(0, 0, 0)))
+        else if listGet(supplied, slot)
+          let message = "duplicate argument `" + symbolName(checker.index, symbol) + "` in call to `" + calleeName(checker, plan) + "`"
+          reportBody(edit checker, id, message)
+          checkArgument(edit checker, edit plan, PlacedArgument(id, WantedArgument(0, 0, 0)))
+        else
+          listSet(edit supplied, slot, true)
+          setNodeTarget(edit checker, id, slot + 1)
+          let wanted = parameterWanted(edit checker, plan, row.firstMember + slot)
+          checkArgument(edit checker, edit plan, PlacedArgument(id, wanted))
+        end
+      else if seenNamed
+        let message = "positional argument cannot follow a named argument in call to `" + calleeName(checker, plan) + "`"
+        reportBody(edit checker, id, message)
+        checkArgument(edit checker, edit plan, PlacedArgument(id, WantedArgument(0, 0, 0)))
+      else if positional < total
+        listSet(edit supplied, positional, true)
+        let wanted = parameterWanted(edit checker, plan, row.firstMember + positional)
+        checkArgument(edit checker, edit plan, PlacedArgument(id, wanted))
+        positional = positional + 1
+      else
+        checkArgument(edit checker, edit plan, PlacedArgument(id, WantedArgument(0, 0, 0)))
+      end
+      plan.next = plan.next + 1
+      plan.ordinal = plan.ordinal + 1
+    end
+    for slot in 0..total
+      if not listGet(supplied, slot)
+        let parameter = listGet(checker.index.parameters, row.firstMember + slot)
+        if parameterDefaultNode(checker.index.tree, bodyNode(checker, parameter.node)) == 0
+          let message = "missing required argument `" + symbolName(checker.index, parameter.symbol) + "` in call to `" + calleeName(checker, plan) + "`"
+          reportBody(edit checker, plan.node, message)
+        end
+      end
+    end
+    plan.marks = plan.marks | planNamedChecked()
+  end
+
+  -- Number of leading parameters that do not have trailing default values.
+  function requiredParameterCount(checker: BodyChecker, declaration: Int) returns Int
+  do
+    let row = listGet(checker.index.declarations, declaration)
+    var required = row.memberCount
+    while required > 0
+      let parameter = listGet(checker.index.parameters, row.firstMember + required - 1)
+      if parameterDefaultNode(checker.index.tree, bodyNode(checker, parameter.node)) == 0
+        break
+      end
+      required = required - 1
+    end
+    return required
+  end
+
+  function checkCount(edit checker: BodyChecker, plan: CallPlan) effects [alloc]
+  do
+    var given = plan.next - nodeExtra(bodyNode(checker, plan.node))
+    if plan.receiver != 0
+      given = given + 1
+    end
+    let count = if plan.declaration == 0
+      plan.parameterEnd
+    else
+      listGet(checker.index.declarations, plan.declaration).memberCount
+    end
+    if plan.marks & planNamedChecked() != 0
+      if given > count
+        let message = "`" + calleeName(checker, plan) + "` expects at most " + integerText(count) + " argument(s), got " + integerText(given)
+        reportBody(edit checker, plan.node, message)
+      end
+      return
+    end
+    let required = if plan.declaration == 0
+      plan.parameterEnd
+    else
+      requiredParameterCount(checker, plan.declaration)
+    end
+    if required == count
+      if given != count
+        let message = "`" + calleeName(checker, plan) + "` expects " + integerText(count) + " argument(s), got " + integerText(given)
+        reportBody(edit checker, plan.node, message)
+      end
+    else if given < required or given > count
+      let range = integerText(required) + ".." + integerText(count)
+      let message = "`" + calleeName(checker, plan) + "` expects " + range + " argument(s), got " + integerText(given)
+      reportBody(edit checker, plan.node, message)
+    end
+  end
+
+  -- Checks all default parameter expressions on a function declaration:
+  -- trailing default order, read-only mode, type compatibility, refinements, and purity.
+  function checkDefaultParameters(edit checker: BodyChecker, row: DeclarationRow) effects [alloc]
+  do
+    var seenDefault = false
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(checker.index.parameters, position)
+      let node = bodyNode(checker, parameter.node)
+      let defaultNode = parameterDefaultNode(checker.index.tree, node)
+      let name = symbolName(checker.index, parameter.symbol)
+      if defaultNode == 0
+        if seenDefault
+          reportBody(edit checker, parameter.node, "parameter `" + name + "` without a default cannot follow a parameter with a default")
+        end
+        continue
+      end
+      seenDefault = true
+      if parameter.mode != 0
+        reportBody(edit checker, parameter.node, "parameter `" + name + "` with a default value cannot use `edit` or `take` mode")
+      end
+      let wanted = parameterValueType(edit checker, parameter)
+      let actual = checkExpression(edit checker, defaultNode, wanted)
+      if wanted != typeUnknown()
+        if not fitsType(checker, wanted, actual)
+          let message = "default value for parameter `" + name + "` expects " + quotedType(checker, wanted) + ", got " + quotedType(checker, actual)
+          reportBody(edit checker, defaultNode, message)
+        else
+          checkCrossing(edit checker, Crossing(defaultNode, defaultNode, wanted))
+        end
+      end
+    end
+  end
+
+end

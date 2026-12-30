@@ -1,0 +1,249 @@
+namespace prove.report
+  use types::fir
+
+  use util::text
+
+  use diag::json
+
+  use ir::fir_names
+
+  use prove::types
+
+  use prove::solver
+
+  use types::diag
+
+  use ir::device_operations
+
+  use prove::board_assumptions
+
+  use prove::diagnostics
+
+  use prove::driver
+
+  use prove::ledger
+
+  record ReportCounts
+    tier0: Int
+    smt: Int
+    kernel: Int
+    refuted: Int
+    unknown: Int
+    cached: Int
+  end
+
+  function reportCounts(report: ProveReport) returns ReportCounts
+  do
+    var counts = ReportCounts(0, 0, 0, 0, 0, 0)
+    for index in 0..listLength(report.results)
+      let result = listGet(report.results, index)
+      if result.isCached
+        counts.cached = counts.cached + 1
+      end
+      match result.verdict
+        case VerdictProved(trust)
+          match trust
+            case TrustTier0
+              counts.tier0 = counts.tier0 + 1
+            case TrustSmt
+              counts.smt = counts.smt + 1
+            case TrustKernel
+              counts.kernel = counts.kernel + 1
+          end
+        case VerdictRefuted(_)
+          counts.refuted = counts.refuted + 1
+        case VerdictUnknown(_)
+          counts.unknown = counts.unknown + 1
+      end
+    end
+    return counts
+  end
+
+  -- Every obligation is proved and nothing was left out. An unknown keeps its
+  -- runtime check, but it is no proof.
+  function isAccepted(report: ProveReport) returns Bool
+  do
+    let counts = reportCounts(report)
+    let isSettled = counts.refuted == 0 and counts.unknown == 0 and listLength(report.pending) == 0
+    let isComplete = listLength(report.skipped) == 0 and listLength(report.errors) == 0
+    return isSettled and isComplete and listLength(report.conflicts) == 0
+  end
+
+  private function hasRuntimeCheck(owner: ProofOwner, site: ObligationSite) returns Bool
+  do
+    if owner.kind == OwnerLaw
+      return false
+    end
+    return site.kind != SiteContract
+  end
+
+  private function resultLine(result: ObligationResult) returns String effects [alloc]
+  do
+    let name = obligationText(ProofObligation(result.owner, result.site)) + "  " + obligationSummary(result.site)
+    let cached = if result.isCached
+      " [cached]"
+    else
+      ""
+    end
+    return match result.verdict
+      case VerdictProved(trust)
+        "PROVED   " + name + " (" + trustText(trust) + ")" + cached
+      case VerdictRefuted(counterexample)
+        "REFUTED  " + name + cached + "\n    counterexample: " + counterexample
+      case VerdictUnknown(reason)
+        let suffix = if hasRuntimeCheck(result.owner, result.site)
+          "; not proved wrong, runtime check retained)"
+        else
+          "; not proved wrong)"
+        end
+        "UNKNOWN  " + name + " (could not prove within fixed deterministic budget: " + reason + suffix
+    end
+  end
+
+  private function prefixedLines(prefix: String, items: List<String>) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(items)
+      listPush(edit parts, prefix + listGet(items, index) + "\n")
+    end
+    return joinText(parts, "")
+  end
+
+  -- Same report, same text: nothing here depends on time or place.
+  function renderReport(report: ProveReport) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(report.results)
+      listPush(edit parts, resultLine(listGet(report.results, index)) + "\n")
+    end
+    let counts = reportCounts(report)
+    let proved = counts.tier0 + counts.smt + counts.kernel
+    let levels = integerText(counts.tier0) + " tier0, " + integerText(counts.smt) + " smt, " + integerText(counts.kernel) + " kernel"
+    let body = joinText(parts, "") + prefixedLines("SKIPPED  ", report.skipped) + prefixedLines("SOUNDNESS ERROR  ", report.conflicts) + prefixedLines("ERROR    ", report.errors)
+    let total = "prove: " + integerText(listLength(report.results)) + " obligations: " + integerText(proved) + " proved (" + levels + "), "
+    let rest = integerText(counts.refuted) + " refuted, " + integerText(counts.unknown) + " unknown; " + integerText(counts.cached) + " cached, "
+    let ending = integerText(listLength(report.skipped)) + " skipped, " + integerText(listLength(report.pending)) + " solver runs pending\n"
+    return body + total + rest + ending
+  end
+
+  private function truthJson(flag: Bool) returns String
+  do
+    if flag
+      return "true"
+    end
+    return "false"
+  end
+
+  private function resultJson(result: ObligationResult) returns String effects [alloc]
+  do
+    let kind = match result.owner.kind
+      case OwnerFunction
+        "function"
+      case OwnerLaw
+        "law"
+    end
+    let outcome = match result.verdict
+      case VerdictProved(trust)
+        jsonField("status", jsonString("proved")) + "," + jsonField("trust", jsonString(trustText(trust)))
+      case VerdictRefuted(counterexample)
+        jsonField("status", jsonString("refuted")) + "," + jsonField("counterexample", jsonString(counterexample))
+      case VerdictUnknown(reason)
+        jsonField("status", jsonString("unknown")) + "," + jsonField("reason", jsonString(reason))
+    end
+    var fields: List<String> = listNew()
+    listPush(edit fields, jsonField("obligation", jsonString(obligationText(ProofObligation(result.owner, result.site)))))
+    listPush(edit fields, jsonField("owner", jsonString(result.owner.name)))
+    listPush(edit fields, jsonField("ownerKind", jsonString(kind)))
+    listPush(edit fields, jsonField("site", integerText(result.site.id as Int)))
+    listPush(edit fields, jsonField("check", jsonString(siteText(result.site.kind))))
+    listPush(edit fields, jsonField("part", jsonString(partText(result.site.part))))
+    listPush(edit fields, outcome)
+    listPush(edit fields, jsonField("cached", truthJson(result.isCached)))
+    return "{" + joinText(fields, ",") + "}"
+  end
+
+  private function textsJson(items: List<String>) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(items)
+      listPush(edit parts, jsonString(listGet(items, index)))
+    end
+    return "[" + joinText(parts, ",") + "]"
+  end
+
+  private function pendingJson(plans: List<SolverPlan>) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(plans)
+      let plan = listGet(plans, index)
+      listPush(edit parts, "{" + jsonField("file", jsonString(plan.fileName)) + "," + jsonField("command", textsJson(plan.invocation.command)) + "}")
+    end
+    return "[" + joinText(parts, ",") + "]"
+  end
+
+  -- One JSON object per obligation, then one summary object.
+  function renderReportJson(report: ProveReport) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    for index in 0..listLength(report.results)
+      listPush(edit lines, resultJson(listGet(report.results, index)))
+    end
+    let counts = reportCounts(report)
+    var levels: List<String> = listNew()
+    listPush(edit levels, jsonField("tier0", integerText(counts.tier0)))
+    listPush(edit levels, jsonField("smt", integerText(counts.smt)))
+    listPush(edit levels, jsonField("kernel", integerText(counts.kernel)))
+    var fields: List<String> = listNew()
+    listPush(edit fields, jsonField("summary", "true"))
+    listPush(edit fields, jsonField("obligations", integerText(listLength(report.results))))
+    listPush(edit fields, jsonField("proved", "{" + joinText(levels, ",") + "}"))
+    listPush(edit fields, jsonField("refuted", integerText(counts.refuted)))
+    listPush(edit fields, jsonField("unknown", integerText(counts.unknown)))
+    listPush(edit fields, jsonField("cached", integerText(counts.cached)))
+    listPush(edit fields, jsonField("skipped", textsJson(report.skipped)))
+    listPush(edit fields, jsonField("conflicts", textsJson(report.conflicts)))
+    listPush(edit fields, jsonField("errors", textsJson(report.errors)))
+    listPush(edit fields, jsonField("pending", pendingJson(report.pending)))
+    listPush(edit fields, jsonField("ok", truthJson(isAccepted(report))))
+    listPush(edit lines, "{" + joinText(fields, ",") + "}")
+    return joinText(lines, "\n") + "\n"
+  end
+
+  -- Structured diagnostics for every refuted, unknown, or conflicted obligation.
+  function proveReportDiagnostics(report: ProveReport) returns List<Diagnostic> effects [alloc]
+  do
+    return reportDiagnostics(report)
+  end
+
+  -- Combines prover diagnostics with audited `board:manifest` assumption notes.
+  function proveReportAuditDiagnostics(report: ProveReport, manifests: List<BoardManifest>) returns List<Diagnostic>
+    effects [alloc]
+  do
+    var diagnostics = listClone(reportDiagnostics(report))
+    for manifestIndex in 0..listLength(manifests)
+      let obligations = boardAssumedObligations(listGet(manifests, manifestIndex), manifestIndex as UInt32)
+      for obligationIndex in 0..listLength(obligations)
+        listPush(edit diagnostics, assumedDiagnostic(listGet(obligations, obligationIndex)))
+      end
+    end
+    return diagnostics
+  end
+
+  -- Combines proof ledger entries with canonically sorted `board:manifest` assumptions.
+  function proveReportAuditLedger(
+    report: ProveReport,
+    manifests: List<BoardManifest>,
+    sourcePaths: List<String>
+  ) returns List<LedgerEntry>
+    effects [alloc]
+  do
+    var assumptions: List<AssumedObligation> = listNew()
+    for manifestIndex in 0..listLength(manifests)
+      let obligations = boardAssumedObligations(listGet(manifests, manifestIndex), manifestIndex as UInt32)
+      for obligationIndex in 0..listLength(obligations)
+        listPush(edit assumptions, listGet(obligations, obligationIndex))
+      end
+    end
+    return collectAuditLedger(report, assumptions, sourcePaths)
+  end
+end

@@ -1,0 +1,362 @@
+namespace backends.llvm.abi
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  -- Escape every non-alphanumeric byte, including the escape character.
+  function llvmName(name: String) returns String effects [alloc]
+  do
+    for position in 0..stringLength(name)
+      if not plainNameByte(stringByteAt(name, position))
+        return escapedName(name)
+      end
+    end
+    return name
+  end
+
+  -- Pointer width in bits for an explicit target triple; defaults to 64 when unspecified.
+  function pointerBits(triple: String) returns Int
+  do
+    if startsWith(triple, "arm64") or startsWith(triple, "aarch64") or startsWith(triple, "riscv64")
+      return 64
+    end
+    if startsWith(triple, "thumb") or startsWith(triple, "arm") or startsWith(triple, "riscv32") or startsWith(triple, "wasm32") or startsWith(triple, "i386") or startsWith(triple, "i686")
+      return 32
+    end
+    return 64
+  end
+
+  function pointerIntegerType(bits: Int) returns String
+  do
+    if bits == 32
+      return "i32"
+    end
+    return "i64"
+  end
+
+  function pointerMirIntegerType(bits: Int) returns MirType
+  do
+    if bits == 32
+      return MirTypeInteger(MirInt32)
+    end
+    return MirTypeInteger(MirInt64)
+  end
+
+  function memoryStructType(bits: Int) returns String
+  do
+    if bits == 32
+      return "{ ptr, i32 }"
+    end
+    return "{ ptr, i64 }"
+  end
+
+  function isWindowsTriple(triple: String) returns Bool
+  do
+    return containsText(triple, "-windows-") or containsText(triple, "-win32") or containsText(triple, "-mingw")
+  end
+
+  function isDarwinTriple(triple: String) returns Bool
+  do
+    return containsText(triple, "-apple-") or containsText(triple, "apple-darwin") or containsText(triple, "apple-ios") or containsText(triple, "-darwin") or containsText(triple, "-macos") or containsText(triple, "-ios")
+  end
+
+  function llvmTypeForBits(valueType: MirType, bits: Int) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeInteger(width)
+        return "i" + integerText(mirIntegerBits(width) as Int)
+      case MirTypeBool
+        return "i1"
+      case MirTypeFloat32
+        return "float"
+      case MirTypeFloat64
+        return "double"
+      case MirTypeUnit
+        return "void"
+      case MirTypeRecord(name)
+        return "%spur_rec_" + llvmName(name)
+      case MirTypeChoice(name)
+        return "%spur_chc_" + llvmName(name)
+      case MirTypeArray(element, length)
+        return "[" + integerText(length as Int) + " x " + llvmTypeForBits(unbox(element), bits) + "]"
+      case MirTypeSlice(_)
+        return "{ ptr, i64 }"
+      case MirTypeStringSlice
+        return "{ ptr, i64 }"
+      case MirTypeContainer(name, _)
+        if name == "Memory"
+          return memoryStructType(bits)
+        end
+        let simdSpelling = ir::simd_operations::simdLlvmType(name)
+        if simdSpelling != ""
+          return simdSpelling
+        end
+        if name == "EmptySlot" or name == "InputRegister" or name == "OutputRegister" or name == "Uniform" or name == "StorageRead" or name == "StorageReadWrite" or name == "Workgroup"
+          return "ptr"
+        end
+        return "i64"
+      case MirTypeSecret(inner)
+        return llvmTypeForBits(unbox(inner), bits)
+      else
+        return "i64"
+    end
+  end
+
+  function llvmType(valueType: MirType) returns String effects [alloc]
+  do
+    return llvmTypeForBits(valueType, 64)
+  end
+
+  function llvmTypeForModule(module: LlvmIndex, valueType: MirType) returns String effects [alloc]
+  do
+    return llvmTypeForBits(valueType, module.pointerBits)
+  end
+
+  function llvmFieldsForBits(fields: MirSeq<MirField>, bits: Int) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          listPush(edit parts, llvmTypeForBits(field.valueType, bits))
+          cursor = unbox(tail)
+      end
+    end
+    return "{ " + joinText(parts, ", ") + " }"
+  end
+
+  -- The tag and explicit padding consume one unit of the aggregate alignment.
+  function variantLayout(size: UInt64, alignment: UInt64) returns String effects [alloc]
+  do
+    if size == 8
+      return "{ i64 }"
+    end
+    if alignment > 16
+      let padBefore = integerText((alignment - 8) as Int)
+      let payloadBytes = integerText((size - alignment) as Int)
+      return "{ i64, [" + padBefore + " x i8], [" + payloadBytes + " x i8] }"
+    end
+    let count = integerText((size / alignment - 1) as Int)
+    if alignment == 16
+      return "{ i64, i64, [" + count + " x i128] }"
+    end
+    return "{ i64, [" + count + " x i64] }"
+  end
+
+  function indexChoiceLayout(edit lookup: LlvmIndex, edit layouts: LlvmLayouts, item: MirChoiceDeclaration) returns String
+    effects [alloc]
+  do
+    let layout = namedMemoryForBits(edit layouts, NamedMemoryQuery(item.name, true, lookup.pointerBits))
+    let position = if layout.size == 8
+      0
+    else if layout.align >= 16
+      2
+    else
+      1
+    end
+    let variants = indexVariants(edit lookup, item, position)
+    if position == 0 and variants == ""
+      let helper = "__spur_eq_" + ir::mono_layout::encodedName(item.name)
+      indexName(edit lookup.unitEquality, helper, own(MirTypeChoice(item.name)))
+    end
+    let spelling = variantLayout(layout.size, layout.align)
+    indexName(edit lookup.choiceStorage, item.name, own(spelling))
+    let choiceSpelling = "%spur_chc_" + llvmName(item.name)
+    if layout.align > 8
+      indexName(edit lookup.recordAligns, choiceSpelling, own(layout.align as Int))
+    end
+    return choiceSpelling + " = type " + spelling + variants
+  end
+
+  function llvmLayouts(edit lookup: LlvmIndex, module: MirModule) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    var layouts = LlvmLayouts(MirNameEmpty, MirNameEmpty, MirNameEmpty)
+    indexLayouts(edit lookup, edit layouts, module)
+    var records = module.records
+    while true
+      match records
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let recordSpelling = "%spur_rec_" + llvmName(item.name)
+          let bodySpelling = llvmRecordBodyForBits(edit layouts, item, lookup.pointerBits)
+          let padded = namedMemoryForBits(edit layouts, NamedMemoryQuery(item.name, false, lookup.pointerBits))
+          if padded.align > 8
+            indexName(edit lookup.recordAligns, recordSpelling, own(padded.align as Int))
+          end
+          insertSortedUnique(edit lines, recordSpelling + " = type " + bodySpelling)
+          records = unbox(tail)
+      end
+    end
+    var choices = module.choices
+    while true
+      match choices
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          insertSortedUnique(edit lines, indexChoiceLayout(edit lookup, edit layouts, item))
+          choices = unbox(tail)
+      end
+    end
+    return joinText(lines, "\n") + "\n"
+  end
+
+  function llvmFieldIndex(fields: MirSeq<MirField>, name: String) returns Int effects [alloc]
+  do
+    var cursor = fields
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.name == name
+            return position
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return -1
+  end
+
+  function llvmRecordFields(module: LlvmIndex, valueType: MirType) returns MirSeq<MirField> effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(name)
+        match indexedName(module.records, name)
+          case Some(item)
+            if not item.compact
+              return item.fields
+            end
+            var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+            return orderedRecordFieldsForBits(edit layouts, item, module.pointerBits)
+          case None
+            return MirNil
+        end
+      else
+        return MirNil
+    end
+  end
+
+  record PayloadLayout
+    position: Int
+    spelling: String
+    fields: MirSeq<MirField>
+  end
+
+  function llvmPayload(module: LlvmIndex, valueType: MirType, tag: Int64) returns PayloadLayout effects [alloc]
+  do
+    match valueType
+      case MirTypeChoice(name)
+        return unwrapOr(indexedName(module.payloads, payloadKey(name, tag)), PayloadLayout(-1, "", MirNil))
+      else
+        return PayloadLayout(-1, "", MirNil)
+    end
+  end
+
+  function variantName(name: String, tag: Int64) returns String effects [alloc]
+  do
+    return "%spur_var_" + llvmName(name) + "_" + integerText(tag)
+  end
+
+  function llvmSymbolName(module: LlvmIndex, name: String) returns String effects [alloc]
+  do
+    match indexedName(module.exports, name)
+      case Some(exported)
+        return exported
+      case None
+        return "spur_fn_" + llvmName(name)
+    end
+  end
+
+  -- Namespaces disambiguate SPUR references, not the exported C symbol.
+  function llvmForeignName(qualified: String) returns String effects [alloc]
+  do
+    let parts = splitText(qualified, "::")
+    return listGet(parts, listLength(parts) - 1)
+  end
+
+  function resolvedForeignName(module: LlvmIndex, qualified: String) returns String effects [alloc]
+  do
+    match indexedName(module.externAliases, qualified)
+      case Some(linkName)
+        return linkName
+      case None
+        return llvmForeignName(qualified)
+    end
+  end
+
+  function withBareParameters(baseType: String, bareParameters: String) returns String effects [alloc]
+  do
+    if bareParameters == ""
+      return baseType
+    end
+    return baseType + " " + bareParameters
+  end
+
+  function llvmRecordBodyForBits(edit layouts: LlvmLayouts, item: MirRecordDeclaration, bits: Int) returns String
+    effects [alloc]
+  do
+    let physical = recordPhysicalLayoutForBits(edit layouts, item, bits)
+    var parts: List<String> = listNew()
+    var cursor = physical.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.padBefore > 0
+            listPush(edit parts, "[" + integerText(field.padBefore) + " x i8]")
+          end
+          listPush(edit parts, llvmTypeForBits(field.valueType, bits))
+          cursor = unbox(tail)
+      end
+    end
+    if physical.tailPad > 0
+      listPush(edit parts, "[" + integerText(physical.tailPad) + " x i8]")
+    end
+    return "{ " + joinText(parts, ", ") + " }"
+  end
+
+  function llvmRecordFieldIndex(module: LlvmIndex, valueType: MirType, name: String) returns Int effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(recordName)
+        match indexedName(module.records, recordName)
+          case Some(item)
+            var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+            let physical = recordPhysicalLayoutForBits(edit layouts, item, module.pointerBits)
+            var cursor = physical.fields
+            while true
+              match cursor
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  let field = unbox(head)
+                  if field.name == name
+                    return field.llvmIndex
+                  end
+                  cursor = unbox(tail)
+              end
+            end
+            return -1
+          case None
+            return -1
+        end
+      else
+        return -1
+    end
+  end
+end

@@ -1,0 +1,373 @@
+namespace shell.native_laws
+  use kernels::scan
+
+  use backends::formal::laws
+
+  use frontend::flat_check::graph
+
+  use types::diag
+
+  use diag::render
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::program
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use shell::outcome
+
+  use shell::law_tests
+
+  use shell::native_tests
+
+  use shell::native_law_program
+
+  use shell::native_law_support
+
+  use shell::native_law_text
+
+  -- Sources in which most selected laws are ordinary functions, so that the
+  -- native test program checks them along with the tests. `lawNames` are those
+  -- laws and `remainingNames` the selected ones that still need the interpreter.
+  record NativeLawPlan
+    files: List<SourceFile>
+    tests: List<NativeTest>
+    lawNames: List<String>
+    remainingNames: List<String>
+  end
+
+  private record PlannedLaw
+    fileIndex: Int
+    lawName: String
+    functionName: String
+    text: String
+  end
+
+  private function hasErrors(diagnostics: List<Diagnostic>) returns Bool
+  do
+    for index in 0..listLength(diagnostics)
+      if listGet(diagnostics, index).severity == SeverityError
+        return true
+      end
+    end
+    return false
+  end
+
+  -- The texts of `files`, each parsed into `parser`. Nothing when a file doesn't parse: compiling the
+  -- tests reports why.
+  private function parsedSources(edit parser: FlatParser, files: List<SourceFile>) returns List<String> effects [alloc]
+  do
+    var sources: List<String> = listNew()
+    for index in 0..listLength(files)
+      let source = listGet(files, index).text
+      let _ = parseFile(edit parser, source, index as UInt32)
+      if hasErrors(parser.diagnostics)
+        return listNew()
+      end
+      listPush(edit sources, source)
+    end
+    return sources
+  end
+
+  -- Pushes the full names of the selected laws among `items`, a list in the namespace `space`.
+  private function collectLaws(edit names: List<String>, parser: FlatParser, items: LawItems) effects [alloc]
+  do
+    for position in 0..childListLength(parser.tree, items.list)
+      let node = nodeAt(parser.tree, childAt(parser.tree, items.list, position))
+      if nodeTag(node) == tagNamespace()
+        let space = joinedName(parser, items.space, leftOf(node))
+        collectLaws(edit names, parser, LawItems(rightOf(node), space, items.selection))
+      else if nodeTag(node) == tagLaw()
+        let name = symbolText(parser.lexer.names, leftOf(node))
+        let qualified = nameWithin(items.space, name)
+        if lawMatches(qualified, items.selection)
+          listPush(edit names, qualified)
+        end
+      end
+    end
+  end
+
+  -- The words of a filter. Each comes from a namespace or the name of a law, so a file with a law
+  -- that matches holds them all.
+  private function filterWords(filterPattern: String) returns List<String> effects [alloc]
+  do
+    var found: List<String> = listNew()
+    var start = 0
+    for index in 0..stringLength(filterPattern) + 1
+      if not isIdentifierContinueAscii(byteAt(filterPattern, index))
+        if index > start
+          listPush(edit found, stringSlice(filterPattern, start, index))
+        end
+        start = index + 1
+      end
+    end
+    return found
+  end
+
+  private function filesHolding(files: List<SourceFile>, wanted: List<String>) returns List<SourceFile> effects [alloc]
+  do
+    var found: List<SourceFile> = listNew()
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      var isWhole = true
+      for position in 0..listLength(wanted)
+        isWhole = isWhole and containsText(file.text, listGet(wanted, position))
+      end
+      if isWhole
+        listPush(edit found, file)
+      end
+    end
+    return found
+  end
+
+  -- False when no law in `files` matches a filter. To see that takes only the few files that hold its
+  -- words, and most filters are for tests. A file that doesn't parse may hold anything.
+  private function mayMatchLaw(files: List<SourceFile>, selection: LawSelection) returns Bool effects [alloc]
+  do
+    if selection.filterPattern == ""
+      return true
+    end
+    var wanted = listClone(filterWords(selection.filterPattern))
+    listPush(edit wanted, "law")
+    let candidates = filesHolding(files, wanted)
+    if listLength(candidates) == 0
+      return false
+    end
+    var parser = newProgramParser()
+    let sources = parsedSources(edit parser, candidates)
+    return listLength(sources) < listLength(candidates) or listLength(selectedNames(parser, selection, 0)) > 0
+  end
+
+  private record LawItems
+    list: Int
+    space: String
+    selection: LawSelection
+  end
+
+  private function selectedNames(parser: FlatParser, selection: LawSelection, fileLimit: Int) returns List<String> effects [alloc]
+  do
+    let limit = if fileLimit > 0 and fileLimit < listLength(parser.files)
+      fileLimit
+    else
+      listLength(parser.files)
+    end
+    var names: List<String> = listNew()
+    for index in 0..limit
+      collectLaws(edit names, parser, LawItems(listGet(parser.files, index).items, "", selection))
+    end
+    return names
+  end
+
+  private function inNamespace(space: String, text: String) returns String effects [alloc]
+  do
+    if space == ""
+      return text
+    end
+    return "namespace " + space + "\n" + text + "end\n"
+  end
+
+  -- The selected laws that can run without the interpreter, in source order. The new functions stand
+  -- in the namespace of their law and in its file, so names in them mean what they mean in the law.
+  private function programLaws(edit program: LawProgram, selection: LawSelection, fileLimit: Int) returns List<PlannedLaw>
+    effects [alloc]
+  do
+    let limit = if fileLimit > 0 and fileLimit < program.index.programFiles
+      fileLimit
+    else
+      program.index.programFiles
+    end
+    var laws: List<PlannedLaw> = listNew()
+    for file in 0..limit
+      let rows = listGet(program.index.files, file)
+      for declaration in rows.firstDeclaration..rows.endDeclaration
+        let row = listGet(program.index.declarations, declaration)
+        if declarationKind(row) != declaredLaw()
+          continue
+        end
+        let name = pathName(program.index.types, row.path, "::")
+        if not lawMatches(name, selection)
+          continue
+        end
+        let number = listLength(laws)
+        match lawSource(edit program, shell::native_law_text::LawSite(declaration, name, number))
+          case Some(text)
+            let parent = pathParent(program.index, row.path)
+            let space = pathName(program.index.types, parent, "::")
+            let called = nameWithin(space, "spurNativeLaw" + integerText(number))
+            let placed = inNamespace(pathName(program.index.types, parent, "."), text)
+            listPush(edit laws, PlannedLaw(file, name, called, placed))
+          case None
+        end
+      end
+    end
+    return laws
+  end
+
+  private function selectedPlan(
+    files: List<SourceFile>,
+    laws: List<PlannedLaw>,
+    selectedNames: List<String>
+  ) returns NativeLawPlan
+    effects [alloc]
+  do
+    var additions: List<String> = listNew()
+    for _ in 0..listLength(files)
+      listPush(edit additions, "")
+    end
+    var plan = NativeLawPlan(listNew(), listNew(), listNew(), listNew())
+    for index in 0..listLength(laws)
+      let law = listGet(laws, index)
+      listPush(edit plan.lawNames, law.lawName)
+      listPush(edit plan.tests, NativeTest("law " + law.lawName, law.functionName))
+      let updatedValue = listGet(additions, law.fileIndex) + law.text
+      listSet(edit additions, law.fileIndex, updatedValue)
+    end
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      let added = listGet(additions, index)
+      if added == ""
+        listPush(edit plan.files, file)
+      else
+        listPush(edit plan.files, SourceFile(file.name, file.text + "\n" + added))
+      end
+    end
+    if listLength(laws) > 0
+      listPush(edit plan.files, lawSupportFile())
+    end
+    for index in 0..listLength(selectedNames)
+      let name = listGet(selectedNames, index)
+      if not listHas(plan.lawNames, name)
+        listPush(edit plan.remainingNames, name)
+      end
+    end
+    return plan
+  end
+
+  -- Turns every law that matches `filterPattern` into a native test function,
+  -- save those that take or call something only the interpreter knows. The new
+  -- functions come after the last line of a file, so positions in it stay true.
+  function planNativeLaws(files: List<SourceFile>, filterPattern: String) returns NativeLawPlan effects [alloc]
+  do
+    return planNativeLawsInFiles(files, filterPattern, 0)
+  end
+
+  function planNativeLawsInFiles(files: List<SourceFile>, filterPattern: String, fileLimit: Int) returns NativeLawPlan
+    effects [alloc]
+  do
+    let limit = if fileLimit > 0 and fileLimit < listLength(files)
+      fileLimit
+    else
+      listLength(files)
+    end
+    var targetFiles: List<SourceFile> = listNew()
+    for index in 0..limit
+      listPush(edit targetFiles, listGet(files, index))
+    end
+    let unplanned: List<PlannedLaw> = listNew()
+    let selection = LawSelection(filterPattern, listNew())
+    if not filesMentionLaw(targetFiles) or not mayMatchLaw(targetFiles, selection)
+      return selectedPlan(files, unplanned, listNew())
+    end
+    var parser = newProgramParser()
+    let sources = parsedSources(edit parser, files)
+    if listLength(sources) < listLength(files)
+      return selectedPlan(files, unplanned, listNew())
+    end
+    let names = selectedNames(parser, selection, limit)
+    if listLength(names) == 0
+      return selectedPlan(files, unplanned, names)
+    end
+    var program = openLawProgram(take parser, listClone(sources))
+    if hasErrors(programReports(program.index))
+      return selectedPlan(files, unplanned, names)
+    end
+    let laws = programLaws(edit program, selection, limit)
+    return selectedPlan(files, laws, names)
+  end
+
+  test "a filter reads only the files that may hold a matching law" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("numbers.spur", "namespace demo.numbers\n  law\tstays(value: Int)\n    ensures value == value\n  end\nend\n"))
+    listPush(edit files, SourceFile("nested.spur", "namespace demo\n  namespace inner\n    law holds(value: Int)\n      ensures value == value\n    end\n  end\nend\n"))
+    listPush(edit files, SourceFile("plain.spur", "-- No law is in demo::plain.\nnamespace demo.plain\n  test \"stands\" do\n  end\nend\n"))
+    let matching = splitText("|demo::|mbers::st|demo::numbers::stays|demo::inner::holds|r::h|holds|::", "|")
+    for index in 0..listLength(matching)
+      assert(mayMatchLaw(files, LawSelection(listGet(matching, index), listNew())))
+    end
+    let others = splitText("demo::plain::stands|demo::numbers::holds|stays::|absent|law demo", "|")
+    for index in 0..listLength(others)
+      assert(not mayMatchLaw(files, LawSelection(listGet(others, index), listNew())))
+    end
+    listPush(edit files, SourceFile("broken.spur", "namespace absent\n  law\nend\n"))
+    assert(mayMatchLaw(files, LawSelection("absent", listNew())))
+    assertEq(joinText(planNativeLaws(files, "demo::numbers").remainingNames, " "), "")
+  end
+
+  -- The matching tests of `plan.files` followed by its laws: what
+  -- `nativeTest` compiles.
+  function planTestsAndLaws(plan: NativeLawPlan, filterPattern: String) returns NativeTestPlan effects [alloc]
+  do
+    return planTestsAndLawsInFiles(plan, filterPattern, 0)
+  end
+
+  function planTestsAndLawsInFiles(plan: NativeLawPlan, filterPattern: String, fileLimit: Int) returns NativeTestPlan
+    effects [alloc]
+  do
+    let planned = planNativeTestsInFiles(plan.files, filterPattern, fileLimit)
+    var tests: List<NativeTest> = listNew()
+    for index in 0..listLength(planned.tests)
+      listPush(edit tests, listGet(planned.tests, index))
+    end
+    for index in 0..listLength(plan.tests)
+      listPush(edit tests, listGet(plan.tests, index))
+    end
+    return NativeTestPlan(planned.files, tests)
+  end
+
+  -- The selected laws that `plan` leaves to the interpreter.
+  function remainingLawNames(plan: NativeLawPlan) returns List<String> effects [alloc]
+  do
+    return listClone(plan.remainingNames)
+  end
+
+  -- Runs the matching laws that aren't in `skipNames` through the interpreter.
+  function runRemainingModuleLaws(
+    program: OrderedProgram,
+    filterPattern: String,
+    skipNames: List<String>
+  ) returns ShellOutcome
+    effects [alloc]
+  do
+    return runSelectedLaws(program, LawSelection(filterPattern, skipNames), defaultLawTestOptions())
+  end
+
+  -- Runs matching laws not in `selection.skipNames` using `PropertyTestOptions` and the
+  -- `.spur-cache/regressions/` disk cache (unless `options.noCache` is set).
+  function runRemainingModuleLawsWithOptions(
+    program: OrderedProgram,
+    selection: LawSelection,
+    options: prove::property_regression::PropertyTestOptions
+  ) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    return runSelectedLawsWithDiskCache(program, selection, options)
+  end
+end

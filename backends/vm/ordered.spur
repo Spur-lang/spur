@@ -1,0 +1,429 @@
+namespace backends.vm.lists
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::containers
+
+  use backends::vm::shared_ops
+
+  use types::bc
+
+  use types::span
+
+  use kernels::seq
+
+  use util::text
+
+  -- A Set is a Map of units and a Queue is a List read from the front, so most
+  -- operations need only their shared name.
+  function vmOrderedSymbol(symbol: String) returns String effects [alloc]
+  do
+    if startsWith(symbol, "spur_runtime_queue_")
+      return "spur_runtime_list_" + stringSlice(symbol, 19, stringLength(symbol))
+    end
+    if not startsWith(symbol, "spur_runtime_set_")
+      return symbol
+    end
+    if symbol == "spur_runtime_set_contains"
+      return "spur_runtime_map_has"
+    end
+    if symbol == "spur_runtime_set_get_at"
+      return "spur_runtime_map_key_at"
+    end
+    return "spur_runtime_map_" + stringSlice(symbol, 17, stringLength(symbol))
+  end
+
+  function vmMapMutate(edit heap: VmHeap, edit sharedTable: VmSharedTable, call: VmHeapCall) returns VmResult
+    effects [alloc]
+  do
+    let symbol = vmHeapSymbol(call.operation)
+    match listGet(call.items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        let value = vmSlotValue(heap, handle)
+        match value
+          case VmMap(keys, values)
+            if listLength(call.items) < 2
+              return vmFault(Contract)
+            end
+            let key = listGet(call.items, 1)
+            let index = vmMapIndex(keys, key)
+            let isShared = listGet(heap.references, slot.storage) > 1
+            if symbol == "spur_runtime_map_remove"
+              if index < 0
+                return VmSuccess(VmBool(false))
+              end
+              var keptKeys: List<VmValue> = listNew()
+              var keptValues: List<VmValue> = listNew()
+              for cursor in 0..listLength(keys)
+                if cursor != index
+                  let nextKey = listGet(keys, cursor)
+                  let nextValue = listGet(values, cursor)
+                  if isShared
+                    listPush(edit keptKeys, vmSnapshot(edit heap, edit sharedTable, nextKey))
+                    listPush(edit keptValues, vmSnapshot(edit heap, edit sharedTable, nextValue))
+                  else
+                    listPush(edit keptKeys, nextKey)
+                    listPush(edit keptValues, nextValue)
+                  end
+                end
+              end
+              let removedKey = listGet(keys, index)
+              let removedValue = listGet(values, index)
+              let storage = vmDetachStorage(edit heap, handle)
+              listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapOther, VmMap(keptKeys, keptValues), 0))
+              if not isShared
+                vmReleaseValue(edit heap, edit sharedTable, removedKey)
+                vmReleaseValue(edit heap, edit sharedTable, removedValue)
+              end
+              return VmSuccess(VmBool(true))
+            end
+            if symbol == "spur_runtime_map_set" and listLength(call.items) == 3
+              let item = listGet(call.items, 2)
+              if isShared
+                var nextKeys = vmSnapshotList(edit heap, edit sharedTable, keys)
+                var nextValues: List<VmValue> = listNew()
+                for cursor in 0..listLength(values)
+                  if cursor == index
+                    listPush(edit nextValues, item)
+                  else
+                    listPush(edit nextValues, vmSnapshot(edit heap, edit sharedTable, listGet(values, cursor)))
+                  end
+                end
+                if index < 0
+                  listPush(edit nextKeys, key)
+                  listPush(edit nextValues, item)
+                else
+                  vmReleaseValue(edit heap, edit sharedTable, key)
+                end
+                let storage = vmDetachStorage(edit heap, handle)
+                listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapOther, VmMap(nextKeys, nextValues), 0))
+                return VmSuccess(vmNumber(1, BytecodeInt64))
+              end
+              var nextKeys = listClone(keys)
+              var nextValues = listClone(values)
+              var previous = VmUnit
+              if index < 0
+                listPush(edit nextKeys, key)
+                listPush(edit nextValues, item)
+              else
+                previous = listGet(nextValues, index)
+                listSet(edit nextValues, index, item)
+              end
+              listSet(edit heap.slots, handle, VmHeapSlot(slot.storage, VmHeapOther, VmMap(nextKeys, nextValues), 0))
+              if index >= 0
+                vmReleaseValue(edit heap, edit sharedTable, previous)
+                vmReleaseValue(edit heap, edit sharedTable, key)
+              end
+              return VmSuccess(vmNumber(1, BytecodeInt64))
+            end
+            return vmFault(Contract)
+          else
+            return vmFault(Contract)
+        end
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  private function vmInsertItem(edit heap: VmHeap, edit sharedTable: VmSharedTable, items: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    match listGet(items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        let item = listGet(items, 1)
+        match vmSlotValue(heap, handle)
+          case VmMap(keys, values)
+            if vmMapIndex(keys, item) >= 0
+              vmReleaseValue(edit heap, edit sharedTable, item)
+              return VmSuccess(vmNumber(0, BytecodeInt64))
+            end
+            let isShared = listGet(heap.references, slot.storage) > 1
+            var nextKeys = if isShared
+              vmSnapshotList(edit heap, edit sharedTable, keys)
+            else
+              listClone(keys)
+            end
+            var nextValues = if isShared
+              vmSnapshotList(edit heap, edit sharedTable, values)
+            else
+              listClone(values)
+            end
+            listPush(edit nextKeys, item)
+            listPush(edit nextValues, VmUnit)
+            let storage = vmDetachStorage(edit heap, handle)
+            listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapOther, VmMap(nextKeys, nextValues), 0))
+            return VmSuccess(vmNumber(1, BytecodeInt64))
+          else
+            return vmFault(Contract)
+        end
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  -- An empty queue traps before it can detach a shared buffer.
+  -- Uniquely owned queues advance a head index in O(1) and compact geometrically.
+  private function vmQueueFront(edit heap: VmHeap, edit sharedTable: VmSharedTable, call: VmHeapCall) returns VmResult
+    effects [alloc]
+  do
+    let consume = vmHeapSymbol(call.operation) == "spur_runtime_list_pop"
+    match listGet(call.items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        if slot.kind != VmHeapList
+          return vmFault(Contract)
+        end
+        let head = slot.head
+        if not consume
+          let waiting = listGet(heap.listBuffers, handle)
+          if head >= listLength(waiting)
+            return vmFault(Overflow)
+          end
+          return VmSuccess(listGet(waiting, head))
+        end
+        if listGet(heap.references, slot.storage) > 1
+          let waiting = listGet(heap.listBuffers, handle)
+          let total = listLength(waiting)
+          if head >= total
+            return vmFault(Overflow)
+          end
+          var rest: List<VmValue> = listNew()
+          for index in head + 1..total
+            listPush(edit rest, vmSnapshot(edit heap, edit sharedTable, listGet(waiting, index)))
+          end
+          let front = vmSnapshot(edit heap, edit sharedTable, listGet(waiting, head))
+          let storage = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapList, VmUnit, 0))
+          listSet(edit heap.listBuffers, handle, rest)
+          return VmSuccess(front)
+        end
+        var buffer = listGet(heap.listBuffers, handle)
+        listSet(edit heap.listBuffers, handle, heap.emptyItems)
+        let total = listLength(buffer)
+        if head >= total
+          listSet(edit heap.listBuffers, handle, buffer)
+          return vmFault(Overflow)
+        end
+        let front = listGet(buffer, head)
+        listSet(edit buffer, head, VmUnit)
+        var nextHead = head + 1
+        if nextHead == total
+          listTruncate(edit buffer, 0)
+          nextHead = 0
+        else if nextHead >= 64 and nextHead * 2 >= total
+          var compacted: List<VmValue> = listNew()
+          for index in nextHead..total
+            listPush(edit compacted, listGet(buffer, index))
+          end
+          buffer = compacted
+          nextHead = 0
+        end
+        listSet(edit heap.slots, handle, VmHeapSlot(slot.storage, VmHeapList, VmUnit, nextHead))
+        listSet(edit heap.listBuffers, handle, buffer)
+        return VmSuccess(front)
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  function vmOrderedOperation(edit heap: VmHeap, edit sharedTable: VmSharedTable, call: VmHeapCall) returns VmResult
+    effects [alloc]
+  do
+    let symbol = vmHeapSymbol(call.operation)
+    if symbol != "spur_runtime_map_insert"
+      return vmQueueFront(edit heap, edit sharedTable, call)
+    end
+    if listLength(call.items) == 2
+      return vmInsertItem(edit heap, edit sharedTable, call.items)
+    end
+    return vmFault(Contract)
+  end
+
+  function vmListPushOperation(edit heap: VmHeap, edit sharedTable: VmSharedTable, items: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    match listGet(items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        if slot.kind != VmHeapList
+          return vmFault(Contract)
+        end
+        let added = listGet(items, 1)
+        if listGet(heap.references, slot.storage) > 1
+          let existing = listGet(heap.listBuffers, handle)
+          var copied: List<VmValue> = listNew()
+          for index in slot.head..listLength(existing)
+            listPush(edit copied, vmSnapshot(edit heap, edit sharedTable, listGet(existing, index)))
+          end
+          let size = listPush(edit copied, added)
+          let storage = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapList, VmUnit, 0))
+          listSet(edit heap.listBuffers, handle, copied)
+          return VmSuccess(vmNumber(size as Int128, BytecodeInt64))
+        end
+        var buffer = listGet(heap.listBuffers, handle)
+        listSet(edit heap.listBuffers, handle, heap.emptyItems)
+        let size = listPush(edit buffer, added) - slot.head
+        listSet(edit heap.listBuffers, handle, buffer)
+        return VmSuccess(vmNumber(size as Int128, BytecodeInt64))
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  function vmListSetOperation(edit heap: VmHeap, edit sharedTable: VmSharedTable, items: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    match listGet(items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        if slot.kind != VmHeapList
+          return vmFault(Contract)
+        end
+        let position = vmIndex(listGet(items, 1))
+        let replacement = listGet(items, 2)
+        if listGet(heap.references, slot.storage) > 1
+          let existing = listGet(heap.listBuffers, handle)
+          let length = listLength(existing)
+          if not indexInBounds(length, position)
+            vmReleaseValue(edit heap, edit sharedTable, replacement)
+            return VmSuccess(VmBool(false))
+          end
+          var copied: List<VmValue> = listNew()
+          for index in 0..length
+            if index == position
+              listPush(edit copied, replacement)
+            else
+              let cloned = vmSnapshot(edit heap, edit sharedTable, listGet(existing, index))
+              listPush(edit copied, cloned)
+            end
+          end
+          let _ = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.listBuffers, handle, copied)
+          return VmSuccess(VmBool(true))
+        end
+        var buffer = listGet(heap.listBuffers, handle)
+        listSet(edit heap.listBuffers, handle, heap.emptyItems)
+        if not indexInBounds(listLength(buffer), position)
+          listSet(edit heap.listBuffers, handle, buffer)
+          vmReleaseValue(edit heap, edit sharedTable, replacement)
+          return VmSuccess(VmBool(false))
+        end
+        let previous = listGet(buffer, position)
+        listSet(edit buffer, position, replacement)
+        listSet(edit heap.listBuffers, handle, buffer)
+        vmReleaseValue(edit heap, edit sharedTable, previous)
+        return VmSuccess(VmBool(true))
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  function vmListPopOperation(edit heap: VmHeap, edit sharedTable: VmSharedTable, call: VmHeapCall) returns VmResult
+    effects [alloc]
+  do
+    let symbol = vmHeapSymbol(call.operation)
+    let optionName = stringSlice(symbol, 10, stringLength(symbol))
+    match listGet(call.items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        if slot.kind != VmHeapList
+          return vmFault(Contract)
+        end
+        if listGet(heap.references, slot.storage) > 1
+          let existing = listGet(heap.listBuffers, handle)
+          let size = listLength(existing)
+          if size == 0
+            return VmSuccess(VmChoice(optionName, 0, listNew()))
+          end
+          var kept: List<VmValue> = listNew()
+          for index in 0..size - 1
+            listPush(edit kept, vmSnapshot(edit heap, edit sharedTable, listGet(existing, index)))
+          end
+          let popped = vmSnapshot(edit heap, edit sharedTable, listGet(existing, size - 1))
+          let _ = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.listBuffers, handle, kept)
+          var payload: List<VmValue> = listNew()
+          listPush(edit payload, popped)
+          return VmSuccess(VmChoice(optionName, 1, payload))
+        end
+        var buffer = listGet(heap.listBuffers, handle)
+        listSet(edit heap.listBuffers, handle, heap.emptyItems)
+        let popped = match listPop(edit buffer)
+          case Some(element)
+            element
+          case None
+            listSet(edit heap.listBuffers, handle, buffer)
+            return VmSuccess(VmChoice(optionName, 0, listNew()))
+        end
+        listSet(edit heap.listBuffers, handle, buffer)
+        var payload: List<VmValue> = listNew()
+        listPush(edit payload, popped)
+        return VmSuccess(VmChoice(optionName, 1, payload))
+      else
+        return vmFault(Contract)
+    end
+  end
+
+  function vmListTruncateOperation(
+    edit heap: VmHeap,
+    edit sharedTable: VmSharedTable,
+    items: List<VmValue>
+  ) returns VmResult
+    effects [alloc]
+  do
+    if listLength(items) < 2
+      return vmFault(Contract)
+    end
+    match listGet(items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        if slot.kind != VmHeapList
+          return vmFault(Contract)
+        end
+        let lengthValue = listGet(items, 1)
+        if vmNegative(lengthValue)
+          return vmFault(Bounds)
+        end
+        let targetLength = vmIndex(lengthValue)
+        if targetLength < 0
+          return vmFault(Bounds)
+        end
+        if listGet(heap.references, slot.storage) > 1
+          let existing = listGet(heap.listBuffers, handle)
+          if targetLength >= listLength(existing)
+            return VmSuccess(VmUnit)
+          end
+          var kept: List<VmValue> = listNew()
+          for index in 0..targetLength
+            listPush(edit kept, vmSnapshot(edit heap, edit sharedTable, listGet(existing, index)))
+          end
+          let _ = vmDetachStorage(edit heap, handle)
+          listSet(edit heap.listBuffers, handle, kept)
+          return VmSuccess(VmUnit)
+        end
+        var buffer = listGet(heap.listBuffers, handle)
+        listSet(edit heap.listBuffers, handle, heap.emptyItems)
+        let size = listLength(buffer)
+        if targetLength >= size
+          listSet(edit heap.listBuffers, handle, buffer)
+          return VmSuccess(VmUnit)
+        end
+        var removed: List<VmValue> = listNew()
+        for index in targetLength..size
+          listPush(edit removed, listGet(buffer, index))
+        end
+        listTruncate(edit buffer, targetLength)
+        listSet(edit heap.listBuffers, handle, buffer)
+        for index in 0..listLength(removed)
+          vmReleaseValue(edit heap, edit sharedTable, listGet(removed, index))
+        end
+        return VmSuccess(VmUnit)
+      else
+        return vmFault(Contract)
+    end
+  end
+end

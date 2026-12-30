@@ -1,0 +1,174 @@
+namespace backends.devices.names
+  use types::mir
+
+  use util::text
+
+  choice DeviceLanguage
+    LanguageWgsl
+    LanguageGlsl
+  end
+
+  private function wgslReservedWords() returns List<String> effects [alloc]
+  do
+    let keywords = "alias break case const const_assert continue continuing default diagnostic discard else enable false fn for if let loop override requires return struct switch true var while"
+    let reserved = " NULL Self abstract active alignas alignof as asm asm_fragment async attribute auto await become binding_array cast catch class co_await co_return co_yield coherent column_major common compile compile_fragment concept const_cast consteval constexpr constinit crate debugger decltype delete demote demote_to_helper do dynamic_cast enum explicit export extends extern external fallthrough filter final finally friend from fxgroup get goto groupshared highp impl implements import in inline instanceof interface is layout lowp macro macro_rules match mediump meta mod module move mut mutable namespace new nil noexcept noinline nointerpolation non_coherent noncoherent noperspective null nullptr object of operator package packoffset partition pass patch pixelfragment precise precision premerge priv protected pub public readonly ref regardless register reinterpret_cast require resource restrict self set shared sizeof smooth snorm static static_assert static_cast std subroutine super target template this thread_local throw trait try type typedef typeid typename typeof union unless unorm unsafe unsized use using varying virtual volatile wgsl where with writeonly yield"
+    let predeclared = " array atomic bool f16 f32 i32 mat2x2 mat2x3 mat2x4 mat3x2 mat3x3 mat3x4 mat4x2 mat4x3 mat4x4 ptr sampler sampler_comparison texture_2d u32 vec2 vec3 vec4 bitcast all any select abs acos acosh asin asinh atan atan2 atanh ceil clamp cos cosh countLeadingZeros countOneBits countTrailingZeros cross degrees determinant distance dot exp exp2 extractBits faceForward firstLeadingBit firstTrailingBit floor fma fract frexp insertBits inverseSqrt ldexp length log log2 max min mix modf normalize pow quantizeToF16 radians reflect refract reverseBits round saturate sign sin sinh smoothstep sqrt step tan tanh transpose trunc textureSampleLevel"
+    return words(keywords + reserved + predeclared)
+  end
+
+  private function glslReservedWords() returns List<String> effects [alloc]
+  do
+    let keywords = "active asm atomic_uint attribute bool break bvec2 bvec3 bvec4 buffer case cast centroid class coherent common const continue default discard dmat2 dmat3 dmat4 do double dvec2 dvec3 dvec4 else enum extern external false filter fixed flat float for fvec2 fvec3 fvec4 goto half highp hvec2 hvec3 hvec4 if image2D in inline inout input int interface invariant isampler2D ivec2 ivec3 ivec4 layout long lowp mat2 mat2x2 mat2x3 mat2x4 mat3 mat3x2 mat3x3 mat3x4 mat4 mat4x2 mat4x3 mat4x4 mediump namespace noinline noperspective out output partition patch precise precision public readonly resource restrict return sample sampler sampler1D sampler2D sampler2DArray sampler2DRect sampler2DShadow sampler3D sampler3DRect samplerBuffer samplerCube shared short sizeof smooth static struct subroutine superp switch template texture2D this true typedef uint uniform union unsigned usampler2D using uvec2 uvec3 uvec4 varying vec2 vec3 vec4 void volatile while writeonly"
+    let functions = " abs acos acosh all any asin asinh atan atanh barrier bitCount bitfieldExtract bitfieldInsert bitfieldReverse ceil clamp cos cosh cross dFdx dFdy degrees determinant distance dot equal exp exp2 faceforward findLSB findMSB floatBitsToInt floatBitsToUint floor fma fract frexp fwidth greaterThan greaterThanEqual intBitsToFloat inverse inversesqrt isinf isnan ldexp length lessThan lessThanEqual log log2 main matrixCompMult max min mix mod modf noise1 normalize not notEqual outerProduct pow radians reflect refract round roundEven sign sin sinh smoothstep sqrt step tan tanh texelFetch texture textureGrad textureLod textureSize transpose trunc uaddCarry uintBitsToFloat umulExtended usubBorrow a_pos a_vert u_ctrl u_meta u_params u_view v_uv"
+    return words(keywords + functions)
+  end
+
+  -- Injective spelling of any MIR name as `[A-Za-z0-9_]` without `__` or a trailing `_`.
+  function encodeName(name: String) returns String effects [alloc]
+  do
+    let underscored = joinText(splitText(name, "_"), "_u")
+    let dollars = joinText(splitText(underscored, "$"), "_d")
+    return joinText(splitText(dollars, "."), "_p")
+  end
+
+  -- Two names are the same declaration on the device exactly when their keys are equal.
+  function nameKey(language: DeviceLanguage, name: String) returns String effects [alloc]
+  do
+    let _ = language
+    return name
+  end
+
+  -- Spellings the emitter keeps for itself, or that a device reserves whatever the word.
+  private function reservedName(language: DeviceLanguage, key: String) returns Bool effects [alloc]
+  do
+    if startsWith(key, "_") or endsWith(key, "_") or startsWith(key, "spur_") or containsText(key, "_spur") or containsText(key, "__")
+      return true
+    end
+    if containsText(key, "$") or containsText(key, ".")
+      return true
+    end
+    return language == LanguageGlsl and (startsWith(key, "gl_") or startsWith(key, "webgl_"))
+  end
+
+  -- Source spelling when the device accepts it. Everything the emitter generates starts with
+  -- `spur_` or holds `_spur`, so a user name of that shape is escaped and can never collide.
+  function deviceIdentifier(language: DeviceLanguage, name: String) returns String effects [alloc]
+  do
+    if containsText(name, "::")
+      let parts = splitText(name, "::")
+      var mangled = "spur_ns_"
+      for index in 0..listLength(parts)
+        let part = listGet(parts, index)
+        mangled = mangled + integerText(stringLength(part)) + encodeName(part)
+      end
+      return mangled
+    end
+    let key = nameKey(language, name)
+    let reserved = match language
+      case LanguageWgsl
+        listHas(wgslReservedWords(), key) or startsWith(key, "texture_") or startsWith(key, "vec") or startsWith(key, "mat")
+      case LanguageGlsl
+        listHas(glslReservedWords(), key)
+    end
+    if reserved or reservedName(language, key)
+      return "spur_esc" + encodeName(name)
+    end
+    return name
+  end
+
+  private function decimalDigits(text: String) returns Bool
+  do
+    for index in 0..stringLength(text)
+      let byte = byteAt(text, index)
+      if byte < 48 or byte > 57
+        return false
+      end
+    end
+    return stringLength(text) > 0
+  end
+
+  -- MIR locals: `$checked.<n>` and `$owner<n>` temporaries, `result`, `old$<parameter>`
+  -- snapshots, `<name>$<n>` slots, and plain parameter names.
+  -- The `_spur` suffix already keeps a name clear of every reserved word.
+  function deviceLocalName(language: DeviceLanguage, raw: String) returns String effects [alloc]
+  do
+    if startsWith(raw, "$checked.")
+      return "spur_temp" + listGet(splitText(raw, "."), 1)
+    end
+    if startsWith(raw, "$owner")
+      return "spur_owner" + stringSlice(raw, 6, stringLength(raw))
+    end
+    if raw == "result"
+      return "spur_res"
+    end
+    if startsWith(raw, "old$")
+      return "spur_old_" + encodeName(stringSlice(raw, 4, stringLength(raw)))
+    end
+    let parts = splitText(raw, "$")
+    if listLength(parts) == 2 and decimalDigits(listGet(parts, 1))
+      let name = listGet(parts, 0)
+      if reservedName(language, nameKey(language, name))
+        return "spur_esc" + encodeName(name) + "_spur" + listGet(parts, 1)
+      end
+      return name + "_spur" + listGet(parts, 1)
+    end
+    return deviceIdentifier(language, raw)
+  end
+
+  -- True when `name` has at least one non-empty `::`-separated prefix segment before `suffixLength`.
+  function isValidQualifiedPrefix(name: String, suffixLength: Int) returns Bool
+  do
+    let prefixEnd = stringLength(name) - suffixLength
+    if prefixEnd < 1 or stringByteAt(name, 0) == 58 or stringByteAt(name, prefixEnd - 1) == 58
+      return false
+    end
+    var index = 0
+    while index < prefixEnd
+      if stringByteAt(name, index) == 58
+        if index + 1 >= prefixEnd or stringByteAt(name, index + 1) != 58
+          return false
+        end
+        if index + 2 < prefixEnd and stringByteAt(name, index + 2) == 58
+          return false
+        end
+        index = index + 2
+      else
+        index = index + 1
+      end
+    end
+    return true
+  end
+
+  function gpuIsHostMainName(name: String) returns Bool
+  do
+    return name == "main" or endsWith(name, "::main") and isValidQualifiedPrefix(name, 6)
+  end
+
+  -- Exact `main` first; otherwise unique qualified `<ns>::main` (fails closed on ambiguity).
+  function gpuExactHostMainName(functions: MirSeq<MirFunction>) returns Option<String> effects [alloc]
+  do
+    var cursor = functions
+    var matchCount = 0
+    var matched = ""
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let name = unbox(head).name
+          if name == "main"
+            return Some(name)
+          end
+          if gpuIsHostMainName(name)
+            matchCount = matchCount + 1
+            matched = name
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if matchCount == 1
+      return Some(matched)
+    end
+    return None
+  end
+end

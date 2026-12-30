@@ -1,0 +1,169 @@
+namespace ir.flat_messages
+  use types::mir
+
+  use types::span
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::extern_subsystems
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use ir::flat_emit
+
+  use ir::flat_fibers
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- How a value travels through a channel, which holds one word for each. `stdlib/concurrent` counts on
+  -- this: an `Int` is its own word, and a `String`, `Bytes` or `List` is its handle. All others go in a box.
+  choice MessageForm
+    MessageAbsent
+    MessageNumber
+    MessageHandle
+    MessageBoxed
+  end
+
+  function messageForm(edit state: FlatState, message: Int) returns MessageForm effects [alloc]
+  do
+    return match mirType(edit state, message)
+      case MirTypeUnit
+        MessageAbsent
+      case MirTypeInteger(width)
+        if width == MirInt64
+          MessageNumber
+        else
+          MessageBoxed
+        end
+      case MirTypeString
+        MessageHandle
+      case MirTypeBytes
+        MessageHandle
+      case MirTypeContainer(name, _)
+        if name == "List"
+          MessageHandle
+        else
+          MessageBoxed
+        end
+      else
+        MessageBoxed
+    end
+  end
+
+  -- What the word of a message stands for.
+  private function wordOwner(edit state: FlatState, message: Int) returns MirType effects [alloc]
+  do
+    let plain = mirType(edit state, message)
+    return if messageForm(edit state, message) == MessageBoxed
+      MirTypeOwn(own(plain))
+    else
+      plain
+    end
+  end
+
+  -- The word to send, stored in a fresh local. The table of the `select` owns it until its arm wins,
+  -- so it is an owner that nobody else releases, and the temporary holding local is dropped right away.
+  function sentWord(edit state: FlatState, value: MirExpression, message: Int) returns String effects [alloc]
+  do
+    let form = messageForm(edit state, message)
+    if form == MessageNumber
+      let saved = freshName(edit state, "saved")
+      emitFlat(edit state, MirLet(saved, wordType(), value))
+      return saved
+    end
+    let stored = wordOwner(edit state, message)
+    let content = if form == MessageBoxed
+      MirExpression(MirExpressionOwnNew(own(value)), stored)
+    else
+      value
+    end
+    let name = freshName(edit state, "message")
+    emitFlat(edit state, MirLet(name, stored, content))
+    let owned = runtimeCall(ownedWordSymbol(), oneOperand(localValue(name, stored)), wordType())
+    let saved = freshName(edit state, "saved")
+    emitFlat(edit state, MirLet(saved, wordType(), owned))
+    emitFlat(edit state, MirDrop(PlaceLocal(name, stored)))
+    return saved
+  end
+
+  -- Makes the word the value again, whose owner is then the program.
+  private function adoptedWord(edit state: FlatState, word: MirExpression, message: Int) returns MirExpression effects [alloc]
+  do
+    let stored = wordOwner(edit state, message)
+    return runtimeCall("spur_runtime_share_promote", oneOperand(word), stored)
+  end
+
+  function receivedValue(edit state: FlatState, word: MirExpression, message: Int) returns MirExpression effects [alloc]
+  do
+    let form = messageForm(edit state, message)
+    if form == MessageAbsent
+      return zeroValue(MirTypeUnit)
+    end
+    if form == MessageNumber
+      return word
+    end
+    let adopted = adoptedWord(edit state, word, message)
+    let owner = savedValue(edit state, adopted)
+    if form == MessageHandle
+      return owner
+    end
+    return MirExpression(MirExpressionUnbox(own(owner), false), mirType(edit state, message))
+  end
+
+  -- The statement that releases the word of a message that was not sent. Nothing if it owns nothing.
+  function releasedWord(edit state: FlatState, word: MirExpression, message: Int) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    let form = messageForm(edit state, message)
+    if form == MessageAbsent or form == MessageNumber
+      return MirNil
+    end
+    let name = freshName(edit state, "unsent")
+    let adopted = adoptedWord(edit state, word, message)
+    return MirCons(own(MirLet(name, adopted.valueType, adopted)), own(MirNil))
+  end
+
+  -- Whether an extern `spur_runtime_chan_new` call inside `stdlib::concurrent::channelNew<item>`
+  -- should dispatch to `spur_runtime_chan_new_plain` because `item` travels as a plain word.
+  function isPlainChannelConstructor(edit state: FlatState, externName: String) returns Bool effects [alloc]
+  do
+    if externName != "spur_runtime_chan_new" or state.instance.declaration <= 0 or listLength(state.instance.bindings.values) != 1
+      return false
+    end
+    if frontend::flat_check::table::fileOriginOf(state.index, state.file) != types::span::OriginStdlib
+      return false
+    end
+    let ownerPath = frontend::flat_check::type_text::pathName(state.index.types, listGet(state.index.declarations, state.instance.declaration).path, "::")
+    if ownerPath != "stdlib::concurrent::channelNew"
+      return false
+    end
+    let itemType = listGet(state.instance.bindings.values, 0)
+    let form = messageForm(edit state, itemType)
+    return form == MessageNumber or form == MessageAbsent
+  end
+
+  -- Whether a checked extern declaration is an audited stdlib secret-handling bridge.
+  function isSecretTrustedExtern(state: FlatState, row: DeclarationRow) returns Bool effects [alloc]
+  do
+    if fileOriginOf(state.index, state.file) != OriginStdlib or declarationHas(row, declarationLinkName())
+      return false
+    end
+    let shortName = symbolName(state.index, pathSymbol(state.index, row.path))
+    return match subsystemOf(shortName)
+      case Some(subsystem)
+        handlesSecrets(subsystem)
+      case None
+        false
+    end
+  end
+end

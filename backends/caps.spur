@@ -1,0 +1,347 @@
+namespace backends.caps
+  use kernels::effect
+
+  -- Language target profiles vs execution tiers (`TargetVm` and `TargetLlvm` both realise `native`, plus 5 Wave 1 targets).
+  choice TargetId
+    TargetVm
+    TargetLlvm
+    TargetWasm
+    TargetWasi
+    TargetC11
+    TargetEmbedded
+    TargetTypeScriptDts
+    TargetWgsl
+    TargetGlsl
+    TargetSpirv
+    TargetMsl
+  end
+
+  -- Execution tier, WASM object, emitted C/Rust, managed host bindings, or verified zero-heap devices.
+  choice TargetClass
+    ClassExecutionTier
+    ClassObject
+    ClassEmitted
+    ClassDevice
+  end
+
+  -- `MIR_ABI.md` 4 `TrapStyle = TrapHardware | TrapReturnFault | TrapOutFlag | TrapHostCallback`.
+  choice TrapStyle
+    TrapHardware
+    TrapReturnFault
+    TrapOutFlag
+    TrapHostCallback
+  end
+
+  -- Tiered physical secret scrubbing (`Full | StackOnly | BestEffort | None`).
+  choice SecretScrub
+    ScrubFull
+    ScrubStackOnly
+    ScrubBestEffort
+    ScrubNone
+  end
+
+  -- Authoritative feature vocabulary for secondary-backend capability queries and diagnostics.
+  choice BackendFeature
+    FeatureHeap
+    FeatureList
+    FeatureMap
+    FeatureStringMap
+    FeatureSet
+    FeatureQueue
+    FeaturePool
+    FeatureShared
+    FeatureFibers
+    FeatureOwn
+    FeatureFloatBits
+    FeatureStringFormat
+    FeatureInt128
+    FeatureForeignCalls
+  end
+
+  function targetClass(id: TargetId) returns TargetClass
+  do
+    if id == TargetVm or id == TargetLlvm
+      return ClassExecutionTier
+    else if id == TargetWasm or id == TargetWasi or id == TargetTypeScriptDts
+      return ClassObject
+    else if id == TargetC11 or id == TargetEmbedded
+      return ClassEmitted
+    end
+    return ClassDevice
+  end
+
+  -- The `target(...)` override key for every target profile.
+  function targetOverrideName(id: TargetId) returns String
+  do
+    return match id
+      case TargetVm
+        "native"
+      case TargetLlvm
+        "native"
+      case TargetWasm
+        "wasm"
+      case TargetWasi
+        "wasi"
+      case TargetC11
+        "c"
+      case TargetEmbedded
+        "embedded"
+      case TargetTypeScriptDts
+        "ts-dts"
+      case TargetWgsl
+        "wgsl"
+      case TargetGlsl
+        "glsl"
+      case TargetSpirv
+        "spirv"
+      case TargetMsl
+        "msl"
+    end
+  end
+
+  -- Human-readable target label used in explicit unsupported-feature diagnostics.
+  function targetDisplayName(id: TargetId) returns String
+  do
+    return match id
+      case TargetVm
+        "VM"
+      case TargetLlvm
+        "LLVM"
+      case TargetWasm
+        "WASM"
+      case TargetWasi
+        "WASI"
+      case TargetC11
+        "C11"
+      case TargetEmbedded
+        "Embedded"
+      case TargetTypeScriptDts
+        "TypeScript .d.ts"
+      case TargetWgsl
+        "WGSL"
+      case TargetGlsl
+        "GLSL"
+      case TargetSpirv
+        "SPIR-V"
+      case TargetMsl
+        "MSL"
+    end
+  end
+
+  -- Explicit unsupported-feature diagnostic naming both the backend target and the feature.
+  function unsupportedFeatureDiagnostic(id: TargetId, feature: String) returns String effects [alloc]
+  do
+    return targetDisplayName(id) + " backend does not support " + feature
+  end
+
+  -- `maximumStackBytes` is a Phase 0 frame budget (Stage 0 records no per-target stack limit).
+  record TargetCapabilities
+    id: TargetId
+    hasHeap: Bool
+    hasInt128: Bool
+    hasFloat64: Bool
+    hasCheckedOperations: Bool
+    needsStructuredControlFlow: Bool
+    trapStyle: TrapStyle
+    secretScrub: SecretScrub
+    maximumStackBytes: UInt32
+    targetOverrideKey: String
+    targetOs: String
+  end
+
+  -- One `MIR_ABI.md` 4 preset row per target: the class preset plus the per-target exceptions.
+  function capabilitiesFor(id: TargetId) returns TargetCapabilities
+  do
+    var capabilities = classCapabilities(id)
+    if id == TargetVm
+      capabilities.trapStyle = TrapReturnFault
+      capabilities.secretScrub = ScrubBestEffort
+    else if id == TargetC11
+      capabilities.trapStyle = TrapOutFlag
+      capabilities.secretScrub = ScrubStackOnly
+    else if id == TargetEmbedded
+      capabilities.hasInt128 = false
+      capabilities.trapStyle = TrapOutFlag
+      capabilities.secretScrub = ScrubStackOnly
+      capabilities.maximumStackBytes = 8192
+    else if id == TargetTypeScriptDts
+      capabilities.hasCheckedOperations = false
+      capabilities.trapStyle = TrapHostCallback
+    end
+    return capabilities
+  end
+
+  -- Authoritative MIR-lowering capabilities for every emitter backend.
+  function emitterCapabilitiesFor(id: TargetId) returns TargetCapabilities
+  do
+    if id == TargetWasm or id == TargetWasi or id == TargetTypeScriptDts
+      var capabilities = capabilitiesFor(id)
+      capabilities.hasCheckedOperations = true
+      return capabilities
+    end
+    if id == TargetC11
+      var capabilities = capabilitiesFor(TargetLlvm)
+      capabilities.id = id
+      capabilities.targetOverrideKey = targetOverrideName(id)
+      capabilities.secretScrub = ScrubStackOnly
+      return capabilities
+    end
+    return capabilitiesFor(id)
+  end
+
+  -- Authoritative feature-support table across all 18 execution/emitter targets.
+  function supportsFeature(id: TargetId, feature: BackendFeature) returns Bool
+  do
+    let classKind = targetClass(id)
+    if classKind == ClassExecutionTier
+      return true
+    end
+    if classKind == ClassDevice or id == TargetEmbedded
+      return false
+    end
+    if feature == FeatureSet or feature == FeatureQueue or feature == FeaturePool or feature == FeatureShared
+      return false
+    end
+    if feature == FeatureFibers
+      return id == TargetWasm
+    end
+    return true
+  end
+
+  -- What `kernels::effect` decides by: hosted targets allow every effect, PLC/embedded only `hw`, GPU none.
+  function executionKind(id: TargetId) returns ExecutionTargetKind
+  do
+    if id == TargetEmbedded
+      return ExecutionPlc
+    end
+    if targetClass(id) == ClassDevice
+      return ExecutionGpu
+    end
+    return ExecutionHosted
+  end
+
+  -- `MIR_ABI.md` 3 `scrub_secrets`: `ir/secret_lower.spur` inserts scrubs at all.
+  function scrubsSecrets(capabilities: TargetCapabilities) returns Bool
+  do
+    return capabilities.secretScrub != ScrubNone
+  end
+
+  -- Stable numbering for table checks: 0 HardwareTrap, 1 ReturnFault, 2 OutFlag, 3 HostCallback.
+  function trapStyleNumber(style: TrapStyle) returns UInt8
+  do
+    return match style
+      case TrapHardware
+        0
+      case TrapReturnFault
+        1
+      case TrapOutFlag
+        2
+      case TrapHostCallback
+        3
+    end
+  end
+
+  -- 0 Full, 1 StackOnly, 2 None, 3 BestEffort.
+  function secretScrubNumber(scrub: SecretScrub) returns UInt8
+  do
+    return match scrub
+      case ScrubFull
+        0
+      case ScrubStackOnly
+        1
+      case ScrubNone
+        2
+      case ScrubBestEffort
+        3
+    end
+  end
+
+  function boolDigit(flag: Bool) returns Int
+  do
+    if flag
+      return 1
+    end
+    return 0
+  end
+
+  -- Packs the six `MIR_ABI.md` 4 table columns of a row into one decimal code.
+  function capabilitiesRowCode(capabilities: TargetCapabilities) returns Int
+  do
+    let flags = boolDigit(capabilities.hasHeap) * 1000 + boolDigit(capabilities.hasInt128) * 100 + boolDigit(capabilities.hasFloat64) * 10 + boolDigit(capabilities.needsStructuredControlFlow)
+    return flags * 100 + trapStyleNumber(capabilities.trapStyle) as Int * 10 + secretScrubNumber(capabilities.secretScrub) as Int
+  end
+
+  test "backends.caps presets match the MIR_ABI 4 matrix row for row" effects none
+  do
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetVm)), 111013)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetLlvm)), 111000)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetWasm)), 111100)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetWasi)), 111100)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetC11)), 11121)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetEmbedded)), 1121)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetTypeScriptDts)), 111130)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetWgsl)), 122)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetGlsl)), 122)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetSpirv)), 122)
+    assertEq(capabilitiesRowCode(capabilitiesFor(TargetMsl)), 122)
+    assert(capabilitiesFor(TargetVm).hasCheckedOperations and capabilitiesFor(TargetLlvm).hasCheckedOperations)
+    assert(capabilitiesFor(TargetEmbedded).hasCheckedOperations)
+    assert(not capabilitiesFor(TargetTypeScriptDts).hasCheckedOperations)
+    assert(not capabilitiesFor(TargetGlsl).hasCheckedOperations)
+    assert(not capabilitiesFor(TargetSpirv).hasCheckedOperations and not capabilitiesFor(TargetMsl).hasCheckedOperations)
+    assert(capabilitiesFor(TargetLlvm).maximumStackBytes as Int == 8388608 and capabilitiesFor(TargetEmbedded).maximumStackBytes as Int == 8192)
+    assert(capabilitiesFor(TargetWasm).maximumStackBytes as Int == 1048576 and capabilitiesFor(TargetWasi).maximumStackBytes as Int == 1048576)
+    assert(capabilitiesFor(TargetC11).maximumStackBytes as Int == 1048576)
+    assert(capabilitiesFor(TargetWgsl).maximumStackBytes as Int == 16384 and capabilitiesFor(TargetGlsl).maximumStackBytes as Int == 16384)
+    assert(capabilitiesFor(TargetSpirv).maximumStackBytes as Int == 16384 and capabilitiesFor(TargetMsl).maximumStackBytes as Int == 16384)
+  end
+
+  test "backends.caps ids, override keys, tiers, features and hosted flags" effects [alloc]
+  do
+    assertEq(capabilitiesFor(TargetWasm).targetOverrideKey + "," + capabilitiesFor(TargetLlvm).targetOverrideKey, "wasm,native")
+    assertEq(targetOverrideName(TargetC11), "c")
+    assertEq(targetOverrideName(TargetWgsl) + "," + targetOverrideName(TargetGlsl) + "," + targetOverrideName(TargetSpirv) + "," + targetOverrideName(TargetMsl), "wgsl,glsl,spirv,msl")
+    assertEq(targetOverrideName(TargetTypeScriptDts) + "," + targetOverrideName(TargetEmbedded) + "," + targetOverrideName(TargetWasi), "ts-dts,embedded,wasi")
+    assert(effectAllowedOnTarget(executionKind(TargetLlvm), effectAll()) and effectAllowedOnTarget(executionKind(TargetWasm), effectAll()))
+    assert(effectAllowedOnTarget(executionKind(TargetEmbedded), effectSingle(EffectHardware)))
+    assert(not effectAllowedOnTarget(executionKind(TargetEmbedded), effectSingle(EffectConcurrent)) and not effectAllowedOnTarget(executionKind(TargetEmbedded), effectSingle(EffectAllocate)))
+    assert(not effectAllowedOnTarget(executionKind(TargetSpirv), effectSingle(EffectHardware)) and not effectAllowedOnTarget(executionKind(TargetMsl), effectSingle(EffectHardware)))
+    assert(scrubsSecrets(capabilitiesFor(TargetLlvm)) and scrubsSecrets(capabilitiesFor(TargetC11)) and scrubsSecrets(capabilitiesFor(TargetEmbedded)))
+    assert(emitterCapabilitiesFor(TargetWasm).hasCheckedOperations and emitterCapabilitiesFor(TargetWasi).hasCheckedOperations and emitterCapabilitiesFor(TargetTypeScriptDts).hasInt128)
+    assert(emitterCapabilitiesFor(TargetC11).hasHeap)
+    assert(emitterCapabilitiesFor(TargetLlvm).secretScrub == ScrubFull and emitterCapabilitiesFor(TargetC11).secretScrub == ScrubStackOnly)
+    assert(emitterCapabilitiesFor(TargetVm).secretScrub == ScrubBestEffort)
+    assert(supportsFeature(TargetC11, FeatureStringMap) and supportsFeature(TargetWasm, FeatureFibers) and not supportsFeature(TargetWasi, FeatureFibers))
+    assert(not supportsFeature(TargetC11, FeatureSet))
+    assert(not supportsFeature(TargetWasm, FeaturePool) and not supportsFeature(TargetSpirv, FeatureHeap) and not supportsFeature(TargetEmbedded, FeatureHeap))
+    assertEq(unsupportedFeatureDiagnostic(TargetC11, "container `Queue`"), "C11 backend does not support container `Queue`")
+    assertEq(unsupportedFeatureDiagnostic(TargetMsl, "Float64"), "MSL backend does not support Float64")
+    assertEq(trapStyleNumber(TrapHostCallback) as Int, 3)
+  end
+
+  -- Shared `MIR_ABI.md` 4 preset of every target in `id`'s class; `capabilitiesFor` applies the
+  -- per-target exceptions.
+  function classCapabilities(id: TargetId) returns TargetCapabilities
+  do
+    var capabilities = TargetCapabilities(id, false, false, true, true, true, TrapHardware, ScrubNone, 1048576, targetOverrideName(id), "")
+    let classKind = targetClass(id)
+    if classKind == ClassExecutionTier or classKind == ClassObject
+      capabilities.hasHeap = true
+      capabilities.secretScrub = ScrubFull
+    end
+    capabilities.hasInt128 = capabilities.hasHeap or classKind == ClassEmitted
+    if classKind == ClassExecutionTier
+      capabilities.needsStructuredControlFlow = false
+      capabilities.maximumStackBytes = 8388608
+    end
+    if classKind == ClassObject or classKind == ClassDevice
+      capabilities.hasCheckedOperations = false
+    end
+    if classKind == ClassDevice
+      capabilities.hasFloat64 = false
+      capabilities.trapStyle = TrapOutFlag
+      capabilities.maximumStackBytes = 16384
+    end
+    return capabilities
+  end
+end

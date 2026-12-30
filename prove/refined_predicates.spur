@@ -1,0 +1,408 @@
+namespace prove.refined_predicates
+  use types::fir
+  use util::text
+  use frontend::flat::ast
+  use frontend::flat::interner
+  use frontend::flat::kinds
+  use frontend::flat::tags
+  use frontend::flat::tokens
+  use frontend::flat_check::declared_kinds
+  use frontend::flat_check::driver
+  use frontend::flat_check::scalar_types
+  use frontend::flat_check::table
+  use frontend::flat_check::types
+
+  record PredicateBindings
+    selfExpression: FirExpression
+    width: Option<FirIntegerWidth>
+    recordFields: List<String>
+  end
+
+  private function oneOperand(value: FirExpression) returns FirSeq<FirExpression> effects [alloc]
+  do
+    return FirCons(own(value), own(FirNil))
+  end
+
+  private function binaryPrimitive(primitive: FirPrimitive, left: FirExpression, right: FirExpression) returns FirExpression effects [alloc]
+  do
+    let arguments: FirSeq<FirExpression> = FirCons(own(left), own(FirCons(own(right), own(FirNil))))
+    return FirExpressionPrimitive(primitive, arguments)
+  end
+
+  function tryIntegerWidthOf(valueType: FirType) returns Option<FirIntegerWidth>
+  do
+    return match valueType
+      case FirTypeInteger(width)
+        Some(width)
+      else
+        None
+    end
+  end
+
+  function integerWidthOf(valueType: FirType) returns FirIntegerWidth
+  do
+    return match tryIntegerWidthOf(valueType)
+      case Some(width)
+        width
+      case None
+        FirInt64
+    end
+  end
+
+  function checkedNodeTypeOf(program: CheckedFlatProgram, nodeId: Int) returns Int
+  do
+    let slot = nodeId - program.bodies.firstNode
+    if slot >= 0 and slot < listLength(program.bodies.nodeTypes)
+      return listGet(program.bodies.nodeTypes, slot) as Int
+    end
+    return 0
+  end
+
+  function checkedNodeTargetOf(program: CheckedFlatProgram, nodeId: Int) returns Int
+  do
+    let slot = nodeId - program.bodies.firstNode
+    if slot >= 0 and slot < listLength(program.bodies.nodeTargets)
+      return listGet(program.bodies.nodeTargets, slot) as Int
+    end
+    return 0
+  end
+
+  function peeledScalarType(index: FlatIndex, typeId: Int) returns Int
+  do
+    var current = typeId
+    for _ in 0..17
+      if current <= 0 or current < scalarTypeCount()
+        break
+      end
+      let declared = declaredOf(index.types, current)
+      if declared.kind != declaredAlias() and declared.kind != declaredUnit()
+        break
+      end
+      current = listGet(index.declarations, declared.declaration).valueType
+    end
+    return current
+  end
+
+  function tryScalarIntegerWidth(index: FlatIndex, typeId: Int) returns Option<FirIntegerWidth>
+  do
+    let scalar = peeledScalarType(index, typeId)
+    return match scalar
+      case 2
+        Some(FirInt64)
+      case 3
+        Some(FirInt8)
+      case 4
+        Some(FirInt16)
+      case 5
+        Some(FirInt32)
+      case 6
+        Some(FirInt64)
+      case 7
+        Some(FirUInt8)
+      case 8
+        Some(FirUInt16)
+      case 9
+        Some(FirUInt32)
+      case 10
+        Some(FirUInt64)
+      case 20
+        Some(FirInt128)
+      case 21
+        Some(FirUInt128)
+      else
+        None
+    end
+  end
+
+  private function resolveNodeWidth(program: CheckedFlatProgram, nodeId: Int, fallback: Option<FirIntegerWidth>) returns Option<FirIntegerWidth>
+  do
+    let checked = checkedNodeTypeOf(program, nodeId)
+    if checked > 0
+      return tryScalarIntegerWidth(program.index, checked)
+    end
+    return fallback
+  end
+
+  function integerLiteralValue(index: FlatIndex, node: AstNode) returns Option<Int128>
+  do
+    if hasFlag(node, flagWide())
+      let wide = listGet(index.wides, node.links)
+      let limit: UInt128 = 170141183460469231731687303715884105727
+      if hasFlag(node, flagNegative())
+        let negativeLimit: UInt128 = 170141183460469231731687303715884105728
+        if wide > negativeLimit
+          return None
+        end
+        if wide == negativeLimit
+          return Some(0 - (limit as Int128) - 1)
+        end
+        return Some(0 - (wide as Int128))
+      end
+      if wide > limit
+        return None
+      end
+      return Some(wide as Int128)
+    end
+    let magnitude = node.links as Int128
+    return Some(if hasFlag(node, flagNegative())
+      0 - magnitude
+    else
+      magnitude
+    end)
+  end
+
+  function comparisonOfKind(operator: Int) returns Option<FirComparison>
+  do
+    if operator == kindEqualEqual()
+      return Some(FirCompareEqual)
+    end
+    if operator == kindNotEqual()
+      return Some(FirCompareNotEqual)
+    end
+    if operator == kindLess()
+      return Some(FirCompareLess)
+    end
+    if operator == kindLessEqual()
+      return Some(FirCompareLessEqual)
+    end
+    if operator == kindGreater()
+      return Some(FirCompareGreater)
+    end
+    if operator == kindGreaterEqual()
+      return Some(FirCompareGreaterEqual)
+    end
+    return None
+  end
+
+  function integerBinaryPrimitive(operator: Int, width: FirIntegerWidth) returns Option<FirPrimitive>
+  do
+    if operator == kindPlus()
+      return Some(FirPrimitiveAdd(width))
+    end
+    if operator == kindMinus()
+      return Some(FirPrimitiveSubtract(width))
+    end
+    if operator == kindStar()
+      return Some(FirPrimitiveMultiply(width))
+    end
+    if operator == kindSlash()
+      return Some(FirPrimitiveDivide(width))
+    end
+    if operator == kindPercent()
+      return Some(FirPrimitiveRemainder(width))
+    end
+    if operator == kindAmpersand()
+      return Some(FirPrimitiveBitAnd(width))
+    end
+    if operator == kindCaret()
+      return Some(FirPrimitiveBitXor(width))
+    end
+    if operator == kindPipe()
+      return Some(FirPrimitiveBitOr(width))
+    end
+    if operator == kindShiftLeft()
+      return Some(FirPrimitiveShiftLeft(width))
+    end
+    if operator == kindShiftRight()
+      return Some(FirPrimitiveShiftRight(width))
+    end
+    return None
+  end
+
+  private function negateLowered(operand: FirExpression, width: FirIntegerWidth) returns FirExpression effects [alloc]
+  do
+    return match operand
+      case FirExpressionLiteral(literal)
+        match literal
+          case FirLiteralInteger(number, literalWidth)
+            let floor: Int128 = -170141183460469231731687303715884105727
+            if number >= floor
+              FirExpressionLiteral(FirLiteralInteger(0 - number, literalWidth))
+            else
+              FirExpressionPrimitive(FirPrimitiveNegate(width), oneOperand(operand))
+            end
+          else
+            FirExpressionPrimitive(FirPrimitiveNegate(width), oneOperand(operand))
+        end
+      else
+        FirExpressionPrimitive(FirPrimitiveNegate(width), oneOperand(operand))
+    end
+  end
+
+  private function lowerUnaryNode(program: CheckedFlatProgram, nodeId: Int, bindings: PredicateBindings) returns Option<FirExpression> effects [alloc]
+  do
+    let node = nodeAt(program.index.tree, nodeId)
+    let operand = match lowerPredicateNode(program, leftOf(node), bindings)
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let operator = nodeOperator(node)
+    if operator == kindNot()
+      return Some(FirExpressionPrimitive(FirPrimitiveNot, oneOperand(operand)))
+    end
+    let width = match resolveNodeWidth(program, nodeId, bindings.width)
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    if operator == kindMinus()
+      return Some(negateLowered(operand, width))
+    end
+    if operator == kindTilde()
+      return Some(FirExpressionPrimitive(FirPrimitiveBitNot(width), oneOperand(operand)))
+    end
+    return None
+  end
+
+  private function lowerBinaryNode(program: CheckedFlatProgram, nodeId: Int, bindings: PredicateBindings) returns Option<FirExpression> effects [alloc]
+  do
+    let node = nodeAt(program.index.tree, nodeId)
+    let leftId = leftOf(node)
+    let rightId = rightOf(node)
+    let left = match lowerPredicateNode(program, leftId, bindings)
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let right = match lowerPredicateNode(program, rightId, bindings)
+      case Some(value)
+        value
+      case None
+        return None
+    end
+    let operator = nodeOperator(node)
+    if operator == kindAnd()
+      return Some(FirExpressionIfThenElse(own(left), own(right), own(FirExpressionLiteral(FirLiteralBool(false)))))
+    end
+    if operator == kindOr()
+      return Some(FirExpressionIfThenElse(own(left), own(FirExpressionLiteral(FirLiteralBool(true))), own(right)))
+    end
+    if operator == kindIdentifier()
+      return Some(FirExpressionIfThenElse(own(left), own(right), own(FirExpressionLiteral(FirLiteralBool(true)))))
+    end
+    match comparisonOfKind(operator)
+      case Some(comparison)
+        let leftType = checkedNodeTypeOf(program, leftId)
+        let rightType = checkedNodeTypeOf(program, rightId)
+        if leftType > 0 and peeledScalarType(program.index, leftType) == typeBool()
+          if rightType > 0 and peeledScalarType(program.index, rightType) != typeBool()
+            return None
+          end
+          if comparison == FirCompareEqual or comparison == FirCompareNotEqual
+            return Some(binaryPrimitive(FirPrimitiveCompare(comparison, None), left, right))
+          end
+          return None
+        end
+        let leftWidth = match resolveNodeWidth(program, leftId, bindings.width)
+          case Some(found)
+            found
+          case None
+            return None
+        end
+        if rightType > 0 and isNone(tryScalarIntegerWidth(program.index, rightType))
+          return None
+        end
+        return Some(binaryPrimitive(FirPrimitiveCompare(comparison, Some(leftWidth)), left, right))
+      case None
+    end
+    let width = match resolveNodeWidth(program, nodeId, bindings.width)
+      case Some(found)
+        found
+      case None
+        return None
+    end
+    if checkedNodeTypeOf(program, leftId) > 0 and isNone(tryScalarIntegerWidth(program.index, checkedNodeTypeOf(program, leftId)))
+      return None
+    end
+    if checkedNodeTypeOf(program, rightId) > 0 and isNone(tryScalarIntegerWidth(program.index, checkedNodeTypeOf(program, rightId)))
+      return None
+    end
+    return match integerBinaryPrimitive(operator, width)
+      case Some(primitive)
+        Some(binaryPrimitive(primitive, left, right))
+      case None
+        None
+    end
+  end
+
+  function lowerPredicateNode(program: CheckedFlatProgram, nodeId: Int, bindings: PredicateBindings) returns Option<FirExpression> effects [alloc]
+  do
+    if nodeId <= 0
+      return None
+    end
+    let node = nodeAt(program.index.tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagGroup() or tag == tagUnitWrap() or tag == tagArgument()
+      return lowerPredicateNode(program, leftOf(node), bindings)
+    end
+    if tag == tagBool()
+      return Some(FirExpressionLiteral(FirLiteralBool(node.links != 0)))
+    end
+    if tag == tagInteger()
+      let width = match resolveNodeWidth(program, nodeId, bindings.width)
+        case Some(found)
+          found
+        case None
+          return None
+      end
+      return match integerLiteralValue(program.index, node)
+        case Some(number)
+          Some(FirExpressionLiteral(FirLiteralInteger(number, width)))
+        case None
+          None
+      end
+    end
+    if tag == tagName()
+      if hasFlag(node, flagQualified())
+        return None
+      end
+      let name = symbolText(program.index.types.names, rightOf(node))
+      if name == "self"
+        return Some(bindings.selfExpression)
+      end
+      if listHas(bindings.recordFields, name)
+        return Some(FirExpressionField(own(bindings.selfExpression), name))
+      end
+      return None
+    end
+    if tag == tagFieldAccess()
+      return match lowerPredicateNode(program, leftOf(node), bindings)
+        case Some(base)
+          Some(FirExpressionField(own(base), symbolText(program.index.types.names, rightOf(node))))
+        case None
+          None
+      end
+    end
+    if tag == tagUnary()
+      return lowerUnaryNode(program, nodeId, bindings)
+    end
+    if tag == tagBinary()
+      return lowerBinaryNode(program, nodeId, bindings)
+    end
+    if tag == tagCast()
+      let sourceWidth = match resolveNodeWidth(program, leftOf(node), None)
+        case Some(found)
+          found
+        case None
+          return None
+      end
+      let targetWidth = match resolveNodeWidth(program, nodeId, None)
+        case Some(found)
+          found
+        case None
+          return None
+      end
+      return match lowerPredicateNode(program, leftOf(node), bindings)
+        case Some(operand)
+          Some(FirExpressionPrimitive(FirPrimitiveCast(sourceWidth, targetWidth), oneOperand(operand)))
+        case None
+          None
+      end
+    end
+    return None
+  end
+end

@@ -1,0 +1,393 @@
+namespace prove.entail
+  use types::fir
+
+  use prove::terms
+
+  use prove::atoms
+
+  use prove::formula
+
+  use prove::entail_witness
+
+  choice Decision
+    DecisionHolds
+    DecisionFails
+    DecisionOpen
+  end
+
+  record Literal
+    atom: Int
+    isPositive: Bool
+  end
+
+  -- Everything known on one path. The lists are never changed in place: paths
+  -- share them, and `assume` returns a longer copy.
+  record PathFacts
+    constraints: List<Linear>
+    unequal: List<Linear>
+    literals: List<Literal>
+  end
+
+  record EntailQuery
+    table: TermTable
+    facts: PathFacts
+    terms: Linear
+  end
+
+  record FormulaCheck
+    table: TermTable
+    facts: PathFacts
+    formula: Formula
+  end
+
+  record FormulaDecision
+    decision: Decision
+    witnessSteps: List<String>
+  end
+
+  function noFacts() returns PathFacts effects [alloc]
+  do
+    return PathFacts(listNew(), listNew(), listNew())
+  end
+
+  function intervalUpper(table: TermTable, facts: PathFacts, terms: Linear) returns Bound
+  do
+    return intervalUpperFromConstraints(table, facts.constraints, terms)
+  end
+
+  function intervalLower(table: TermTable, facts: PathFacts, terms: Linear) returns Bound effects [alloc]
+  do
+    let opposite = intervalUpper(table, facts, scaledLinear(terms, 0 - 1))
+    return Bound(opposite.isKnown, 0 - opposite.value)
+  end
+
+  -- One query gets a share of what the walk has left. With nothing left, only
+  -- the interval test runs.
+  function entailsAtMostWitness(edit table: TermTable, facts: PathFacts, terms: Linear) returns EntailWitness
+    effects [alloc]
+  do
+    let share = max(min(table.searchBudget, 200000), 0)
+    var search = WitnessSearch(3, share)
+    let witness = searchConstraintsWitness(WitnessGoal(table, facts.constraints, terms), edit search)
+    table.searchBudget = table.searchBudget - share + search.remaining
+    return witness
+  end
+
+  function entailsAtMost(edit table: TermTable, facts: PathFacts, terms: Linear) returns Bool effects [alloc]
+  do
+    return entailsAtMostWitness(edit table, facts, terms).proved
+  end
+
+  function verifyEntailWitness(query: EntailQuery, witness: EntailWitness) returns Bool effects [alloc]
+  do
+    return verifyConstraintsWitness(WitnessGoal(query.table, query.facts.constraints, query.terms), witness)
+  end
+
+  private function knownUnequal(facts: PathFacts, terms: Linear) returns Bool effects [alloc]
+  do
+    let opposite = scaledLinear(terms, 0 - 1)
+    for index in 0..listLength(facts.unequal)
+      let known = listGet(facts.unequal, index)
+      if sameLinear(known, terms) or sameLinear(known, opposite)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function entailsUnequal(edit table: TermTable, facts: PathFacts, terms: Linear) returns Bool effects [alloc]
+  do
+    if knownUnequal(facts, terms) or entailsAtMost(edit table, facts, shiftedLinear(terms, 1))
+      return true
+    end
+    return entailsAtMost(edit table, facts, shiftedLinear(scaledLinear(terms, 0 - 1), 1))
+  end
+
+  private function entailsEqual(edit table: TermTable, facts: PathFacts, terms: Linear) returns Bool effects [alloc]
+  do
+    return entailsAtMost(edit table, facts, terms) and entailsAtMost(edit table, facts, scaledLinear(terms, 0 - 1))
+  end
+
+  private function decidedBy(holds: Bool, fails: Bool) returns Decision
+  do
+    if holds
+      return DecisionHolds
+    end
+    if fails
+      return DecisionFails
+    end
+    return DecisionOpen
+  end
+
+  private function singleStep(tag: String) returns List<String> effects [alloc]
+  do
+    var steps: List<String> = listNew()
+    listPush(edit steps, tag)
+    return steps
+  end
+
+  private function prefixedSteps(tag: String, tail: List<String>) returns List<String> effects [alloc]
+  do
+    var steps: List<String> = listNew()
+    listPush(edit steps, tag)
+    for index in 0..listLength(tail)
+      listPush(edit steps, listGet(tail, index))
+    end
+    return steps
+  end
+
+  private function sliceSteps(steps: List<String>, start: Int, finish: Int) returns List<String> effects [alloc]
+  do
+    var sliced: List<String> = listNew()
+    for index in start..finish
+      listPush(edit sliced, listGet(steps, index))
+    end
+    return sliced
+  end
+
+  -- Decides `formula` and extracts independently checkable witness steps when it holds.
+  function decideWithWitness(edit table: TermTable, facts: PathFacts, formula: Formula) returns FormulaDecision
+    effects [alloc]
+  do
+    match formula
+      case FormulaTrue
+        return FormulaDecision(DecisionHolds, singleStep("true"))
+      case FormulaFalse
+        return FormulaDecision(DecisionFails, listNew())
+      case FormulaAtMost(terms)
+        let witness = entailsAtMostWitness(edit table, facts, terms)
+        if witness.proved
+          return FormulaDecision(DecisionHolds, formatWitnessSteps(witness))
+        end
+        let fails = entailsAtMost(edit table, facts, shiftedLinear(scaledLinear(terms, 0 - 1), 1))
+        return FormulaDecision(decidedBy(false, fails), listNew())
+      case FormulaEqual(terms)
+        let forward = entailsAtMostWitness(edit table, facts, terms)
+        if forward.proved
+          let reverse = entailsAtMostWitness(edit table, facts, scaledLinear(terms, 0 - 1))
+          if reverse.proved
+            var combined = listClone(formatWitnessSteps(forward))
+            listPush(edit combined, "|")
+            let reverseSteps = formatWitnessSteps(reverse)
+            for index in 0..listLength(reverseSteps)
+              listPush(edit combined, listGet(reverseSteps, index))
+            end
+            return FormulaDecision(DecisionHolds, combined)
+          end
+        end
+        return FormulaDecision(decidedBy(false, entailsUnequal(edit table, facts, terms)), listNew())
+      case FormulaUnequal(terms)
+        if knownUnequal(facts, terms)
+          return FormulaDecision(DecisionHolds, singleStep("ne:known"))
+        end
+        let positiveWitness = entailsAtMostWitness(edit table, facts, shiftedLinear(terms, 1))
+        if positiveWitness.proved
+          return FormulaDecision(DecisionHolds, prefixedSteps("ne:pos", formatWitnessSteps(positiveWitness)))
+        end
+        let negativeWitness = entailsAtMostWitness(edit table, facts, shiftedLinear(scaledLinear(terms, 0 - 1), 1))
+        if negativeWitness.proved
+          return FormulaDecision(DecisionHolds, prefixedSteps("ne:neg", formatWitnessSteps(negativeWitness)))
+        end
+        return FormulaDecision(decidedBy(false, entailsEqual(edit table, facts, terms)), listNew())
+      case FormulaAtom(atom, isPositive)
+        for index in 0..listLength(facts.literals)
+          let known = listGet(facts.literals, index)
+          if known.atom == atom
+            let decision = decidedBy(known.isPositive == isPositive, known.isPositive != isPositive)
+            if decision == DecisionHolds
+              return FormulaDecision(decision, singleStep("lit"))
+            end
+            return FormulaDecision(decision, listNew())
+          end
+        end
+        return FormulaDecision(DecisionOpen, listNew())
+    end
+  end
+
+  private function verifyAtMostSteps(query: EntailQuery, steps: List<String>) returns Bool effects [alloc]
+  do
+    return match parseWitnessSteps(steps)
+      case Some(witness)
+        verifyEntailWitness(query, witness)
+      case None
+        false
+    end
+  end
+
+  -- Untrusted verifier for serialized witness steps from `spur.proofs`.
+  -- A forged or stale witness MUST fail verification here and never prove a false goal.
+  function verifyFormulaSteps(check: FormulaCheck, steps: List<String>) returns Bool effects [alloc]
+  do
+    if listLength(steps) == 0
+      return false
+    end
+    return match check.formula
+      case FormulaTrue
+        listLength(steps) == 1 and listGet(steps, 0) == "true"
+      case FormulaFalse
+        false
+      case FormulaAtMost(terms)
+        verifyAtMostSteps(EntailQuery(check.table, check.facts, terms), steps)
+      case FormulaEqual(terms)
+        var splitIndex = -1
+        for index in 0..listLength(steps)
+          if listGet(steps, index) == "|"
+            splitIndex = index
+            break
+          end
+        end
+        if splitIndex <= 0 or splitIndex >= listLength(steps) - 1
+          return false
+        end
+        let leftSteps = sliceSteps(steps, 0, splitIndex)
+        let rightSteps = sliceSteps(steps, splitIndex + 1, listLength(steps))
+        let forwardValid = verifyAtMostSteps(EntailQuery(check.table, check.facts, terms), leftSteps)
+        let reverseValid = verifyAtMostSteps(EntailQuery(check.table, check.facts, scaledLinear(terms, 0 - 1)), rightSteps)
+        forwardValid and reverseValid
+      case FormulaUnequal(terms)
+        let tag = listGet(steps, 0)
+        if tag == "ne:known"
+          listLength(steps) == 1 and knownUnequal(check.facts, terms)
+        else if tag == "ne:pos"
+          verifyAtMostSteps(EntailQuery(check.table, check.facts, shiftedLinear(terms, 1)), sliceSteps(steps, 1, listLength(steps)))
+        else if tag == "ne:neg"
+          verifyAtMostSteps(EntailQuery(check.table, check.facts, shiftedLinear(scaledLinear(terms, 0 - 1), 1)), sliceSteps(steps, 1, listLength(steps)))
+        else
+          false
+        end
+      case FormulaAtom(atom, isPositive)
+        if listLength(steps) != 1 or listGet(steps, 0) != "lit"
+          return false
+        end
+        var matched = false
+        for index in 0..listLength(check.facts.literals)
+          let known = listGet(check.facts.literals, index)
+          if known.atom == atom and known.isPositive == isPositive
+            matched = true
+            break
+          end
+        end
+        matched
+    end
+  end
+
+  function decide(edit table: TermTable, facts: PathFacts, formula: Formula) returns Decision effects [alloc]
+  do
+    return decideWithWitness(edit table, facts, formula).decision
+  end
+
+  private function withConstraint(facts: PathFacts, terms: Linear) returns PathFacts effects [alloc]
+  do
+    if not terms.isExact or listLength(terms.monomials) == 0
+      return facts
+    end
+    var constraints = listClone(facts.constraints)
+    listPush(edit constraints, terms)
+    if knownUnequal(facts, terms)
+      listPush(edit constraints, shiftedLinear(terms, 1))
+    end
+    return PathFacts(constraints, facts.unequal, facts.literals)
+  end
+
+  -- Bounds each atom of a new constraint by the ranges of the others.
+  private function propagated(edit table: TermTable, facts: PathFacts, terms: Linear) returns PathFacts effects [alloc]
+  do
+    let count = listLength(terms.monomials)
+    var known = withConstraint(facts, terms)
+    if not terms.isExact or count < 2 or count > 4
+      return known
+    end
+    for index in 0..count
+      let item = listGet(terms.monomials, index)
+      let alone = scaledLinear(atomLinear(item.atom), item.coefficient)
+      let others = intervalLower(table, known, linearDifference(terms, alone))
+      if others.isKnown
+        match atMostZero(shiftedLinear(alone, others.value))
+          case FormulaAtMost(bound)
+            let current = intervalUpper(table, known, bound)
+            if not current.isKnown or current.value > 0
+              known = withConstraint(known, bound)
+            end
+          else
+        end
+      end
+    end
+    return known
+  end
+
+  -- Sound for any formula: whatever can't be stored is dropped. Callers use
+  -- `decide` first to discard impossible paths.
+  function assume(edit table: TermTable, facts: PathFacts, formula: Formula) returns PathFacts effects [alloc]
+  do
+    match formula
+      case FormulaTrue
+        return facts
+      case FormulaFalse
+        return facts
+      case FormulaAtMost(terms)
+        return propagated(edit table, facts, terms)
+      case FormulaEqual(terms)
+        let above = propagated(edit table, facts, terms)
+        return propagated(edit table, above, scaledLinear(terms, 0 - 1))
+      case FormulaUnequal(terms)
+        if not terms.isExact
+          return facts
+        end
+        let opposite = scaledLinear(terms, 0 - 1)
+        var unequal = listClone(facts.unequal)
+        listPush(edit unequal, terms)
+        var extended = PathFacts(facts.constraints, unequal, facts.literals)
+        if entailsAtMost(edit table, facts, terms)
+          extended = withConstraint(extended, shiftedLinear(terms, 1))
+        end
+        if entailsAtMost(edit table, facts, opposite)
+          extended = withConstraint(extended, shiftedLinear(opposite, 1))
+        end
+        return extended
+      case FormulaAtom(atom, isPositive)
+        var literals = listClone(facts.literals)
+        listPush(edit literals, Literal(atom, isPositive))
+        return PathFacts(facts.constraints, facts.unequal, literals)
+    end
+  end
+
+  -- What `terms` must satisfy to fit `width`. The outer 128-bit limits have no
+  -- formula, so those need a known bound: `None` says it can't be stated.
+  function fitFormulas(edit table: TermTable, facts: PathFacts, reduction: Reduction) returns Option<List<Formula>>
+    effects [alloc]
+  do
+    let range = widthRange(reduction.width)
+    var formulas: List<Formula> = listNew()
+    if range.lower.isKnown
+      listPush(edit formulas, atMost(constantLinear(range.lower.value), reduction.terms))
+    else if not intervalLower(table, facts, reduction.terms).isKnown
+      return None
+    end
+    if range.upper.isKnown
+      listPush(edit formulas, atMost(reduction.terms, constantLinear(range.upper.value)))
+    else if not intervalUpper(table, facts, reduction.terms).isKnown
+      return None
+    end
+    return Some(formulas)
+  end
+
+  record Reduction
+    terms: Linear
+    width: FirIntegerWidth
+  end
+
+  function fitsWidth(edit table: TermTable, facts: PathFacts, reduction: Reduction) returns Bool effects [alloc]
+  do
+    match fitFormulas(edit table, facts, reduction)
+      case Some(formulas)
+        for index in 0..listLength(formulas)
+          if decide(edit table, facts, listGet(formulas, index)) != DecisionHolds
+            return false
+          end
+        end
+        return true
+      case None
+        return false
+    end
+  end
+end

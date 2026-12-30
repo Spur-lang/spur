@@ -1,0 +1,376 @@
+namespace pkg.cli
+  use util::text
+
+  use stdlib::path
+
+  use pkg::lockfile
+
+  use pkg::semver
+
+  use pkg::toml_manifest
+
+  -- Lockfile-to-manifest consistency checks for `--locked` installs, symmetric
+  -- source compatibility checks, cycle detection, and transitive tree formatting.
+  record TreeRenderState
+    packageName: String
+    prefix: String
+    visited: List<String>
+  end
+
+  record DependencyCompatibilityQuery
+    dependency: ManifestDependency
+    baseDirectory: String
+    registryUrl: String
+  end
+
+  function resolveLocalDependencyPath(baseDirectory: String, localPath: String) returns String effects [alloc]
+  do
+    if pathIsAbsolute(localPath) or baseDirectory == "" or baseDirectory == "."
+      return pathNormalize(localPath)
+    end
+    return pathNormalize(pathJoin(baseDirectory, localPath))
+  end
+
+  private function canonicalRegistryUrl(url: String) returns String effects [alloc]
+  do
+    var endOffset = stringLength(url)
+    while endOffset > 0 and byteAt(url, endOffset - 1) == 47
+      endOffset = endOffset - 1
+    end
+    return stringSlice(url, 0, endOffset)
+  end
+
+  function findLockedPackageIndex(packages: List<LockedPackage>, targetName: String) returns Int
+  do
+    for index in 0..listLength(packages)
+      if listGet(packages, index).name == targetName
+        return index
+      end
+    end
+    return -1
+  end
+
+  function findLockedPackageByName(packages: List<LockedPackage>, targetName: String) returns Option<LockedPackage>
+  do
+    let index = findLockedPackageIndex(packages, targetName)
+    if index >= 0
+      return Some(listGet(packages, index))
+    end
+    return None
+  end
+
+  private function staleLockMessage(detail: String) returns String effects [alloc]
+  do
+    return "spur.lock is out of date with spur.toml (" + detail + "); run 'spur pkg install' without --locked to update"
+  end
+
+  function verifyDependencySourceCompatibility(
+    query: DependencyCompatibilityQuery,
+    locked: LockedPackage
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let dependency = query.dependency
+    if dependency.localPath != ""
+      let expectedPath = resolveLocalDependencyPath(query.baseDirectory, dependency.localPath)
+      match locked.source
+        case SourcePath(lockedPath)
+          if pathNormalize(lockedPath) != expectedPath
+            return Err("conflicting local paths for `" + dependency.name + "`: " + lockedPath + " vs " + expectedPath)
+          end
+          return Ok(0)
+        case SourceRegistry(_)
+          return Err("conflicting sources for `" + dependency.name + "`: registry vs path")
+        case SourceGit(_, _)
+          return Err("conflicting sources for `" + dependency.name + "`: git vs path")
+      end
+    end
+    if dependency.gitUrl != ""
+      let parts = splitText(dependency.gitUrl, "#")
+      let expectedUrl = listGet(parts, 0)
+      let expectedRevision = if listLength(parts) > 1
+        listGet(parts, 1)
+      else
+        "main"
+      end
+      match locked.source
+        case SourceGit(lockedUrl, lockedRevision)
+          if lockedUrl != expectedUrl or lockedRevision != expectedRevision
+            return Err("conflicting git source for `" + dependency.name + "`")
+          end
+          return Ok(0)
+        case SourceRegistry(_)
+          return Err("conflicting sources for `" + dependency.name + "`: registry vs git")
+        case SourcePath(_)
+          return Err("conflicting sources for `" + dependency.name + "`: path vs git")
+      end
+    end
+    match locked.source
+      case SourceRegistry(lockedRegistry)
+        if query.registryUrl != "" and canonicalRegistryUrl(lockedRegistry) != canonicalRegistryUrl(query.registryUrl)
+          return Err("conflicting registry URLs for `" + dependency.name + "`: " + lockedRegistry + " vs " + query.registryUrl)
+        end
+        return Ok(0)
+      case SourcePath(_)
+        return Err("conflicting sources for `" + dependency.name + "`: path vs registry")
+      case SourceGit(_, _)
+        return Err("conflicting sources for `" + dependency.name + "`: git vs registry")
+    end
+  end
+
+  function verifyDependencyMatchesLockedWithBase(
+    query: DependencyCompatibilityQuery,
+    locked: LockedPackage
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let _ = try verifyDependencySourceCompatibility(query, locked)
+    let dependency = query.dependency
+    if dependency.gitUrl != "" or dependency.localPath != "" and dependency.versionRange == ""
+      return Ok(0)
+    end
+    let lockedVersion = match parseSemver(locked.version)
+      case Err(_)
+        return Err(staleLockMessage("invalid locked version `" + locked.version + "` for `" + dependency.name + "`"))
+      case Ok(parsed)
+        parsed
+    end
+    let rangeText = if dependency.versionRange != ""
+      dependency.versionRange
+    else
+      "*"
+    end
+    if not semverMatchesRange(lockedVersion, try parseSemverRange(rangeText))
+      return Err(staleLockMessage("locked " + dependency.name + "@" + locked.version + " does not satisfy " + rangeText))
+    end
+    return Ok(0)
+  end
+
+  private function detectCycleVisit(
+    packages: List<LockedPackage>,
+    nodeName: String,
+    edit marks: List<Int>
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let slot = findLockedPackageIndex(packages, nodeName)
+    if slot < 0
+      return Err(staleLockMessage("missing transitive dependency `" + nodeName + "`"))
+    end
+    let state = listGet(marks, slot)
+    if state == 1
+      return Err("dependency cycle detected in spur.lock involving `" + nodeName + "`")
+    end
+    if state == 2
+      return Ok(0)
+    end
+    listSet(edit marks, slot, 1)
+    let entry = listGet(packages, slot)
+    for childIndex in 0..listLength(entry.dependencies)
+      let _ = try detectCycleVisit(packages, listGet(entry.dependencies, childIndex), edit marks)
+    end
+    listSet(edit marks, slot, 2)
+    return Ok(0)
+  end
+
+  function verifyLocalManifestDependencies(
+    entry: LockedPackage,
+    manifest: SpurTomlManifest,
+    lockfile: SpurLockfile
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let localPath = match entry.source
+      case SourcePath(folder)
+        folder
+      else
+        return Ok(0)
+    end
+    if manifest.version != entry.version
+      return Err(staleLockMessage("local package `" + entry.name + "` version changed from " + entry.version + " to " + manifest.version))
+    end
+    var expectedNames: List<String> = listNew()
+    for index in 0..listLength(manifest.dependencies)
+      let child = listGet(manifest.dependencies, index)
+      if not child.isDevelopment
+        if not listHas(expectedNames, child.name)
+          listPush(edit expectedNames, child.name)
+        end
+        if not listHas(entry.dependencies, child.name)
+          return Err(staleLockMessage("local package `" + entry.name + "` dependency `" + child.name + "` missing from spur.lock"))
+        end
+        let childLocked = match findLockedPackageByName(lockfile.packages, child.name)
+          case None
+            return Err(staleLockMessage("missing transitive dependency `" + child.name + "` required by `" + entry.name + "`"))
+          case Some(found)
+            found
+        end
+        let _ = try verifyDependencyMatchesLockedWithBase(DependencyCompatibilityQuery(child, localPath, ""), childLocked)
+      end
+    end
+    for edgeIndex in 0..listLength(entry.dependencies)
+      let lockedEdge = listGet(entry.dependencies, edgeIndex)
+      if not listHas(expectedNames, lockedEdge)
+        return Err(staleLockMessage("local package `" + entry.name + "` has stale dependency edge `" + lockedEdge + "` in spur.lock"))
+      end
+    end
+    return Ok(0)
+  end
+
+  function validateLockfileAgainstManifest(manifest: SpurTomlManifest, lockfile: SpurLockfile) returns Result<Int, String>
+    effects [alloc]
+  do
+    var seenNames: List<String> = listNew()
+    var marks: List<Int> = listNew()
+    for index in 0..listLength(lockfile.packages)
+      let packageName = listGet(lockfile.packages, index).name
+      if listHas(seenNames, packageName)
+        return Err(staleLockMessage("duplicate locked package `" + packageName + "`"))
+      end
+      listPush(edit seenNames, packageName)
+      listPush(edit marks, 0)
+    end
+    var reachable: List<String> = listNew()
+    var queue: List<String> = listNew()
+    for index in 0..listLength(manifest.dependencies)
+      let dependency = listGet(manifest.dependencies, index)
+      let locked = match findLockedPackageByName(lockfile.packages, dependency.name)
+        case None
+          return Err(staleLockMessage("missing dependency `" + dependency.name + "`"))
+        case Some(found)
+          found
+      end
+      let _ = try verifyDependencyMatchesLockedWithBase(DependencyCompatibilityQuery(dependency, ".", ""), locked)
+      let _ = try detectCycleVisit(lockfile.packages, dependency.name, edit marks)
+      if not listHas(reachable, dependency.name)
+        listPush(edit reachable, dependency.name)
+        listPush(edit queue, dependency.name)
+      end
+    end
+    var queueIndex = 0
+    while queueIndex < listLength(queue)
+      let currentName = listGet(queue, queueIndex)
+      queueIndex = queueIndex + 1
+      let entry = match findLockedPackageByName(lockfile.packages, currentName)
+        case None
+          return Err(staleLockMessage("missing transitive dependency `" + currentName + "`"))
+        case Some(found)
+          found
+      end
+      for childIndex in 0..listLength(entry.dependencies)
+        let childName = listGet(entry.dependencies, childIndex)
+        if childName == manifest.name
+          return Err("dependency cycle detected in spur.lock involving `" + currentName + "` and `" + manifest.name + "`")
+        end
+        if findLockedPackageIndex(lockfile.packages, childName) < 0
+          return Err(staleLockMessage("missing transitive dependency `" + childName + "` required by `" + currentName + "`"))
+        end
+        if not listHas(reachable, childName)
+          listPush(edit reachable, childName)
+          listPush(edit queue, childName)
+        end
+      end
+    end
+    for index in 0..listLength(lockfile.packages)
+      let entry = listGet(lockfile.packages, index)
+      if not listHas(reachable, entry.name)
+        return Err(staleLockMessage("stale package `" + entry.name + "` is no longer required"))
+      end
+    end
+    return Ok(0)
+  end
+
+  private function appendLockedTreeChildren(edit lines: List<String>, lockfile: SpurLockfile, state: TreeRenderState)
+    effects [alloc]
+  do
+    let entry = match findLockedPackageByName(lockfile.packages, state.packageName)
+      case None
+        return
+      case Some(found)
+        found
+    end
+    let childCount = listLength(entry.dependencies)
+    for index in 0..childCount
+      let childName = listGet(entry.dependencies, index)
+      let isLast = index + 1 == childCount
+      let branch = if isLast
+        "└── "
+      else
+        "├── "
+      end
+      let childDetail = match findLockedPackageByName(lockfile.packages, childName)
+        case None
+          "(unresolved)"
+        case Some(childEntry)
+          "v" + childEntry.version
+      end
+      if listHas(state.visited, childName)
+        listPush(edit lines, state.prefix + branch + childName + " " + childDetail + " (*)")
+      else
+        listPush(edit lines, state.prefix + branch + childName + " " + childDetail)
+        var nextVisited = listClone(state.visited)
+        listPush(edit nextVisited, childName)
+        let nextPrefix = state.prefix + (if isLast
+          "    "
+        else
+          "│   "
+        end)
+        appendLockedTreeChildren(edit lines, lockfile, TreeRenderState(childName, nextPrefix, nextVisited))
+      end
+    end
+  end
+
+  function renderPackageTreeLines(manifest: SpurTomlManifest, lockfileText: Option<String>) returns List<String>
+    effects [alloc]
+  do
+    let maybeLockfile: Option<SpurLockfile> = match lockfileText
+      case Some(lockText)
+        match parseSpurLockfile(lockText)
+          case Ok(parsed)
+            Some(parsed)
+          case Err(_)
+            None
+        end
+      case None
+        None
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, manifest.name + " v" + manifest.version)
+    let count = listLength(manifest.dependencies)
+    for index in 0..count
+      let dependency = listGet(manifest.dependencies, index)
+      let isLast = index + 1 == count
+      let branch = if isLast
+        "└── "
+      else
+        "├── "
+      end
+      let detail = if dependency.localPath != ""
+        "path:" + dependency.localPath
+      else if dependency.gitUrl != ""
+        "git:" + dependency.gitUrl
+      else
+        dependency.versionRange
+      end
+      let suffix = if dependency.isDevelopment
+        " (dev)"
+      else
+        ""
+      end
+      listPush(edit lines, branch + dependency.name + " " + detail + suffix)
+      match maybeLockfile
+        case Some(lockfile)
+          var visited: List<String> = listNew()
+          listPush(edit visited, manifest.name)
+          listPush(edit visited, dependency.name)
+          appendLockedTreeChildren(edit lines, lockfile, TreeRenderState(dependency.name, if isLast
+            "    "
+          else
+            "│   "
+          end, visited))
+        case None
+      end
+    end
+    return lines
+  end
+end

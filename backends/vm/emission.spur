@@ -1,0 +1,391 @@
+namespace backends.vm.emission
+  use types::mir
+
+  use types::bc
+
+  use types::span
+
+  use util::intern
+
+  record VmLayout
+    name: String
+    tag: Int
+    fields: List<String>
+  end
+
+  record VmTables
+    typesByName: StringInterner
+    layoutStarts: List<Int>
+    layouts: List<VmLayout>
+    typeSizes: List<Int>
+    functions: StringInterner
+    holding: List<Bool>
+  end
+
+  -- A local that must release its containers. `uses` counts the statements up
+  -- to its last use, or is negative when it lives to the end of its scope.
+  record VmOwned
+    slot: UInt32
+    uses: Int
+  end
+
+  record VmEmitter
+    tables: VmTables
+    locals: List<String>
+    code: List<BytecodeInstruction>
+    sites: List<TrapSite>
+    nextSite: Int
+    breakTarget: UInt32
+    continueTarget: UInt32
+    outputs: List<UInt32>
+    owned: List<VmOwned>
+    loopFloor: Int
+    lent: List<String>
+  end
+
+  function vmLookup(names: List<String>, name: String) returns Int
+  do
+    var index = listLength(names)
+    while index > 0
+      index = index - 1
+      if listGet(names, index) == name
+        return index
+      end
+    end
+    return -1
+  end
+
+  function vmSymbolIndex(table: StringInterner, name: String) returns Int
+  do
+    return match tryInternId(table, name)
+      case Some(identifier)
+        identifier.value as Int
+      case None
+        -1
+    end
+  end
+
+  function vmTypeIndex(edit tables: VmTables, name: String) returns UInt32 effects [alloc]
+  do
+    return internName(edit tables.typesByName, name).value
+  end
+
+  function vmFieldNames(fields: MirSeq<MirField>) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit names, unbox(head).name)
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  function vmTables(edit tables: VmTables, module: MirModule) effects [alloc]
+  do
+    var records = module.records
+    while true
+      match records
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          let _ = vmTypeIndex(edit tables, declaration.name)
+          listPush(edit tables.layoutStarts, listLength(tables.layouts))
+          listPush(edit tables.layouts, VmLayout(declaration.name, 0, vmFieldNames(declaration.fields)))
+          listPush(edit tables.typeSizes, backends::vm::layout::vmRecordByteSize(module, declaration))
+          records = unbox(tail)
+      end
+    end
+    var choices = module.choices
+    while true
+      match choices
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          let _ = vmTypeIndex(edit tables, declaration.name)
+          listPush(edit tables.layoutStarts, listLength(tables.layouts))
+          listPush(edit tables.typeSizes, backends::vm::layout::vmChoiceByteSize(module, declaration.variants))
+          var variants = declaration.variants
+          while true
+            match variants
+              case MirNil
+                break
+              case MirCons(variant, rest)
+                let item = unbox(variant)
+                listPush(edit tables.layouts, VmLayout(declaration.name, item.tag, vmFieldNames(item.fields)))
+                variants = unbox(rest)
+            end
+          end
+          choices = unbox(tail)
+      end
+    end
+    var functions = module.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let _ = internName(edit tables.functions, unbox(head).name)
+          functions = unbox(tail)
+      end
+    end
+  end
+
+  function vmTypeName(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeRecord(name)
+        name
+      case MirTypeChoice(name)
+        name
+      case MirTypeContainer(name, _)
+        name
+      case MirTypeOwn(inner)
+        vmTypeName(unbox(inner))
+      case MirTypeSecret(inner)
+        vmTypeName(unbox(inner))
+      case MirTypeBytes
+        "Bytes"
+      case MirTypeSlice(_)
+        "Slice"
+      case MirTypeStringSlice
+        "StrSlice"
+      case MirTypeHandle
+        "Handle"
+      else
+        "Unit"
+    end
+  end
+
+  function vmLayout(tables: VmTables, name: String, tag: Int) returns List<String> effects [alloc]
+  do
+    let position = vmSymbolIndex(tables.typesByName, name)
+    if position < 0 or position >= listLength(tables.layoutStarts)
+      return listNew()
+    end
+    for index in listGet(tables.layoutStarts, position)..listLength(tables.layouts)
+      let layout = listGet(tables.layouts, index)
+      if layout.name != name
+        break
+      end
+      if layout.tag == tag
+        return layout.fields
+      end
+    end
+    return listNew()
+  end
+
+  function vmField(tables: VmTables, valueType: MirType, field: String) returns UInt32 effects [alloc]
+  do
+    let fields = vmLayout(tables, vmTypeName(valueType), 0)
+    return max(0, vmLookup(fields, field)) as UInt32
+  end
+
+  function vmAllocate(edit emitter: VmEmitter, name: String) returns UInt32 effects [alloc]
+  do
+    let slot = listLength(emitter.locals)
+    listPush(edit emitter.locals, name)
+    return slot as UInt32
+  end
+
+  function vmLocalIndex(emitter: VmEmitter, name: String) returns UInt32
+  do
+    let index = vmLookup(emitter.locals, name)
+    if index < 0
+      return 4294967295
+    end
+    return index as UInt32
+  end
+
+  function vmPosition(emitter: VmEmitter) returns UInt32
+  do
+    return listLength(emitter.code) as UInt32
+  end
+
+  function vmEmit(edit emitter: VmEmitter, operation: BytecodeOperation) effects [alloc]
+  do
+    listPush(edit emitter.code, BytecodeInstruction(operation, None))
+  end
+
+  -- The diagnostic table has no node IDs. Only instructions that have matching
+  -- `TrapSite` entries consume sites (never `BytecodeCallRuntime`, which never
+  -- pushes into `state.sites`).
+  function vmSiteClass(operation: BytecodeOperation) returns Option<TrapCode>
+  do
+    return match operation
+      case BytecodeTrapIf(code)
+        Some(code)
+      case BytecodeTrap(code)
+        Some(code)
+      case BytecodeArrayGet
+        Some(Bounds)
+      case BytecodeArraySet
+        Some(Bounds)
+      case BytecodeSliceGet
+        Some(Bounds)
+      case BytecodeSliceSet
+        Some(Bounds)
+      case BytecodeSubslice
+        Some(Bounds)
+      case BytecodeListGet
+        Some(Bounds)
+      case BytecodeListSet
+        Some(Bounds)
+      case BytecodeCastInteger(_, _)
+        Some(Cast)
+      case BytecodeFloatToInteger(_, _)
+        Some(Cast)
+      case BytecodeIntegerToDecimal(_)
+        Some(Cast)
+      case BytecodeDivide(_)
+        Some(DivZero)
+      case BytecodeRemainder(_)
+        Some(DivZero)
+      case BytecodeAdd(_)
+        Some(Overflow)
+      case BytecodeSubtract(_)
+        Some(Overflow)
+      case BytecodeMultiply(_)
+        Some(Overflow)
+      case BytecodeNegate(_)
+        Some(Overflow)
+      case BytecodeShiftLeft(_)
+        Some(Overflow)
+      case BytecodeShiftRight(_)
+        Some(Overflow)
+      case BytecodeRotateLeft(_)
+        Some(Overflow)
+      case BytecodeRotateRight(_)
+        Some(Overflow)
+      case BytecodeDecimalAdd
+        Some(Overflow)
+      case BytecodeDecimalSubtract
+        Some(Overflow)
+      case BytecodeDecimalMultiply
+        Some(Overflow)
+      case BytecodeDecimalNegate
+        Some(Overflow)
+      else
+        None
+    end
+  end
+
+  function vmChecked(edit emitter: VmEmitter, operation: BytecodeOperation) effects [alloc]
+  do
+    let count = listLength(emitter.sites)
+    if count == 0
+      vmEmit(edit emitter, operation)
+      return
+    end
+    match vmSiteClass(operation)
+      case None
+        vmEmit(edit emitter, operation)
+      case Some(code)
+        var index = emitter.nextSite
+        while index < count and listGet(emitter.sites, index).code != code
+          index = index + 1
+        end
+        if index == count
+          let singleSharedOverflow = count == 1 and listGet(emitter.sites, 0).code == Overflow
+          if not singleSharedOverflow and (code != DivZero or emitter.nextSite >= count or listGet(emitter.sites, emitter.nextSite).code != Overflow)
+            vmEmit(edit emitter, operation)
+            return
+          end
+          index = min(emitter.nextSite, count - 1)
+        end
+        listPush(edit emitter.code, BytecodeInstruction(operation, Some(index as UInt32)))
+        emitter.nextSite = index + 1
+    end
+  end
+
+  function vmPatch(edit emitter: VmEmitter, address: UInt32) effects [alloc]
+  do
+    let target = vmPosition(emitter)
+    let operation = match listGet(emitter.code, address as Int).operation
+      case BytecodeBranchIfFalse(_)
+        BytecodeBranchIfFalse(target)
+      else
+        BytecodeJump(target)
+    end
+    listSet(edit emitter.code, address as Int, BytecodeInstruction(operation, None))
+  end
+
+  function vmElementByteSize(tables: VmTables, valueType: MirType) returns Int
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        mirIntegerBits(width) as Int / 8
+      case MirTypeBool
+        1
+      case MirTypeFloat32
+        4
+      case MirTypeFloat64
+        8
+      case MirTypeUnit
+        0
+      case MirTypeSlice(_)
+        16
+      case MirTypeStringSlice
+        16
+      case MirTypeContainer(name, _)
+        if name == "Memory"
+          16
+        else if ir::simd_operations::isSimdTypeName(name)
+          ir::simd_operations::simdTypeBytes(name)
+        else
+          8
+        end
+      case MirTypeArray(element, count)
+        vmElementByteSize(tables, unbox(element)) * count as Int
+      case MirTypeSecret(inner)
+        vmElementByteSize(tables, unbox(inner))
+      case MirTypeRecord(name)
+        let index = vmSymbolIndex(tables.typesByName, name)
+        if index >= 0 and index < listLength(tables.typeSizes)
+          listGet(tables.typeSizes, index)
+        else
+          8
+        end
+      case MirTypeChoice(name)
+        let index = vmSymbolIndex(tables.typesByName, name)
+        if index >= 0 and index < listLength(tables.typeSizes)
+          listGet(tables.typeSizes, index)
+        else
+          8
+        end
+      else
+        8
+    end
+  end
+
+  function vmSliceLendStride(tables: VmTables, arguments: MirSeq<MirExpression>) returns Int
+  do
+    return match arguments
+      case MirCons(first, _)
+        match unbox(first).valueType
+          case MirTypeContainer(name, typeArguments)
+            if name == "Memory"
+              match typeArguments
+                case MirCons(element, _)
+                  vmElementByteSize(tables, unbox(element))
+                case MirNil
+                  1
+              end
+            else
+              1
+            end
+          else
+            1
+        end
+      case MirNil
+        1
+    end
+  end
+end

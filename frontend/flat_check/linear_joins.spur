@@ -1,0 +1,399 @@
+namespace frontend.flat_check.linear_joins
+  use diag::hints
+
+  use kernels::mvs as mvsKernel
+
+  use frontend::flat_check::linear_scopes
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::result_handling
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_state
+
+  -- Branches and loops. Each path starts from the same state: when it ends, its moves and borrows
+  -- are undone and kept aside, and the join puts together what the paths that go on have done.
+  record Fork
+    moves: Int
+    borrows: Int
+    pendingMoves: Int
+    pendingBorrows: Int
+    handled: Int
+    pendingHandled: Int
+    livePaths: Int
+    deadPaths: Int
+    hasReturned: Bool
+  end
+
+  -- Where a join is reported, and for which statement: `if`, `match` or `select`.
+  record JoinSite
+    node: Int
+    keyword: String
+  end
+
+  -- Saved loop move trail marks used when restoring state and joining reachable exits at `leaveLoop`.
+  record LoopMoveRestore
+    exitMoves: Int
+    moves: Int
+  end
+
+  function forkPaths(edit walk: SafetyWalk) returns Fork
+  do
+    let hasReturned = walk.flow.hasReturned
+    walk.flow.hasReturned = false
+    return Fork(walk.moves.count, walk.borrows.count, walk.pendingMoves.count, walk.pendingBorrows.count, walk.handled.count, walk.pendingHandled.count, 0, 0, hasReturned)
+  end
+
+  function undoMoves(edit walk: SafetyWalk, mark: Int) effects [alloc]
+  do
+    while walk.moves.count > mark
+      walk.moves.count = walk.moves.count - 1
+      let entry = listGet(walk.moves.items, walk.moves.count)
+      let slot = entry >> 1
+      if slot <= walk.slotCount
+        if entry & 1 == 0
+          clearSlotBits(edit walk, slot, bitMoved())
+        else
+          addSlotBits(edit walk, slot, bitMoved())
+        end
+      end
+    end
+  end
+
+  function endPath(edit walk: SafetyWalk, edit fork: Fork) effects [alloc]
+  do
+    if walk.flow.hasReturned
+      fork.deadPaths = fork.deadPaths + 1
+    else
+      fork.livePaths = fork.livePaths + 1
+      let tick = nextSlotScratchTick(edit walk)
+      var position = walk.moves.count
+      while position > fork.moves
+        position = position - 1
+        let slot = listGet(walk.moves.items, position) >> 1
+        if slot <= 0 or slot > walk.slotCount or listGet(walk.scratchStamp, slot) == tick
+          continue
+        end
+        listSet(edit walk.scratchStamp, slot, tick)
+        if slotHas(walk, slot, bitMoved())
+          pushTrail(edit walk.pendingMoves, slot << 1)
+        else
+          pushTrail(edit walk.pendingMoves, slot << 1 | 1)
+        end
+      end
+      for borrowPosition in fork.borrows..walk.borrows.count
+        let row = listGet(walk.borrows.items, borrowPosition)
+        pushTrail(edit walk.pendingBorrows, row)
+      end
+      recordHandledPath(edit walk, fork.handled)
+    end
+    undoMoves(edit walk, fork.moves)
+    undoHandled(edit walk, fork.handled)
+    walk.borrows.count = fork.borrows
+    walk.flow.hasReturned = false
+  end
+
+  -- Goes on with what holds behind all paths. When none of them comes here, neither does the code.
+  function joinPaths(edit walk: SafetyWalk, fork: Fork, site: JoinSite) effects [alloc]
+  do
+    walk.flow.hasReturned = fork.hasReturned or fork.livePaths == 0 and fork.deadPaths > 0
+    if walk.pendingMoves.count > fork.pendingMoves
+      let tick = nextSlotScratchTick(edit walk)
+      var touched: List<Int> = listNew()
+      for position in fork.pendingMoves..walk.pendingMoves.count
+        let entry = listGet(walk.pendingMoves.items, position)
+        let slot = entry >> 1
+        if slot <= 0 or slot > walk.slotCount
+          continue
+        end
+        if listGet(walk.scratchStamp, slot) != tick
+          listSet(edit walk.scratchStamp, slot, tick)
+          listSet(edit walk.scratchMoved, slot, 0)
+          listSet(edit walk.scratchLive, slot, 0)
+          listPush(edit touched, slot)
+        end
+        if entry & 1 == 0
+          let nextMoved = listGet(walk.scratchMoved, slot) + 1
+          listSet(edit walk.scratchMoved, slot, nextMoved)
+        else
+          let nextLive = listGet(walk.scratchLive, slot) + 1
+          listSet(edit walk.scratchLive, slot, nextLive)
+        end
+      end
+      for index in 0..listLength(touched)
+        let slot = listGet(touched, index)
+        let movedCount = listGet(walk.scratchMoved, slot)
+        let liveCount = listGet(walk.scratchLive, slot)
+        if slotHas(walk, slot, bitMoved())
+          if fork.livePaths > 0 and liveCount == fork.livePaths
+            unmarkMoved(edit walk, slot)
+          end
+        else if movedCount > 0
+          let branch = mvsKernel::BranchMove(slotHas(walk, slot, bitMust()), true, movedCount == fork.livePaths)
+          joinSlot(edit walk, branch, JoinedSlot(slot, site))
+        end
+      end
+    end
+    walk.pendingMoves.count = fork.pendingMoves
+    joinHandledPaths(edit walk, fork.pendingHandled, fork.livePaths)
+    joinPendingBorrows(edit walk, fork.pendingBorrows)
+    walk.pendingBorrows.count = fork.pendingBorrows
+  end
+
+  record JoinedSlot
+    slot: Int
+    site: JoinSite
+  end
+
+  function joinSlot(edit walk: SafetyWalk, branch: mvsKernel::BranchMove, joined: JoinedSlot) effects [alloc]
+  do
+    match mvsKernel::joinLinearBranch(branch)
+      case mvsKernel::JoinRejectPartialConsume
+        let name = slotName(walk, joined.slot)
+        let keyword = joined.site.keyword
+        let suffix = if keyword == "if"
+          "only one branch of `if`"
+        else
+          "only some arms of `" + keyword + "`"
+        end
+        let message = "linear `must` value `" + name + "` is consumed on " + suffix
+        reportSafety(edit walk, Note(joined.site.node, message, oneBranchHint(BranchLeak(name, keyword))))
+        markMoved(edit walk, joined.slot)
+      case mvsKernel::JoinMoved
+        markMoved(edit walk, joined.slot)
+      case mvsKernel::JoinLive
+        return
+    end
+  end
+
+  -- Guaranteed worst-case O(B log B) bottom-up merge-sort on borrow row keys.
+  private function sortBorrowRows(edit rows: List<Int>) effects [alloc]
+  do
+    let count = listLength(rows)
+    if count <= 1
+      return
+    end
+    var scratch = frontend::flat::interner::zeroSlots(count)
+    var width = 1
+    while width < count
+      var start = 0
+      while start < count
+        let middle = if start + width < count
+          start + width
+        else
+          count
+        end
+        let finish = if middle + width < count
+          middle + width
+        else
+          count
+        end
+        var left = start
+        var right = middle
+        for slot in start..finish
+          if right < finish and (left == middle or listGet(rows, right) < listGet(rows, left))
+            listSet(edit scratch, slot, listGet(rows, right))
+            right = right + 1
+          else
+            listSet(edit scratch, slot, listGet(rows, left))
+            left = left + 1
+          end
+        end
+        start = finish
+      end
+      for slot in 0..count
+        listSet(edit rows, slot, listGet(scratch, slot))
+      end
+      width = width * 2
+    end
+  end
+
+  -- Joins pending branch borrows into `walk.borrows` in guaranteed O(B log B) worst-case time
+  -- while leaving the existing prefix `0..walk.borrows.count` strictly intact for outer trail marks.
+  private function joinPendingBorrows(edit walk: SafetyWalk, start: Int) effects [alloc]
+  do
+    let pendingCount = walk.pendingBorrows.count - start
+    if pendingCount <= 0
+      return
+    end
+    var existingSorted: List<Int> = listNew()
+    for position in 0..walk.borrows.count
+      listPush(edit existingSorted, listGet(walk.borrows.items, position))
+    end
+    sortBorrowRows(edit existingSorted)
+    var pendingSorted: List<Int> = listNew()
+    for position in start..walk.pendingBorrows.count
+      listPush(edit pendingSorted, listGet(walk.pendingBorrows.items, position))
+    end
+    sortBorrowRows(edit pendingSorted)
+    let existingLength = listLength(existingSorted)
+    var existingIndex = 0
+    var previousPending = -1
+    for position in 0..listLength(pendingSorted)
+      let row = listGet(pendingSorted, position)
+      if position > 0 and row == previousPending
+        continue
+      end
+      previousPending = row
+      while existingIndex < existingLength and listGet(existingSorted, existingIndex) < row
+        existingIndex = existingIndex + 1
+      end
+      if existingIndex < existingLength and listGet(existingSorted, existingIndex) == row
+        continue
+      end
+      pushTrail(edit walk.borrows, row)
+    end
+  end
+
+  -- A row of `SafetyWalk.borrows`, once.
+  function addBorrow(edit walk: SafetyWalk, row: Int) effects [alloc]
+  do
+    for position in 0..walk.borrows.count
+      if listGet(walk.borrows.items, position) == row
+        return
+      end
+    end
+    pushTrail(edit walk.borrows, row)
+  end
+
+  -- Collects outer slots that were live at loop entry and are currently moved, in O(M) time.
+  private function collectOuterLoopMoves(edit walk: SafetyWalk) returns List<Int> effects [alloc]
+  do
+    var movedSlots: List<Int> = listNew()
+    if walk.moves.count <= walk.flow.loopMoves
+      return movedSlots
+    end
+    let tick = nextSlotScratchTick(edit walk)
+    for position in walk.flow.loopMoves..walk.moves.count
+      let entry = listGet(walk.moves.items, position)
+      let slot = entry >> 1
+      if slot <= 0 or slot > walk.flow.loopSlots or listGet(walk.scratchStamp, slot) == tick
+        continue
+      end
+      listSet(edit walk.scratchStamp, slot, tick)
+      if entry & 1 == 0 and slotHas(walk, slot, bitMoved())
+        listPush(edit movedSlots, slot)
+      end
+    end
+    return movedSlots
+  end
+
+  -- Snapshots outer slots moved during a `while` condition so the false-branch loop exit preserves them,
+  -- including linear `must` values (bit 0 = 1 marks a definite condition-exit move).
+  function recordConditionExitMoves(edit walk: SafetyWalk) effects [alloc]
+  do
+    let movedSlots = collectOuterLoopMoves(edit walk)
+    for index in 0..listLength(movedSlots)
+      pushTrail(edit walk.loopExitMoves, listGet(movedSlots, index) << 1 | 1)
+    end
+  end
+
+  -- Checks outer locals moved on a loop backedge (`continue` or body end) or `break`,
+  -- recording every outer local moved on a reachable loop exit so it stays moved after the loop.
+  private function checkBreakDisagreeingMust(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    for position in walk.flow.loopExitStart..walk.loopExitMoves.count
+      let entry = listGet(walk.loopExitMoves.items, position)
+      if entry & 1 == 0
+        continue
+      end
+      let slot = entry >> 1
+      if slot <= walk.flow.loopSlots and slotHas(walk, slot, bitMust()) and not slotHas(walk, slot, bitMoved())
+        let name = slotName(walk, slot)
+        let message = "linear `must` value `" + name + "` is consumed on one loop exit and live on another"
+        let hint = "consume `" + name + "` before `break`, or avoid consuming it in the `while` condition"
+        reportSafety(edit walk, Note(node, message, hint))
+      end
+    end
+  end
+
+  function checkLoopMoves(edit walk: SafetyWalk, node: Int, keyword: String) effects [alloc]
+  do
+    if keyword == "break"
+      checkBreakDisagreeingMust(edit walk, node)
+    end
+    let movedSlots = collectOuterLoopMoves(edit walk)
+    for index in 0..listLength(movedSlots)
+      let slot = listGet(movedSlots, index)
+      pushTrail(edit walk.loopExitMoves, slot << 1)
+      let name = slotName(walk, slot)
+      if slotHas(walk, slot, bitMust())
+        let message = "cannot consume outer linear `must` value `" + name + "` inside a loop"
+        if stringLength(keyword) == 0
+          reportPlain(edit walk, node, message)
+        else
+          let hint = "consume `" + name + "` outside the loop, or `return` right after consuming it"
+          reportSafety(edit walk, Note(node, message + " before `" + keyword + "`", hint))
+        end
+      else if keyword != "break"
+        let message = if stringLength(keyword) == 0
+          "cannot move (`take`) outer value `" + name + "` inside a loop without reinitializing it"
+        else
+          "cannot move (`take`) outer value `" + name + "` inside a loop before `" + keyword + "` without reinitializing it"
+        end
+        let hint = "reinitialize `" + name + "` before the next iteration, move it outside the loop, or `break` / `return` right after moving it"
+        reportSafety(edit walk, Note(node, message, hint))
+      end
+    end
+  end
+
+  -- Restores pre-loop move state and joins all outer locals moved on any reachable loop exit.
+  function applyLoopExitMoves(edit walk: SafetyWalk, restore: LoopMoveRestore) effects [alloc]
+  do
+    var movedOnExit: List<Int> = listNew()
+    for position in restore.exitMoves..walk.loopExitMoves.count
+      listPush(edit movedOnExit, listGet(walk.loopExitMoves.items, position))
+    end
+    walk.loopExitMoves.count = restore.exitMoves
+    undoMoves(edit walk, restore.moves)
+    for position in 0..listLength(movedOnExit)
+      let entry = listGet(movedOnExit, position)
+      let slot = entry >> 1
+      let isConditionExit = entry & 1 != 0
+      if slot <= walk.slotCount and (isConditionExit or not slotHas(walk, slot, bitMust()))
+        markMoved(edit walk, slot)
+      end
+    end
+  end
+
+  -- What a loop found when it began.
+  record LoopStart
+    outer: BodyFlow
+    scope: ScopeStart
+    moves: Int
+    loopExitMoves: Int
+    borrows: Int
+    handled: Int
+    savedLoopBits: List<Int>
+  end
+
+  -- Saves enclosing flow and tracks outer slots moved across reachable loop exits and backedges.
+  function enterLoop(edit walk: SafetyWalk) returns LoopStart effects [alloc]
+  do
+    let outer = walk.flow
+    let start = openScope(edit walk)
+    let savedLoopBits = beginLoopResultTracking(edit walk)
+    walk.flow.loopDepth = walk.depth
+    walk.flow.loopMoves = walk.moves.count
+    walk.flow.loopSlots = walk.slotCount
+    walk.flow.loopExitStart = walk.loopExitMoves.count
+    walk.flow.hasReturned = false
+    return LoopStart(outer, start, walk.moves.count, walk.loopExitMoves.count, walk.borrows.count, walk.handled.count, savedLoopBits)
+  end
+
+  function leaveLoop(edit walk: SafetyWalk, loop: LoopStart, node: Int) effects [alloc]
+  do
+    closeScope(edit walk, loop.scope, node)
+    if not walk.flow.hasReturned
+      checkLoopMoves(edit walk, node, "")
+      checkLoopResultExit(edit walk, node, "")
+    end
+    applyLoopExitMoves(edit walk, LoopMoveRestore(loop.loopExitMoves, loop.moves))
+    undoHandled(edit walk, loop.handled)
+    endLoopResultTracking(edit walk, loop.savedLoopBits)
+    walk.borrows.count = loop.borrows
+    walk.flow = loop.outer
+  end
+end

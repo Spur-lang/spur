@@ -1,0 +1,130 @@
+namespace backends.devices.glsl_expr
+  use types::mir
+
+  use ir::mir_util
+
+  use backends::devices::common
+
+  use backends::devices::wgsl_expr
+
+  use backends::devices::names
+
+  use util::text
+
+  -- `T[2][3]` holds two arrays of three: GLSL lists the outer length first, right after `T`.
+  function glslType(edit writer: DeviceWriter, valueType: MirType) returns String effects [alloc]
+  do
+    let scalar = shaderScalar(valueType)
+    if scalar >= 0
+      return listGet(words("int uint float bool"), scalar)
+    end
+    return match valueType
+      case MirTypeRecord(name)
+        if ir::simd_operations::isSimdTypeName(name)
+          backends::devices::gpu_math::gpuMathType(edit writer, name)
+        else
+          deviceIdentifier(LanguageGlsl, name)
+        end
+      case MirTypeChoice(_)
+        "uint"
+      case MirTypeContainer(name, _)
+        backends::devices::gpu_math::gpuMathType(edit writer, name)
+      case MirTypeArray(_, _)
+        var lengths = ""
+        var element = valueType
+        while true
+          match element
+            case MirTypeArray(inner, length)
+              lengths = lengths + "[" + integerText(length as Int) + "]"
+              element = unbox(inner)
+            else
+              break
+          end
+        end
+        glslType(edit writer, element) + lengths
+      else
+        deviceFailure(edit writer, "type " + typeDescription(valueType))
+    end
+  end
+
+  -- GLSL has no zero constructor for aggregates, so every component is written out.
+  function glslZero(edit writer: DeviceWriter, valueType: MirType) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    let scalar = shaderScalar(valueType)
+    if scalar >= 0
+      return listGet(words("0 0u 0.0 false"), scalar)
+    end
+    match valueType
+      case MirTypeChoice(_)
+        return "0u"
+      case MirTypeContainer(name, _)
+        return backends::devices::gpu_math::gpuMathZero(edit writer, name)
+      case MirTypeRecord(name)
+        if ir::simd_operations::isSimdTypeName(name)
+          return backends::devices::gpu_math::gpuMathZero(edit writer, name)
+        end
+        match findRecordDeclaration(writer.records, name)
+          case Some(declaration)
+            var cursor = declaration.fields
+            while true
+              match cursor
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  listPush(edit parts, glslZero(edit writer, unbox(head).valueType))
+                  cursor = unbox(tail)
+              end
+            end
+          case None
+            return deviceFailure(edit writer, "record " + name)
+        end
+      case MirTypeArray(element, length)
+        let zero = glslZero(edit writer, unbox(element))
+        for _slot in 0..length as Int
+          listPush(edit parts, zero)
+        end
+      else
+        return deviceFailure(edit writer, "type " + typeDescription(valueType))
+    end
+    return glslType(edit writer, valueType) + "(" + joinText(parts, ", ") + ")"
+  end
+
+  -- `naga` types `findMSB` of an unsigned word wrongly, so leading zeros are the trailing zeros
+  -- of the reversed word.
+  function glslBitCount(edit writer: DeviceWriter, operation: MirBitCountKind, bits: String) returns String
+    effects [alloc]
+  do
+    return match operation
+      case MirBitsOnes
+        "bitCount(int(" + bits + "))"
+      case MirBitsLeading
+        requireFeature(edit writer, "spur_trailing_zeros")
+        "spur_trailing_zeros(bitfieldReverse(" + bits + "))"
+      case MirBitsTrailing
+        requireFeature(edit writer, "spur_trailing_zeros")
+        "spur_trailing_zeros(" + bits + ")"
+    end
+  end
+
+  -- Source of each `sal_*` support function the printer may request.
+  function glslSupport(feature: String) returns String
+  do
+    if startsWith(feature, "spur_mul_over")
+      return backends::devices::wgsl_expr::gpuProductSupport(LanguageGlsl, feature)
+    end
+    if feature == "spur_tex"
+      return "layout(binding = 0) uniform sampler2D spur_tex;\n\n"
+    end
+    if feature == "spur_div_f32"
+      return "float spur_div_f32(float a, float b) {\n    if (b == 0.0) {\n        if (a == 0.0 || (floatBitsToUint(a) & 0x7fffffffu) > 0x7f800000u) { return uintBitsToFloat(0x7fc00000u); }\n        return ((floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u) != 0u ? uintBitsToFloat(0xff800000u) : uintBitsToFloat(0x7f800000u);\n    }\n    return a / b;\n}\n\n"
+    end
+    if feature == "spur_trailing_zeros"
+      return "int spur_trailing_zeros(uint a) {\n    return a == 0u ? 32 : findLSB(int(a));\n}\n\n"
+    end
+    if feature == "spur_out_of_i32"
+      return "bool spur_out_of_i32(float x) {\n    return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u || x < -2147483648.0 || x >= 2147483648.0;\n}\n\n"
+    end
+    return "bool spur_out_of_u32(float x) {\n    return (floatBitsToUint(x) & 0x7f800000u) == 0x7f800000u || x <= -1.0 || x >= 4294967296.0;\n}\n\n"
+  end
+end

@@ -1,0 +1,274 @@
+namespace shell.symbol_parallel
+  use types::mir
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_emit
+
+  use ir::verify_raw
+
+  use ir::verify_state
+
+  use shell::symbol_cache
+
+  use util::text
+
+  extern function spur_runtime_sched_init(workers: Int) effects [concurrent]
+
+  extern function spur_runtime_sched_shutdown() effects [concurrent]
+
+  extern function spur_os_sched_ready() returns Bool effects [ffi]
+
+  extern function spur_runtime_chan_new(capacity: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_chan_clone_sender(channel: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_chan_close_sender(channel: Int) effects [concurrent]
+
+  extern function spur_runtime_chan_close_receiver(channel: Int) effects [concurrent]
+
+  private c_layout record FiberStackName
+    firstWord: UInt64
+    secondWord: UInt64
+    thirdWord: UInt64
+  end
+
+  private c_layout record FiberStackValue
+    bytesWord: UInt64
+  end
+
+  private extern function setenv(edit name: FiberStackName, edit value: FiberStackValue, overwrite: Int32) returns Int32 effects [ffi]
+
+  private must record ChannelSender<item>
+    handle: Int
+  end
+
+  private must record ChannelReceiver<item>
+    handle: Int
+  end
+
+  -- One LLVM shard emitted by a worker fiber, tagged with its deterministic shard index.
+  record ParallelShardOutput
+    shardIndex: Int
+    llvmText: String
+    failure: String
+  end
+
+  -- Deterministic index-ordered output of parallel multi-shard LLVM IR emission.
+  record ParallelShardReport
+    workerCount: Int
+    shardTexts: List<String>
+    combinedIr: String
+    failure: String
+  end
+
+  -- Input specification for emitting LLVM shards in parallel with a bounded worker pool.
+  record ParallelEmitRequest
+    options: LlvmOutput
+    workerCount: Int
+  end
+
+  -- Input specification for running certified MIR verification and LLVM shard emission in parallel.
+  record ParallelCertifiedEmitRequest
+    options: LlvmOutput
+    certificates: CertifiedRawTable
+    verifyMode: VerifyMode
+    workerCount: Int
+  end
+
+  -- Result of emitting one symbol unit on a worker fiber.
+  record ParallelUnitOutput
+    unitIndex: Int
+    object: SymbolObject
+    llvmText: String
+    failure: String
+  end
+
+  -- Deterministic index-ordered outputs of parallel symbol unit emission.
+  record ParallelUnitReport
+    workerCount: Int
+    objects: List<SymbolObject>
+    texts: List<String>
+    failure: String
+  end
+
+  -- Collected symbol-unit outputs checked for completeness before reporting success.
+  record UnitCollection
+    workerCount: Int
+    expectedCount: Int
+    collectedCount: Int
+    objects: List<SymbolObject>
+    texts: List<String>
+    failures: List<String>
+  end
+
+  private function closeParallelSender<item>(take sender: ChannelSender<item>) effects [concurrent]
+  do
+    let ChannelSender(handle: channel) = take sender
+    spur_runtime_chan_close_sender(channel)
+  end
+
+  private function closeParallelReceiver<item>(take receiver: ChannelReceiver<item>) effects [concurrent]
+  do
+    let ChannelReceiver(handle: channel) = take receiver
+    spur_runtime_chan_close_receiver(channel)
+  end
+
+  private function cloneParallelSender<item>(edit sender: ChannelSender<item>) returns ChannelSender<item> effects [concurrent]
+  do
+    return ChannelSender(handle: spur_runtime_chan_clone_sender(sender.handle))
+  end
+
+  -- Ensures compiler worker fibers get at least 1 MiB stacks when the user has not set
+  -- `SPUR_FIBER_STACK_BYTES`, avoiding 64 KiB guard-page overflow in deep MIR/LLVM walks.
+  function ensureCompilerFiberStack() effects [ffi]
+  do
+    var name = FiberStackName(4990631903675302227, 6866656004723138386, 357645441346)
+    var value = FiberStackValue(15260350458114097)
+    let _ = setenv(edit name, edit value, 0)
+  end
+
+  -- Starts the scheduler only if it is not already active, returning whether this call owns shutdown.
+  function acquireParallelScheduler(workers: Int) returns Bool effects [concurrent, ffi]
+  do
+    if workers <= 1 or spur_os_sched_ready()
+      return false
+    end
+    ensureCompilerFiberStack()
+    spur_runtime_sched_init(workers)
+    return true
+  end
+
+  -- Shuts down the scheduler only if this call initialized it, preserving nested/pre-existing schedulers.
+  function releaseParallelScheduler(ownsScheduler: Bool) effects [concurrent]
+  do
+    if ownsScheduler
+      spur_runtime_sched_shutdown()
+    end
+  end
+
+  -- Clamps requested workers to `[1, min(taskCount, 32)]`.
+  function clampWorkerCount(requested: Int, taskCount: Int) returns Int
+  do
+    if taskCount <= 1 or requested <= 1
+      return 1
+    end
+    let capped = if requested > 32
+      32
+    else
+      requested
+    end
+    return if capped > taskCount
+      taskCount
+    else
+      capped
+    end
+  end
+
+  private function emitUnitAt(program: SymbolProgram, routine: Own<MirFunction>, unitIndex: Int) returns ParallelUnitOutput
+    effects [alloc]
+  do
+    let piece = planSymbolUnit(program, unbox(routine))
+    let emitted = emitSymbolUnit(program, piece, routine)
+    let failure = if listLength(emitted.errors) > 0
+      piece.name + ": " + joinText(emitted.errors, "\n")
+    else
+      ""
+    end
+    return ParallelUnitOutput(unitIndex, SymbolObject(piece.name, piece.objectKey), emitted.llvmText, failure)
+  end
+
+  -- Fails closed if any worker exited early before delivering all expected unit outputs.
+  function finishUnitCollection(collection: UnitCollection) returns ParallelUnitReport effects [alloc]
+  do
+    if collection.collectedCount != collection.expectedCount
+      return ParallelUnitReport(collection.workerCount, listNew(), listNew(), "parallel symbol worker did not complete")
+    end
+    for index in 0..collection.expectedCount
+      let problem = listGet(collection.failures, index)
+      if problem != ""
+        return ParallelUnitReport(collection.workerCount, listNew(), listNew(), problem)
+      end
+    end
+    return ParallelUnitReport(collection.workerCount, collection.objects, collection.texts, "")
+  end
+
+  -- Emits all per-function symbol LLVM IR units of `module` in parallel using SPUR `scope`/`spawn`,
+  -- collecting outputs strictly in deterministic module function index order `0..count`.
+  function emitSymbolUnitsParallel(program: SymbolProgram, module: MirModule, workerCount: Int) returns ParallelUnitReport
+    effects [alloc, concurrent, ffi]
+  do
+    let functions = flattenMirFunctions(module.functions)
+    let count = listLength(functions)
+    if count == 0
+      return ParallelUnitReport(1, listNew(), listNew(), "")
+    end
+    let workers = clampWorkerCount(workerCount, count)
+    var orderedObjects: List<SymbolObject> = listNew()
+    var orderedTexts: List<String> = listNew()
+    var orderedFailures: List<String> = listNew()
+    for _ in 0..count
+      listPush(edit orderedObjects, SymbolObject("", ""))
+      listPush(edit orderedTexts, "")
+      listPush(edit orderedFailures, "")
+    end
+    var collected = 0
+    if workers <= 1
+      for unitIndex in 0..count
+        let item = emitUnitAt(program, listGet(functions, unitIndex), unitIndex)
+        listSet(edit orderedObjects, item.unitIndex, item.object)
+        listSet(edit orderedTexts, item.unitIndex, item.llvmText)
+        listSet(edit orderedFailures, item.unitIndex, item.failure)
+        collected = collected + 1
+      end
+    else
+      let ownsScheduler = acquireParallelScheduler(workers)
+      let channel = spur_runtime_chan_new(count)
+      var sender: ChannelSender<Own<ParallelUnitOutput>> = ChannelSender(handle: channel)
+      var receiver: ChannelReceiver<Own<ParallelUnitOutput>> = ChannelReceiver(handle: channel)
+      scope group do
+        for workerSlot in 0..workers
+          var workerSender = cloneParallelSender(edit sender)
+          spawn(edit group, take workerSender) do
+            var unitIndex = workerSlot
+            while unitIndex < count
+              let produced = own(emitUnitAt(program, listGet(functions, unitIndex), unitIndex))
+              select
+                case send(edit workerSender, take produced)
+                case closed
+                  break
+                case cancelled
+                  break
+              end
+              unitIndex = unitIndex + workers
+            end
+            closeParallelSender(take workerSender)
+          end
+        end
+        closeParallelSender(take sender)
+        while collected < count
+          select
+            case recv(edit receiver) => boxed
+              let item = unbox(boxed)
+              listSet(edit orderedObjects, item.unitIndex, item.object)
+              listSet(edit orderedTexts, item.unitIndex, item.llvmText)
+              listSet(edit orderedFailures, item.unitIndex, item.failure)
+              collected = collected + 1
+            case closed
+              break
+            case cancelled
+              break
+          end
+        end
+      end
+      closeParallelReceiver(take receiver)
+      releaseParallelScheduler(ownsScheduler)
+    end
+    let collection = UnitCollection(workers, count, collected, orderedObjects, orderedTexts, orderedFailures)
+    return finishUnitCollection(collection)
+  end
+end

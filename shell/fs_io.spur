@@ -1,0 +1,157 @@
+namespace shell.fs_io
+  use types::span
+
+  use types::diag
+
+  use util::text
+
+  use pkg::resolve
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use diag::render
+
+  use diag::json
+
+  -- The files of a command, and those it asks for as one checked program. `span.file` is a position
+  -- in `files`, whatever the order of the program.
+  record SourceArchive
+    files: List<SourceFile>
+    checked: OrderedProgram
+  end
+
+  function archiveProblems(archive: SourceArchive) returns List<Diagnostic> effects [alloc]
+  do
+    return archive.checked.program.diagnostics
+  end
+
+  function rejectedArchive(files: List<SourceFile>, diagnostics: List<Diagnostic>) returns SourceArchive effects [alloc]
+  do
+    return SourceArchive(files, OrderedProgram(listNew(), rejectedProgram(diagnostics)))
+  end
+
+  function sourceIndex(files: List<SourceFile>, path: String) returns Int
+  do
+    for index in 0..listLength(files)
+      if listGet(files, index).name == path
+        return index
+      end
+    end
+    return -1
+  end
+
+  record ArchiveLoadRequest
+    paths: List<String>
+    origins: List<SourceOrigin>
+    strictImports: Bool
+  end
+
+  function loadSourceArchiveWithOrigins(files: List<SourceFile>, request: ArchiveLoadRequest) returns SourceArchive
+    effects [alloc]
+  do
+    let indexByPath = archiveFileIndex(files)
+    var missing: List<Diagnostic> = listNew()
+    var sources: List<HeaderSource> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    let hasOrigins = listLength(request.origins) == listLength(request.paths)
+    for index in 0..listLength(request.paths)
+      let path = listGet(request.paths, index)
+      let identifier = textPosition(indexByPath, path)
+      if identifier < 0
+        listPush(edit missing, makeError(4101, dummySpan(), "source not found: " + path))
+      else
+        listPush(edit sources, HeaderSource(path, listGet(files, identifier).text, identifier as UInt32))
+        if hasOrigins
+          listPush(edit origins, listGet(request.origins, index))
+        else
+          listPush(edit origins, OriginUser)
+        end
+      end
+    end
+    if listLength(missing) > 0
+      return rejectedArchive(files, missing)
+    end
+    return SourceArchive(files, checkFileGraphWithOrigins(sources, origins, request.strictImports))
+  end
+
+  function loadSourceArchive(files: List<SourceFile>, paths: List<String>, strictImports: Bool) returns SourceArchive
+    effects [alloc]
+  do
+    return loadSourceArchiveWithOrigins(files, ArchiveLoadRequest(paths, listNew(), strictImports))
+  end
+
+  function renderArchiveDiagnostic(files: List<SourceFile>, diagnostic: Diagnostic, outputJson: Bool) returns String
+    effects [alloc]
+  do
+    let identifier = diagnostic.span.file as Int
+    var file = SourceFile("", "")
+    if identifier < listLength(files)
+      file = listGet(files, identifier)
+    end
+    return renderSourceDiagnostic(file, diagnostic, outputJson)
+  end
+
+  function emitOutputLines(lines: List<String>) effects [alloc, io]
+  do
+    for index in 0..listLength(lines)
+      printText(listGet(lines, index))
+    end
+  end
+
+  -- First match wins, including when virtual files repeat a name.
+  function archiveFileIndex(files: List<SourceFile>) returns TextIndex effects [alloc]
+  do
+    var index = newTextIndex()
+    for position in 0..listLength(files)
+      let _ = indexFirstText(edit index, listGet(files, position).name, position)
+    end
+    return index
+  end
+
+  -- Sort once for prefix queries and once for the final deduplicated manifest paths.
+  function sortArchivePaths(edit paths: List<String>) effects [alloc]
+  do
+    let count = listLength(paths)
+    var scratch: List<String> = listNew()
+    for position in 0..count
+      listPush(edit scratch, "")
+    end
+    var width = 1
+    while width < count
+      var start = 0
+      while start < count
+        let middle = min(start + width, count)
+        let finish = min(middle + width, count)
+        var left = start
+        var right = middle
+        for slot in start..finish
+          if right < finish and (left == middle or listGet(paths, right) < listGet(paths, left))
+            listSet(edit scratch, slot, listGet(paths, right))
+            right = right + 1
+          else
+            listSet(edit scratch, slot, listGet(paths, left))
+            left = left + 1
+          end
+        end
+        start = finish
+      end
+      for slot in 0..count
+        listSet(edit paths, slot, listGet(scratch, slot))
+      end
+      width = width * 2
+    end
+  end
+
+  function renderSourceDiagnostic(file: SourceFile, diagnostic: Diagnostic, outputJson: Bool) returns String
+    effects [alloc]
+  do
+    if outputJson
+      return renderDiagnosticJson(file.name, diagnostic)
+    end
+    return renderDiagnosticText(diagnostic, file)
+  end
+
+  use util::text_index
+end

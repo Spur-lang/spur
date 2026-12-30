@@ -1,0 +1,421 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use util::text
+
+  use kernels::effect
+
+  use ir::mir_util
+
+  use ir::memory_operations
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::runtime_thread
+
+  private function memoryOptionChoice(elementType: MirType) returns MirChoiceDeclaration effects [alloc]
+  do
+    let noneVariant = MirVariantDeclaration("None", 0, MirNil)
+    let someField = llvmOne(MirField("value", memoryType(elementType), 0))
+    let someVariant = MirVariantDeclaration("Some", 1, someField)
+    let variants = llvmPrepend(noneVariant, llvmOne(someVariant))
+    return MirChoiceDeclaration("Option$Memory$Int64", variants, 24, 8, 8, MirChoiceOption)
+  end
+
+  private function memoryTestModule(functions: MirSeq<MirFunction>) returns MirModule effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let records = llvmOne(copyRangeRecordDeclaration())
+    let choices = llvmOne(memoryOptionChoice(word))
+    return MirModule(records, choices, MirNil, functions, listNew())
+  end
+
+  private function memoryRuntimeExpression(
+    symbol: String,
+    arguments: MirSeq<MirExpression>,
+    valueType: MirType
+  ) returns MirExpression
+    effects [alloc]
+  do
+    return MirExpression(MirExpressionRuntime(symbol, arguments, false), valueType)
+  end
+
+  private function memoryCoreFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let rangeKind = MirTypeRecord(copyRangeRecordName())
+    let memoryParameter = MirParameter("memory", memoryKind, MirModeRead)
+    let targetParameter = MirParameter("target", memoryKind, MirModeRead)
+    let rangeParameter = MirParameter("range", rangeKind, MirModeRead)
+    let parameters = llvmPrepend(memoryParameter, llvmPrepend(targetParameter, llvmOne(rangeParameter)))
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memoryKind)
+    let targetLocal = MirExpression(MirExpressionLocal("target"), memoryKind)
+    let rangeLocal = MirExpression(MirExpressionLocal("range"), rangeKind)
+    let zero = llvmLiteral(0)
+    let one = llvmLiteral(1)
+    let readCall = memoryRuntimeExpression(memoryReadSymbol(), llvmPrepend(memoryLocal, llvmOne(zero)), word)
+    let takeCall = memoryRuntimeExpression(memoryTakeSymbol(), llvmPrepend(memoryLocal, llvmOne(one)), word)
+    let writeCall = memoryRuntimeExpression(memoryWriteSymbol(), llvmPrepend(memoryLocal, llvmPrepend(zero, llvmOne(MirExpression(MirExpressionLocal("loaded"), word)))), MirTypeUnit)
+    let moveCall = memoryRuntimeExpression(memoryMoveSymbol(), llvmPrepend(memoryLocal, llvmPrepend(targetLocal, llvmOne(rangeLocal))), MirTypeUnit)
+    let freeCall = memoryRuntimeExpression(memoryFreeSymbol(), llvmOne(memoryLocal), MirTypeUnit)
+    let capacityField = MirExpression(MirExpressionField(own(memoryLocal), "capacity"), word)
+    let stepSix = llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("taken"), word))))
+    let stepFive = llvmPrepend(MirLet("limit", word, capacityField), stepSix)
+    let stepFour = llvmPrepend(MirExpressionStatement(freeCall), stepFive)
+    let stepThree = llvmPrepend(MirExpressionStatement(moveCall), stepFour)
+    let stepTwo = llvmPrepend(MirExpressionStatement(writeCall), stepThree)
+    let stepOne = llvmPrepend(MirLet("taken", word, takeCall), stepTwo)
+    let body = llvmPrepend(MirLet("loaded", word, readCall), stepOne)
+    return MirFunction("memoryCore", parameters, word, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function memoryAllocateAndAddressFunction() returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let optionKind = MirTypeChoice("Option$Memory$Int64")
+    let capacityParameter = MirParameter("capacity", word, MirModeRead)
+    let capacityLocal = MirExpression(MirExpressionLocal("capacity"), word)
+    let allocateCall = memoryRuntimeExpression(memoryAllocateSymbol(), llvmOne(capacityLocal), optionKind)
+    let rawCall = memoryRuntimeExpression(memoryAsRawPointerSymbol(), llvmOne(MirExpression(MirExpressionLocal("rebuilt"), memoryKind)), word)
+    let fromAddressCall = memoryRuntimeExpression(memoryFromAddressSymbol(), llvmPrepend(llvmLiteral(4096), llvmOne(capacityLocal)), memoryKind)
+    let stepFour = llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("allocated"), optionKind))))
+    let stepThree = llvmPrepend(MirExpressionStatement(rawCall), stepFour)
+    let stepTwo = llvmPrepend(MirLet("rebuilt", memoryKind, fromAddressCall), stepThree)
+    let body = llvmPrepend(MirLet("allocated", optionKind, allocateCall), stepTwo)
+    return MirFunction("memoryAlloc", llvmOne(capacityParameter), optionKind, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function slotFunction(includeReturn: Bool) returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let slotKind = emptySlotType(word)
+    let memoryParameter = MirParameter("memory", memoryKind, MirModeRead)
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memoryKind)
+    let lendCall = memoryRuntimeExpression(slotLendSymbol(), llvmPrepend(memoryLocal, llvmOne(llvmLiteral(2))), slotKind)
+    let slotLocal = MirExpression(MirExpressionLocal("slot"), slotKind)
+    var body = llvmOne(MirReturn(Some(slotLocal)))
+    if includeReturn
+      let returnCall = memoryRuntimeExpression(slotReturnSymbol(), llvmPrepend(slotLocal, llvmOne(llvmLiteral(7))), MirTypeUnit)
+      body = llvmPrepend(MirExpressionStatement(returnCall), body)
+    end
+    body = llvmPrepend(MirLet("slot", slotKind, lendCall), body)
+    return MirFunction("slotCheck", llvmOne(memoryParameter), slotKind, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function ghostFunction(includeGhost: Bool) returns MirFunction effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let inputParameter = MirParameter("input", word, MirModeRead)
+    let inputLocal = MirExpression(MirExpressionLocal("input"), word)
+    var body: MirSeq<MirStatement> = llvmOne(MirReturn(Some(inputLocal)))
+    if includeGhost
+      let ghostName = ghostBindingPrefix() + "witness"
+      let ghostExpression = memoryRuntimeExpression(ghostEraseSymbol(), llvmOne(inputLocal), word)
+      let ghostPlace = PlaceLocal(ghostName, word)
+      body = llvmPrepend(MirDrop(ghostPlace), body)
+      body = llvmPrepend(MirExpressionStatement(ghostExpression), body)
+      body = llvmPrepend(MirAssign(ghostPlace, inputLocal), body)
+      body = llvmPrepend(MirLet(ghostName, word, inputLocal), body)
+    end
+    return MirFunction("ghostCheck", llvmOne(inputParameter), word, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function managedReadTakeFunction(consuming: Bool) returns MirFunction effects [alloc]
+  do
+    let memoryKind = memoryType(MirTypeString)
+    let memoryParameter = MirParameter("memory", memoryKind, MirModeRead)
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memoryKind)
+    let symbol = if consuming
+      memoryTakeSymbol()
+    else
+      memoryReadSymbol()
+    end
+    let operation = memoryRuntimeExpression(symbol, llvmPrepend(memoryLocal, llvmOne(llvmLiteral(0))), MirTypeString)
+    let body = llvmOne(MirReturn(Some(operation)))
+    return MirFunction("managedAccess", llvmOne(memoryParameter), MirTypeString, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function managedWriteFunction() returns MirFunction effects [alloc]
+  do
+    let memoryKind = memoryType(MirTypeString)
+    let memoryParameter = MirParameter("memory", memoryKind, MirModeRead)
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memoryKind)
+    let leftText = MirExpression(MirExpressionString("a"), MirTypeString)
+    let rightText = MirExpression(MirExpressionString("b"), MirTypeString)
+    let freshString = MirExpression(MirExpressionRuntime("spur_runtime_str_concat", llvmPrepend(leftText, llvmOne(rightText)), false), MirTypeString)
+    let writeCall = memoryRuntimeExpression(memoryWriteSymbol(), llvmPrepend(memoryLocal, llvmPrepend(llvmLiteral(0), llvmOne(freshString))), MirTypeUnit)
+    let body = llvmPrepend(MirExpressionStatement(writeCall), llvmOne(MirReturn(None)))
+    return MirFunction("managedWrite", llvmOne(memoryParameter), MirTypeUnit, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function ghostPeepholeFunction(includeGhost: Bool) returns MirFunction effects [alloc]
+  do
+    let rangeKind = MirTypeRecord(copyRangeRecordName())
+    let value = MirExpression(MirExpressionRecord(copyRangeRecordName(), MirNil), rangeKind)
+    let resultLocal = MirExpression(MirExpressionLocal("built"), rangeKind)
+    var body: MirSeq<MirStatement> = llvmOne(MirReturn(Some(resultLocal)))
+    if includeGhost
+      let ghostCall = memoryRuntimeExpression(ghostEraseSymbol(), llvmOne(llvmLiteral(1)), MirTypeInteger(MirInt64))
+      body = llvmPrepend(MirExpressionStatement(ghostCall), body)
+    end
+    body = llvmPrepend(MirLet("built", rangeKind, value), body)
+    return MirFunction("ghostPeephole", MirNil, rangeKind, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function unitReadModule() returns MirModule effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(MirTypeUnit)
+    let helper = MirFunction("computeIndex", MirNil, word, effectNone(), llvmOne(MirReturn(Some(llvmLiteral(3)))), None, mirOriginUser())
+    let memoryParameter = MirParameter("memory", memoryKind, MirModeRead)
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memoryKind)
+    let indexCall = MirExpression(MirExpressionCall("computeIndex", MirNil), word)
+    let readCall = memoryRuntimeExpression(memoryReadSymbol(), llvmPrepend(memoryLocal, llvmOne(indexCall)), MirTypeUnit)
+    let body = llvmPrepend(MirExpressionStatement(readCall), llvmOne(MirReturn(None)))
+    let caller = MirFunction("readUnit", llvmOne(memoryParameter), MirTypeUnit, effectNone(), body, None, mirOriginUser())
+    return memoryTestModule(llvmPrepend(helper, llvmOne(caller)))
+  end
+
+  private function scanPureMemoryFunction(
+    symbol: String,
+    resultType: MirType,
+    arguments: MirSeq<MirExpression>
+  ) returns FunctionScan
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let memoryParameter = MirParameter("memory", memoryKind, MirModeRead)
+    let callExpression = memoryRuntimeExpression(symbol, arguments, resultType)
+    let body = llvmPrepend(MirExpressionStatement(callExpression), llvmOne(MirReturn(None)))
+    let routine = MirFunction("scanCheck", llvmOne(memoryParameter), MirTypeUnit, effectNone(), body, None, mirOriginUser())
+    let module = memoryTestModule(llvmOne(routine))
+    let context = ScanContext(indexRecords(module.records), indexChoices(module.choices), indexExterns(module.externs), util::text_index::newTextIndex(), false)
+    return scanFunction(context, routine)
+  end
+
+  test "LLVM lowers Memory operations with zero noalias metadata" effects [alloc]
+  do
+    let functions = llvmPrepend(memoryCoreFunction(), llvmOne(memoryAllocateAndAddressFunction()))
+    let emitted = emitMirModuleToLlvm(memoryTestModule(functions))
+    assertEq(listLength(emitted.errors), 0)
+    let text = emitted.llvmText
+    assert(containsText(text, "extractvalue { ptr, i64 }"))
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let capacityBody = llvmOne(MirReturn(Some(MirExpression(MirExpressionField(own(MirExpression(MirExpressionLocal("memory"), memoryKind)), "capacity"), word))))
+    let capacityRoutine = MirFunction("memoryCapacity", llvmOne(MirParameter("memory", memoryKind, MirModeRead)), word, effectNone(), capacityBody, None, mirOriginUser())
+    let capacityEmitted = emitMirModuleToLlvm(memoryTestModule(llvmOne(capacityRoutine)))
+    assertEq(listLength(capacityEmitted.errors), 0)
+    assert(containsText(capacityEmitted.llvmText, "extractvalue { ptr, i64 }"))
+    assert(containsText(capacityEmitted.llvmText, ", 1\n"))
+    assert(containsText(text, "getelementptr inbounds i64, ptr"))
+    assert(containsText(text, "load i64, ptr"))
+    assert(containsText(text, "store i64"))
+    assert(containsText(text, "icmp sle i64"))
+    assert(containsText(text, "icmp slt i64"))
+    assert(containsText(text, "call i64 @spur_runtime_set_trap(i64 1)"))
+    assert(containsText(text, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)"))
+    assert(containsText(text, "call void @llvm.memmove.p0.p0.i64(ptr"))
+    assert(containsText(text, "declare void @free(ptr)"))
+    assert(containsText(text, "call void @free(ptr"))
+    assert(containsText(text, "declare ptr @malloc(i64)"))
+    assert(containsText(text, "call { i64, i1 } @llvm.umul.with.overflow.i64("))
+    assert(containsText(text, "call ptr @malloc(i64"))
+    assert(containsText(text, "inttoptr i64 4096 to ptr"))
+    assert(containsText(text, "ptrtoint ptr"))
+    assert(not containsText(text, "noalias"))
+  end
+
+  test "LLVM retains managed memoryRead, moves memoryTake, and owns memoryWrite" effects [alloc]
+  do
+    let readEmitted = emitMirModuleToLlvm(memoryTestModule(llvmOne(managedReadTakeFunction(false))))
+    let takeEmitted = emitMirModuleToLlvm(memoryTestModule(llvmOne(managedReadTakeFunction(true))))
+    let writeEmitted = emitMirModuleToLlvm(memoryTestModule(llvmOne(managedWriteFunction())))
+    assertEq(listLength(readEmitted.errors), 0)
+    assertEq(listLength(takeEmitted.errors), 0)
+    assertEq(listLength(writeEmitted.errors), 0)
+    assert(containsText(readEmitted.llvmText, "call i64 @spur_runtime_str_clone("))
+    assert(not containsText(takeEmitted.llvmText, "call i64 @spur_runtime_str_clone("))
+    assert(containsText(writeEmitted.llvmText, "call i64 @spur_runtime_str_concat("))
+    assert(not containsText(writeEmitted.llvmText, "call i64 @spur_runtime_str_drop("))
+  end
+
+  test "LLVM erases slotReturn and ghost operations before analysis and emission" effects [alloc]
+  do
+    let withoutReturn = emitMirModuleToLlvm(memoryTestModule(llvmOne(slotFunction(false))))
+    let withReturn = emitMirModuleToLlvm(memoryTestModule(llvmOne(slotFunction(true))))
+    assertEq(listLength(withoutReturn.errors), 0)
+    assertEq(listLength(withReturn.errors), 0)
+    assert(containsText(withoutReturn.llvmText, "getelementptr inbounds i64, ptr"))
+    assertEq(withoutReturn.llvmText, withReturn.llvmText)
+    assert(not containsText(withReturn.llvmText, "noalias"))
+
+    let plainGhost = emitMirModuleToLlvm(memoryTestModule(llvmOne(ghostFunction(false))))
+    let markedGhost = emitMirModuleToLlvm(memoryTestModule(llvmOne(ghostFunction(true))))
+    assertEq(listLength(plainGhost.errors), 0)
+    assertEq(listLength(markedGhost.errors), 0)
+    assertEq(plainGhost.llvmText, markedGhost.llvmText)
+    assert(not containsText(markedGhost.llvmText, "$ghost"))
+
+    let plainPeephole = emitMirModuleToLlvm(memoryTestModule(llvmOne(ghostPeepholeFunction(false))))
+    let ghostPeephole = emitMirModuleToLlvm(memoryTestModule(llvmOne(ghostPeepholeFunction(true))))
+    assertEq(plainPeephole.llvmText, ghostPeephole.llvmText)
+
+    let stripped = eraseGhostStatements(ghostFunction(true).body)
+    assert(stripped == ghostFunction(false).body)
+
+    let unitEmitted = emitMirModuleToLlvm(unitReadModule())
+    assertEq(listLength(unitEmitted.errors), 0)
+    assert(containsText(unitEmitted.llvmText, "call i64 @spur_fn_computeIndex()"))
+    assert(not containsText(unitEmitted.llvmText, "load void"))
+  end
+
+  test "LLVM runtime thread scan treats pure memory ops as non-touching and alloc/free as touching" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memoryKind)
+    let readScan = scanPureMemoryFunction(memoryReadSymbol(), word, llvmPrepend(memoryLocal, llvmOne(llvmLiteral(0))))
+    let writeScan = scanPureMemoryFunction(memoryWriteSymbol(), MirTypeUnit, llvmPrepend(memoryLocal, llvmPrepend(llvmLiteral(0), llvmOne(llvmLiteral(5)))))
+    let takeScan = scanPureMemoryFunction(memoryTakeSymbol(), word, llvmPrepend(memoryLocal, llvmOne(llvmLiteral(0))))
+    let lendScan = scanPureMemoryFunction(slotLendSymbol(), emptySlotType(word), llvmPrepend(memoryLocal, llvmOne(llvmLiteral(0))))
+    let returnScan = scanPureMemoryFunction(slotReturnSymbol(), MirTypeUnit, llvmOne(llvmLiteral(0)))
+    let rawScan = scanPureMemoryFunction(memoryAsRawPointerSymbol(), word, llvmOne(memoryLocal))
+    let fromScan = scanPureMemoryFunction(memoryFromAddressSymbol(), memoryKind, llvmPrepend(llvmLiteral(0), llvmOne(llvmLiteral(4))))
+    let freeScan = scanPureMemoryFunction(memoryFreeSymbol(), MirTypeUnit, llvmOne(memoryLocal))
+    let allocateScan = scanPureMemoryFunction(memoryAllocateSymbol(), MirTypeChoice("Option$Memory$Int64"), llvmOne(llvmLiteral(4)))
+    assert(not readScan.directTouch and not readScan.directSticky)
+    assert(not writeScan.directTouch and not writeScan.directSticky)
+    assert(not takeScan.directTouch and not takeScan.directSticky)
+    assert(not lendScan.directTouch and not lendScan.directSticky)
+    assert(not returnScan.directTouch and not returnScan.directSticky)
+    assert(not rawScan.directTouch and not rawScan.directSticky)
+    assert(not fromScan.directTouch and not fromScan.directSticky)
+    assert(freeScan.directTouch and not freeScan.directSticky)
+    assert(allocateScan.directTouch and not allocateScan.directSticky)
+  end
+
+  test "LLVM lowers sliceLend to GEP and byte length across 64-bit and 32-bit targets and erases sliceReturn" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let byte = MirTypeInteger(MirUInt8)
+    let memWord = memoryType(word)
+    let memByte = memoryType(byte)
+    let rangeKind = MirTypeRecord(ir::memory_slice_operations::sliceRangeRecordName())
+    let parameters = llvmPrepend(MirParameter("memory", memWord, MirModeEdit), llvmOne(MirParameter("range", rangeKind, MirModeRead)))
+    let memoryLocal = MirExpression(MirExpressionLocal("memory"), memWord)
+    let rangeLocal = MirExpression(MirExpressionLocal("range"), rangeKind)
+    let lendCall = memoryRuntimeExpression(ir::memory_slice_operations::sliceLendSymbol(), llvmPrepend(memoryLocal, llvmOne(rangeLocal)), memByte)
+    let sliceLocal = MirExpression(MirExpressionLocal("lent"), memByte)
+    let returnCall = memoryRuntimeExpression(ir::memory_slice_operations::sliceReturnSymbol(), llvmPrepend(memoryLocal, llvmOne(sliceLocal)), MirTypeUnit)
+    let capacityExpression = MirExpression(MirExpressionField(own(sliceLocal), "capacity"), word)
+    let statements = llvmPrepend(MirLet("lent", memByte, lendCall), llvmPrepend(MirLet("cap", word, capacityExpression), llvmPrepend(MirExpressionStatement(returnCall), llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("cap"), word)))))))
+    let lendFunction = MirFunction("lendRange", parameters, word, effectNone(), statements, None, mirOriginUser())
+    let records = llvmOne(ir::memory_slice_operations::sliceRangeRecordDeclaration())
+    let module = MirModule(records, MirNil, MirNil, llvmOne(lendFunction), listNew())
+    let emitted64 = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted64.errors), 0)
+    assert(containsText(emitted64.llvmText, "getelementptr inbounds i64, ptr"))
+    assert(containsText(emitted64.llvmText, "@llvm.umul.with.overflow.i64("))
+    assert(containsText(emitted64.llvmText, ", i64 8)"))
+    assert(containsText(emitted64.llvmText, "icmp slt i64 "))
+    assert(containsText(emitted64.llvmText, "insertvalue { ptr, i64 }"))
+    assert(not containsText(emitted64.llvmText, "slice_return"))
+    let emitted32 = emitMirForTriple(module, "", "thumbv7em-none-eabihf")
+    assertEq(listLength(emitted32.errors), 0)
+    assert(containsText(emitted32.llvmText, "getelementptr inbounds i64, ptr"))
+    assert(containsText(emitted32.llvmText, "@llvm.umul.with.overflow.i32("))
+    assert(containsText(emitted32.llvmText, ", i32 8)"))
+    assert(containsText(emitted32.llvmText, "icmp slt i32 "))
+    assert(containsText(emitted32.llvmText, "insertvalue { ptr, i32 }"))
+    assert(not containsText(emitted32.llvmText, "insertvalue { ptr, i64 }"))
+
+    -- Verify Int128 (stride 16), Bool (stride 1), and Unit (stride 0) match VM byte capacities.
+    let mem128 = memoryType(MirTypeInteger(MirInt128))
+    let lend128 = memoryRuntimeExpression(ir::memory_slice_operations::sliceLendSymbol(), llvmPrepend(MirExpression(MirExpressionLocal("memory"), mem128), llvmOne(rangeLocal)), memByte)
+    let function128 = MirFunction("lend128", llvmPrepend(MirParameter("memory", mem128, MirModeEdit), llvmOne(MirParameter("range", rangeKind, MirModeRead))), word, effectNone(), llvmPrepend(MirLet("lent", memByte, lend128), llvmOne(MirReturn(Some(MirExpression(MirExpressionField(own(sliceLocal), "capacity"), word))))), None, mirOriginUser())
+    let out128 = emitMirForTriple(MirModule(records, MirNil, MirNil, llvmOne(function128), listNew()), "", "aarch64-apple-darwin")
+    assertEq(listLength(out128.errors), 0)
+    assert(containsText(out128.llvmText, ", i64 16)"))
+
+    let memBool = memoryType(MirTypeBool)
+    let lendBool = memoryRuntimeExpression(ir::memory_slice_operations::sliceLendSymbol(), llvmPrepend(MirExpression(MirExpressionLocal("memory"), memBool), llvmOne(rangeLocal)), memByte)
+    let functionBool = MirFunction("lendBool", llvmPrepend(MirParameter("memory", memBool, MirModeEdit), llvmOne(MirParameter("range", rangeKind, MirModeRead))), word, effectNone(), llvmPrepend(MirLet("lent", memByte, lendBool), llvmOne(MirReturn(Some(MirExpression(MirExpressionField(own(sliceLocal), "capacity"), word))))), None, mirOriginUser())
+    let outBool = emitMirForTriple(MirModule(records, MirNil, MirNil, llvmOne(functionBool), listNew()), "", "aarch64-apple-darwin")
+    assertEq(listLength(outBool.errors), 0)
+    assert(not containsText(outBool.llvmText, "call { i64, i1 } @llvm.umul.with.overflow"))
+
+    let memUnit = memoryType(MirTypeUnit)
+    let lendUnit = memoryRuntimeExpression(ir::memory_slice_operations::sliceLendSymbol(), llvmPrepend(MirExpression(MirExpressionLocal("memory"), memUnit), llvmOne(rangeLocal)), memByte)
+    let functionUnit = MirFunction("lendUnit", llvmPrepend(MirParameter("memory", memUnit, MirModeEdit), llvmOne(MirParameter("range", rangeKind, MirModeRead))), word, effectNone(), llvmPrepend(MirLet("lent", memByte, lendUnit), llvmOne(MirReturn(Some(MirExpression(MirExpressionField(own(sliceLocal), "capacity"), word))))), None, mirOriginUser())
+    let outUnit = emitMirForTriple(MirModule(records, MirNil, MirNil, llvmOne(functionUnit), listNew()), "", "aarch64-apple-darwin")
+    assertEq(listLength(outUnit.errors), 0)
+    assert(containsText(outUnit.llvmText, ", i64 0, 1"))
+  end
+
+  test "LLVM lowers memoryCopy to @llvm.memmove across 64-bit and 32-bit targets" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let rangeKind = MirTypeRecord(copyRangeRecordName())
+    let parameters = llvmPrepend(MirParameter("source", memoryKind, MirModeRead), llvmPrepend(MirParameter("target", memoryKind, MirModeEdit), llvmOne(MirParameter("range", rangeKind, MirModeRead))))
+    let sourceLocal = MirExpression(MirExpressionLocal("source"), memoryKind)
+    let targetLocal = MirExpression(MirExpressionLocal("target"), memoryKind)
+    let rangeLocal = MirExpression(MirExpressionLocal("range"), rangeKind)
+    let copyCall = memoryRuntimeExpression(memoryCopySymbol(), llvmPrepend(sourceLocal, llvmPrepend(targetLocal, llvmOne(rangeLocal))), MirTypeUnit)
+    let body = llvmPrepend(MirExpressionStatement(copyCall), llvmOne(MirReturn(None)))
+    let copyFunction = MirFunction("copyRange", parameters, MirTypeUnit, effectNone(), body, None, mirOriginUser())
+    let module = MirModule(llvmOne(copyRangeRecordDeclaration()), MirNil, MirNil, llvmOne(copyFunction), listNew())
+    let emitted64 = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted64.errors), 0)
+    assert(containsText(emitted64.llvmText, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)") and containsText(emitted64.llvmText, "call void @llvm.memmove.p0.p0.i64(ptr ") and containsText(emitted64.llvmText, "icmp sle i64 ") and not containsText(emitted64.llvmText, "@llvm.memcpy"))
+    let emitted32 = emitMirForTriple(module, "", "thumbv7em-none-eabihf")
+    assertEq(listLength(emitted32.errors), 0)
+    assert(containsText(emitted32.llvmText, "declare void @llvm.memmove.p0.p0.i32(ptr, ptr, i32, i1)") and containsText(emitted32.llvmText, "call void @llvm.memmove.p0.p0.i32(ptr ") and containsText(emitted32.llvmText, "icmp sle i32 ") and not containsText(emitted32.llvmText, "@llvm.memcpy"))
+  end
+
+  test "LLVM lowers memoryReallocate to @realloc across 64-bit and 32-bit targets" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let memoryKind = memoryType(word)
+    let parameters = llvmPrepend(MirParameter("target", memoryKind, MirModeEdit), llvmOne(MirParameter("nextCapacity", word, MirModeRead)))
+    let targetLocal = MirExpression(MirExpressionLocal("target"), memoryKind)
+    let capacityLocal = MirExpression(MirExpressionLocal("nextCapacity"), word)
+    let symbol = ir::memory_slice_operations::memoryReallocateSymbol()
+    let call = memoryRuntimeExpression(symbol, llvmPrepend(targetLocal, llvmOne(capacityLocal)), MirTypeBool)
+    let body = llvmOne(MirReturn(Some(call)))
+    let growFunction = MirFunction("growBuffer", parameters, MirTypeBool, effectSingle(EffectAllocate), body, None, mirOriginUser())
+    let module = MirModule(MirNil, MirNil, MirNil, llvmOne(growFunction), listNew())
+    let emitted64 = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted64.errors), 0)
+    assert(containsText(emitted64.llvmText, "declare ptr @realloc(ptr, i64)") and containsText(emitted64.llvmText, "call ptr @realloc(ptr ") and containsText(emitted64.llvmText, "icmp sle i64 ") and containsText(emitted64.llvmText, "@llvm.umul.with.overflow.i64") and containsText(emitted64.llvmText, "store { ptr, i64 } "))
+    let emitted32 = emitMirForTriple(module, "", "thumbv7em-none-eabihf")
+    assertEq(listLength(emitted32.errors), 0)
+    assert(containsText(emitted32.llvmText, "declare ptr @realloc(ptr, i32)") and containsText(emitted32.llvmText, "call ptr @realloc(ptr ") and containsText(emitted32.llvmText, "icmp sgt i64 ") and containsText(emitted32.llvmText, "@llvm.umul.with.overflow.i32") and containsText(emitted32.llvmText, "store { ptr, i32 } "))
+    let scan = scanPureMemoryFunction(symbol, MirTypeBool, llvmPrepend(targetLocal, llvmOne(capacityLocal)))
+    assert(scan.directTouch and not scan.directSticky)
+  end
+
+  test "LLVM lowers over-aligned Memory ops to MSVC _aligned_* on Windows and posix_memalign on POSIX" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let cacheLine = MirTypeRecord("CacheLine")
+    let memoryKind = memoryType(cacheLine)
+    let optionKind = MirTypeChoice("Option$Memory$Int64")
+    let targetLocal = MirExpression(MirExpressionLocal("target"), memoryKind)
+    let allocateRoutine = MirFunction("allocateAligned", llvmOne(MirParameter("count", word, MirModeRead)), optionKind, effectSingle(EffectAllocate), llvmOne(MirReturn(Some(memoryRuntimeExpression(memoryAllocateSymbol(), llvmOne(MirExpression(MirExpressionLocal("count"), word)), optionKind)))), None, mirOriginUser())
+    let reallocateRoutine = MirFunction("reallocateAligned", llvmPrepend(MirParameter("target", memoryKind, MirModeEdit), llvmOne(MirParameter("next", word, MirModeRead))), MirTypeBool, effectSingle(EffectAllocate), llvmOne(MirReturn(Some(memoryRuntimeExpression(ir::memory_slice_operations::memoryReallocateSymbol(), llvmPrepend(targetLocal, llvmOne(MirExpression(MirExpressionLocal("next"), word))), MirTypeBool)))), None, mirOriginUser())
+    let freeRoutine = MirFunction("freeAligned", llvmOne(MirParameter("target", memoryKind, MirModeTake)), MirTypeUnit, effectSingle(EffectAllocate), llvmPrepend(MirExpressionStatement(memoryRuntimeExpression(memoryFreeSymbol(), llvmOne(targetLocal), MirTypeUnit)), llvmOne(MirReturn(None))), None, mirOriginUser())
+    let module = MirModule(llvmOne(MirRecordDeclaration("CacheLine", llvmOne(MirField("value", word, 0)), 64, 64, false, false, 64)), llvmOne(memoryOptionChoice(cacheLine)), MirNil, llvmPrepend(allocateRoutine, llvmPrepend(reallocateRoutine, llvmOne(freeRoutine))), listNew())
+    let windows = emitMirForTriple(module, "", "x86_64-pc-windows-msvc")
+    assertEq(listLength(windows.errors), 0)
+    assert(containsText(windows.llvmText, "declare ptr @_aligned_malloc(i64, i64)") and containsText(windows.llvmText, "declare ptr @_aligned_realloc(ptr, i64, i64)") and containsText(windows.llvmText, "declare void @_aligned_free(ptr)") and not containsText(windows.llvmText, "posix_memalign") and not containsText(windows.llvmText, "@free("))
+    let posix = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(posix.errors), 0)
+    assert(containsText(posix.llvmText, "declare i32 @posix_memalign(ptr, i64, i64)") and containsText(posix.llvmText, "declare void @free(ptr)") and not containsText(posix.llvmText, "_aligned_malloc") and not containsText(posix.llvmText, "_aligned_realloc") and not containsText(posix.llvmText, "_aligned_free"))
+  end
+end

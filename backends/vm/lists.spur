@@ -1,0 +1,365 @@
+namespace backends.vm.lists
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::containers
+
+  use backends::vm::shared_ops
+
+  use types::bc
+
+  use types::span
+
+  use kernels::seq
+
+  use util::text
+
+  choice VmHeapKind
+    VmHeapEmpty
+    VmHeapList
+    VmHeapBytes
+    VmHeapPool
+    VmHeapOther
+  end
+
+  -- Host copies of VmValue are not guest copies: they repeat the handle index
+  -- and only lend the container. A guest copy gets another index that shares
+  -- the storage. `references` counts the indices of each storage.
+  -- Lists and byte buffers sit in top-level lists so an exclusive edit can swap
+  -- a buffer out, mutate it at host refcount 1 in amortized O(1), and swap back.
+  record VmHeapSlot
+    storage: Int
+    kind: VmHeapKind
+    value: VmValue
+    head: Int
+  end
+
+  record VmHeap
+    slots: List<VmHeapSlot>
+    listBuffers: List<List<VmValue>>
+    byteBuffers: List<List<UInt8>>
+    poolStores: List<VmPoolStore>
+    poolEntries: List<List<VmPoolEntryState>>
+    poolFreeSlots: List<List<Int>>
+    emptyItems: List<VmValue>
+    emptyBytes: List<UInt8>
+    emptyPool: VmPoolStore
+    emptyPoolEntries: List<VmPoolEntryState>
+    emptyFreeSlots: List<Int>
+    references: List<Int>
+    vacant: List<Int>
+    vacantCount: Int
+  end
+
+  record VmHeapCall
+    operation: BytecodeOperation
+    items: List<VmValue>
+  end
+
+  function vmHeapNew() returns VmHeap effects [alloc]
+  do
+    return VmHeap(listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), vmEmptyPoolStore(), listNew(), listNew(), listNew(), listNew(), 0)
+  end
+
+  function vmSlotValue(heap: VmHeap, handle: Int) returns VmValue effects [alloc]
+  do
+    let slot = listGet(heap.slots, handle)
+    return match slot.kind
+      case VmHeapList
+        vmListValue(listGet(heap.listBuffers, handle), slot.head)
+      case VmHeapBytes
+        VmBytes(listGet(heap.byteBuffers, handle))
+      case VmHeapPool
+        VmUnit
+      case VmHeapOther
+        slot.value
+      case VmHeapEmpty
+        VmUnit
+    end
+  end
+
+  function vmImportValue(edit heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
+  do
+    match value
+      case VmList(_)
+        return vmAllocate(edit heap, value)
+      case VmBytes(_)
+        return vmAllocate(edit heap, value)
+      case VmMap(_, _)
+        return vmAllocate(edit heap, value)
+      else
+        return value
+    end
+  end
+
+  function vmAllocate(edit heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
+  do
+    let handle = listLength(heap.slots)
+    let storage = listLength(heap.references)
+    listPush(edit heap.references, 1)
+    listPush(edit heap.poolStores, heap.emptyPool)
+    listPush(edit heap.poolEntries, heap.emptyPoolEntries)
+    listPush(edit heap.poolFreeSlots, heap.emptyFreeSlots)
+    match value
+      case VmList(items)
+        listPush(edit heap.slots, VmHeapSlot(storage, VmHeapList, VmUnit, 0))
+        listPush(edit heap.listBuffers, items)
+        listPush(edit heap.byteBuffers, heap.emptyBytes)
+      case VmBytes(data)
+        listPush(edit heap.slots, VmHeapSlot(storage, VmHeapBytes, VmUnit, 0))
+        listPush(edit heap.listBuffers, heap.emptyItems)
+        listPush(edit heap.byteBuffers, data)
+      else
+        listPush(edit heap.slots, VmHeapSlot(storage, VmHeapOther, value, 0))
+        listPush(edit heap.listBuffers, heap.emptyItems)
+        listPush(edit heap.byteBuffers, heap.emptyBytes)
+    end
+    return VmHandle(handle)
+  end
+
+  -- Public arguments arrive as snapshots. Import nested handles once, not on local loads.
+  function vmImportItems(edit heap: VmHeap, items: List<VmValue>) returns List<VmValue> effects [alloc]
+  do
+    var imported: List<VmValue> = listNew()
+    for index in 0..listLength(items)
+      let item = vmImportArgument(edit heap, listGet(items, index))
+      listPush(edit imported, item)
+    end
+    return imported
+  end
+
+  function vmImportArgument(edit heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
+  do
+    let snapshot = match value
+      case VmRecord(name, fields)
+        VmRecord(name, vmImportItems(edit heap, fields))
+      case VmChoice(name, tag, fields)
+        VmChoice(name, tag, vmImportItems(edit heap, fields))
+      case VmArray(items)
+        VmArray(vmImportItems(edit heap, items))
+      case VmSlice(items, offset, length)
+        VmSlice(vmImportItems(edit heap, items), offset, length)
+      case VmBytes(data)
+        VmBytes(listClone(data))
+      case VmList(items)
+        VmList(vmImportItems(edit heap, items))
+      case VmMap(keys, values)
+        let imported = vmImportItems(edit heap, keys)
+        VmMap(imported, vmImportItems(edit heap, values))
+      case VmOwn(cell)
+        VmOwn(vmImportItems(edit heap, cell))
+      case VmSecret(cell)
+        VmSecret(vmImportItems(edit heap, cell))
+      else
+        value
+    end
+    return vmImportValue(edit heap, snapshot)
+  end
+
+  function vmExportItems(heap: VmHeap, items: List<VmValue>) returns List<VmValue> effects [alloc]
+  do
+    var resultItems: List<VmValue> = listNew()
+    for index in 0..listLength(items)
+      listPush(edit resultItems, vmExportValue(heap, listGet(items, index)))
+    end
+    return resultItems
+  end
+
+  function vmExportValue(heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
+  do
+    return match value
+      case VmHandle(handle)
+        vmExportValue(heap, vmSlotValue(heap, handle))
+      case VmList(items)
+        VmList(vmExportItems(heap, items))
+      case VmRecord(name, fields)
+        VmRecord(name, vmExportItems(heap, fields))
+      case VmChoice(name, tag, fields)
+        VmChoice(name, tag, vmExportItems(heap, fields))
+      case VmArray(items)
+        VmArray(vmExportItems(heap, items))
+      case VmSlice(items, offset, length)
+        VmSlice(vmExportItems(heap, items), offset, length)
+      case VmMap(keys, values)
+        VmMap(vmExportItems(heap, keys), vmExportItems(heap, values))
+      case VmOwn(cell)
+        VmOwn(vmExportItems(heap, cell))
+      case VmSecret(cell)
+        VmSecret(vmExportItems(heap, cell))
+      else
+        value
+    end
+  end
+
+  -- Handle identity never decides a comparison. A released slot holds VmUnit.
+  function vmContents(heap: VmHeap, value: VmValue) returns VmValue effects [alloc]
+  do
+    return match value
+      case VmHandle(handle)
+        if indexInBounds(listLength(heap.slots), handle)
+          vmSlotValue(heap, handle)
+        else
+          VmUnit
+        end
+      else
+        value
+    end
+  end
+
+  function vmHeapSymbol(operation: BytecodeOperation) returns String effects [alloc]
+  do
+    return match operation
+      case BytecodeListGet
+        "spur_runtime_list_get"
+      case BytecodeListSet
+        "spur_runtime_list_set"
+      case BytecodeListPush
+        "spur_runtime_list_push"
+      case BytecodeListClone
+        "spur_runtime_list_clone"
+      case BytecodeListLength
+        "spur_runtime_list_len"
+      case BytecodeCallRuntime(symbol, _, _)
+        vmOrderedSymbol(symbol)
+      else
+        ""
+    end
+  end
+
+  function vmDetachStorage(edit heap: VmHeap, handle: Int) returns Int effects [alloc]
+  do
+    let slot = listGet(heap.slots, handle)
+    let count = listGet(heap.references, slot.storage)
+    if count <= 1
+      return slot.storage
+    end
+    listSet(edit heap.references, slot.storage, count - 1)
+    let freshStorage = listLength(heap.references)
+    listPush(edit heap.references, 1)
+    listSet(edit heap.slots, handle, VmHeapSlot(freshStorage, slot.kind, slot.value, slot.head))
+    return freshStorage
+  end
+
+  function vmUpdateHandle(edit heap: VmHeap, handle: Int, outcome: VmResult) returns VmResult effects [alloc]
+  do
+    match outcome
+      case VmSuccess(value)
+        let storage = vmDetachStorage(edit heap, handle)
+        match value
+          case VmList(items)
+            listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapList, VmUnit, 0))
+            listSet(edit heap.listBuffers, handle, items)
+            listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+          case VmBytes(data)
+            listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapBytes, VmUnit, 0))
+            listSet(edit heap.listBuffers, handle, heap.emptyItems)
+            listSet(edit heap.byteBuffers, handle, data)
+          else
+            listSet(edit heap.slots, handle, VmHeapSlot(storage, VmHeapOther, value, 0))
+            listSet(edit heap.listBuffers, handle, heap.emptyItems)
+            listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+        end
+        return VmSuccess(VmHandle(handle))
+      else
+        return outcome
+    end
+  end
+
+  -- Like Stage 0 and native code, a list write out of bounds answers `false` and keeps the
+  -- list, and a push answers the new length. Only out-of-bounds reads trap.
+  function vmHeapOperation(edit heap: VmHeap, edit sharedTable: VmSharedTable, call: VmHeapCall) returns Option<VmResult>
+    effects [alloc]
+  do
+    let symbol = vmHeapSymbol(call.operation)
+    let items = call.items
+    if symbol == ir::ownership_plan::installHooksSymbol()
+      return Some(VmSuccess(VmUnit))
+    end
+    if symbol == "spur_runtime_pool_new" and listLength(items) == 0
+      return Some(vmPoolCreate(edit heap, false, 0))
+    else if symbol == "spur_runtime_pool_new_bounded" and listLength(items) == 1
+      return Some(vmPoolCreate(edit heap, true, vmIndex(listGet(items, 0))))
+    else if listLength(items) == 0
+      return None
+    end
+    let effect = ir::ownership_plan::classifyRuntimeOwnership(symbol)
+    match listGet(items, 0)
+      case VmHandle(handle)
+        if handle < 0 or handle >= listLength(heap.slots)
+          return Some(vmFault(Contract))
+        end
+        let slot = listGet(heap.slots, handle)
+        if slot.storage < 0
+          return Some(vmFault(Contract))
+        end
+        match call.operation
+          case BytecodeAsSlice
+            return Some(vmHeapAsSlice(heap, handle))
+          else
+        end
+        let isRetain = symbol == "spur_runtime_list_retain" or symbol == "spur_runtime_map_retain"
+        if isRetain or symbol == "spur_runtime_list_clone" or symbol == "spur_runtime_map_clone"
+          return Some(VmSuccess(VmHandle(vmShareHandle(edit heap, handle))))
+        else if symbol == "spur_runtime_list_ref_count" or symbol == "spur_runtime_map_ref_count"
+          let count = listGet(heap.references, slot.storage)
+          return Some(VmSuccess(vmNumber(count as Int128, BytecodeInt64)))
+        else if symbol == ir::ownership_plan::detachSymbol() or symbol == ir::ownership_plan::containerCowSymbol(effect.container) and effect.container != ir::ownership_plan::ContainerNone
+          if listGet(heap.references, slot.storage) <= 1
+            return Some(VmSuccess(VmHandle(handle)))
+          end
+          let current = vmSlotValue(heap, handle)
+          let detached = vmSnapshot(edit heap, edit sharedTable, current)
+          return Some(vmUpdateHandle(edit heap, handle, VmSuccess(detached)))
+        else if effect.mutationKind == ir::ownership_plan::MutationExplicitDrop and (effect.container == ir::ownership_plan::ContainerList or effect.container == ir::ownership_plan::ContainerMap or effect.container == ir::ownership_plan::ContainerBytes)
+          vmDropHandle(edit heap, edit sharedTable, handle)
+          return Some(VmSuccess(VmBool(true)))
+        else if symbol == "spur_runtime_list_len" or symbol == "spur_runtime_map_len" or symbol == "spur_runtime_bytes_len"
+          let size = match slot.kind
+            case VmHeapList
+              listLength(listGet(heap.listBuffers, handle)) - slot.head
+            case VmHeapBytes
+              listLength(listGet(heap.byteBuffers, handle))
+            else
+              vmLength(slot.value)
+          end
+          return Some(VmSuccess(vmNumber(size as Int128, BytecodeInt64)))
+        else if symbol == "spur_runtime_map_insert" or symbol == "spur_runtime_list_pop" or symbol == "spur_runtime_list_peek"
+          return Some(vmOrderedOperation(edit heap, edit sharedTable, call))
+        else if effect.container == ir::ownership_plan::ContainerPool
+          return Some(vmPoolOperation(edit heap, edit sharedTable, call))
+        else if effect.container == ir::ownership_plan::ContainerBytes
+          return Some(vmBytesOperation(edit heap, symbol, items))
+        end
+        if symbol == "spur_runtime_list_get" and listLength(items) == 2
+          return Some(vmAt(vmSlotValue(heap, handle), vmIndex(listGet(items, 1))))
+        else if (symbol == "spur_runtime_list_push" or symbol == "spur_runtime_list_push_unique") and listLength(items) == 2
+          return Some(vmListPushOperation(edit heap, edit sharedTable, items))
+        else if startsWith(symbol, "$list.pop:") and listLength(items) == 1
+          return Some(vmListPopOperation(edit heap, edit sharedTable, call))
+        end
+        if effect.container == ir::ownership_plan::ContainerMap
+          if effect.mutationKind == ir::ownership_plan::MutationCowDetach or effect.mutationKind == ir::ownership_plan::MutationUniqueInPlace
+            return Some(vmMapMutate(edit heap, edit sharedTable, call))
+          end
+          let current = vmSlotValue(heap, handle)
+          return Some(vmMapCall(symbol, take current, items))
+        else if (symbol == "spur_runtime_list_set" or symbol == "spur_runtime_list_set_unique") and listLength(items) == 3
+          return Some(vmListSetOperation(edit heap, edit sharedTable, items))
+        else if symbol == "$list.truncate" and listLength(items) == 2
+          return Some(vmListTruncateOperation(edit heap, edit sharedTable, items))
+        end
+        return None
+      case VmOwn(_)
+        if symbol == "spur_runtime_own_clone" or symbol == "spur_runtime_own_retain" or symbol == "spur_runtime_own_make_unique"
+          return Some(VmSuccess(vmSnapshot(edit heap, edit sharedTable, listGet(items, 0))))
+        else if symbol == "spur_runtime_own_drop"
+          vmReleaseValue(edit heap, edit sharedTable, listGet(items, 0))
+          return Some(VmSuccess(VmUnit))
+        end
+      else
+        return None
+    end
+    return None
+  end
+end

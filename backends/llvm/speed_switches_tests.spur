@@ -1,0 +1,278 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use util::text
+
+  use kernels::effect
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::ref_validate
+
+  private function speedRuntimeCall(symbol: String, arguments: MirSeq<MirExpression>, valueType: MirType) returns MirExpression
+    effects [alloc]
+  do
+    return MirExpression(MirExpressionRuntime(symbol, arguments, false), valueType)
+  end
+
+  private function smallResultChoice() returns MirChoiceDeclaration effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let successFields = llvmOne(MirField("value", word, 0))
+    let failureFields = llvmOne(MirField("error", word, 0))
+    let variants = llvmPrepend(MirVariantDeclaration("Ok", 0, successFields), llvmOne(MirVariantDeclaration("Err", 1, failureFields)))
+    return MirChoiceDeclaration("__spur_res_Int_SInt", variants, 16, 8, 8, MirChoiceResult)
+  end
+
+  private function functionBodySlice(moduleIr: String, symbolNeedle: String) returns String effects [alloc]
+  do
+    let parts = splitText(moduleIr, symbolNeedle)
+    if listLength(parts) < 2
+      return ""
+    end
+    let after = listGet(parts, 1)
+    let chunks = splitText(after, "\n}\n")
+    return symbolNeedle + listGet(chunks, 0)
+  end
+
+  test "Switch 1: small Result<Int64, Int64> returns directly in { i64, i64 } registers with zero sret or call-site alloca" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let resultType = MirTypeChoice("__spur_res_Int_SInt")
+    let parameter = MirParameter("input", word, MirModeRead)
+    let successField = llvmOne(MirFieldInitializer("value", MirExpression(MirExpressionLocal("input"), word)))
+    let successVariant = MirExpression(MirExpressionVariant("__spur_res_Int_SInt", 0, successField), resultType)
+    let callee = MirFunction("checkedStep", llvmOne(parameter), resultType, effectNone(), llvmOne(MirReturn(Some(successVariant))), None, mirOriginUser())
+
+    let callArgument = llvmOne(MirArgumentValue(MirExpression(MirExpressionInteger(42), word)))
+    let callExpression = MirExpression(MirExpressionCall("checkedStep", callArgument), resultType)
+    let callerBody = llvmPrepend(MirLet("outcome", resultType, callExpression), llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("outcome"), resultType)))))
+    let caller = MirFunction("forwardStep", MirNil, resultType, effectNone(), callerBody, None, mirOriginUser())
+
+    let module = MirModule(MirNil, llvmOne(smallResultChoice()), MirNil, llvmPrepend(callee, llvmOne(caller)), listNew())
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "define { i64, i64 } @spur_fn_checkedStep(i64 "))
+    assert(containsText(emitted.llvmText, "call { i64, i64 } @spur_fn_checkedStep(i64 42)"))
+    assert(containsText(emitted.llvmText, "extractvalue { i64, i64 } "))
+    assert(not containsText(emitted.llvmText, "sret"))
+    assert(not containsText(emitted.llvmText, "alloca { i64, i64 }"))
+  end
+
+  test "Switch 2: provably unique fresh List emits list_push_unique in default and returned-list modes and cow-erased list_set in runtime-calls mode while copied List stays on safe CoW path" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let listType = MirTypeContainer("List", llvmOne(word))
+    let itemsExpression = MirExpression(MirExpressionLocal("items"), listType)
+    let snapshotExpression = MirExpression(MirExpressionLocal("snap"), listType)
+    let ten = MirExpression(MirExpressionInteger(10), word)
+    let twenty = MirExpression(MirExpressionInteger(20), word)
+    let zero = MirExpression(MirExpressionInteger(0), word)
+
+    let listNewCall = speedRuntimeCall("spur_runtime_list_new", MirNil, listType)
+    let pushFirst = MirExpressionStatement(speedRuntimeCall("spur_runtime_list_push", llvmPrepend(itemsExpression, llvmOne(ten)), MirTypeUnit))
+    let setFirst = MirExpressionStatement(speedRuntimeCall("spur_runtime_list_set", llvmPrepend(itemsExpression, llvmPrepend(zero, llvmOne(twenty))), MirTypeUnit))
+    let itemsLength = speedRuntimeCall("spur_runtime_list_len", llvmOne(itemsExpression), word)
+
+    let uniqueBody = llvmPrepend(MirLet("items", listType, listNewCall), llvmPrepend(pushFirst, llvmOne(MirReturn(Some(itemsLength)))))
+    let uniqueFunction = MirFunction("uniqueListBuild", MirNil, word, effectNone(), uniqueBody, None, mirOriginUser())
+
+    let returnedBody = llvmPrepend(MirLet("items", listType, listNewCall), llvmPrepend(pushFirst, llvmOne(MirReturn(Some(itemsExpression)))))
+    let returnedFunction = MirFunction("returnedListBuild", MirNil, listType, effectNone(), returnedBody, None, mirOriginUser())
+
+    let pushSecond = MirExpressionStatement(speedRuntimeCall("spur_runtime_list_push", llvmPrepend(itemsExpression, llvmOne(twenty)), MirTypeUnit))
+    let snapshotLength = speedRuntimeCall("spur_runtime_list_len", llvmOne(snapshotExpression), word)
+    let aliasedBody = llvmPrepend(MirLet("items", listType, listNewCall), llvmPrepend(pushFirst, llvmPrepend(MirLet("snap", listType, itemsExpression), llvmPrepend(pushSecond, llvmOne(MirReturn(Some(snapshotLength)))))))
+    let aliasedFunction = MirFunction("aliasedListBuild", MirNil, word, effectNone(), aliasedBody, None, mirOriginUser())
+
+    let defaultFunctions = llvmPrepend(uniqueFunction, llvmPrepend(returnedFunction, llvmOne(aliasedFunction)))
+    let defaultModule = MirModule(MirNil, MirNil, MirNil, defaultFunctions, listNew())
+    let defaultEmitted = emitMirForTriple(defaultModule, "", "aarch64-apple-darwin")
+    assertEq(listLength(defaultEmitted.errors), 0)
+
+    let uniqueIr = functionBodySlice(defaultEmitted.llvmText, "define i64 @spur_fn_uniqueListBuild(")
+    assert(containsText(uniqueIr, "@spur_runtime_list_push_unique("))
+    assert(containsText(uniqueIr, "@__spur_list_length("))
+    assert(not containsText(uniqueIr, "@spur_runtime_list_cow("))
+
+    let returnedIr = functionBodySlice(defaultEmitted.llvmText, "define i64 @spur_fn_returnedListBuild(")
+    assert(containsText(returnedIr, "@spur_runtime_list_push_unique("))
+    assert(not containsText(returnedIr, "@spur_runtime_list_cow("))
+
+    let aliasedIr = functionBodySlice(defaultEmitted.llvmText, "define i64 @spur_fn_aliasedListBuild(")
+    assert(containsText(aliasedIr, "@spur_runtime_list_cow("))
+    assert(containsText(aliasedIr, "@spur_runtime_list_push("))
+    assert(not containsText(aliasedIr, "@spur_runtime_list_push_unique("))
+
+    let setBody = llvmPrepend(MirLet("items", listType, listNewCall), llvmPrepend(pushFirst, llvmPrepend(setFirst, llvmOne(MirReturn(Some(itemsLength))))))
+    let setFunction = MirFunction("uniqueListSetBuild", MirNil, word, effectNone(), setBody, None, mirOriginUser())
+    let runtimeEmitted = emitLlvmShards(MirModule(MirNil, MirNil, MirNil, llvmOne(setFunction), listNew()), "", LlvmOutput("aarch64-apple-darwin", 1, true, false))
+    assertEq(listLength(runtimeEmitted.errors), 0)
+    let setIr = functionBodySlice(runtimeEmitted.llvmText, "define i64 @spur_fn_uniqueListSetBuild(")
+    assert(containsText(setIr, "@spur_runtime_list_push_unique("))
+    assert(containsText(setIr, "@spur_runtime_list_set("))
+    assert(not containsText(setIr, "@spur_runtime_list_cow("))
+  end
+
+  test "Switch 2: provably unique fresh Map emits cow-erased map_set and map_remove while aliased Map stays on safe CoW path" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let mapType = MirTypeContainer("Map", llvmPrepend(word, llvmOne(word)))
+    let tableExpression = MirExpression(MirExpressionLocal("table"), mapType)
+    let snapshotExpression = MirExpression(MirExpressionLocal("snap"), mapType)
+    let keyOne = MirExpression(MirExpressionInteger(1), word)
+    let keyTwo = MirExpression(MirExpressionInteger(2), word)
+    let valueHundred = MirExpression(MirExpressionInteger(100), word)
+
+    let mapNewCall = speedRuntimeCall("spur_runtime_map_new", MirNil, mapType)
+    let setFirst = MirExpressionStatement(speedRuntimeCall("spur_runtime_map_set", llvmPrepend(tableExpression, llvmPrepend(keyOne, llvmOne(valueHundred))), MirTypeUnit))
+    let removeFirst = MirExpressionStatement(speedRuntimeCall("spur_runtime_map_remove", llvmPrepend(tableExpression, llvmOne(keyOne)), MirTypeUnit))
+    let tableLength = speedRuntimeCall("spur_runtime_map_len", llvmOne(tableExpression), word)
+
+    let uniqueBody = llvmPrepend(MirLet("table", mapType, mapNewCall), llvmPrepend(setFirst, llvmPrepend(removeFirst, llvmOne(MirReturn(Some(tableLength))))))
+    let uniqueFunction = MirFunction("uniqueMapBuild", MirNil, word, effectNone(), uniqueBody, None, mirOriginUser())
+
+    let setSecond = MirExpressionStatement(speedRuntimeCall("spur_runtime_map_set", llvmPrepend(tableExpression, llvmPrepend(keyTwo, llvmOne(valueHundred))), MirTypeUnit))
+    let snapshotLength = speedRuntimeCall("spur_runtime_map_len", llvmOne(snapshotExpression), word)
+    let aliasedBody = llvmPrepend(MirLet("table", mapType, mapNewCall), llvmPrepend(setFirst, llvmPrepend(MirLet("snap", mapType, tableExpression), llvmPrepend(setSecond, llvmOne(MirReturn(Some(snapshotLength)))))))
+    let aliasedFunction = MirFunction("aliasedMapBuild", MirNil, word, effectNone(), aliasedBody, None, mirOriginUser())
+
+    let module = MirModule(MirNil, MirNil, MirNil, llvmPrepend(uniqueFunction, llvmOne(aliasedFunction)), listNew())
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+
+    let uniqueIr = functionBodySlice(emitted.llvmText, "define i64 @spur_fn_uniqueMapBuild(")
+    assert(containsText(uniqueIr, "@spur_runtime_map_set("))
+    assert(containsText(uniqueIr, "@spur_runtime_map_remove("))
+    assert(not containsText(uniqueIr, "@spur_runtime_map_cow("))
+
+    let aliasedIr = functionBodySlice(emitted.llvmText, "define i64 @spur_fn_aliasedMapBuild(")
+    assert(containsText(aliasedIr, "@spur_runtime_map_cow("))
+    assert(containsText(aliasedIr, "@spur_runtime_map_set("))
+    assert(listLength(splitText(aliasedIr, "@spur_runtime_map_cow(")) >= 3)
+  end
+
+  test "Switch 3: default emits zero noalias; opt-in --noalias attaches noalias only to non-extern edit params and validates model:llvm-noalias" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let pairFields = llvmPrepend(MirField("first", word, 0), llvmOne(MirField("second", word, 8)))
+    let pairRecord = MirRecordDeclaration("WordPair", pairFields, 16, 8, false, false, 0)
+    let pairType = MirTypeRecord("WordPair")
+    let externalDeclaration = MirExtern("externalBump", llvmOne(MirParameter("target", word, MirModeEdit)), word, false)
+
+    let parameters = llvmPrepend(MirParameter("left", word, MirModeEdit), llvmPrepend(MirParameter("right", word, MirModeEdit), llvmOne(MirParameter("source", pairType, MirModeRead))))
+    let targetFunction = MirFunction("mutateBuffer", parameters, word, effectNone(), llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("left"), word)))), None, mirOriginUser())
+    let module = MirModule(llvmOne(pairRecord), MirNil, llvmOne(externalDeclaration), llvmOne(targetFunction), listNew())
+
+    let defaultResult = emitLlvmShards(module, "", LlvmOutput("aarch64-apple-darwin", 1, false, false))
+    assertEq(listLength(defaultResult.errors), 0)
+    assert(not containsText(defaultResult.llvmText, "noalias"))
+
+    let noaliasResult = emitLlvmShards(module, "", LlvmOutput("aarch64-apple-darwin", 1, false, true))
+    assertEq(listLength(noaliasResult.errors), 0)
+    assert(containsText(noaliasResult.llvmText, "define i64 @spur_fn_mutateBuffer(ptr noalias "))
+    assert(containsText(noaliasResult.llvmText, ", ptr readonly "))
+    assert(containsText(noaliasResult.llvmText, "declare i64 @externalBump(ptr)"))
+    assert(not containsText(noaliasResult.llvmText, "@externalBump(ptr noalias"))
+
+    let report = validatePreLinkLowering(PreLinkValidationInput(module: module, item: targetFunction, candidateIr: noaliasResult.llvmText), ReferenceValidateConfig("aarch64-apple-darwin", false))
+    assert(report.accepted)
+    match report.noaliasModel
+      case Some(modelLabel)
+        assertEq(modelLabel, "model:llvm-noalias")
+      case None
+        assert(false)
+    end
+  end
+
+  test "Switch 2: while-loop listPush on fresh List erases CoW and emits list_push_unique while loop snapshot keeps safe CoW" effects [alloc]
+  do
+    let source = "function uniqueLoopIntList() returns Int64 effects [alloc]\n" + "do\n" + "  var items: List<Int64> = listNew()\n" + "  var index: Int64 = 0\n" + "  while index < 1000\n" + "    listPush(edit items, index)\n" + "    index = index + 1\n" + "  end\n" + "  listPush(edit items, 1000)\n" + "  return listLength(items)\n" + "end\n" + "function aliasedLoopIntList() returns Int64 effects [alloc]\n" + "do\n" + "  var items: List<Int64> = listNew()\n" + "  var index: Int64 = 0\n" + "  var lastCount: Int64 = 0\n" + "  while index < 10\n" + "    listPush(edit items, index)\n" + "    let snap = items\n" + "    listPush(edit items, index + 1)\n" + "    lastCount = listLength(snap)\n" + "    index = index + 1\n" + "  end\n" + "  listPush(edit items, 99)\n" + "  return lastCount + listLength(items)\n" + "end\n" + "function uniqueLoopStringList() returns Int64 effects [alloc]\n" + "do\n" + "  var items: List<String> = listNew()\n" + "  var index: Int64 = 0\n" + "  while index < 1000\n" + "    listPush(edit items, \"item\")\n" + "    index = index + 1\n" + "  end\n" + "  return listLength(items)\n" + "end\n" + "function aliasedLoopStringList() returns Int64 effects [alloc]\n" + "do\n" + "  var items: List<String> = listNew()\n" + "  var index: Int64 = 0\n" + "  var lastCount: Int64 = 0\n" + "  while index < 10\n" + "    listPush(edit items, \"a\")\n" + "    let snap = items\n" + "    listPush(edit items, \"b\")\n" + "    lastCount = listLength(snap)\n" + "    index = index + 1\n" + "  end\n" + "  return lastCount\n" + "end\n"
+
+    let emitted = emitSourceFor(source, LlvmOutput("aarch64-apple-darwin", 1, false, false))
+
+    let uniqueIntegerIr = functionBodySlice(emitted, "define i64 @spur_fn_uniqueLoopIntList(")
+    assert(containsText(uniqueIntegerIr, "@__spur_list_room("))
+    assert(containsText(uniqueIntegerIr, "@spur_runtime_list_push_unique("))
+    assert(not containsText(uniqueIntegerIr, "@spur_runtime_list_cow("))
+
+    let aliasedIntegerIr = functionBodySlice(emitted, "define i64 @spur_fn_aliasedLoopIntList(")
+    assert(containsText(aliasedIntegerIr, "@spur_runtime_list_cow("))
+    assert(not containsText(aliasedIntegerIr, "@spur_runtime_list_push_unique("))
+
+    let uniqueStringIr = functionBodySlice(emitted, "define i64 @spur_fn_uniqueLoopStringList(")
+    assert(containsText(uniqueStringIr, "@spur_runtime_list_push_unique("))
+    assert(not containsText(uniqueStringIr, "@spur_runtime_list_cow("))
+
+    let aliasedStringIr = functionBodySlice(emitted, "define i64 @spur_fn_aliasedLoopStringList(")
+    assert(containsText(aliasedStringIr, "@spur_runtime_list_cow("))
+    assert(not containsText(aliasedStringIr, "@spur_runtime_list_push_unique("))
+  end
+
+  test "H2 A14: user choice ResultCode keeps standard choice ABI instead of hijacking small Result calling convention" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let successFields = llvmOne(MirField("value", word, 0))
+    let failureFields = llvmOne(MirField("error", word, 0))
+    let variants = llvmPrepend(MirVariantDeclaration("Ok", 0, successFields), llvmOne(MirVariantDeclaration("Err", 1, failureFields)))
+    let userChoice = MirChoiceDeclaration("ResultCode", variants, 16, 8, 8, MirChoiceUser)
+    let userType = MirTypeChoice("ResultCode")
+    let parameter = MirParameter("input", word, MirModeRead)
+    let fieldEntry = llvmOne(MirFieldInitializer("value", MirExpression(MirExpressionLocal("input"), word)))
+    let bodyVariant = MirExpression(MirExpressionVariant("ResultCode", 0, fieldEntry), userType)
+    let routine = MirFunction("returnResultCode", llvmOne(parameter), userType, effectNone(), llvmOne(MirReturn(Some(bodyVariant))), None, mirOriginUser())
+    let module = MirModule(MirNil, llvmOne(userChoice), MirNil, llvmOne(routine), listNew())
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "define { i64, [1 x i64] } @spur_fn_returnResultCode(i64 "))
+    assert(not containsText(emitted.llvmText, "define { i64, i64 } @spur_fn_returnResultCode("))
+  end
+
+  test "H2 A13: non-extern user function spur_runtime_helper mangles and calls as normal SPUR function" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let parameter = MirParameter("value", word, MirModeRead)
+    let helper = MirFunction("spur_runtime_helper", llvmOne(parameter), word, effectNone(), llvmOne(MirReturn(Some(MirExpression(MirExpressionLocal("value"), word)))), None, mirOriginUser())
+    let callArgument = llvmOne(MirArgumentValue(MirExpression(MirExpressionInteger(7), word)))
+    let callExpression = MirExpression(MirExpressionCall("spur_runtime_helper", callArgument), word)
+    let caller = MirFunction("invokeHelper", MirNil, word, effectNone(), llvmOne(MirReturn(Some(callExpression))), None, mirOriginUser())
+    let customPoller = MirExtern("spur_os_poller_custom", MirNil, MirTypeUnit, false)
+    let module = MirModule(MirNil, MirNil, llvmOne(customPoller), llvmPrepend(helper, llvmOne(caller)), listNew())
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "define i64 @spur_fn_spur_5fruntime_5fhelper(i64 "))
+    assert(containsText(emitted.llvmText, "call i64 @spur_fn_spur_5fruntime_5fhelper(i64 7)"))
+    assert(not containsText(emitted.llvmText, "call i64 @spur_runtime_helper("))
+    assert(containsText(emitted.llvmText, "declare void @spur_os_poller_custom()"))
+    assert(not containsText(emitted.llvmText, "@spur_os_kqueue_custom"))
+  end
+
+  test "H2 A14: foreignStatus uses MirChoiceKind rather than choice prefixes or variant suffixes" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let successField = llvmOne(MirField("value", word, 0))
+    let failureField = llvmOne(MirField("error", word, 0))
+    let fakeVariants = llvmPrepend(MirVariantDeclaration("__spur_res_fake__Ok", 0, successField), llvmOne(MirVariantDeclaration("__spur_res_fake__Err", 1, failureField)))
+    let fakeChoice = MirChoiceDeclaration("__spur_res_fake", fakeVariants, 16, 8, 8, MirChoiceUser)
+    let resultVariants = llvmPrepend(MirVariantDeclaration("Good", 0, successField), llvmOne(MirVariantDeclaration("Bad", 1, failureField)))
+    let resultChoice = MirChoiceDeclaration("CustomResult", resultVariants, 16, 8, 8, MirChoiceResult)
+    let optionVariants = llvmPrepend(MirVariantDeclaration("Empty", 0, MirNil), llvmOne(MirVariantDeclaration("Full", 1, successField)))
+    let optionChoice = MirChoiceDeclaration("CustomOption", optionVariants, 16, 8, 8, MirChoiceOption)
+    let choices = llvmPrepend(fakeChoice, llvmPrepend(resultChoice, llvmOne(optionChoice)))
+    let externFake = MirExtern("c_user_choice", MirNil, MirTypeChoice("__spur_res_fake"), false)
+    let externResult = MirExtern("c_real_result", MirNil, MirTypeChoice("CustomResult"), false)
+    let externOption = MirExtern("c_real_option", MirNil, MirTypeChoice("CustomOption"), false)
+    let externals = llvmPrepend(externFake, llvmPrepend(externResult, llvmOne(externOption)))
+    let callFake = MirExpression(MirExpressionCall("c_user_choice", MirNil), MirTypeChoice("__spur_res_fake"))
+    let callResult = MirExpression(MirExpressionCall("c_real_result", MirNil), MirTypeChoice("CustomResult"))
+    let callOption = MirExpression(MirExpressionCall("c_real_option", MirNil), MirTypeChoice("CustomOption"))
+    let body = llvmPrepend(MirExpressionStatement(callFake), llvmPrepend(MirExpressionStatement(callResult), llvmOne(MirExpressionStatement(callOption))))
+    let caller = MirFunction("callForeignChoices", MirNil, MirTypeUnit, effectSingle(EffectFfi), body, None, mirOriginUser())
+    let module = MirModule(MirNil, choices, externals, llvmOne(caller), listNew())
+    let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(not containsText(emitted.llvmText, "declare i32 @c_user_choice("))
+    assert(containsText(emitted.llvmText, "declare i32 @c_real_result(ptr)"))
+    assert(containsText(emitted.llvmText, "declare i32 @c_real_option(ptr)"))
+  end
+end

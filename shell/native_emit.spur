@@ -1,0 +1,395 @@
+namespace shell.native_entry
+  use types::span
+
+  use shell::cli_args
+
+  use types::mir
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use frontend::flat_check::parallel
+
+  use frontend::flat_check::program
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use ir::pipeline
+
+  use ir::verify_state
+
+  use prove::release_elision
+
+  -- What `runtime/c_shim/spur_emit.inc` calls to write LLVM. One thread checks and lowers the program.
+  -- Then many verify, optimize and render its functions, whose order is that of their names, and each
+  -- shard is put together on its own. A failure anywhere only sends the command to `shell::main`,
+  -- which says what is wrong.
+  record EmitOptions
+    entryName: String
+    triple: String
+    shardCount: Int
+    callsRuntime: Bool
+    emitNoalias: Bool
+    elideProved: Bool
+  end
+
+  record EmitProgram
+    options: EmitOptions
+    module: Own<MirModule>
+    lookup: Own<LlvmIndex>
+  end
+
+  record EmitRun
+    first: Int
+    count: Int
+  end
+
+  record EmitResult
+    routines: List<LlvmRoutine>
+    wrapper: String
+  end
+
+  function nativeEmitLower(edit session: List<HeaderRun>, edit shared: EmitProgram) returns Int effects [alloc, ffi]
+  do
+    let run = listGet(session, 0)
+    if listLength(run.parser.diagnostics) > 0
+      return -1
+    end
+    let sourceCount = listLength(run.sources)
+    var parser = run.parser
+    var index = indexSignatures(take parser, listClone(run.sources), false)
+    if listLength(run.filePaths) > 0 and listLength(run.filePaths) != index.programFiles
+      return -1
+    end
+    if listLength(run.fileOrigins) > 0 and listLength(run.fileOrigins) != index.programFiles
+      return -1
+    end
+    if sourceCount == index.programFiles and listLength(run.filePaths) == index.programFiles
+      index.filePaths = listClone(run.filePaths)
+      if listLength(run.fileOrigins) == index.programFiles
+        index.fileOrigins = listClone(run.fileOrigins)
+      end
+    end
+    if listLength(index.reports.keys) > 0 or not hasCleanGraph(index)
+      return -1
+    end
+    let bodies = match serialCheckBodies(edit index)
+      case None
+        return -1
+      case Some(found)
+        found
+    end
+    var program = CheckedFlatProgram(index, bodies, listNew())
+    var entries: List<String> = listNew()
+    if shared.options.entryName != ""
+      listPush(edit entries, shared.options.entryName)
+    end
+    let verifyMode = parseVerifyMode(environmentText("SPUR_VERIFY_MIR"), VerifyStandard)
+    let targetCapabilities = capabilitiesForTriple(TargetLlvm, shared.options.triple)
+    let request = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return -1
+    end
+    if verifyMode != VerifyDisabled and not ir::verify::verifyNativeDeclarations(lowered.module)
+      return -1
+    end
+    let elidedResult = if shared.options.elideProved
+      let elideRequest = ReleaseElisionRequest(entries, targetCapabilities, lowered.module)
+      shell::symbol_parallel::elideReleaseModuleVerified(edit program, take elideRequest)
+    else
+      ElidedReleaseResult(lowered.module, ir::verify_raw::emptyCertifiedRawTable())
+    end
+    let module = elidedResult.module
+    var builder = freshBuilder()
+    builder.module.triple = shared.options.triple
+    builder.module.pointerBits = pointerBits(shared.options.triple)
+    let layouts = setLayouts(edit builder, module)
+    if listLength(builder.errors) > 0
+      return -1
+    end
+    ir::mir_util::indexName(edit builder.module.choiceStorage, "$cached_layouts", own(layouts))
+    ir::mir_util::indexName(edit builder.module.choiceStorage, "$verify_mode", own(verifyModeText(verifyMode)))
+    indexCertifiedRawTable(edit builder.module.choiceStorage, elidedResult.certificates)
+    shared.module = own(module)
+    shared.lookup = own(builder.module)
+    return countFunctions(module.functions)
+  end
+
+  private function countFunctions(functions: MirSeq<MirFunction>) returns Int effects [alloc]
+  do
+    var cursor = functions
+    var count = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(_, tail)
+          cursor = unbox(tail)
+          count = count + 1
+      end
+    end
+    return count
+  end
+
+  private record RoutineRunContext
+    options: EmitOptions
+    lookup: LlvmIndex
+    declarations: NativeDeclarations
+    verifyMode: VerifyMode
+    allowGuardedRaw: Bool
+  end
+
+  private function buildRoutineRunContext(shared: EmitProgram) returns RoutineRunContext effects [alloc]
+  do
+    let lookup = unbox(shared.lookup)
+    let declarations = NativeDeclarations(lookup.routines, lookup.choices, lookup.records)
+    let modeText = unwrapOr(ir::mir_util::indexedName(lookup.choiceStorage, "$verify_mode"), "")
+    let verifyMode = parseVerifyMode(modeText, VerifyStandard)
+    let allowGuardedRaw = unwrapOr(ir::mir_util::indexedName(lookup.choiceStorage, "$certified_guarded"), "0") == "1"
+    return RoutineRunContext(shared.options, lookup, declarations, verifyMode, allowGuardedRaw)
+  end
+
+  -- Renders the functions of one run. The caller owns the copy of `shared` that it passes.
+  function nativeEmitRoutines(edit shared: EmitProgram, run: EmitRun, edit result: EmitResult) returns Bool
+    effects [alloc]
+  do
+    result = EmitResult(listNew(), "")
+    let context = buildRoutineRunContext(shared)
+    var cursor = unbox(shared.module).functions
+    var position = 0
+    while position < run.first + run.count
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if position >= run.first and not emitRoutine(context, head, edit result)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+      position = position + 1
+    end
+    return true
+  end
+
+  private function emitRoutine(context: RoutineRunContext, head: Own<MirFunction>, edit result: EmitResult) returns Bool
+    effects [alloc]
+  do
+    let certificates = certifiedTableForRoutine(context.lookup.choiceStorage, unbox(head).name, context.allowGuardedRaw)
+    let verified = verifyNativeRoutineCertified(NativeCertifiedRoutineRequest(context.declarations, certificates, context.verifyMode), head)
+    match verified
+      case None
+        return false
+      case Some(item)
+        var builder = indexedBuilder(context.lookup, "")
+        builder.sharded = context.options.shardCount > 1
+        builder.planning = true
+        builder.callsRuntime = context.options.callsRuntime
+        builder.emitNoalias = context.options.emitNoalias
+        let definition = llvmDefinition(edit builder, item)
+        listPush(edit result.routines, llvmRoutine(edit builder, item, definition))
+        if context.options.entryName != "" and item.name == context.options.entryName
+          result.wrapper = llvmMain(edit builder, item)
+        end
+        return listLength(builder.errors) == 0
+    end
+  end
+
+  -- The plan of all shards, from routines whose definitions stay behind in a file.
+  function nativeEmitAssemble(edit shared: EmitProgram, routines: List<LlvmRoutine>) returns List<LlvmShardPlan>
+    effects [alloc]
+  do
+    var plans: List<LlvmShardPlan> = listNew()
+    var builder = freshBuilder()
+    builder.module = unbox(shared.lookup)
+    let output = LlvmOutput(shared.options.triple, shared.options.shardCount, shared.options.callsRuntime, shared.options.emitNoalias)
+    var sections = llvmSections(edit builder, unbox(shared.module), output)
+    sections.entryName = shared.options.entryName
+    if listLength(builder.errors) == 0
+      listPush(edit plans, planLlvmShards(sections, routines))
+    end
+    return plans
+  end
+
+  function nativeEmitShard(
+    lookup: Own<LlvmIndex>,
+    plans: List<LlvmShardPlan>,
+    edit buffer: LlvmShardBuffer
+  ) returns List<Int>
+    effects [alloc]
+  do
+    var local = indexedBuilder(unbox(lookup), "")
+    let plan = listGet(plans, 0)
+    llvmShardPrefix(edit local, plan, edit buffer)
+    if listLength(local.errors) > 0
+      buffer.output = bytesNew()
+      return listNew()
+    end
+    return llvmShardParts(local, plan, buffer.shard.index)
+  end
+
+  extern function nativeBeginEmit(count: Int) returns Int effects [ffi]
+
+  extern function nativeEmitOptions(
+    batch: Int,
+    entryName: StrSlice,
+    triple: StrSlice,
+    callsRuntime: Bool,
+    emitNoalias: Bool,
+    elideProved: Bool
+  )
+    effects [ffi]
+
+  extern function nativeParallelEmit(batch: Int, outputPath: StrSlice, shardCount: Int) returns Int effects [ffi]
+
+  private function effectiveCommandVerifyMode(command: ShellCommand) returns VerifyMode effects [alloc, ffi]
+  do
+    if command.verifyExplicit
+      return command.verifyMode
+    end
+    return parseVerifyMode(environmentText("SPUR_VERIFY_MIR"), command.verifyMode)
+  end
+
+  private function emitDebugDirect(command: ShellCommand) returns Int effects [alloc, ffi]
+  do
+    let paths = listClone(command.inputPaths)
+    var files: List<diag::render::SourceFile> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    var sourcePaths: List<String> = listNew()
+    let verifiedCheckout = isVerifiedCompilerCheckout()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        return -1
+      end
+      listPush(edit files, diag::render::SourceFile(canonicalCommandLogicalPath(command, path), nativeText(handle)))
+      if index < listLength(command.inputOrigins)
+        listPush(edit origins, listGet(command.inputOrigins, index))
+      else
+        listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, path))
+      end
+      listPush(edit sourcePaths, path)
+    end
+    let strict = if command.strictImports
+      true
+    else
+      false
+    end
+    var program = checkFlatSourcesWithOrigins(files, origins, strict)
+    if listLength(program.diagnostics) > 0 or not hasCleanGraph(program.index)
+      return -1
+    end
+    var entries: List<String> = listNew()
+    if command.entryName != ""
+      listPush(edit entries, command.entryName)
+    end
+    let verifyMode = effectiveCommandVerifyMode(command)
+    let targetCapabilities = capabilitiesForTriple(TargetLlvm, command.targetTriple)
+    let request = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return -1
+    end
+    let debugElided = if command.elideProved
+      let elideRequest = ReleaseElisionRequest(listClone(entries), targetCapabilities, lowered.module)
+      shell::symbol_parallel::elideReleaseModuleVerified(edit program, take elideRequest)
+    else
+      ElidedReleaseResult(lowered.module, ir::verify_raw::emptyCertifiedRawTable())
+    end
+    let module = debugElided.module
+    let shards = if command.shardCount > 0
+      command.shardCount
+    else
+      1
+    end
+    let options = LlvmDebugOutput(command.targetTriple, shards, command.callsRuntime, command.emitNoalias, true, sourcePaths, ".")
+    let certifiedOptions = LlvmCertifiedDebugOutput(options, debugElided.certificates, verifyMode)
+    let emitted = emitCertifiedLlvmDebugShards(module, command.entryName, certifiedOptions)
+    if listLength(emitted.errors) > 0
+      return -1
+    end
+    if nativeWriteFile(asStrSlice(command.outputPath), asStrSlice(emitted.llvmText)) == 0
+      return 1
+    end
+    return 0
+  end
+
+  function nativeEmitWithLogicalPaths(command: ShellCommand, logicalPaths: List<String>) returns Int effects [alloc, ffi]
+  do
+    let count = listLength(command.inputPaths)
+    if listLength(logicalPaths) != count
+      return -1
+    end
+    if command.emitDebug
+      return emitDebugDirect(command)
+    end
+    var activeCommand = command
+    var canonicalPaths: List<String> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    let verifiedCheckout = isVerifiedCompilerCheckout()
+    var hasControlPath = false
+    for index in 0..count
+      let diskPath = listGet(activeCommand.inputPaths, index)
+      let logical = listGet(logicalPaths, index)
+      let canonical = canonicalCommandLogicalPath(command, logical)
+      if pathContainsOriginDelimiter(diskPath) or pathContainsOriginDelimiter(logical) or pathContainsOriginDelimiter(canonical)
+        hasControlPath = true
+      end
+      listPush(edit canonicalPaths, canonical)
+      if index < listLength(command.inputOrigins)
+        listPush(edit origins, listGet(command.inputOrigins, index))
+      else
+        listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, logical))
+      end
+    end
+    activeCommand.inputOrigins = origins
+    let verifyMode = effectiveCommandVerifyMode(activeCommand)
+    let usesShardDirectory = environmentText("SPUR_EMIT_SHARDS_DIR") != "" or environmentText("SPUR_EMIT_SHARD") != ""
+    if not usesShardDirectory and activeCommand.outputPath != "" and count > 0 and (hasControlPath or activeCommand.shardCount > 1 or count >= 16 or activeCommand.elideProved)
+      return runParallelShardFallback(activeCommand, canonicalPaths, verifyMode)
+    end
+    if hasControlPath
+      return -1
+    end
+    let batch = nativeBeginEmit(count)
+    if batch == 0
+      if activeCommand.shardCount > 1 and nativeJobs() != 1 and activeCommand.outputPath != ""
+        return runParallelShardFallback(activeCommand, canonicalPaths, verifyMode)
+      end
+      return -1
+    end
+    let priorVerify = environmentText("SPUR_VERIFY_MIR")
+    let _ = posixSetEnvironment("SPUR_VERIFY_MIR", verifyModeText(verifyMode), true)
+    for index in 0..count
+      let path = listGet(activeCommand.inputPaths, index)
+      let logicalPath = listGet(canonicalPaths, index)
+      let tagged = encodeTaggedOriginPath(listGet(origins, index), logicalPath)
+      nativeQueuePath(batch, asStrSlice(path), index as UInt32)
+      nativeQueueLogicalPath(batch, asStrSlice(tagged))
+    end
+    nativeEmitOptions(batch, asStrSlice(command.entryName), asStrSlice(command.targetTriple), command.callsRuntime, command.emitNoalias, command.elideProved)
+    let status = nativeParallelEmit(batch, asStrSlice(command.outputPath), command.shardCount)
+    let _ = posixSetEnvironment("SPUR_VERIFY_MIR", priorVerify, true)
+    return status
+  end
+
+  function nativeEmit(command: ShellCommand) returns Int effects [alloc, ffi]
+  do
+    return nativeEmitWithLogicalPaths(command, command.inputPaths)
+  end
+end

@@ -1,0 +1,126 @@
+namespace frontend.flat.headers
+  use frontend::flat::ast
+
+  use frontend::flat::kinds
+
+  use frontend::flat::lexer
+
+  use frontend::flat::parse_contracts
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parse_fibers
+
+  use frontend::flat::parser
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  -- Declarations without their bodies, like `parseOwnedSource` with `headersOnly`: functions, tests
+  -- and target sections get an empty body, everything else is parsed in full. Bodies are skipped on
+  -- the tape, so lexical errors in them are still reported.
+  function parseFileHeaders(edit parser: FlatParser, source: String, fileId: UInt32) returns FileSyntax effects [alloc]
+  do
+    lexFile(edit parser.lexer, source, fileId)
+    return parseHeaderTape(edit parser)
+  end
+
+  -- The second half of `parseFileHeaders`, for the file that was lexed last, via `headersOnly`.
+  function parseHeaderTape(edit parser: FlatParser) returns FileSyntax effects [alloc]
+  do
+    parser.headersOnly = true
+    let syntax = parseTape(edit parser)
+    parser.headersOnly = false
+    return syntax
+  end
+
+  -- From anywhere in a body to the `end` that closes it. Blocks nest from their first word to an
+  -- `end`, and `pending` holds the kind of each open one. A section, whose header stands at `column`,
+  -- also ends at the next header; 0 means the body has no sections.
+  function skipBody(edit parser: FlatParser, column: Int) effects [alloc]
+  do
+    let mark = parser.pendingCount
+    let sectionStart = if column > 0
+      kindIdentifier() | newlineBit()
+    else
+      -1
+    end
+    var index = parser.position
+    while true
+      let token = listGet(parser.lexer.tape, index)
+      let kind = tokenKind(token)
+      if kind <= kindFor()
+        if kind == kindEnd() and not isMemberWord(parser, token)
+          if parser.pendingCount == mark
+            break
+          end
+          parser.pendingCount = parser.pendingCount - 1
+        else if opensBlock(kind) and not isMemberWord(parser, token) and not continuesChain(parser, index, mark) and not isMatchGuard(parser, index)
+          holdChild(edit parser, kind)
+        end
+      else if kind == kindEndOfFile()
+        break
+      else if kind == kindIdentifier() and tokenPayload(token) == wordSelect() and startsSelect(parser, index)
+        holdChild(edit parser, kindMatch())
+      else if rawKind(token) == sectionStart and parser.pendingCount == mark
+        parser.position = index
+        parser.current = token & ~newlineBit()
+        if atSectionEnd(edit parser, column)
+          break
+        end
+      end
+      index = index + 1
+    end
+    parser.pendingCount = mark
+    parser.position = index
+    parser.current = listGet(parser.lexer.tape, index) & ~newlineBit()
+  end
+
+  -- A closure opens at its `do`, not at its `function`.
+  function opensBlock(kind: Int) returns Bool
+  do
+    return kind == kindIf() or kind == kindDo() or kind == kindMatch() or kind == kindFor() or kind == kindWhile()
+  end
+
+  -- The header scan takes `end` in `record.end` for a name while it skips a body, but a file with
+  -- lexical errors is lexed in full, and then it is a block word again.
+  function isMemberWord(parser: FlatParser, token: Int) returns Bool
+  do
+    return stringByteAt(parser.lexer.source, tokenOffset(token) - 1) == 46 and listLength(parser.lexer.diagnostics) == 0
+  end
+
+  -- `else if` on one line shares the `end` of the `if` before it. Behind the `else` of a `match` it
+  -- starts a block of its own.
+  function continuesChain(parser: FlatParser, index: Int, mark: Int) returns Bool
+  do
+    let token = listGet(parser.lexer.tape, index)
+    if rawKind(token) != kindIf() or parser.pendingCount == mark or listGet(parser.pending, parser.pendingCount - 1) != kindIf()
+      return false
+    end
+    let before = listGet(parser.lexer.tape, index - 1)
+    return tokenKind(before) == kindElse() and not isMemberWord(parser, before)
+  end
+
+  -- `case Pattern if Guard`: `if` on the same line as `case` does not open a block.
+  function isMatchGuard(parser: FlatParser, index: Int) returns Bool
+  do
+    let token = listGet(parser.lexer.tape, index)
+    if tokenKind(token) != kindIf() or token & newlineBit() != 0
+      return false
+    end
+    var cursor = index
+    while cursor > 0 and listGet(parser.lexer.tape, cursor) & newlineBit() == 0
+      cursor = cursor - 1
+      let previous = listGet(parser.lexer.tape, cursor)
+      let kind = tokenKind(previous)
+      if kind == kindCase()
+        return not isMemberWord(parser, previous)
+      end
+      if kind == kindIf() or kind == kindDo() or kind == kindElse()
+        return false
+      end
+    end
+    return false
+  end
+end

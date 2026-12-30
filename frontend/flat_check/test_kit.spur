@@ -1,0 +1,144 @@
+namespace frontend.flat_check.test_kit
+  use frontend::flat_check::recorded_reports
+
+  use frontend::flat::record_kit
+
+  use types::diag
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::imports
+
+  use frontend::flat_check::program
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::table
+
+  -- Indexes the program made of these files.
+  function indexSources(sources: List<String>) returns FlatIndex effects [alloc]
+  do
+    return indexStrict(sources, false)
+  end
+
+  function indexStrict(sources: List<String>, strictImports: Bool) returns FlatIndex effects [alloc]
+  do
+    var parser = newProgramParser()
+    for file in 0..listLength(sources)
+      let _ = parseFile(edit parser, listGet(sources, file), file as UInt32)
+      assertEq(listLength(parser.diagnostics), 0)
+    end
+    return indexProgram(take parser, sources, strictImports)
+  end
+
+  -- Looks up the names that function bodies return: `return name` and `return name(...)`.
+  function resolveReturned(edit index: FlatIndex) returns List<NameMeaning> effects [alloc]
+  do
+    var meanings: List<NameMeaning> = listNew()
+    for file in 0..index.programFiles
+      let rows = listGet(index.files, file)
+      for declaration in rows.firstDeclaration..rows.endDeclaration
+        let row = listGet(index.declarations, declaration)
+        if declarationKind(row) != declaredFunction() or declarationHas(row, declarationExtern())
+          continue
+        end
+        index.site = CheckSite(file, declaration, row.scope, declarationNamespace(index, row), row.typeParameters)
+        let body = partOf(index.tree, rightOf(nodeAt(index.tree, row.node)), 4)
+        if childListLength(index.tree, body) == 0
+          continue
+        end
+        let statement = nodeAt(index.tree, childAt(index.tree, body, 0))
+        let id = leftOf(statement)
+        if nodeTag(statement) != tagReturn() or id == 0
+          continue
+        end
+        let node = nodeAt(index.tree, id)
+        let isCall = nodeTag(node) == tagCall()
+        let nameId = if isCall
+          leftOf(node)
+        else
+          id
+        end
+        let name = nodeAt(index.tree, nameId)
+        if nodeTag(name) != tagName()
+          continue
+        end
+        let wanted = if isCall
+          wantsAny()
+        else
+          wantsValue()
+        end
+        let request = NameRequest(rightOf(name), hasFlag(name, flagQualified()), nameId, wanted)
+        let meaning = resolveName(edit index, request)
+        listPush(edit meanings, meaning)
+      end
+    end
+    return meanings
+  end
+
+  function diagnosticText(diagnostic: Diagnostic) returns String effects [alloc]
+  do
+    let place = integerText(diagnostic.span.file as Int) + ":" + integerText(diagnostic.span.line as Int) + ":" + integerText(diagnostic.span.column as Int) + "-" + integerText(diagnostic.span.endOffset as Int)
+    return integerText(diagnostic.code as Int) + " " + place + " " + diagnostic.message
+  end
+
+  -- What the declarations and returned names of a program lead to, which has to be as recorded, down
+  -- to spans, hints and symbols. The files in `text` are separated by lines of `====`.
+  function compareProgram(text: String) returns List<Diagnostic> effects [alloc]
+  do
+    let sources = splitText(text, "====\n")
+    var index = indexSources(sources)
+    let _ = resolveReturned(edit index)
+    return recorded("names " + text, programReports(index))
+  end
+
+  -- Like `compareProgram` for a correct program under the rule that every written path needs an
+  -- import. It must not contain qualified names in other places than signatures and `return`.
+  function compareStrict(text: String) returns List<Diagnostic> effects [alloc]
+  do
+    let sources = splitText(text, "====\n")
+    var index = indexStrict(sources, true)
+    let _ = resolveReturned(edit index)
+    return recorded("strict names " + text, programReports(index))
+  end
+
+  -- The diagnostics themselves. `key` says what was done to which program.
+  function recorded(key: String, reports: List<Diagnostic>) returns List<Diagnostic> effects [alloc]
+  do
+    assertRecorded(recordedReports(), Recording(key, reportResult(reports)))
+    return reports
+  end
+
+  function sameReports(reports: List<Diagnostic>, expected: List<Diagnostic>) returns List<Diagnostic> effects [alloc]
+  do
+    for position in 0..min(listLength(reports), listLength(expected))
+      let found = listGet(reports, position)
+      let wanted = listGet(expected, position)
+      assertEq(diagnosticText(found), diagnosticText(wanted))
+      assert(found == wanted)
+    end
+    assertEq(listLength(reports), listLength(expected))
+    return reports
+  end
+
+  -- The first report of a program with exactly `count` of them.
+  function firstReport(text: String, count: Int) returns String effects [alloc]
+  do
+    let reports = compareProgram(text)
+    assertEq(listLength(reports), count)
+    if count == 0
+      return ""
+    end
+    return listGet(reports, 0).message
+  end
+end

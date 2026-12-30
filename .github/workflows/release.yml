@@ -1,0 +1,301 @@
+# Pushing a tag such as v0.1.0 builds SPUR from source, packs one archive per
+# platform and publishes them as a GitHub Release. The build starts from the
+# same pinned spur3 as in ci.yml. tests/bootstrap/README.md says how to replace it.
+#
+#   linux-x86_64   ubuntu-24.04. Needs glibc 2.34 or later on the user's machine.
+#   linux-arm64    ubuntu-24.04-arm. Needs glibc 2.34 or later on the user's machine.
+#   macos-arm64    macos-15, an Apple silicon runner. Needs macOS 14 or later on the user's
+#                  machine. Apple's clang links there, so users need the Xcode
+#                  command line tools and no lld.
+#   windows-x86_64 windows-latest (x86_64-pc-windows-msvc). Packages spur.exe,
+#                  spur_runtime.lib, and spur_stdlib_ffi.lib into a .zip with SHA-256.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The oldest macOS for everything built here: the seed, the bootstrapped compiler and the packed
+  # runtime. Clang reads it only on macOS.
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+  RUST_VERSION: "1.96.0"
+
+jobs:
+  # The pinned seed runs on Linux x86_64. For macOS arm64, Linux arm64 and Windows x86_64 it writes
+  # target LLVM IR, which is linked natively on each target runner.
+  seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SPUR3_SEED: seed/spur3-linux-x86_64
+      SPUR3_SEED_URL: ${{ vars.SPUR3_SEED_URL || 'https://github.com/Spur-lang/spur/releases/download/seed-v7/spur3-linux-x86_64' }}
+      SPUR3_SEED_SHA256: ${{ vars.SPUR3_SEED_SHA256 || 'a91b8ee3d3d3430f6e4a3d0996b2afc60058a6025fc64376c63573da0787e530' }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download the seed
+        run: |
+          mkdir -p seed
+          curl -fsSL --retry 3 -o "$SPUR3_SEED" "$SPUR3_SEED_URL"
+          echo "$SPUR3_SEED_SHA256  $SPUR3_SEED" | sha256sum --check --strict -
+          chmod +x "$SPUR3_SEED"
+      - name: Emit seeds for macOS arm64, Linux arm64, and Windows x86_64
+        run: |
+          mapfile -t sources < <(bash tests/bootstrap/bootstrap.sh --dry-run)
+          emit_target_seed() {
+            local triple=$1 outdir=$2 comp_ll=$3 skip_poller=$4
+            mkdir -p "$outdir"
+            "$SPUR3_SEED" emit llvm --triple "$triple" "${sources[@]}" > "$comp_ll"
+            for abi in slab glue fiber containers fiber_ctx channel scope reactor values slots; do
+              "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+                "runtime/spur/${abi}_abi.spur" -o "$outdir/spur_runtime_${abi}_spur.ll"
+            done
+            "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+              runtime/spur/runtime_core_*.spur -o "$outdir/spur_runtime_group_core.ll"
+            "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+              runtime/spur/runtime_collections_*.spur -o "$outdir/spur_runtime_group_collections.ll"
+            "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+              runtime/spur/runtime_values_dec.spur runtime/spur/runtime_values_queue.spur -o "$outdir/spur_runtime_group_values.ll"
+            os_files=("runtime/spur/epoch_wake.spur" "runtime/spur/host_interface.spur")
+            for f in runtime/spur/runtime_os_*.spur; do
+              [[ $f == *_tests.spur ]] && continue
+              if [[ $skip_poller == windows ]]; then
+                [[ $f == *poller_epoll.spur || $f == *poller_kqueue.spur ]] && continue
+              else
+                [[ $f == *"$skip_poller" || $f == *runtime_os_windows*.spur ]] && continue
+              fi
+              os_files+=("$f")
+            done
+            "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+              "${os_files[@]}" -o "$outdir/spur_runtime_group_os.ll"
+            if [[ $skip_poller == windows ]]; then
+              "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+                runtime/spur/runtime_winhost.spur runtime/spur/runtime_winhost_env.spur runtime/spur/runtime_winhost_commands.spur \
+                -o "$outdir/spur_runtime_host_spur.ll"
+              sed -i "s/@spur_win_/@/g" "$outdir/spur_runtime_host_spur.ll"
+            else
+              "$SPUR3_SEED" emit llvm --elide-proved --triple "$triple" \
+                runtime/spur/runtime_host_*.spur -o "$outdir/spur_runtime_host_spur.ll"
+            fi
+          }
+          emit_target_seed "arm64-apple-macosx${MACOSX_DEPLOYMENT_TARGET}.0" "seed" "seed/spur3-macos-arm64.ll" "poller_epoll.spur"
+          emit_target_seed "aarch64-unknown-linux-gnu" "seed/linux-arm64" "seed/linux-arm64/spur3-linux-arm64.ll" "poller_kqueue.spur"
+          emit_target_seed "x86_64-pc-windows-msvc" "seed/windows-x86_64" "seed/windows-x86_64/spur3-windows-x86_64.ll" "windows"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: seed
+          path: seed/
+          if-no-files-found: error
+  package:
+    needs: seed
+    name: package (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      HAS_APPLE_CERT: ${{ secrets.APPLE_CERT_P12 != '' }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: seed
+          path: seed
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld binutils
+      - name: Prepare the seed (Linux x86_64)
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          mv seed/spur3-linux-x86_64 seed/spur3
+          chmod +x seed/spur3
+      - name: Link the seed (Linux arm64)
+        if: matrix.platform == 'linux-arm64'
+        run: |
+          for ll in seed/linux-arm64/spur_runtime_*.ll; do
+            clang -O1 -x ir -c "$ll" -o "${ll%.ll}.o"
+          done
+          clang -O1 -std=c11 -pthread -DSPUR_SELFHOST seed/linux-arm64/spur3-linux-arm64.ll \
+            seed/linux-arm64/spur_runtime_*.o tests/bootstrap/spur1_main.c -lm -o seed/spur3
+      - name: Link the seed (macOS arm64)
+        if: matrix.platform == 'macos-arm64'
+        run: |
+          for ll in seed/spur_runtime_*.ll; do
+            clang -O1 -x ir -c "$ll" -o "${ll%.ll}.o"
+          done
+          clang -O1 -std=c11 -pthread -DSPUR_SELFHOST seed/spur3-macos-arm64.ll \
+            seed/spur_runtime_*.o tests/bootstrap/spur1_main.c -lm -o seed/spur3
+      - name: Bootstrap to a byte-identical fixed point
+        run: bash tests/bootstrap/bootstrap.sh --from-spur2 seed/spur3 --skip-rungs
+      - name: Sign and notarize macOS binary (secret-gated)
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          [[ -n "${APPLE_CERT_P12:-}" ]] || exit 0
+          keychain="$RUNNER_TEMP/spur-signing.keychain-db"
+          trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true' EXIT
+          security create-keychain -p "spur-ci-temp" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "spur-ci-temp" "$keychain"
+          printf '%s' "$APPLE_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security list-keychain -d user -s "$keychain"
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" build/spur3
+          codesign --verify --strict --verbose=2 build/spur3
+          if [[ -n "${APPLE_NOTARY_KEY:-}" ]]; then
+            printf '%s' "$APPLE_NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary_key.p8"
+            ditto -c -k --keepParent build/spur3 "$RUNNER_TEMP/spur3-notary.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/spur3-notary.zip" \
+              --key "$RUNNER_TEMP/notary_key.p8" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" --wait
+          fi
+      - name: Build the hosted standard library
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          bash runtime/stdlib_ffi/build_archive.sh
+      - name: Pack and smoke-test the tarball
+        run: |
+          bash scripts/package_release.sh --bin build/spur3 \
+            --version "${GITHUB_REF_NAME#v}" --out dist --smoke-test
+      - name: Install the tarball and use it
+        env:
+          SPUR_HOME: ${{ runner.temp }}/spur
+          SPUR_BIN_DIR: ${{ runner.temp }}/bin
+        run: |
+          sh scripts/install.sh --tarball dist/spur-*.tar.gz
+          "$SPUR_BIN_DIR/spur" test examples/hello_spur.spur
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spur-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  package-windows:
+    needs: seed
+    name: package (windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: seed
+          path: seed
+      - name: Build the hosted standard library (Windows MSVC)
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          rustup default $env:RUST_VERSION
+          cargo rustc --locked --manifest-path runtime/stdlib_ffi/Cargo.toml --release --lib --crate-type staticlib
+          $libPath = "runtime\stdlib_ffi\target\release\spur_stdlib_ffi.lib"
+          if (-not (Test-Path -LiteralPath $libPath)) { throw "expected archive missing: $libPath" }
+      - name: Compile Windows MSVC LLVM IR into spur.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build\win-obj -Force | Out-Null
+          $rtObjs = @()
+          Get-ChildItem -LiteralPath seed\windows-x86_64 -Filter "spur_runtime_*.ll" | Sort-Object Name | ForEach-Object {
+            $obj = Join-Path "build\win-obj" ($_.BaseName + ".obj")
+            & clang --target=x86_64-pc-windows-msvc -O1 -x ir -c $_.FullName -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "clang failed assembling $($_.Name)" }
+            if ($_.Name -ne "spur_runtime_host_spur.ll") { $rtObjs += $obj }
+          }
+          & clang --target=x86_64-pc-windows-msvc -O1 -x ir -c seed\windows-x86_64\spur3-windows-x86_64.ll -o build\win-obj\spur3.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang failed assembling spur3-windows-x86_64.ll" }
+          & clang --target=x86_64-pc-windows-msvc -O1 -std=c11 -DSPUR_SELFHOST -c tests\bootstrap\spur1_main.c -o build\win-obj\spur1_main.obj
+          if ($LASTEXITCODE -ne 0) { throw "clang failed compiling spur1_main.c" }
+          & llvm-lib /out:build\spur_runtime.lib @rtObjs
+          if ($LASTEXITCODE -ne 0) { throw "llvm-lib failed building spur_runtime.lib" }
+          $allObjs = @(Get-ChildItem -LiteralPath build\win-obj -Filter "*.obj" | Sort-Object Name | ForEach-Object { $_.FullName })
+          & clang --target=x86_64-pc-windows-msvc -O1 @allObjs runtime\stdlib_ffi\target\release\spur_stdlib_ffi.lib -lkernel32 -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -o build\spur.exe
+          if ($LASTEXITCODE -ne 0) { throw "clang failed linking build\spur.exe" }
+      - name: Pack spur-windows-x86_64.zip and smoke-test spur.exe
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $pkgName = "spur-$version-windows-x86_64"
+          $stage = Join-Path "build\pkg" $pkgName
+          New-Item -ItemType Directory -Path "$stage\bin", "$stage\lib", "$stage\share\spur\runtime\spur", "dist" -Force | Out-Null
+          Copy-Item -LiteralPath build\spur.exe -Destination "$stage\bin\spur.exe"
+          Copy-Item -LiteralPath build\spur.exe -Destination "$stage\bin\spur3.exe"
+          Copy-Item -LiteralPath build\spur_runtime.lib -Destination "$stage\lib\spur_runtime.lib"
+          Copy-Item -LiteralPath runtime\stdlib_ffi\target\release\spur_stdlib_ffi.lib -Destination "$stage\lib\spur_stdlib_ffi.lib"
+          pwsh -File scripts/windows_notices.ps1 "$stage\licenses"
+          if ($LASTEXITCODE -ne 0) { throw "windows_notices.ps1 failed" }
+          Copy-Item -Path "runtime\spur\*.spur" -Destination "$stage\share\spur\runtime\spur\"
+          Copy-Item -Path "stdlib" -Destination "$stage\share\spur\stdlib" -Recurse
+          Copy-Item -LiteralPath LICENSE -Destination "$stage\LICENSE"
+          Copy-Item -LiteralPath README.md -Destination "$stage\README.md"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stage).Path "VERSION"), "$version`n", [System.Text.UTF8Encoding]::new($false))
+          $zipName = "$pkgName.zip"
+          $zipPath = Join-Path (Resolve-Path "dist").Path $zipName
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+          & "$stage\bin\spur.exe" version
+          if ($LASTEXITCODE -ne 0) { throw "smoke test 'spur.exe version' failed" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spur-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [package, package-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: spur-*
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          (cd dist && sha256sum --check -- *.sha256)
+          # The installer reads VERSION to find the latest release.
+          echo "$version" > dist/VERSION
+          cp scripts/install.sh dist/
+          cp website/install.ps1 dist/
+          cat > notes.md <<NOTES
+          Install on macOS/Linux with \`curl -fsSL https://spur-lang.org/install.sh | sh\`, on Windows with \`irm https://spur-lang.org/install.ps1 | iex\`, or see [the guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/INSTALL.md).
+
+          - **Linux x86_64** (\`spur-$version-linux-x86_64.tar.gz\`): needs glibc 2.34 or later. \`spur test\` and native programs also need \`clang\` and \`lld\`.
+          - **Linux arm64** (\`spur-$version-linux-arm64.tar.gz\`): needs glibc 2.34 or later. \`spur test\` and native programs also need \`clang\` and \`lld\`.
+          - **macOS arm64** (\`spur-$version-macos-arm64.tar.gz\`): needs macOS 14 or later. \`spur test\` and native programs need the Xcode command line tools.
+          - **Windows x86_64** (\`spur-$version-windows-x86_64.zip\`): native Windows MSVC build (\`spur.exe\`, \`spur_runtime.lib\`, \`spur_stdlib_ffi.lib\`). Native builds need LLVM/Clang.
+
+          Each archive has a \`.sha256\` file beside it.
+          NOTES
+          kind=()
+          case $version in *-*) kind=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "SPUR $version" \
+            --notes-file notes.md --generate-notes "${kind[@]}"

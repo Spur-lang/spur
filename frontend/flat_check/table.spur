@@ -1,0 +1,326 @@
+namespace frontend.flat_check.table
+  use types::span
+
+  use types::diag
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parser
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::types
+
+  -- Everything the checker knows about the declarations of a program, in flat tables over the
+  -- syntax of `frontend::flat`. Rows name each other by index, and row 0 of each table is absent.
+  -- One declaration in source order.
+  --   head = kind (8) | flags (24)
+  --   path = the qualified name (0 for a test); its row in `types.paths` is (namespace, symbol)
+  --   typeParameters = child list of symbols in the syntax tree
+  --   members = rows of `fields`, `variants`, or `parameters`
+  --   (a test has its namespace as its first member)
+  --   valueType = return type, or the base of a unit or an alias
+  --   declared = the type's row in `types.declared`; 0 if it is no type, or a duplicate
+  record DeclarationRow
+    head: Int
+    path: Int
+    node: Int
+    scope: Int
+    typeParameters: Int
+    firstMember: Int
+    memberCount: Int
+    valueType: Int
+    declared: Int
+  end
+
+  record FieldRow
+    symbol: Int
+    valueType: Int
+    node: Int
+  end
+
+  -- `rival` is the latest variant before this one with the same namespace and name but another
+  -- choice, so an unqualified use of the name is ambiguous.
+  record VariantRow
+    symbol: Int
+    owner: Int
+    firstField: Int
+    fieldCount: Int
+    node: Int
+    rival: Int
+  end
+
+  -- `mode` is 0 for `read`, 1 for `edit` and 2 for `take`.
+  record ParameterRow
+    symbol: Int
+    valueType: Int
+    mode: Int
+    node: Int
+  end
+
+  -- `use target [as alias]` in `namespacePath`. `target` has the aliases before it replaced.
+  record ImportRow
+    namespacePath: Int
+    target: Int
+    alias: Int
+    node: Int
+  end
+
+  -- The nodes and rows of one source file, which end where those of the next begin.
+  record FileRow
+    fileId: Int
+    firstNode: Int
+    endNode: Int
+    firstDeclaration: Int
+    endDeclaration: Int
+    firstImport: Int
+    endImport: Int
+  end
+
+  -- `count` rows of a member table, from `first` on.
+  record MemberRun
+    first: Int
+    count: Int
+  end
+
+  -- What a qualified name stands for, at the index of its path.
+  record PathEntry
+    typeRow: Int
+    functionRow: Int
+    variantRow: Int
+    marks: Int
+  end
+
+  -- Where names are looked up: the namespace, and the imports that reach it in this file. `aliases`
+  -- and `opens` are runs of `importScopes.aliases` and `importScopes.opens`.
+  record ScopeRow
+    file: Int
+    namespacePath: Int
+    firstAlias: Int
+    aliasCount: Int
+    firstOpen: Int
+    openCount: Int
+  end
+
+  record AliasRow
+    symbol: Int
+    target: Int
+  end
+
+  -- `known` remembers, per symbol, the last scope that resolved it as a type and the result:
+  -- scope (32) | declared type (32).
+  record ImportScopes
+    rows: List<ScopeRow>
+    aliases: List<AliasRow>
+    opens: List<Int>
+    known: List<Int>
+  end
+
+  -- The place that is checked at the moment.
+  record CheckSite
+    file: Int
+    declaration: Int
+    scope: Int
+    namespacePath: Int
+    typeParameters: Int
+  end
+
+  -- What the well-formedness pass keeps: marks per type (`wellformed_types`), a set of names as the
+  -- stamp of the set that has each symbol, and the audited standard externs once one is needed.
+  record CheckMemory
+    typeMarks: List<Int>
+    nameStamps: List<Int>
+    stamp: Int
+    auditedKeys: String
+  end
+
+  -- Copies of the rows of the index from these on, for resolving signatures to complete. Without any,
+  -- both numbers are 0 and the rows of the index itself are completed.
+  record SignatureRows
+    declarations: List<DeclarationRow>
+    firstDeclaration: Int
+    variants: List<VariantRow>
+    firstVariant: Int
+  end
+
+  record FlatIndex
+    types: TypeTable
+    tree: SyntaxTree
+    wides: List<UInt128>
+    sources: List<String>
+    filePaths: List<String>
+    fileOrigins: List<SourceOrigin>
+    files: List<FileRow>
+    declarations: List<DeclarationRow>
+    fields: List<FieldRow>
+    variants: List<VariantRow>
+    parameters: List<ParameterRow>
+    imports: List<ImportRow>
+    entries: List<PathEntry>
+    signatures: SignatureRows
+    importScopes: ImportScopes
+    testNames: PairTable
+    site: CheckSite
+    builtins: BuiltinCatalog
+    programFiles: Int
+    strictImports: Bool
+    memory: CheckMemory
+    reports: ReportLog
+  end
+
+  function variantFields(variant: VariantRow) returns MemberRun
+  do
+    return MemberRun(variant.firstField, variant.fieldCount)
+  end
+
+  function declarationPrivate() returns Int
+  do
+    return 256
+  end
+
+  function declarationMust() returns Int
+  do
+    return 512
+  end
+
+  function declarationExtern() returns Int
+  do
+    return 1024
+  end
+
+  -- An earlier declaration has the same name, and lookups find that one.
+  function declarationDuplicate() returns Int
+  do
+    return 4096
+  end
+
+  function declarationCompact() returns Int
+  do
+    return 8192
+  end
+
+  -- The namespace of a declaration. A test has no path, so its first member stands for it.
+  function declarationNamespace(index: FlatIndex, row: DeclarationRow) returns Int
+  do
+    if row.path == 0
+      return row.firstMember
+    end
+    return pathParent(index, row.path)
+  end
+
+  function declarationKind(row: DeclarationRow) returns Int
+  do
+    return row.head & 255
+  end
+
+  function declarationHas(row: DeclarationRow, flag: Int) returns Bool
+  do
+    return row.head & flag != 0
+  end
+
+  -- Marks of a `PathEntry`: a law has this name, it is a namespace, or a namespace starts with it.
+  function markLaw() returns Int
+  do
+    return 1
+  end
+
+  function markNamespace() returns Int
+  do
+    return 2
+  end
+
+  -- `sources` holds the text of each of the parser's files, in the same order. The parser's tables
+  -- move into the index.
+
+  function newFlatIndex(take parser: FlatParser, sources: List<String>) returns FlatIndex effects [alloc]
+  do
+    let tree = parser.tree
+    let wides = parser.lexer.wides
+    var files: List<FileRow> = listNew()
+    for index in 0..listLength(parser.files)
+      let file = listGet(parser.files, index)
+      listPush(edit files, FileRow(file.fileId, file.firstNode, file.endNode, 0, 0, 0, 0))
+    end
+    var declarations: List<DeclarationRow> = listNew()
+    listPush(edit declarations, DeclarationRow(0, 0, 0, 0, 0, 0, 0, 0, 0))
+    var fields: List<FieldRow> = listNew()
+    listPush(edit fields, FieldRow(0, 0, 0))
+    var variants: List<VariantRow> = listNew()
+    listPush(edit variants, VariantRow(0, 0, 0, 0, 0, 0))
+    var parameters: List<ParameterRow> = listNew()
+    listPush(edit parameters, ParameterRow(0, 0, 0, 0))
+    var imports: List<ImportRow> = listNew()
+    listPush(edit imports, ImportRow(0, 0, 0, 0))
+    var scopes: List<ScopeRow> = listNew()
+    listPush(edit scopes, ScopeRow(0, 0, 0, 0, 0, 0))
+    return FlatIndex(
+      types: newTypeTable(take parser),
+      tree: tree,
+      wides: wides,
+      sources: sources,
+      filePaths: listNew(),
+      fileOrigins: listNew(),
+      files: files,
+      declarations: declarations,
+      fields: fields,
+      variants: variants,
+      parameters: parameters,
+      imports: imports,
+      entries: listNew(),
+      signatures: SignatureRows(listNew(), 0, listNew(), 0),
+      importScopes: ImportScopes(scopes, listNew(), listNew(), listNew()),
+      testNames: emptyPairTable(1024),
+      site: CheckSite(0, 0, 0, 0, 0),
+      builtins: emptyBuiltinCatalog(),
+      programFiles: 0,
+      strictImports: false,
+      memory: CheckMemory(listNew(), listNew(), 0, ""),
+      reports: newReportLog(),
+    )
+  end
+
+  -- The entry of a path; an empty one when nothing has this name.
+  function entryAt(index: FlatIndex, path: Int) returns PathEntry
+  do
+    if path >= listLength(index.entries)
+      return PathEntry(0, 0, 0, 0)
+    end
+    return listGet(index.entries, path)
+  end
+
+  function setEntry(edit index: FlatIndex, path: Int, entry: PathEntry) effects [alloc]
+  do
+    while listLength(index.entries) <= path
+      listPush(edit index.entries, PathEntry(0, 0, 0, 0))
+    end
+    listSet(edit index.entries, path, entry)
+  end
+
+  -- The row of a pair, or 0. Unlike `internPairRow` it never adds one.
+  function findPair(table: PairTable, first: Int, second: Int) returns Int
+  do
+    let hash = pairHash(first, second)
+    var slot = hash & table.slotMask
+    while true
+      let found = listGet(table.slots, slot)
+      if found == 0
+        return 0
+      end
+      if (found ^ hash) >> 32 == 0
+        let id = found & 4294967295
+        let row = listGet(table.rows, id)
+        if row.first == first and row.second == second
+          return id
+        end
+      end
+      slot = slot + 1 & table.slotMask
+    end
+    return 0
+  end
+end

@@ -1,0 +1,113 @@
+namespace backends.vm.interp
+  use backends::vm::dispatch
+
+  use backends::vm::fiber_traps
+
+  use backends::vm::lists
+
+  use backends::vm::stack
+
+  use backends::vm::step
+
+  use backends::vm::value
+
+  use types::bc
+
+  use types::span
+
+  use util::text
+
+  record VmExecution
+    outcome: VmResult
+    scrubs: Int
+  end
+
+  function vmBootstrapMachine(edit machine: VmMachine, module: BytecodeModule, arguments: List<VmValue>) returns Bool
+    effects [alloc]
+  do
+    match module.entry
+      case Some(index)
+        if index as Int >= listLength(module.functions)
+          return false
+        end
+        let entry = listGet(module.functions, index as Int)
+        if entry.arity as Int != listLength(arguments) or entry.localCount < entry.arity or entry.localCount > 1000000
+          return false
+        end
+        for position in 0..listLength(arguments)
+          let argument = vmImportArgument(edit machine.heap, listGet(arguments, position))
+          vmPush(edit machine, argument)
+        end
+        vmLoadRoutine(edit machine, entry, index as Int)
+        vmEnter(edit machine, index as Int)
+        return true
+      case None
+        return false
+    end
+  end
+
+  function vmFindFunctionIndex(module: BytecodeModule, functionName: String) returns Int
+  do
+    var index = 0
+    var limit = listLength(module.functions)
+    while index < limit
+      let middle = index + (limit - index) / 2
+      if listGet(module.functions, middle).name < functionName
+        index = middle + 1
+      else
+        limit = middle
+      end
+    end
+    if index < listLength(module.functions) and listGet(module.functions, index).name == functionName
+      return index
+    end
+    for position in 0..listLength(module.functions)
+      if listGet(module.functions, position).name == functionName
+        return position
+      end
+    end
+    return -1
+  end
+
+  function vmExecute(module: BytecodeModule, arguments: List<VmValue>, budget: Int) returns VmExecution effects [alloc]
+  do
+    let functionCount = listLength(module.functions)
+    var machine = vmMachineNew(functionCount)
+    if not vmBootstrapMachine(edit machine, module, arguments)
+      return VmExecution(vmFault(Contract), 0)
+    end
+    let outcome = vmRun(edit machine, module, budget)
+    vmUnwindFibers(edit machine)
+    return VmExecution(outcome, machine.scrubs)
+  end
+
+  function executeBytecodeWithBudget(module: BytecodeModule, arguments: List<VmValue>, stepBudget: Int) returns VmResult
+    effects [alloc]
+  do
+    return vmExecute(module, arguments, stepBudget).outcome
+  end
+
+  function executeBytecode(module: BytecodeModule, arguments: List<VmValue>) returns VmResult effects [alloc]
+  do
+    return executeBytecodeWithBudget(module, arguments, 20000000)
+  end
+
+  function vmIsTestFunction(functionName: String) returns Bool
+  do
+    return containsText(functionName, "$test:") or startsWith(functionName, "spurNativeTest") or containsText(functionName, "::spurNativeTest")
+  end
+
+  function executeFunction(module: BytecodeModule, functionName: String, arguments: List<VmValue>) returns VmResult
+    effects [alloc]
+  do
+    let index = vmFindFunctionIndex(module, functionName)
+    if index < 0
+      return vmFault(Contract)
+    end
+    let entry = BytecodeModule(module.functions, module.typeNames, Some(index as UInt32))
+    if vmIsTestFunction(functionName)
+      return executeBytecodeWithBudget(entry, arguments, 4000000000)
+    end
+    return executeBytecode(entry, arguments)
+  end
+end

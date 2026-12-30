@@ -1,0 +1,421 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::storage
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  -- Runtime entry points this backend knows how to call. Sets, queues and pools
+  -- have no C11 lowering yet, so they are explicitly refused instead of guessed.
+  function supportedRuntime(symbol: String) returns Bool effects [alloc]
+  do
+    let texts = " str_len str_byte_at str_equals str_eq str_lt str_slice str_concat str_clone str_from_i64 str_from_u64 str_from_f64 str_from_u128 io_print_str io_print_i64 hash_init hash_mix "
+    let lists = " list_new list_push list_push_unique list_get list_set list_len list_clone list_retain list_drop list_ref_count list_pop_slot list_truncate "
+    let maps = " map_new map_new_str map_set map_get map_has map_drop map_clone map_retain map_key_at map_val_at map_remove map_len map_ref_count "
+    let bytes = " bytes_new bytes_drop bytes_len bytes_get bytes_set bytes_push bytes_append bytes_slice bytes_from_str bytes_to_str bytes_eq bytes_utf8_count "
+    let boxes = " own_clone own_make_unique own_drop own_scrub secret_scrub_str secret_scrub_bytes "
+    let decimals = " dec_from_int dec_from_scaled dec_neg dec_add dec_sub dec_mul dec_eq dec_equals dec_lt dec_less_than dec_mantissa dec_scale dec_hash dec_drop "
+    let name = " " + stringSlice(symbol, 13, stringLength(symbol)) + " "
+    return containsText(texts, name) or containsText(lists, name) or containsText(maps, name) or containsText(bytes, name) or containsText(boxes, name) or containsText(decimals, name)
+  end
+
+  -- Pure queries: repeating or reordering them among reads is unobservable.
+  function queryRuntime(symbol: String) returns Bool effects [alloc]
+  do
+    let queries = " spur_runtime_str_len spur_runtime_str_byte_at spur_runtime_str_equals spur_runtime_str_eq spur_runtime_str_lt spur_runtime_list_len spur_runtime_list_get spur_runtime_map_len spur_runtime_map_has spur_runtime_map_get spur_runtime_map_key_at spur_runtime_map_val_at spur_runtime_set_len spur_runtime_set_contains spur_runtime_set_get_at spur_runtime_queue_len spur_runtime_queue_peek spur_runtime_pool_len spur_runtime_pool_capacity spur_runtime_pool_is_live spur_runtime_pool_get spur_runtime_bytes_len spur_runtime_bytes_get spur_runtime_bytes_eq spur_runtime_bytes_utf8_count spur_runtime_hash_init spur_runtime_hash_mix spur_runtime_dec_mantissa spur_runtime_dec_scale spur_runtime_dec_hash "
+    return containsText(queries, " " + symbol + " ")
+  end
+
+  function infallibleQuery(symbol: String) returns Bool
+  do
+    return symbol == "spur_runtime_str_len" or symbol == "spur_runtime_list_len" or symbol == "spur_runtime_map_len" or symbol == "spur_runtime_set_len" or symbol == "spur_runtime_queue_len" or symbol == "spur_runtime_pool_len" or symbol == "spur_runtime_pool_capacity" or symbol == "spur_runtime_bytes_len" or symbol == "spur_runtime_hash_init" or symbol == "spur_runtime_hash_mix" or symbol == "spur_runtime_str_eq" or symbol == "spur_runtime_str_equals" or symbol == "spur_runtime_str_lt"
+  end
+
+  function wordHelper(edit builder: SourceBuilder, toWord: Bool, narrow: Bool) returns String effects [alloc]
+  do
+    var name = "spur_word_float"
+    var result = "double"
+    var source = "int64_t"
+    if narrow and toWord
+      name = "spur_f32_word"
+      result = "int64_t"
+      source = "float"
+    else if narrow
+      name = "spur_word_f32"
+      result = "float"
+    else if toWord
+      name = "spur_float_word"
+      result = "int64_t"
+      source = "double"
+    end
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if narrow and toWord
+        line(edit builder, "uint32_t bits; memcpy(&bits, &value, sizeof bits); return (int64_t)(uint64_t)bits;")
+      else if narrow
+        line(edit builder, "uint32_t bits = (uint32_t)(uint64_t)value; float out; memcpy(&out, &bits, sizeof out); return out;")
+      else
+        line(edit builder, result + " word; memcpy(&word, &value, sizeof word); return word;")
+      end
+      finishHelper(edit builder, body, helperSignature(HelperShape(result, name, source + " value")))
+    end
+    return name
+  end
+
+  -- Collections store one word per item; anything larger travels in a box.
+  function toWord(edit builder: SourceBuilder, value: PendingValue, valueType: MirType) returns String effects [alloc]
+  do
+    let plain = plainType(valueType)
+    if floating(plain)
+      return wordHelper(edit builder, true, plain == MirTypeFloat32) + "(" + value.operand.text + ")"
+    end
+    if plain == wordType() or handleType(plain) or not integerType(plain) and plain != MirTypeBool
+      return value.operand.text
+    end
+    return "(int64_t)" + groupedText(value.operand, BindsPrefix)
+  end
+
+  function fromWord(edit builder: SourceBuilder, word: PendingValue, valueType: MirType) returns PendingValue
+    effects [alloc]
+  do
+    let plain = plainType(valueType)
+    if floating(plain)
+      return pendingAtom(wordHelper(edit builder, false, plain == MirTypeFloat32) + "(" + word.operand.text + ")", word.effect)
+    end
+    if plain == MirTypeBool
+      return PendingValue(TextOperand(word.operand.text + " != 0", BindsComparison), word.effect)
+    end
+    if integerType(plain) and plain != wordType()
+      return PendingValue(TextOperand("(" + cType(edit builder, plain) + ")" + word.operand.text, BindsPrefix), word.effect)
+    end
+    return word
+  end
+
+  -- Position of the operand a collection stores, or -1.
+  function storedPosition(symbol: String) returns Int
+  do
+    if symbol == "spur_runtime_list_push" or symbol == "spur_runtime_list_push_unique" or symbol == "spur_runtime_set_insert" or symbol == "spur_runtime_queue_push" or symbol == "spur_runtime_pool_alloc"
+      return 1
+    end
+    if symbol == "spur_runtime_list_set" or symbol == "spur_runtime_map_set" or symbol == "spur_runtime_pool_set"
+      return 2
+    end
+    return -1
+  end
+
+  -- Lists adopt the stored reference. Maps retain their own, so a boxed map value
+  -- stays with the statement.
+  function storedOperand(edit builder: SourceBuilder, symbol: String, expression: MirExpression) returns PendingValue
+    effects [alloc]
+  do
+    let mapped = symbol == "spur_runtime_map_set"
+    if boxedListElement(plainType(expression.valueType))
+      let content = ownedValue(edit builder, expression)
+      let box = pendingAtom(boxedText(edit builder, expression.valueType, content.operand.text), EffectMutates)
+      if not mapped
+        return box
+      end
+      let boxType = MirTypeOwn(own(expression.valueType))
+      let named = spillTyped(edit builder, box, boxType)
+      ownPlace(edit builder, boxType, named.operand.text)
+      return named
+    end
+    let value = if mapped
+      borrowedValue(edit builder, expression)
+    else
+      ownedValue(edit builder, expression)
+    end
+    return PendingValue(TextOperand(toWord(edit builder, value, expression.valueType), BindsPrefix), value.effect)
+  end
+
+  function runtimeOperandsFrom(
+    edit builder: SourceBuilder,
+    symbol: String,
+    operands: MirSeq<MirExpression>
+  ) returns List<PendingValue>
+    effects [alloc]
+  do
+    var pending = newOperands()
+    var cursor = operands
+    var position = 1
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let expression = unbox(head)
+          let outer = beginCapture(edit builder, 0)
+          var value = pendingAtom("", EffectNone)
+          if position == storedPosition(symbol)
+            value = storedOperand(edit builder, symbol, expression)
+            value = spillValue(edit builder, value, "int64_t")
+          else
+            value = borrowedValue(edit builder, expression)
+            let word = toWord(edit builder, value, expression.valueType)
+            if word != value.operand.text
+              value = PendingValue(TextOperand(word, BindsPrefix), value.effect)
+            end
+          end
+          let setup = endCapture(edit builder, outer)
+          listPush(edit pending.items, PendingOperand(setup, value, "int64_t"))
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return settleOperands(edit builder, pending)
+  end
+
+  function runtimeOperands(
+    edit builder: SourceBuilder,
+    symbol: String,
+    operands: MirSeq<MirExpression>
+  ) returns List<PendingValue>
+    effects [alloc]
+  do
+    var pending = newOperands()
+    var cursor = operands
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let expression = unbox(head)
+          let outer = beginCapture(edit builder, 0)
+          var value = pendingAtom("", EffectNone)
+          if position == storedPosition(symbol)
+            value = storedOperand(edit builder, symbol, expression)
+          else
+            value = borrowedValue(edit builder, expression)
+            let word = toWord(edit builder, value, expression.valueType)
+            if word != value.operand.text
+              value = PendingValue(TextOperand(word, BindsPrefix), value.effect)
+            end
+          end
+          let setup = endCapture(edit builder, outer)
+          listPush(edit pending.items, PendingOperand(setup, value, "int64_t"))
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return settleOperands(edit builder, pending)
+  end
+
+  -- New collections learn how to retain and drop their items.
+  function newCollection(edit builder: SourceBuilder, symbol: String, valueType: MirType) returns PendingValue
+    effects [alloc]
+  do
+    let created = checkedText(edit builder, symbol + "()")
+    var item = MirTypeUnit
+    match plainType(valueType)
+      case MirTypeContainer(name, arguments)
+        match arguments
+          case MirCons(first, rest)
+            item = unbox(first)
+            if name == "Map"
+              let failure = unsupportedMapKey(item)
+              if failure != ""
+                if claimName(edit builder.defined, "error " + failure)
+                  return pendingAtom(rejectSource(edit builder, failure), EffectNone)
+                end
+                return pendingAtom("0", EffectNone)
+              end
+              match unbox(rest)
+                case MirCons(second, _)
+                  item = unbox(second)
+                case MirNil
+                  return pendingAtom(rejectSource(edit builder, "Map without a value type"), EffectNone)
+              end
+            end
+          case MirNil
+            return pendingAtom(rejectSource(edit builder, "collection without an item type"), EffectNone)
+        end
+      else
+        return pendingAtom(created, EffectTraps)
+    end
+    if boxedListElement(plainType(item))
+      item = MirTypeOwn(own(item))
+    end
+    let retain = valueHook(edit builder, item, "retain")
+    if retain == ""
+      return pendingAtom(created, EffectTraps)
+    end
+    let release = valueHook(edit builder, item, "drop")
+    let handle = cType(edit builder, valueType)
+    let name = joinText(splitText(symbol, "_rt_"), "_") + "_" + typeKey(item)
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, handle + " collection = " + created + ";")
+      line(edit builder, "spur_runtime_set_hooks(collection, " + retain + ", " + release + ");")
+      line(edit builder, "return collection;")
+      finishHelper(edit builder, body, "static " + handle + " " + name + "(void)")
+    end
+    return pendingAtom(name + "()", EffectTraps)
+  end
+
+  function canonicalRuntime(symbol: String) returns String effects [alloc]
+  do
+    if symbol == "spur_runtime_print_text"
+      return "spur_runtime_io_print_str"
+    end
+    if symbol == "spur_runtime_print_int"
+      return "spur_runtime_io_print_i64"
+    end
+    return canonicalDirectRuntime(symbol)
+  end
+
+  function runtimeValue(edit builder: SourceBuilder, expression: MirExpression) returns PendingValue effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(requested, operands, _)
+        if ir::mir_operations::isFloatBitsOperation(requested)
+          return floatBitsValue(edit builder, requested, operands)
+        end
+        if requested == ir::mir_operations::listPopSymbol()
+          return c11ListPopValue(edit builder, operands, expression.valueType)
+        end
+        if requested == ir::mir_operations::listTruncateSymbol()
+          return c11ListTruncateValue(edit builder, operands)
+        end
+        if ir::hw_operations::isMmioOperation(requested)
+          return c11MmioValue(edit builder, expression)
+        end
+        if ir::simd_operations::isSimdOperation(requested)
+          return c11SimdValue(edit builder, expression)
+        end
+        let symbol = canonicalRuntime(requested)
+        if symbol == "spur_runtime_slice_set"
+          return sliceStore(edit builder, operands)
+        end
+        if not startsWith(symbol, "spur_runtime_") or not supportedRuntime(symbol) and not (flagSet(builder.defined, "mode cow_heap") and supportedCowHeapRuntime(symbol))
+          let message = backends::caps::unsupportedFeatureDiagnostic(backends::caps::TargetC11, "runtime operation `" + requested + "`")
+          return pendingAtom(rejectSource(edit builder, message), EffectNone)
+        end
+        if isHookedCollectionConstructor(symbol)
+          return createHookedCollection(edit builder, CollectionCreateRequest(symbol, operands, expression.valueType))
+        end
+        if endsWith(symbol, "_drop")
+          return droppedValue(edit builder, symbol, operands)
+        end
+        if symbol == "spur_runtime_own_make_unique"
+          return uniqueBox(edit builder, operands)
+        end
+        let group = containerCowGroup(symbol)
+        var values: List<PendingValue> = listNew()
+        if group != ""
+          match operands
+            case MirCons(head, tail)
+              let slot = containerSlotAddress(edit builder, unbox(head))
+              let restValues = runtimeOperandsFrom(edit builder, symbol, unbox(tail))
+              let helper = cowHelper(edit builder, group)
+              let detached = spillValue(edit builder, pendingAtom(helper + "(" + slot + ")", EffectMutates), "spur_handle")
+              listPush(edit values, detached)
+              for index in 0..listLength(restValues)
+                listPush(edit values, listGet(restValues, index))
+              end
+            case MirNil
+              values = runtimeOperands(edit builder, symbol, operands)
+          end
+        else
+          values = runtimeOperands(edit builder, symbol, operands)
+        end
+        ensureStringFormatPrototype(edit builder, symbol)
+        let call = invocation(symbol, values, runtimeEffect(symbol))
+        return runtimeResult(edit builder, call, RuntimeRequest(symbol, expression.valueType))
+      else
+        return pendingAtom(rejectSource(edit builder, "expected a runtime call"), EffectNone)
+    end
+  end
+
+  record RuntimeRequest
+    symbol: String
+    valueType: MirType
+  end
+
+  function runtimeEffect(symbol: String) returns PendingEffect effects [alloc]
+  do
+    if infallibleQuery(symbol)
+      return EffectReads
+    end
+    if queryRuntime(symbol)
+      return EffectTraps
+    end
+    return EffectMutates
+  end
+
+  -- A collection keeps its reference to what it hands out; the program receives
+  -- another one.
+  function runtimeResult(edit builder: SourceBuilder, call: PendingValue, request: RuntimeRequest) returns PendingValue
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    let scrubs = startsWith(symbol, "spur_runtime_secret_scrub_") or symbol == "spur_runtime_own_scrub"
+    var word = call
+    if not infallibleQuery(symbol) and not scrubs
+      word = pendingAtom(checkedText(edit builder, call.operand.text), call.effect)
+    end
+    if scrubs or plainType(request.valueType) == MirTypeUnit
+      return word
+    end
+    return finishCollectionRead(edit builder, word, request)
+  end
+
+  function uniqueBox(edit builder: SourceBuilder, operands: MirSeq<MirExpression>) returns PendingValue effects [alloc]
+  do
+    match fixedOperands(operands)
+      case OneOperand(box)
+        let value = ownedValue(edit builder, box)
+        let call = "spur_runtime_own_make_unique(" + value.operand.text + ")"
+        return pendingAtom(checkedText(edit builder, call), EffectMutates)
+      else
+        return pendingAtom(rejectSource(edit builder, "expected one box"), EffectNone)
+    end
+  end
+
+  -- An explicit drop of owned storage clears it, so the scope does not drop twice.
+  -- A borrowed handle is only released on behalf of a copy.
+  function droppedValue(edit builder: SourceBuilder, symbol: String, operands: MirSeq<MirExpression>) returns PendingValue
+    effects [alloc]
+  do
+    match fixedOperands(operands)
+      case OneOperand(target)
+        let root = rootLocal(target)
+        var owned = false
+        if root != ""
+          let spelling = localSpelling(edit builder, root)
+          owned = flagSet(builder.references, root) or ownsPlace(builder, spelling)
+        end
+        if not owned
+          let copy = ownedValue(edit builder, target)
+          return pendingAtom(symbol + "(" + copy.operand.text + ")", EffectMutates)
+        end
+        let place = borrowedValue(edit builder, target)
+        let result = spillValue(edit builder, pendingAtom(symbol + "(" + place.operand.text + ")", EffectMutates), "int64_t")
+        line(edit builder, place.operand.text + " = 0;")
+        return result
+      else
+        return pendingAtom(rejectSource(edit builder, "expected one dropped handle"), EffectNone)
+    end
+  end
+
+  -- The local a field path starts from, or "" for any other expression.
+  function rootLocal(expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        name
+      case MirExpressionField(base, _)
+        rootLocal(unbox(base))
+      else
+        ""
+    end
+  end
+end

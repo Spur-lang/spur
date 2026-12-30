@@ -1,0 +1,396 @@
+namespace ir.fir_lower
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use ir::fir_types
+
+  use util::text
+
+  use ir::fir_blocks
+
+  use ir::lower_request
+
+  use kernels::effect
+
+  record FirResult
+    module: FirModule
+    errors: List<String>
+  end
+
+  record FirParameters
+    parameters: FirSeq<FirParameter>
+    edits: FirSeq<FirBinding>
+  end
+
+  function bindParameters(edit context: FirContext, source: MirSeq<MirParameter>) returns FirParameters effects [alloc]
+  do
+    var cursor = source
+    var parameters: FirSeq<FirParameter> = FirNil
+    var edits: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let concrete = firType(edit context, parameter.valueType)
+          let binding = newBinding(edit context, parameter.name, concrete)
+          let isEdit = parameter.mode == MirModeEdit
+          parameters = FirCons(own(FirParameter(binding, isEdit)), own(parameters))
+          if isEdit
+            edits = FirCons(own(binding), own(edits))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return FirParameters(orderedFir(parameters), orderedFir(edits))
+  end
+
+  function contractsFor(inputs: MirSeq<ProofInput>, name: String) returns ProofInput effects [alloc]
+  do
+    var cursor = inputs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let input = unbox(head)
+          if input.name == name
+            return input
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ProofInput(name, MirNil, false, false)
+  end
+
+  record PredicateInputs
+    source: MirFunction
+    predicate: PredicateBody
+    index: UInt32
+  end
+
+  function lowerPredicate(edit context: FirContext, input: PredicateInputs) returns FirClause effects [alloc]
+  do
+    let previous = context.locals
+    context.locals = FirNil
+    context.span = Some(input.predicate.span)
+    let inputs = bindParameters(edit context, input.source.parameters)
+    var site: Option<UInt32> = None
+    if input.predicate.isPromise
+      var edits = inputs.edits
+      while true
+        match edits
+          case FirNil
+            break
+          case FirCons(head, tail)
+            let binding = unbox(head)
+            let _ = newBinding(edit context, "old$" + binding.hint, binding.valueType)
+            edits = unbox(tail)
+        end
+      end
+      let returnType = firType(edit context, input.source.returnType)
+      let _ = newBinding(edit context, "result", returnType)
+      context.part = PartEnsures(input.index)
+      site = Some(recordSiteWithOrigin(edit context, SiteEnsures, input.predicate.origin))
+    else
+      context.part = PartRequires(input.index)
+    end
+    let parameters = orderedFir(context.locals)
+    context.edits = FirNil
+    let body = firBlock(edit context, input.predicate.body, FunctionExit)
+    context.locals = previous
+    return FirClause(input.index, site, parameters, body)
+  end
+
+  function lowerFirFunction(edit context: FirContext, source: MirFunction, input: ProofInput) returns FirFunction
+    effects [alloc]
+  do
+    context.nextSite = 0
+    context.nextVariable = 0
+    context.locals = FirNil
+    context.sites = FirNil
+    let parameters = bindParameters(edit context, source.parameters)
+    let output = firType(edit context, source.returnType)
+    var cursor = input.predicates
+    var preconditions: FirSeq<FirClause> = FirNil
+    var postconditions: FirSeq<FirClause> = FirNil
+    var preIndex: UInt32 = 0
+    var postIndex: UInt32 = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let predicate = unbox(head)
+          if predicate.isPromise
+            let clause = lowerPredicate(edit context, PredicateInputs(source, predicate, postIndex))
+            postconditions = FirCons(own(clause), own(postconditions))
+            postIndex = postIndex + 1
+          else
+            let clause = lowerPredicate(edit context, PredicateInputs(source, predicate, preIndex))
+            preconditions = FirCons(own(clause), own(preconditions))
+            preIndex = preIndex + 1
+            let exitOrigin = ir::fir_invariant_exit::editRecordInvariantOrigin(source, predicate)
+            if exitOrigin != ""
+              let exitPredicate = PredicateBody(true, predicate.body, predicate.span, exitOrigin)
+              let exitClause = lowerPredicate(edit context, PredicateInputs(source, exitPredicate, postIndex))
+              postconditions = FirCons(own(exitClause), own(postconditions))
+              postIndex = postIndex + 1
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    context.part = PartBody
+    context.span = source.span
+    context.edits = parameters.edits
+    let body = firBlock(edit context, source.body, FunctionExit)
+    return FirFunction(source.name, parameters.parameters, output, orderedFir(preconditions), orderedFir(postconditions), body, orderedFir(context.sites), input.hasOverrides, input.isMonomorphized)
+  end
+
+  function proofContext(choices: MirSeq<MirChoiceDeclaration>, contracts: MirSeq<ProofInput>) returns FirContext
+    effects [alloc]
+  do
+    return FirContext(0, 0, FirNil, FirNil, FirNil, PartBody, None, listNew(), ir::mir_util::indexChoices(choices), contracts, None, false, false, false)
+  end
+
+  record ProofDeclarations
+    records: MirSeq<MirRecordDeclaration>
+    choices: MirSeq<MirChoiceDeclaration>
+    externs: MirSeq<MirExtern>
+    functions: MirSeq<MirFunction>
+  end
+
+  private function expressionCallsExtern(expression: MirExpression, externs: ir::mir_util::MirNameIndex<MirExtern>) returns Bool
+    effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionCall(callee, arguments)
+        isSome(ir::mir_util::indexedName(externs, callee)) or argumentsCallExtern(arguments, externs)
+      case MirExpressionRuntime(_, arguments, _)
+        expressionsCallExtern(arguments, externs)
+      case MirExpressionUnary(_, operand)
+        expressionCallsExtern(unbox(operand), externs)
+      case MirExpressionBinary(_, left, right)
+        expressionCallsExtern(unbox(left), externs) or expressionCallsExtern(unbox(right), externs)
+      case MirExpressionField(base, _)
+        expressionCallsExtern(unbox(base), externs)
+      case MirExpressionCast(operand)
+        expressionCallsExtern(unbox(operand), externs)
+      case MirExpressionOwnNew(value)
+        expressionCallsExtern(unbox(value), externs)
+      case MirExpressionUnbox(value, _)
+        expressionCallsExtern(unbox(value), externs)
+      case MirExpressionDeepClone(value)
+        expressionCallsExtern(unbox(value), externs)
+      else
+        false
+    end
+  end
+
+  private function expressionsCallExtern(
+    values: MirSeq<MirExpression>,
+    externs: ir::mir_util::MirNameIndex<MirExtern>
+  ) returns Bool
+    effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if expressionCallsExtern(unbox(head), externs)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function argumentsCallExtern(values: MirSeq<MirArgument>, externs: ir::mir_util::MirNameIndex<MirExtern>) returns Bool
+    effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              if expressionCallsExtern(value, externs)
+                return true
+              end
+            case MirArgumentPlace(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function statementsCallExtern(body: MirSeq<MirStatement>, externs: ir::mir_util::MirNameIndex<MirExtern>) returns Bool
+    effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let hit = match unbox(head)
+            case MirLet(_, _, value)
+              expressionCallsExtern(value, externs)
+            case MirAssign(_, value)
+              expressionCallsExtern(value, externs)
+            case MirExpressionStatement(value)
+              expressionCallsExtern(value, externs)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  expressionCallsExtern(value, externs)
+                case None
+                  false
+              end
+            case MirIf(condition, thenBody, elseBody)
+              expressionCallsExtern(condition, externs) or statementsCallExtern(thenBody, externs) or statementsCallExtern(elseBody, externs)
+            case MirWhile(condition, inner)
+              expressionCallsExtern(condition, externs) or statementsCallExtern(inner, externs)
+            case MirForRange(_, _, lower, upper, inner)
+              expressionCallsExtern(lower, externs) or expressionCallsExtern(upper, externs) or statementsCallExtern(inner, externs)
+            case MirMatch(scrutinee, arms)
+              expressionCallsExtern(scrutinee, externs) or armsCallExtern(arms, externs)
+            else
+              false
+          end
+          if hit
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function armsCallExtern(arms: MirSeq<MirArm>, externs: ir::mir_util::MirNameIndex<MirExtern>) returns Bool
+    effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if statementsCallExtern(unbox(head).body, externs)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  -- FIR eligibility policy: pure and `[alloc]` routines (`kernels::effect::effectFirEligible`,
+  -- SEMANTICS.md:114), plus explicit FFI-wrapper routines whose only additional effect is
+  -- `EffectFfi` via direct `extern` calls (required by FFI wrapper contract tests in
+  -- `prove/memory_prove_tests.spur`, `prove/memory_spike_tests.spur`, `prove/entail_tests.spur`,
+  -- and `prove/release_elision_tests.spur`; extern calls never participate in congruence).
+  private function firEligibleRoutine(source: MirFunction, externs: ir::mir_util::MirNameIndex<MirExtern>) returns Bool
+    effects [alloc]
+  do
+    if effectFirEligible(source.effectMask)
+      return true
+    end
+    let allowed = effectUnion(effectSingle(EffectAllocate), effectSingle(EffectFfi))
+    return effectSubset(source.effectMask, allowed) and statementsCallExtern(source.body, externs)
+  end
+
+  function lowerFirModule(moduleValue: MirModule, contracts: MirSeq<ProofInput>) returns FirResult effects [alloc]
+  do
+    return lowerDeclarations(ProofDeclarations(moduleValue.records, moduleValue.choices, moduleValue.externs, moduleValue.functions), contracts)
+  end
+
+  function lowerDeclarations(moduleValue: ProofDeclarations, contracts: MirSeq<ProofInput>) returns FirResult
+    effects [alloc]
+  do
+    var filteredContracts: MirSeq<ProofInput> = MirNil
+    var contractCursor = contracts
+    while true
+      match contractCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let input = unbox(head)
+          var keptPredicates: MirSeq<PredicateBody> = MirNil
+          var predicateCursor = input.predicates
+          while true
+            match predicateCursor
+              case MirNil
+                break
+              case MirCons(predicateHead, predicateTail)
+                let predicate = unbox(predicateHead)
+                if predicate.isPromise or predicate.origin != "invariant"
+                  keptPredicates = MirCons(predicateHead, own(keptPredicates))
+                end
+                predicateCursor = unbox(predicateTail)
+            end
+          end
+          filteredContracts = MirCons(own(ProofInput(input.name, ir::mir_util::orderedMir(keptPredicates), input.hasOverrides, input.isMonomorphized)), own(filteredContracts))
+          contractCursor = unbox(tail)
+      end
+    end
+    var context = proofContext(moduleValue.choices, ir::mir_util::orderedMir(filteredContracts))
+    let externIndex = ir::mir_util::indexExterns(moduleValue.externs)
+    var records = firRecords(edit context, moduleValue.records)
+    let choices = firChoices(edit context, moduleValue.choices)
+    var cursor = moduleValue.functions
+    var functions: FirSeq<FirFunction> = FirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let source = unbox(head)
+          if firEligibleRoutine(source, externIndex)
+            let input = contractsFor(contracts, source.name)
+            let previous = listLength(context.errors)
+            let concrete = lowerFirFunction(edit context, source, input)
+            if listLength(context.errors) == previous
+              functions = FirCons(own(concrete), own(functions))
+            end
+          else if hasItems(contractsFor(contracts, source.name).predicates)
+            listPush(edit context.errors, "function " + source.name + " has effects, so its contract is not proved")
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if context.usesMemory
+      records = FirCons(own(memoryFirRecordDeclaration()), own(records))
+    end
+    if context.usesEmptySlot
+      records = FirCons(own(emptySlotFirRecordDeclaration()), own(records))
+    end
+    return FirResult(FirModule(records, choices, orderedFir(functions), FirNil), context.errors)
+  end
+
+  function lowerFir(program: LoweredProgram) returns FirResult effects [alloc]
+  do
+    if listLength(program.errors) > 0
+      return FirResult(FirModule(FirNil, FirNil, FirNil, FirNil), listClone(program.errors))
+    end
+    return lowerFirModule(program.module, program.contracts)
+  end
+
+  -- Canonical lazy FIR lowering entry point shared across `prove`, `release_elision`,
+  -- and formal export (`smt`/`lean`/`quint`). Never invoked during ordinary `check`.
+  function prepareCanonicalFir(program: LoweredProgram) returns FirResult effects [alloc]
+  do
+    return lowerFir(program)
+  end
+end

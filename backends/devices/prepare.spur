@@ -1,0 +1,343 @@
+namespace backends.devices.prepare
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::check_lower
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use kernels::mir_verify
+
+  use backends::caps
+
+  use backends::devices::common
+
+  use backends::devices::frames
+
+  use backends::devices::legalize_statements
+
+  use backends::devices::names
+
+  use util::text
+
+  use backends::devices::limits
+
+  use backends::devices::glsl_webgl
+
+
+  use backends::devices::wgsl
+
+  private function checkErrorText(reason: MirCheckError) returns String
+  do
+    return match reason
+      case ErrorMissingHeap
+        "heap allocation (no heap runtime on the device)"
+      case ErrorMissingInt128
+        "128-bit integers"
+      case ErrorMissingFloat64
+        "type Float64 (no 64-bit floats)"
+      case ErrorTypeMismatch
+        "ill-typed MIR"
+      case ErrorReadUninitialized
+        "MIR reading a local before it is bound"
+      case ErrorLocalOutOfRange
+        "out-of-range SIMD lane or local index"
+      else
+        "MIR that fails verification"
+    end
+  end
+
+  private function recordNameIn(valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeRecord(name)
+        name
+      case MirTypeArray(element, _)
+        recordNameIn(unbox(element))
+      else
+        ""
+    end
+  end
+
+  private function orderedRecords(records: MirSeq<MirRecordDeclaration>) returns Result<MirSeq<MirRecordDeclaration>, String>
+    effects [alloc]
+  do
+    var graph = backends::devices::prepare::emptyGraph()
+    var cursor = records
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          listPush(edit graph.names, declaration.name)
+          var fields = declaration.fields
+          while true
+            match fields
+              case MirNil
+                break
+              case MirCons(field, rest)
+                backends::devices::prepare::addDependency(edit graph, declaration.name, recordNameIn(unbox(field).valueType))
+                fields = unbox(rest)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let order = backends::devices::prepare::dependencyOrder(graph)
+    if listLength(order) != listLength(graph.names)
+      return Err("recursive record type")
+    end
+    var reverse: MirSeq<MirRecordDeclaration> = MirNil
+    for index in 0..listLength(order)
+      match findRecordDeclaration(records, listGet(order, index))
+        case Some(declaration)
+          reverse = MirCons(own(declaration), own(reverse))
+        case None
+          return Err("unknown record type")
+      end
+    end
+    return Ok(orderedMir(reverse))
+  end
+
+  function findDefinition(functions: MirSeq<MirFunction>, name: String) returns Option<MirFunction> effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let definition = unbox(head)
+          if definition.name == name
+            return Some(definition)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  record OrderedCode
+    functions: MirSeq<MirFunction>
+    calls: backends::devices::prepare::DependencyGraph
+  end
+
+  private function orderedFunctions(functions: MirSeq<MirFunction>, narrowing: Bool) returns Result<OrderedCode, String>
+    effects [alloc]
+  do
+    var graph = backends::devices::prepare::emptyGraph()
+    var legal: MirSeq<MirFunction> = MirNil
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let prepared = legalFunction(unbox(head), narrowing)
+          let name = prepared.definition.name
+          listPush(edit graph.names, name)
+          for index in 0..listLength(prepared.callees)
+            backends::devices::prepare::addDependency(edit graph, name, listGet(prepared.callees, index))
+          end
+          legal = MirCons(own(prepared.definition), own(legal))
+          cursor = unbox(tail)
+      end
+    end
+    let order = backends::devices::prepare::dependencyOrder(graph)
+    if listLength(order) != listLength(graph.names)
+      return Err("recursive call")
+    end
+    var reverse: MirSeq<MirFunction> = MirNil
+    for index in 0..listLength(order)
+      match findDefinition(legal, listGet(order, index))
+        case Some(definition)
+          reverse = MirCons(own(definition), own(reverse))
+        case None
+          return Err("unknown function")
+      end
+    end
+    return Ok(OrderedCode(orderedMir(reverse), graph))
+  end
+
+  private function withGpuBuiltinRecords(module: MirModule) returns MirModule effects [alloc]
+  do
+    let names = ["Float16", "Vec2h", "Vec4h", "Vec2f", "Vec3f", "Vec4f", "Vec2i", "Vec3i", "Vec4i", "Vec2u", "Vec3u", "Vec4u", "Mat2f", "Mat3f", "Mat4f"]
+    var records = module.records
+    for index in 0..15
+      let name = arrayGet(names, index)
+      if isNone(findRecordDeclaration(records, name))
+        let declaration = MirRecordDeclaration(name, MirNil, ir::simd_operations::simdTypeBytes(name) as UInt32, ir::simd_operations::simdTypeAlign(name) as UInt32, false, false, 0)
+        records = MirCons(own(declaration), own(records))
+      end
+    end
+    var updated = module
+    updated.records = records
+    return updated
+  end
+
+  private function loweredForDevice(
+    program: MirModule,
+    target: TargetCapabilities,
+    checksExpanded: Bool
+  ) returns Result<MirModule, String>
+    effects [alloc]
+  do
+    let moduleScan = scanDeviceModule(target, program)
+    let isGpuShaderModule = (target.id == TargetWgsl or target.id == TargetGlsl) and moduleScan.usesGpuBuiltins
+    if isGpuShaderModule
+      if moduleScan.bodyProblem != ""
+        return Err(moduleScan.bodyProblem)
+      end
+      var verifyTarget = target
+      verifyTarget.hasHeap = true
+      let preparedInput = withGpuBuiltinRecords(program)
+      var loweredGpu = preparedInput
+      if not checksExpanded
+        let preReport = verifyMirModule(preparedInput, StageLowered, verifyTarget)
+        if listLength(preReport.errors) > 0
+          let rejection = listGet(preReport.errors, 0)
+          return Err(checkErrorText(rejection.error) + " in function " + rejection.functionName)
+        end
+        match lowerCheckedOperations(preparedInput, verifyTarget)
+          case Ok(expanded)
+            loweredGpu = expanded
+          case Err(reason)
+            return Err(checkErrorText(reason))
+        end
+      end
+      let postReport = verifyMirModule(loweredGpu, StageChecked, verifyTarget)
+      if listLength(postReport.errors) > 0
+        let rejection = listGet(postReport.errors, 0)
+        return Err(checkErrorText(rejection.error) + " in function " + rejection.functionName)
+      end
+      return Ok(MirModule(program.records, loweredGpu.choices, loweredGpu.externs, loweredGpu.functions, loweredGpu.trapSites))
+    end
+    var lowered = program
+    if not checksExpanded
+      match lowerCheckedOperations(program, target)
+        case Ok(expanded)
+          lowered = expanded
+        case Err(reason)
+          return Err(checkErrorText(reason))
+      end
+    end
+    let report = verifyMirModule(lowered, StageChecked, target)
+    if listLength(report.errors) > 0
+      let rejection = listGet(report.errors, 0)
+      return Err(checkErrorText(rejection.error) + " in function " + rejection.functionName)
+    end
+    return Ok(lowered)
+  end
+
+  -- Gate, lower, verify, legalize and order `program`. The error is the complete rejection.
+  function prepareDevice(
+    program: MirModule,
+    language: DeviceLanguage,
+    checksExpanded: Bool
+  ) returns Result<DeviceCode, String>
+    effects [alloc]
+  do
+    let target = capabilitiesFor(targetOfLanguage(language))
+    let problem = deviceProblem(target, program)
+    if problem != ""
+      return Err(unsupportedText(language, problem))
+    end
+    match loweredForDevice(program, target, checksExpanded)
+      case Err(reason)
+        return Err(unsupportedText(language, reason))
+      case Ok(lowered)
+        match orderedRecords(lowered.records)
+          case Err(reason)
+            return Err(unsupportedText(language, reason))
+          case Ok(records)
+            match orderedFunctions(lowered.functions, true)
+              case Err(reason)
+                return Err(unsupportedText(language, reason))
+              case Ok(code)
+                let prepared = DeviceCode(records, lowered.choices, code.functions)
+                let excess = stackProblem(prepared, code.calls, target.maximumStackBytes as Int)
+                if excess != ""
+                  return Err(unsupportedText(language, excess))
+                end
+                return Ok(prepared)
+            end
+        end
+    end
+  end
+
+  record DependencyGraph
+    names: List<String>
+    consumers: List<String>
+    providers: List<String>
+  end
+
+  function emptyGraph() returns DependencyGraph effects [alloc]
+  do
+    return DependencyGraph(listNew(), listNew(), listNew())
+  end
+
+  function addDependency(edit graph: DependencyGraph, consumer: String, provider: String) effects [alloc]
+  do
+    listPush(edit graph.consumers, consumer)
+    listPush(edit graph.providers, provider)
+  end
+
+  private function waitsForOther(graph: DependencyGraph, name: String, done: List<String>) returns Bool
+  do
+    for index in 0..listLength(graph.consumers)
+      if listGet(graph.consumers, index) == name
+        let provider = listGet(graph.providers, index)
+        if listHas(graph.names, provider) and not listHas(done, provider)
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  -- Providers first, ties broken by name, so the declaration order of the source never shows.
+  -- Names left out of the result are on, or behind, a cycle.
+  function dependencyOrder(graph: DependencyGraph) returns List<String> effects [alloc]
+  do
+    let order = sortIndicesByText(graph.names)
+    var done: List<String> = listNew()
+    var advanced = true
+    while advanced
+      advanced = false
+      for slot in 0..listLength(order)
+        let name = listGet(graph.names, listGet(order, slot))
+        if not listHas(done, name) and not waitsForOther(graph, name, done)
+          listPush(edit done, name)
+          advanced = true
+          break
+        end
+      end
+    end
+    return done
+  end
+
+  -- Shared device emission driver for WGSL, GLSL, and Structured Text.
+  function emitDeviceSource(
+    program: MirModule,
+    language: DeviceLanguage,
+    checksExpanded: Bool
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    match prepareDevice(program, language, checksExpanded)
+      case Err(reason)
+        return Err(reason)
+      case Ok(prepared)
+        return match language
+          case LanguageWgsl
+            printWgsl(prepared)
+          case LanguageGlsl
+            printGlslEssl300(prepared)
+        end
+    end
+  end
+end

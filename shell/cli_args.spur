@@ -1,0 +1,429 @@
+namespace shell.cli_args
+  use types::span
+
+  use util::text
+
+  use ir::verify_state
+
+  choice CommandKind
+    CommandCheck
+    CommandTest
+    CommandRun
+    CommandBuild
+    CommandProve
+    CommandEmit
+    CommandFormat
+    CommandBindgen
+    CommandLsp
+    CommandPackage
+    CommandDoc
+    CommandRepl
+    CommandBench
+    CommandHelp
+  end
+
+  -- `fmt` rewrites its files, lists the ones it would change, or prints them.
+  choice FormatMode
+    FormatWrites
+    FormatChecks
+    FormatPrints
+  end
+
+  -- What runs `test`: this process on the VM, or a program built for the tests.
+  choice TestEngine
+    EngineUnset
+    EngineVm
+    EngineNative
+  end
+
+  record ShellCommand
+    kind: CommandKind
+    outputJson: Bool
+    entryName: String
+    targetName: String
+    outputPath: String
+    targetTriple: String
+    shardCount: Int
+    replayPath: String
+    filterPattern: String
+    releaseMode: Bool
+    inputPaths: List<String>
+    positionalRun: Bool
+    runArguments: List<String>
+    cacheDirectory: String
+    strictImports: Bool
+    includeStandardLibrary: Bool
+    standardLibraryPath: String
+    formatMode: FormatMode
+    simplifies: Bool
+    testEngine: TestEngine
+    solverName: String
+    skipProofCache: Bool
+    usesDefaultCache: Bool
+    impactedOnly: Bool
+    symbolNames: String
+    changedNames: String
+    testLimit: Int
+    showsTimings: Bool
+    showsVersion: Bool
+    hidesHints: Bool
+    callsRuntime: Bool
+    showsCoverage: Bool
+    showsDiscarded: Bool
+    showsAudit: Bool
+    writesLock: Bool
+    simulateMode: Bool
+    simulationSeed: String
+    fuzzMode: Bool
+    writesProofs: Bool
+    proofsPath: String
+    emitNoalias: Bool
+    emitDebug: Bool
+    emitMbt: Bool
+    elideProved: Bool
+    noRuntime: Bool
+    bindgenNamespace: String
+    bindgenAllHeaders: Bool
+    bindgenIncludes: List<String>
+    testTargetCount: Int
+    verifyMode: VerifyMode
+    verifyExplicit: Bool
+    emitDts: Bool
+    emitHeader: Bool
+    freestandingMode: Bool
+    sizeMode: Bool
+    faultMode: String
+    abiMode: String
+    executablePath: String
+    scratchCache: Bool
+    emitFactsPath: String
+    elideTrust: String
+    factsPayload: String
+    factsSecret: String
+    parity: CliParityOptions
+    inputOrigins: List<SourceOrigin>
+  end
+
+  -- Whether `test` runs symbols that are picked by name or by what changed.
+  function selectsSymbols(command: ShellCommand) returns Bool
+  do
+    return command.impactedOnly or command.symbolNames != "" or command.changedNames != ""
+  end
+
+  function defaultCommand() returns ShellCommand effects [alloc]
+  do
+    return ShellCommand(CommandHelp, false, "", "", "", "", 0, "", "", false, listNew(), false, listNew(), "", false, false, "", FormatWrites, false, EngineUnset, "", false, false, false, "", "", 0, false, false, false, false, false, false, false, false, false, "", false, false, "", false, false, false, false, false, "", false, listNew(), 0, VerifyStandard, false, false, false, false, false, "", "", "", false, "", "", "", "", defaultParityOptions(), listNew())
+  end
+
+  -- An option without a value. `None` when `token` is not one of them, or else
+  -- the reason it can't be used here, if any.
+  -- @sace-calls setSolver
+  -- @sace-calls setVerifyFlag
+  -- @sace-calls setTargetSwitch
+  private function setSwitch(edit command: ShellCommand, token: String) returns Option<String> effects [alloc]
+  do
+    if token == "--stdlib" or startsWith(token, "--stdlib=")
+      return Some(setCommandOption(edit command, "--stdlib", token))
+    end
+    if token == "--verify-mir" or startsWith(token, "--verify-mir=") or token == "--no-verify"
+      return Some(setVerifyFlag(edit command, token))
+    end
+    if token == "--timings"
+      if command.kind == CommandRun or command.kind == CommandEmit or command.kind == CommandHelp
+        return Some("--timings requires check, fmt, test, build or prove")
+      end
+      command.showsTimings = true
+      return Some("")
+    end
+    if token == "-g" or token == "--debug"
+      if command.kind != CommandBuild and command.kind != CommandEmit
+        return Some(token + " requires build or emit")
+      end
+      command.emitDebug = true
+      return Some("")
+    end
+    match setTargetSwitch(edit command, token)
+      case Some(failure)
+        return Some(failure)
+      case None
+    end
+    match setParitySwitch(edit command, token)
+      case Some(failure)
+        return Some(failure)
+      case None
+    end
+    if token == "--noalias" or token == "--no-noalias" or token == "--no-runtime" or token == "--release"
+      if command.kind != CommandBuild and command.kind != CommandEmit
+        return Some(token + " requires build or emit")
+      end
+      if token == "--noalias" or token == "--no-noalias"
+        command.emitNoalias = token == "--noalias"
+      else if token == "--no-runtime"
+        command.noRuntime = true
+      else
+        command.releaseMode = true
+      end
+      return Some("")
+    end
+    if token == "--no-cache"
+      if command.kind != CommandProve and command.kind != CommandBuild and command.kind != CommandTest
+        return Some("--no-cache requires prove, build or test")
+      end
+      command.skipProofCache = true
+      return Some("")
+    end
+    let switches = words("--strict-imports --release --check --stdout --simplify --native --vm --lean --incremental --impacted --impacted-only --no-hints --runtime-calls --builtin-runtime --coverage --discarded --audit --write-lock --simulate --fuzz --write-proofs --all-headers --mbt")
+    let position = listIndexOf(switches, token)
+    if position < 0
+      return None
+    end
+    let owners = words("check build fmt fmt fmt test test prove build test test check emit emit check check check check test test prove bindgen emit")
+    let kinds = [CommandCheck, CommandBuild, CommandFormat, CommandFormat, CommandFormat, CommandTest, CommandTest, CommandProve, CommandBuild, CommandTest, CommandTest, CommandCheck, CommandEmit, CommandEmit, CommandCheck, CommandCheck, CommandCheck, CommandCheck, CommandTest, CommandTest, CommandProve, CommandBindgen, CommandEmit]
+    if command.kind != arrayGet(kinds, position)
+      return Some(token + " requires " + listGet(owners, position))
+    end
+    if (token == "--check" or token == "--stdout") and command.formatMode != FormatWrites
+      return Some("--check and --stdout can't be combined or repeated")
+    end
+    if (token == "--native" or token == "--vm") and command.testEngine != EngineUnset
+      return Some("--native and --vm can't be combined or repeated")
+    end
+    if token == "--strict-imports"
+      if command.strictImports
+        return Some("duplicate option: --strict-imports")
+      end
+      command.strictImports = true
+    else if token == "--lean"
+      return Some(setSolver(edit command, "lean"))
+    else
+      if token == "--check"
+        command.formatMode = FormatChecks
+      else if token == "--stdout"
+        command.formatMode = FormatPrints
+      else if token == "--native"
+        command.testEngine = EngineNative
+      else if token == "--vm"
+        command.testEngine = EngineVm
+      end
+      command.releaseMode = command.releaseMode or token == "--release"
+      command.simplifies = command.simplifies or token == "--simplify"
+      command.usesDefaultCache = command.usesDefaultCache or token == "--incremental"
+      command.impactedOnly = command.impactedOnly or token == "--impacted" or token == "--impacted-only"
+      command.hidesHints = command.hidesHints or token == "--no-hints"
+      command.callsRuntime = command.callsRuntime or token == "--runtime-calls"
+      command.parity.builtinRuntime = command.parity.builtinRuntime or token == "--builtin-runtime"
+      command.showsCoverage = command.showsCoverage or token == "--coverage"
+      command.showsDiscarded = command.showsDiscarded or token == "--discarded"
+      command.showsAudit = command.showsAudit or token == "--audit"
+      command.writesLock = command.writesLock or token == "--write-lock"
+      command.simulateMode = command.simulateMode or token == "--simulate"
+      command.fuzzMode = command.fuzzMode or token == "--fuzz"
+      command.writesProofs = command.writesProofs or token == "--write-proofs"
+      command.bindgenAllHeaders = command.bindgenAllHeaders or token == "--all-headers"
+      command.emitMbt = command.emitMbt or token == "--mbt"
+    end
+    return Some("")
+  end
+
+  -- What a flag that takes one value has so far.
+  private function givenValue(command: ShellCommand, flag: String) returns String effects [alloc]
+  do
+    let flags = words("--cache-dir --target --triple --output --filter --replay --symbols --changed --seed --proofs --emit-facts --elide --namespace --fault --abi")
+    let values = [command.cacheDirectory, command.targetName, command.targetTriple, command.outputPath, command.filterPattern, command.replayPath, command.symbolNames, command.changedNames, command.simulationSeed, command.proofsPath, command.emitFactsPath, command.elideTrust, command.bindgenNamespace, command.faultMode, command.abiMode]
+    let position = listIndexOf(flags, flag)
+    if position < 0
+      return ""
+    end
+    return arrayGet(values, position)
+  end
+
+  -- @sace-calls setTargetOption
+  -- @sace-calls setTestOption
+  -- @sace-calls positiveCount
+  function setCommandOption(edit command: ShellCommand, flag: String, value: String) returns String effects [alloc]
+  do
+    if flag == "--stdlib"
+      if command.kind == CommandFormat
+        return "--stdlib is not supported with format"
+      end
+      command.includeStandardLibrary = true
+      if value != "--stdlib"
+        command.standardLibraryPath = stringSlice(value, 9, stringLength(value))
+        if command.standardLibraryPath == ""
+          return "--stdlib= requires a directory path"
+        end
+      end
+      return ""
+    end
+    if flag == "-o"
+      return setCommandOption(edit command, "--output", value)
+    end
+    if flag == "--out"
+      if command.kind != CommandBindgen and command.kind != CommandBuild and command.kind != CommandEmit
+        return "--out requires build, emit or bindgen"
+      end
+      return setCommandOption(edit command, "--output", value)
+    end
+    if flag == "--include"
+      if command.kind != CommandBindgen
+        return "--include requires bindgen"
+      end
+      listPush(edit command.bindgenIncludes, value)
+      return ""
+    end
+    match setTargetOption(edit command, flag, value)
+      case Some(failure)
+        return failure
+      case None
+    end
+    match setParityOption(edit command, flag, value)
+      case Some(failure)
+        return failure
+      case None
+    end
+    if givenValue(command, flag) != ""
+      return "duplicate option: " + flag
+    end
+    if flag == "--solver"
+      return setSolver(edit command, value)
+    end
+    if listHas(words("--filter --replay --symbols --changed --max-tests --seed"), flag)
+      return setTestOption(edit command, flag, value)
+    end
+    if flag == "--output" and command.kind != CommandBuild and command.kind != CommandEmit and command.kind != CommandBindgen
+      return "--output requires build, emit or bindgen"
+    end
+    if flag == "--triple" and command.kind != CommandBuild and command.kind != CommandEmit
+      return "--triple requires build or emit"
+    end
+    if flag == "--cache-dir"
+      if command.kind == CommandRun or command.kind == CommandFormat
+        return "--cache-dir requires check, build, emit or prove"
+      end
+      command.cacheDirectory = value
+    else if flag == "--entry"
+      if command.entryName == ""
+        command.entryName = value
+      end
+      listPush(edit command.parity.extraEntries, value)
+    else if flag == "--target"
+      command.targetName = value
+    else if flag == "--namespace"
+      if command.kind != CommandBindgen
+        return "--namespace requires bindgen"
+      end
+      command.bindgenNamespace = value
+    else if flag == "--shards"
+      if command.shardCount != 0
+        return "duplicate option: --shards"
+      end
+      command.shardCount = positiveCount(value)
+      if command.shardCount == 0
+        return "invalid shard count"
+      end
+    else if flag == "--triple"
+      for index in 0..stringLength(value)
+        if not hasByte("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-", byteAt(value, index))
+          return "invalid target triple"
+        end
+      end
+      command.targetTriple = value
+    else
+      command.outputPath = value
+    end
+    return ""
+  end
+
+  -- Arguments exclude the executable. A bare -- ends option processing.
+  -- @sace-calls setSwitch
+  function parseCommandLine(arguments: List<String>) returns Result<ShellCommand, String> effects [alloc]
+  do
+    var command = defaultCommand()
+    if listLength(arguments) == 0
+      return Ok(command)
+    end
+    let kind = try parseCommandKind(listGet(arguments, 0))
+    command.kind = kind
+    command.showsVersion = listHas(words("version -V --version"), listGet(arguments, 0))
+    if kind == CommandPackage or kind == CommandDoc or kind == CommandRepl
+      for position in 1..listLength(arguments)
+        listPush(edit command.runArguments, listGet(arguments, position))
+      end
+      return finishedCommand(take command)
+    end
+    var index = 1
+    var positional = false
+    var explicitText = false
+    var explicitElideProved = false
+    while index < listLength(arguments)
+      let token = listGet(arguments, index)
+      index = index + 1
+      if command.positionalRun
+        listPush(edit command.runArguments, token)
+        continue
+      end
+      if positional or not startsWith(token, "-")
+        if kind == CommandRun and listLength(command.inputPaths) > 0 and command.entryName == "" and not endsWith(token, ".spur")
+          command.entryName = token
+          command.positionalRun = true
+        else if kind == CommandEmit and command.targetName == ""
+          command.targetName = token
+        else
+          listPush(edit command.inputPaths, token)
+        end
+        continue
+      end
+      if token == "--"
+        positional = true
+        continue
+      end
+      if token == "--help" or token == "-h"
+        return Ok(defaultCommand())
+      end
+      match setSwitch(edit command, token)
+        case Some(failure)
+          if failure != ""
+            return Err(failure)
+          end
+          if token == "--elide-proved" or token == "--no-elide-proved"
+            explicitElideProved = true
+          end
+          continue
+        case None
+      end
+      if token == "--json" or token == "--diag-format=json" or token == "--diag-format=text"
+        explicitText = explicitText or token == "--diag-format=text"
+        command.outputJson = command.outputJson or token != "--diag-format=text"
+        if command.outputJson and explicitText
+          return Err("conflicting diagnostic formats: json and text")
+        end
+        continue
+      end
+      let flag = listGet(splitText(token, "="), 0)
+      if not listHas(words("--entry --target --replay --filter --output -o --out --triple --shards --cache-dir --solver --symbols --changed --max-tests --seed --proofs --emit-facts --elide --namespace --include --fault --abi"), flag) and not isParityValueFlag(flag)
+        return Err("unknown flag: " + token)
+      end
+      var value = ""
+      if flag != token
+        value = stringSlice(token, stringLength(flag) + 1, stringLength(token))
+      else if index < listLength(arguments) and (not startsWith(listGet(arguments, index), "-") or flagAllowsLeadingDash(flag))
+        value = listGet(arguments, index)
+        index = index + 1
+      end
+      if value == ""
+        return Err("missing argument for " + flag)
+      end
+      let failure = setCommandOption(edit command, flag, value)
+      if failure != ""
+        return Err(failure)
+      end
+    end
+    if command.showsVersion and listLength(arguments) > 1
+      return Err("version takes no arguments")
+    end
+    if command.releaseMode and not explicitElideProved
+      command.elideProved = true
+    end
+    return finishedCommand(take command)
+  end
+end

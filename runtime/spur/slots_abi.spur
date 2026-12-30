@@ -1,0 +1,226 @@
+namespace runtime.spur.slots_abi
+  private function toUnsignedWord(value: Int64) returns UInt64
+  do
+    return (value & 9223372036854775807 as Int64) as UInt64
+  end
+
+  private function slabNumberOf(address: UInt64) returns UInt64
+  do
+    return address >> 18 as UInt32
+  end
+
+  private function leafIndexOf(slabNumber: UInt64) returns UInt64
+  do
+    return slabNumber >> 15 as UInt32
+  end
+
+  private function highHalfUInt32(packedWord: UInt32) returns UInt64
+  do
+    return (packedWord >> 16 as UInt32) as UInt64
+  end
+
+  function slotsRegistryFlagAddress(leavesTableAddress: UInt64, address: UInt64) returns UInt64 effects [hw]
+  do
+    let slabNumber = slabNumberOf(address)
+    let leafIndex = leafIndexOf(slabNumber)
+    if leafIndex >= 32768 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `leavesTableAddress` points to `slab_leaves[32768]` of atomic pointers.
+      let flagsAddress = atomicLoad<UInt64>(wrappingAdd(leavesTableAddress, wrappingMul(leafIndex, 8 as UInt64)), Acquire)
+      if flagsAddress == 0 as UInt64
+        0 as UInt64
+      else
+        wrappingAdd(flagsAddress, slabNumber & 32767 as UInt64)
+      end
+    end
+  end
+
+  function slotsRegistryLookupSlab(leavesTableAddress: UInt64, address: UInt64) returns UInt64 effects [hw]
+  do
+    let flagAddress = slotsRegistryFlagAddress(leavesTableAddress, address)
+    if flagAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `flagAddress` points to an atomic `uint8_t` leaf entry.
+      if atomicLoad<UInt8>(flagAddress, Acquire) != 0 as UInt8
+        address & wrappingSub(0 as UInt64, 262144 as UInt64)
+      else
+        0 as UInt64
+      end
+    end
+  end
+
+  function slotsRegistryInstallLeaf(entryAddress: UInt64, freshFlagsAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if entryAddress == 0 as UInt64 or freshFlagsAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `entryAddress` is an 8-byte aligned atomic slot in `slab_leaves`.
+      if atomicCompareSwap<UInt64>(entryAddress, 0 as UInt64, freshFlagsAddress, AcqRel) == 0 as UInt64
+        1 as UInt64
+      else
+        0 as UInt64
+      end
+    end
+  end
+
+  function slotsRegistrySetFlag(leavesTableAddress: UInt64, address: UInt64, active: UInt8) effects [hw]
+  do
+    let flagAddress = slotsRegistryFlagAddress(leavesTableAddress, address)
+    if flagAddress == 0 as UInt64
+      return
+    end
+    unsafe do
+      -- Safety: `flagAddress` points to an atomic `uint8_t` leaf entry.
+      if active != 0 as UInt8
+        atomicStore<UInt8>(flagAddress, 1 as UInt8, Release)
+      else
+        atomicStore<UInt8>(flagAddress, 0 as UInt8, Relaxed)
+      end
+    end
+  end
+
+  function slotsWorkerEligible(workerEpoch: UInt64, kindCode: UInt64) returns UInt64
+  do
+    if workerEpoch != 0 as UInt64 and (kindCode == 0 as UInt64 or kindCode == 1 as UInt64 or kindCode == 2 as UInt64 or kindCode == 5 as UInt64 or kindCode == 6 as UInt64)
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  function slotsWorkerNextChunkBytes(currentHeadBytes: UInt64) returns UInt64
+  do
+    if currentHeadBytes == 0 as UInt64
+      return 4096 as UInt64
+    end
+    let doubled = wrappingAdd(currentHeadBytes, currentHeadBytes)
+    if doubled > 262144 as UInt64 or doubled < currentHeadBytes
+      return 262144 as UInt64
+    end
+    return doubled
+  end
+
+  function slotsWorkerIndexChunk(slabAddress: UInt64, bucketsTableAddress: UInt64) effects [hw]
+  do
+    let bucketAddress = wrappingAdd(bucketsTableAddress, wrappingMul(slabNumberOf(slabAddress) & 4095 as UInt64, 8 as UInt64))
+    unsafe do
+      -- Safety: `bucketsTableAddress` is `worker_slabs[4096]`, `slabAddress + 48` is `Slab.next_bucket`.
+      atomicStore<UInt64>(wrappingAdd(slabAddress, 48 as UInt64), atomicLoad<UInt64>(bucketAddress, Relaxed), Relaxed)
+      atomicStore<UInt64>(bucketAddress, slabAddress, Relaxed)
+    end
+  end
+
+  function slotsWorkerActivateChunk(slabAddress: UInt64, epoch: UInt64) effects [hw]
+  do
+    unsafe do
+      -- Safety: `slabAddress` points to a worker `Slab` (`bytes=32`, `remaining=16`, `epoch=56`).
+      let totalBytes = atomicLoad<UInt64>(wrappingAdd(slabAddress, 32 as UInt64), Relaxed)
+      atomicStore<UInt64>(wrappingAdd(slabAddress, 16 as UInt64), if totalBytes >= 64 as UInt64
+        wrappingSub(totalBytes, 64 as UInt64)
+      else
+        0 as UInt64
+      end, Relaxed)
+      atomicStore<UInt64>(wrappingAdd(slabAddress, 56 as UInt64), epoch, Relaxed)
+    end
+  end
+
+  private function divideUnsigned(numerator: UInt64, denominator: UInt64) returns UInt64
+  do
+    if denominator == 0 as UInt64
+      return 0 as UInt64
+    end
+    return numerator / denominator
+  end
+
+  function slotsSlabHeldCount(slabAddress: UInt64, unissuedBytes: UInt64) returns UInt64 effects [hw]
+  do
+    let stride = unsafe do
+      -- Safety: `slabAddress + 24` is `Slab.stride`.
+      atomicLoad<UInt64>(wrappingAdd(slabAddress, 24 as UInt64), Relaxed)
+    end
+    let slabBytes = unsafe do
+      -- Safety: `slabAddress + 32` is `Slab.bytes`.
+      atomicLoad<UInt64>(wrappingAdd(slabAddress, 32 as UInt64), Relaxed)
+    end
+    let packedHome = unsafe do
+      -- Safety: `slabAddress + 40` holds `home` (low16) and `unused` (high16).
+      atomicLoad<UInt32>(wrappingAdd(slabAddress, 40 as UInt64), Relaxed)
+    end
+    let unusedCount = highHalfUInt32(packedHome)
+    if stride == 0 as UInt64
+      return 0 as UInt64
+    end
+    if slabBytes <= 64 as UInt64 or wrappingSub(slabBytes, 64 as UInt64) <= unissuedBytes
+      return 0 as UInt64
+    end
+    let issuedBytes = wrappingSub(wrappingSub(slabBytes, 64 as UInt64), unissuedBytes)
+    let quotient = divideUnsigned(issuedBytes, stride)
+    if quotient > unusedCount
+      return wrappingSub(quotient, unusedCount)
+    end
+    return 0 as UInt64
+  end
+
+  function slotsIsLocalBlock(flags: UInt64, references: UInt64) returns UInt64
+  do
+    if flags & 8 as UInt64 == 0 as UInt64 and references != 0 as UInt64
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  function slotsReclaimPlan(roamingFlags: UInt64, stateBits: UInt32) returns UInt64
+  do
+    if roamingFlags & 2 as UInt64 != 0 as UInt64
+      return 0 as UInt64
+    end
+    if stateBits & 1 as UInt32 == 0 as UInt32 and stateBits & 2 as UInt32 != 0 as UInt32
+      return 3 as UInt64
+    end
+    return 1 as UInt64
+  end
+
+  function slotsMarkRoaming(markAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if markAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      -- Safety: `markAddress` points to an atomic `uint8_t` roaming flag.
+      if atomicLoad<UInt8>(markAddress, Relaxed) != 0 as UInt8
+        0 as UInt64
+      else
+        atomicStore<UInt8>(markAddress, 1 as UInt8, Relaxed)
+        1 as UInt64
+      end
+    end
+  end
+
+  function slotsInBounds(index: Int64, length: UInt64) returns UInt64
+  do
+    if index >= 0 as Int64 and toUnsignedWord(index) < length
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  function slotsValidRange(startIndex: Int64, endIndex: Int64, length: UInt64) returns UInt64
+  do
+    if startIndex >= 0 as Int64 and startIndex <= endIndex and toUnsignedWord(endIndex) <= length
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  function slotsDetachBlocked(isShared: UInt8, aliases: UInt32, references: UInt32) returns UInt64
+  do
+    if isShared != 0 as UInt8 and aliases != 0 as UInt32 or isShared == 0 as UInt8 and references == 2147483648 as UInt32 and aliases == 4294967295 as UInt32
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+end

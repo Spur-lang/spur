@@ -1,0 +1,383 @@
+namespace shell.native_entry
+  use shell::cli_args
+
+  use frontend::fmt::format
+
+  use shell::format_cli
+
+  use shell::main
+
+  use shell::outcome
+
+  use shell::emit_targets
+
+  use shell::target_registry
+
+  use shell::fs_io
+
+  use shell::standard_library
+
+  use diag::render
+
+  use util::text
+
+  use util::text_index
+
+  -- Stage 0 reserves spur_runtime_* and disallows String in the foreign ABI.
+  -- Borrow outgoing UTF-8 slices and copy incoming opaque runtime handles.
+  extern function nativeArgumentCount() returns Int effects [ffi]
+
+  extern function nativeArgument(index: Int) returns Int effects [ffi]
+
+  extern function nativeReadFile(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeWriteFile(path: StrSlice, content: StrSlice) returns Int effects [ffi]
+
+  -- Decodes lowercase hex into a binary file. Needs a path.
+  extern function nativeWriteHex(path: StrSlice, digits: StrSlice) returns Int effects [ffi]
+
+  extern function nativeErrorLine(message: StrSlice) effects [ffi]
+
+  extern function nativeTextLength(handle: Int) returns Int effects [ffi]
+
+  extern function nativeTextWord(handle: Int, offset: Int) returns UInt64 effects [ffi]
+
+  private function nativeText(handle: Int) returns String effects [alloc, ffi]
+  do
+    var buffer = bytesNew()
+    let length = nativeTextLength(handle)
+    var offset = 0
+    while offset < length
+      var word = nativeTextWord(handle, offset)
+      let limit = min(length, offset + 8)
+      while offset < limit
+        bytesPush(edit buffer, (word & 255) as UInt8)
+        word = word >> 8
+        offset = offset + 1
+      end
+    end
+    nativeTextDrop(handle)
+    return bytesToString(buffer)
+  end
+
+  private function nativeLoad(edit files: List<SourceFile>, path: String) returns Bool effects [alloc, ffi, io]
+  do
+    let handle = nativeReadFile(asStrSlice(path))
+    if handle == 0
+      let message = "cannot read " + path
+      nativeErrorLine(asStrSlice(message))
+      return false
+    end
+    listPush(edit files, SourceFile(path, nativeText(handle)))
+    return true
+  end
+
+  private function nativeLoadAll(edit files: List<SourceFile>, paths: List<String>) returns Bool effects [alloc, ffi, io]
+  do
+    for index in 0..listLength(paths)
+      if not nativeLoad(edit files, listGet(paths, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  -- How the output lines of a command leave the process.
+  choice ArtifactForm
+    ArtifactNone
+    ArtifactText
+    ArtifactHex
+    ArtifactModule
+    ArtifactTextCompanionHeader
+    ArtifactHexCompanionDts
+  end
+
+  function artifactForm(command: ShellCommand) returns ArtifactForm
+  do
+    if command.kind != CommandEmit and command.kind != CommandBuild
+      return ArtifactNone
+    end
+    let form = resolveOutputForm(command.targetName)
+    if form == OutputWasmBuild and command.kind == CommandBuild
+      return ArtifactModule
+    else if form == OutputWasmBuild and command.emitDts
+      return ArtifactHexCompanionDts
+    else if form == OutputHex or form == OutputWasmBuild
+      return ArtifactHex
+    else if hasCompanionHeader(command.targetName, command.emitHeader)
+      return ArtifactTextCompanionHeader
+    end
+    return ArtifactText
+  end
+
+  -- Hex becomes a binary file. On stdout it stays hex. Built modules and companion
+  -- declarations/headers write sibling files beside `outputPath`.
+  private function nativeWriteArtifact(form: ArtifactForm, outputPath: String, lines: List<String>) returns Bool
+    effects [alloc, ffi]
+  do
+    if form == ArtifactText or outputPath == ""
+      let content = if form == ArtifactModule or form == ArtifactHex or form == ArtifactHexCompanionDts
+        listGet(lines, 0)
+      else
+        joinText(lines, "\n")
+      end
+      return nativeWriteFile(asStrSlice(outputPath), asStrSlice(content)) != 0
+    end
+    let length = stringLength(outputPath)
+    if form == ArtifactTextCompanionHeader
+      let primary = listGet(lines, 0)
+      if nativeWriteFile(asStrSlice(outputPath), asStrSlice(primary)) == 0
+        return false
+      end
+      if listLength(lines) < 2
+        return true
+      end
+      let sibling = if endsWith(outputPath, ".c")
+        stringSlice(outputPath, 0, length - 2) + ".h"
+      else
+        outputPath + ".h"
+      end
+      let secondary = listGet(lines, 1)
+      return nativeWriteFile(asStrSlice(sibling), asStrSlice(secondary)) != 0
+    end
+    let digits = listGet(lines, 0)
+    if nativeWriteHex(asStrSlice(outputPath), asStrSlice(digits)) == 0
+      return false
+    end
+    if form == ArtifactHex
+      return true
+    end
+    if form == ArtifactHexCompanionDts
+      if listLength(lines) < 2
+        return true
+      end
+      let sibling = outputPath + ".d.ts"
+      let secondary = listGet(lines, 1)
+      return nativeWriteFile(asStrSlice(sibling), asStrSlice(secondary)) != 0
+    end
+    let loaderPath = outputPath + ".mjs"
+    let loader = listGet(lines, 1)
+    if nativeWriteFile(asStrSlice(loaderPath), asStrSlice(loader)) == 0
+      return false
+    end
+    if listLength(lines) >= 3
+      let declarationPath = outputPath + ".d.mts"
+      let declaration = listGet(lines, 2)
+      return nativeWriteFile(asStrSlice(declarationPath), asStrSlice(declaration)) != 0
+    end
+    return true
+  end
+
+  -- @sace-calls nativeWriteArtifact
+  function nativeFinishOutcome(outcome: ShellOutcome, form: ArtifactForm, outputPath: String) returns Int
+    effects [alloc, ffi, io]
+  do
+    for index in 0..listLength(outcome.errorLines)
+      let message = listGet(outcome.errorLines, index)
+      nativeErrorLine(asStrSlice(message))
+    end
+    if outcome.exitCode == 0 and form != ArtifactNone
+      if not nativeWriteArtifact(form, outputPath, outcome.outputLines)
+        let destination = if outputPath == ""
+          "stdout"
+        else
+          outputPath
+        end
+        let message = "cannot write " + destination
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      end
+    else
+      emitOutputLines(outcome.outputLines)
+    end
+    return outcome.exitCode
+  end
+
+  -- Formats the files one by one, all with one parser, as a new one takes longer than
+  -- most files do. Any that can't be read, parsed or written is reported, and the rest
+  -- are still formatted.
+  function nativeFormat(command: ShellCommand) returns Int effects [alloc, ffi, io]
+  do
+    if listLength(command.inputPaths) == 0
+      let message = "missing source path"
+      nativeErrorLine(asStrSlice(message))
+      return 2
+    end
+    var session = newFormatSession()
+    if command.simplifies
+      session.simplifies = true
+    end
+    var status = 0
+    for index in 0..listLength(command.inputPaths)
+      var files: List<SourceFile> = listNew()
+      if not nativeLoad(edit files, listGet(command.inputPaths, index))
+        status = 2
+        continue
+      end
+      let report = formatBatch(edit session, files, command.formatMode)
+      status = max(status, nativeFinishOutcome(report.outcome, ArtifactNone, ""))
+      for position in 0..listLength(report.changed)
+        let file = listGet(report.changed, position)
+        if nativeWriteFile(asStrSlice(file.name), asStrSlice(file.text)) == 0
+          let message = "cannot write " + file.name
+          nativeErrorLine(asStrSlice(message))
+          status = 2
+        end
+      end
+    end
+    return status
+  end
+
+  -- Runs a command and returns the exit status. `detail` is what `--timings` says about it.
+  -- @sace-calls nativeExpandFolders
+  -- @sace-calls nativeResolveStandardLibrary
+  -- @sace-calls nativeFinishOutcome
+  -- @sace-calls artifactForm
+  -- @sace-calls nativeFormat
+  -- @sace-calls nativeBindgen
+  -- @sace-calls nativeProve
+  -- @sace-calls nativeTest
+  -- @sace-calls nativeSelectedTest
+  -- @sace-calls linksProgram
+  -- @sace-calls nativeProgramBuild
+  private function runNativeCommand(take command: ShellCommand, take executablePath: String, edit detail: String) returns Int
+    effects [alloc, ffi, io]
+  do
+    var activeCommand = command
+    activeCommand.executablePath = executablePath
+    if not nativeExpandFolders(edit activeCommand, edit detail)
+      return 2
+    end
+    if activeCommand.kind == CommandFormat
+      return nativeFormat(activeCommand)
+    end
+    if activeCommand.kind == CommandBindgen
+      return nativeFinishOutcome(nativeBindgen(activeCommand), ArtifactText, activeCommand.outputPath)
+    end
+    if activeCommand.kind == CommandLsp
+      return lsp::server::runLspServer()
+    end
+    if activeCommand.kind == CommandPackage
+      return pkg::cli::runPackageCommand(activeCommand.runArguments)
+    end
+    if activeCommand.kind == CommandDoc
+      return docgen::driver::runDocCommand(activeCommand.runArguments)
+    end
+    if activeCommand.kind == CommandRepl
+      return repl::driver::runReplCommand(activeCommand.runArguments)
+    end
+    let manifestStatus = nativePrepareManifestCommand(edit activeCommand)
+    if manifestStatus != 0
+      return manifestStatus
+    end
+    if activeCommand.kind != CommandHelp and activeCommand.includeStandardLibrary
+      if not nativeResolveStandardLibrary(edit activeCommand, executablePath)
+        return 1
+      end
+      detail = filesDetail(activeCommand)
+    end
+    if not activeCommand.verifyExplicit
+      activeCommand.verifyMode = effectiveCommandVerifyMode(activeCommand)
+    end
+    let gated = nativePreDispatch(edit activeCommand)
+    if gated >= 0
+      return gated
+    end
+    if activeCommand.kind == CommandTest and selectsSymbols(activeCommand) and activeCommand.testEngine != EngineVm and not activeCommand.simulateMode and not activeCommand.fuzzMode
+      return nativeFinishOutcome(nativeSelectedTest(take activeCommand, take executablePath), ArtifactNone, "")
+    end
+    if activeCommand.kind == CommandBuild and isBundleBuildTarget(activeCommand.targetName)
+      return nativeFinishOutcome(nativeBundleBuild(take activeCommand), ArtifactNone, "")
+    end
+    if linksProgram(activeCommand)
+      return nativeFinishOutcome(nativeProgramBuild(take activeCommand, executablePath, edit detail), ArtifactNone, "")
+    end
+    let isArtifactCommand = activeCommand.kind == CommandEmit or activeCommand.kind == CommandBuild
+    if isArtifactCommand and activeCommand.cacheDirectory != "" and listLength(activeCommand.inputPaths) > 0 and isSome(shellTarget(activeCommand.targetName))
+      var hints = ""
+      let checkStatus = nativeCachedCheck(activeCommand, edit hints)
+      if checkStatus != 0
+        return checkStatus
+      end
+    end
+    let isEmbeddedLlvm = activeCommand.freestandingMode or activeCommand.noRuntime or backends::llvm::embedded_targets::isEmbeddedTarget(activeCommand.targetTriple)
+    if activeCommand.kind == CommandEmit and targetRouteForName(activeCommand.targetName) == Some(RouteLlvm) and not isEmbeddedLlvm and activeCommand.replayPath == "" and activeCommand.filterPattern == "" and activeCommand.proofsPath == "" and activeCommand.elideTrust == "" and not activeCommand.elideProved and not activeCommand.parity.reportElision and not activeCommand.parity.noThinning and not activeCommand.parity.builtinRuntime
+      let status = nativeEmit(activeCommand)
+      if status >= 0
+        return status
+      end
+    end
+    var files: List<SourceFile> = listNew()
+    let form = artifactForm(activeCommand)
+    let finishPlan = parityFinishPlan(activeCommand)
+    if activeCommand.kind != CommandHelp
+      let loadStatus = nativeLoadOrEmitShardDelta(edit activeCommand, edit files)
+      if loadStatus >= 0
+        return loadStatus
+      end
+      if activeCommand.replayPath != "" and not nativeLoad(edit files, activeCommand.replayPath)
+        return 1
+      end
+      if activeCommand.kind == CommandProve
+        let proofsStatus = nativeLoadProofs(activeCommand, edit files)
+        if proofsStatus != 0
+          return proofsStatus
+        end
+      end
+      if activeCommand.kind == CommandTest and activeCommand.fuzzMode
+        let ledgerPath = prove::ledger::proofLogPath()
+        let ledgerHandle = nativeReadFile(asStrSlice(ledgerPath))
+        if ledgerHandle != 0
+          listPush(edit files, SourceFile(ledgerPath, nativeText(ledgerHandle)))
+        end
+      end
+    end
+    let outcome = nativeDispatchLoadedCommand(take activeCommand, files, executablePath)
+    return nativeFinishParityOutcome(finishPlan, outcome, form)
+  end
+
+  -- @sace-calls runTimedCommand
+  function nativeCliMain() returns Int effects [alloc, ffi, io]
+  do
+    let started = nativeMonotonicMicroseconds()
+    var arguments: List<String> = listNew()
+    let count = nativeArgumentCount()
+    var executablePath = ""
+    if count > 0
+      let firstHandle = nativeArgument(0)
+      if firstHandle != 0
+        executablePath = nativeText(firstHandle)
+      end
+    end
+    for index in 1..count
+      let handle = nativeArgument(index)
+      if handle == 0
+        let message = "invalid argument"
+        nativeErrorLine(asStrSlice(message))
+        return 2
+      end
+      listPush(edit arguments, nativeText(handle))
+    end
+    match parseCommandLine(arguments)
+      case Err(message)
+        nativeErrorLine(asStrSlice(message))
+        return 2
+      case Ok(command)
+        return runTimedCommand(take command, take executablePath, started)
+    end
+  end
+
+  -- Re-exported by shell/native_check.spur inside the same namespace.
+  extern function nativeBeginCheck(count: Int) returns Int effects [ffi]
+
+  extern function nativeQueuePath(batch: Int, path: StrSlice, identifier: UInt32) effects [ffi]
+
+  extern function nativeQueueLogicalPath(batch: Int, path: StrSlice) effects [ffi]
+
+  extern function nativeParallelCheck(batch: Int, strictImports: Bool) returns Int effects [ffi]
+
+  extern function nativeTextDrop(handle: Int) effects [ffi]
+
+  -- The hints of the last check that found no errors. They are gone after that.
+  extern function nativeTakeHints() returns Int effects [ffi]
+end

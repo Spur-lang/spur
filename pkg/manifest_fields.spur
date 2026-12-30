@@ -1,0 +1,256 @@
+namespace pkg.manifest_fields
+  use types::span
+
+  use types::diag
+
+  use kernels::scan
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  -- Stage 0 `manifest/parse.rs` field helpers: text predicates (Rust `trim`/`is_control`),
+  -- sorted member iteration (serde_json `BTreeMap` order), string lists and namespace/digest rules.
+  function manifestSchemaCode() returns UInt16
+  do
+    return 6010
+  end
+
+  function schemaError(node: JsonNode, message: String) returns Diagnostic
+  do
+    return makeError(manifestSchemaCode(), node.span, message)
+  end
+
+  use util::text
+
+  -- Rust `char::is_control`: U+0000..U+001F and U+007F..U+009F.
+  function hasControlChar(text: String) returns Bool
+  do
+    for offset in 0..stringLength(text)
+      let byte = stringByteAt(text, offset)
+      if byte < 32 or byte == 127
+        return true
+      end
+      if byte == 194 and byteAt(text, offset + 1) >= 128 and byteAt(text, offset + 1) <= 159
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Byte width of the Rust `char::is_whitespace` code point at `offset`, or 0.
+  function whitespaceWidth(text: String, offset: Int) returns Int
+  do
+    let firstByte = byteAt(text, offset)
+    let secondByte = byteAt(text, offset + 1)
+    let thirdByte = byteAt(text, offset + 2)
+    if firstByte == 32 or firstByte >= 9 and firstByte <= 13
+      return 1
+    end
+    if firstByte == 194 and (secondByte == 133 or secondByte == 160)
+      return 2
+    end
+    if firstByte == 225 and secondByte == 154 and thirdByte == 128 or firstByte == 227 and secondByte == 128 and thirdByte == 128
+      return 3
+    end
+    if firstByte == 226 and secondByte == 128 and (thirdByte >= 128 and thirdByte <= 138 or thirdByte == 168 or thirdByte == 169 or thirdByte == 175)
+      return 3
+    end
+    if firstByte == 226 and secondByte == 129 and thirdByte == 159
+      return 3
+    end
+    return 0
+  end
+
+  -- Rust `s.trim().is_empty()`.
+  function isBlankText(text: String) returns Bool
+  do
+    var offset = 0
+    while offset < stringLength(text)
+      let width = whitespaceWidth(text, offset)
+      if width == 0
+        return false
+      end
+      offset = offset + width
+    end
+    return true
+  end
+
+  function hasWhitespace(text: String) returns Bool
+  do
+    for offset in 0..stringLength(text)
+      if whitespaceWidth(text, offset) > 0
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Object members in serde_json `Map` (`BTreeMap`) key order.
+  function sortedMembers(nodes: List<JsonNode>, obj: Int) returns List<Int> effects [alloc]
+  do
+    let kids = childrenOf(nodes, obj)
+    var keys: List<String> = listNew()
+    for index in 0..listLength(kids)
+      listPush(edit keys, listGet(nodes, listGet(kids, index)).key)
+    end
+    let order = sortIndicesByText(keys)
+    var out: List<Int> = listNew()
+    for index in 0..listLength(order)
+      listPush(edit out, listGet(kids, listGet(order, index)))
+    end
+    return out
+  end
+
+  -- First member (in key order) whose key is not in `allowed`, or -1.
+  function firstUnknownMember(nodes: List<JsonNode>, obj: Int, allowed: String) returns Int effects [alloc]
+  do
+    let kids = sortedMembers(nodes, obj)
+    for childIndex in 0..listLength(kids)
+      let member = listGet(kids, childIndex)
+      let key = listGet(nodes, member).key
+      if key == "" or hasByte(key, 32)
+        return member
+      end
+      var start = 0
+      let length = stringLength(allowed)
+      while start < length
+        let finish = start + stringLength(key)
+        if finish <= length and (finish == length or byteAt(allowed, finish) == 32) and matchAt(allowed, start, key)
+          break
+        end
+        while start < length and byteAt(allowed, start) != 32
+          start = start + 1
+        end
+        start = start + 1
+      end
+      if start >= length
+        return member
+      end
+    end
+    return -1
+  end
+
+  -- Message context of a string-list field: `key` plus the prefix `context` (`""`, `"web: "`, ...).
+  record FieldContext
+    key: String
+    context: String
+  end
+
+  -- A nested JSON object rule: message subject `context` and its allowed keys (space-separated).
+  record ObjectShape
+    context: String
+    allowed: String
+  end
+
+  -- Node `at` must be an object whose keys (in key order) all appear in `shape.allowed`.
+  function checkObject(nodes: List<JsonNode>, at: Int, shape: ObjectShape) returns Result<Unit, Diagnostic>
+    effects [alloc]
+  do
+    let node = listGet(nodes, at)
+    if node.kind != JsonObject
+      return Err(schemaError(node, shape.context + " must be a JSON object"))
+    end
+    let bad = firstUnknownMember(nodes, at, shape.allowed)
+    if bad >= 0
+      return Err(schemaError(listGet(nodes, bad), shape.context + " has unknown field `" + listGet(nodes, bad).key + "`"))
+    end
+    return Ok()
+  end
+
+  -- Stage 0 `parse_string_list` for optional member `field.key` of object `obj` (absent -> empty).
+  function stringListField(nodes: List<JsonNode>, obj: Int, field: FieldContext) returns Result<List<String>, Diagnostic>
+    effects [alloc]
+  do
+    var out: List<String> = listNew()
+    let at = memberOf(nodes, obj, field.key)
+    if at < 0
+      return Ok(out)
+    end
+    let array = listGet(nodes, at)
+    if array.kind != JsonArray
+      return Err(schemaError(array, field.context + "field `" + field.key + "` must be an array of strings"))
+    end
+    let kids = childrenOf(nodes, at)
+    for itemIndex in 0..listLength(kids)
+      let item = listGet(nodes, listGet(kids, itemIndex))
+      let label = "`" + field.key + "[" + integerText(itemIndex) + "]`"
+      if item.kind != JsonString
+        return Err(schemaError(item, field.context + label + " must be a string"))
+      end
+      if isBlankText(item.text)
+        return Err(schemaError(item, field.context + label + " cannot be empty"))
+      end
+      listPush(edit out, item.text)
+    end
+    return Ok(out)
+  end
+
+  function isAsciiIdentifier(part: String) returns Bool
+  do
+    if stringLength(part) == 0 or not isIdentifierStartAscii(stringByteAt(part, 0))
+      return false
+    end
+    for offset in 0..stringLength(part)
+      if not isIdentifierContinueAscii(stringByteAt(part, offset))
+        return false
+      end
+    end
+    return true
+  end
+
+  -- Stage 0 `parse_namespace_segments` (`a.b` or `a::b`, never `stdlib`).
+  function parseNamespaceSegments(namespaceText: String) returns Result<List<String>, String> effects [alloc]
+  do
+    if stringLength(namespaceText) == 0
+      return Err("dependency namespace cannot be empty")
+    end
+    let colons = containsText(namespaceText, "::")
+    if colons and hasByte(namespaceText, 46)
+      return Err("dependency namespace `" + namespaceText + "` cannot mix `::` and `.` separators")
+    end
+    let parts = if colons
+      splitText(namespaceText, "::")
+    else
+      splitText(namespaceText, ".")
+    end
+    for partIndex in 0..listLength(parts)
+      let part = listGet(parts, partIndex)
+      if not isAsciiIdentifier(part)
+        return Err("invalid dependency namespace `" + namespaceText + "`: segment `" + part + "` must be an ASCII identifier")
+      end
+    end
+    if listGet(parts, 0) == "stdlib"
+      return Err("dependency namespace `" + namespaceText + "` cannot use reserved `stdlib` namespace")
+    end
+    return Ok(parts)
+  end
+
+  -- Raw manifest text plus the message context (field or path label) it is checked under.
+  record FieldText
+    raw: String
+    context: String
+  end
+
+  -- Stage 0 `normalize_hex_digest`: `<64-hex>` or `sha256:<64-hex>`, lowercased; `field.context` is the
+  -- digest field name.
+  function normalizeHexDigest(field: FieldText) returns Result<String, String> effects [alloc]
+  do
+    let raw = field.raw
+    var hex = raw
+    if startsWith(raw, "sha256:")
+      hex = stringSlice(raw, 7, stringLength(raw))
+    end
+    var isValid = stringLength(hex) == 64
+    for offset in 0..stringLength(hex)
+      if not isDigitFor(RadixHexadecimal, stringByteAt(hex, offset))
+        isValid = false
+        break
+      end
+    end
+    if not isValid
+      return Err("invalid `" + field.context + "` digest `" + raw + "`: expected 64 hex characters (optionally prefixed with `sha256:`)")
+    end
+    return Ok(asciiLower(hex))
+  end
+end

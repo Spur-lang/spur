@@ -1,0 +1,417 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::storage
+
+  use backends::llvm::views
+
+  record ForeignStatus
+    choiceType: MirType
+    successTag: Int64
+    failureTag: Int64
+    hasOutput: Bool
+    outputType: MirType
+    hasError: Bool
+    errorType: MirType
+  end
+
+  record ForeignInvocation
+    symbol: String
+    arguments: List<String>
+    bareParameters: String
+  end
+
+  function cAbiExtendAttribute(valueType: MirType) returns String
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        match width
+          case MirInt8
+            "signext "
+          case MirInt16
+            "signext "
+          case MirUInt8
+            "zeroext "
+          case MirUInt16
+            "zeroext "
+          else
+            ""
+        end
+      case MirTypeBool
+        "zeroext "
+      else
+        ""
+    end
+  end
+
+  function cAbiParameterType(passed: String, valueType: MirType) returns String effects [alloc]
+  do
+    let attribute = cAbiExtendAttribute(valueType)
+    if attribute == "signext "
+      return passed + " signext"
+    end
+    if attribute == "zeroext "
+      return passed + " zeroext"
+    end
+    return passed
+  end
+
+  function foreignView(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeSlice(_)
+        true
+      case MirTypeStringSlice
+        true
+      else
+        false
+    end
+  end
+
+  -- Finds the choice variant carrying the exact canonical `tag`.
+  function findChoiceVariantByTag(
+    variants: MirSeq<MirVariantDeclaration>,
+    tag: Int64
+  ) returns Option<MirVariantDeclaration>
+    effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          if variant.tag == tag
+            return Some(variant)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  function foreignStatus(module: LlvmIndex, valueType: MirType) returns Option<ForeignStatus> effects [alloc]
+  do
+    match valueType
+      case MirTypeChoice(name)
+        match indexedName(module.choices, name)
+          case None
+            return None
+          case Some(declaration)
+            let successTag: Int64 = match declaration.choiceKind
+              case MirChoiceResult
+                0
+              case MirChoiceOption
+                1
+              case MirChoiceUser
+                return None
+            end
+            let failureTag: Int64 = match declaration.choiceKind
+              case MirChoiceResult
+                1
+              case MirChoiceOption
+                0
+              case MirChoiceUser
+                return None
+            end
+            match findChoiceVariantByTag(declaration.variants, successTag)
+              case None
+                return None
+              case Some(successVariant)
+                match findChoiceVariantByTag(declaration.variants, failureTag)
+                  case None
+                    return None
+                  case Some(failureVariant)
+                    var hasOutput = false
+                    var outputType = MirTypeUnit
+                    match successVariant.fields
+                      case MirCons(first, _)
+                        hasOutput = true
+                        outputType = unbox(first).valueType
+                      case MirNil
+                    end
+                    var hasError = false
+                    var errorType = MirTypeUnit
+                    match failureVariant.fields
+                      case MirCons(first, _)
+                        hasError = true
+                        errorType = unbox(first).valueType
+                      case MirNil
+                    end
+                    return Some(ForeignStatus(valueType, successVariant.tag, failureVariant.tag, hasOutput, outputType, hasError, errorType))
+                end
+            end
+        end
+      else
+        return None
+    end
+  end
+
+  private function foreignParameterTypesCore(module: LlvmIndex, external: MirExtern, bare: Bool) returns String effects [alloc]
+  do
+    let symbol = resolvedForeignName(module, external.name)
+    let variadicTwoFixed = not bare and (symbol == "fcntl" or symbol == "open")
+    let expandView = not startsWith(symbol, "native")
+    let useAggregateAbi = not startsWith(symbol, "spur_fn_")
+    var cursor = external.parameters
+    var parts: List<String> = listNew()
+    if useAggregateAbi and isNone(foreignStatus(module, external.returnType)) and isForeignAggregate(external.returnType)
+      match classifyForeignReturn(module, external.returnType)
+        case CAbiIndirectReturn(structSpelling, alignment)
+          let sret = if bare
+            "ptr"
+          else
+            "ptr sret(" + structSpelling + ") align " + integerText(alignment)
+          end
+          listPush(edit parts, sret)
+        case CAbiDirectReturn(_, _)
+      end
+    end
+    var fixedCount = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if variadicTwoFixed and fixedCount == 2
+            listPush(edit parts, "...")
+            break
+          end
+          let parameter = unbox(head)
+          if parameter.mode == MirModeEdit
+            listPush(edit parts, "ptr")
+          else if expandView and foreignView(parameter.valueType)
+            listPush(edit parts, "ptr")
+            listPush(edit parts, "i64")
+          else if useAggregateAbi and isForeignAggregate(parameter.valueType)
+            if bare
+              match classifyForeignParameter(module, parameter.valueType)
+                case CAbiDirect(llvmTypes)
+                  for index in 0..listLength(llvmTypes)
+                    listPush(edit parts, listGet(llvmTypes, index))
+                  end
+                else
+                  listPush(edit parts, "ptr")
+              end
+            else
+              appendForeignParameterTypes(edit parts, module, parameter.valueType)
+            end
+          else if bare
+            listPush(edit parts, passedType(module, parameter.valueType))
+          else
+            listPush(edit parts, cAbiParameterType(passedType(module, parameter.valueType), parameter.valueType))
+          end
+          fixedCount = fixedCount + 1
+          cursor = unbox(tail)
+      end
+    end
+    match foreignStatus(module, external.returnType)
+      case Some(status)
+        if status.hasOutput
+          listPush(edit parts, "ptr")
+        end
+      case None
+    end
+    return "(" + joinText(parts, ", ") + ")"
+  end
+
+  function foreignParameterTypes(module: LlvmIndex, external: MirExtern) returns String effects [alloc]
+  do
+    return foreignParameterTypesCore(module, external, false)
+  end
+
+  function foreignReturnType(module: LlvmIndex, returnType: MirType) returns String effects [alloc]
+  do
+    match foreignStatus(module, returnType)
+      case Some(_)
+        return "i32"
+      case None
+        if isForeignAggregate(returnType)
+          return match classifyForeignReturn(module, returnType)
+            case CAbiDirectReturn(llvmSpelling, _)
+              llvmSpelling
+            case CAbiIndirectReturn(_, _)
+              "void"
+          end
+        end
+        return cAbiExtendAttribute(returnType) + passedType(module, returnType)
+    end
+  end
+
+  function foreignDeclaration(module: LlvmIndex, external: MirExtern) returns String effects [alloc]
+  do
+    let rawSymbol = resolvedForeignName(module, external.name)
+    let isLiteralBound = rawSymbol == "__start_spur_literals" or rawSymbol == "__stop_spur_literals"
+    let symbol = darwinForeignSymbol(module.triple, rawSymbol)
+    let linkage = if isLiteralBound
+      "extern_weak "
+    else
+      ""
+    end
+    return "declare " + linkage + foreignReturnType(module, external.returnType) + " @" + symbol + foreignParameterTypes(module, external)
+  end
+
+  function cAbiPassedValue(edit builder: LlvmBuilder, value: LlvmValue, cAbi: Bool) returns String effects [alloc]
+  do
+    if cAbi
+      let attribute = cAbiExtendAttribute(value.valueType)
+      if attribute != ""
+        return llvmTypeForModule(builder.module, value.valueType) + " " + attribute + value.operand
+      end
+    end
+    return passedValue(edit builder, value)
+  end
+
+  function cAbiPassingCall(edit builder: LlvmBuilder, resultType: MirType, invocation: String) returns String
+    effects [alloc]
+  do
+    let attribute = cAbiExtendAttribute(resultType)
+    if attribute != ""
+      let returnSpelling = attribute + passedType(builder.module, resultType)
+      return emitInvocation(edit builder, returnSpelling, invocation)
+    end
+    return passingCall(edit builder, resultType, invocation)
+  end
+
+  function emitForeignStatus(edit builder: LlvmBuilder, call: ForeignInvocation, status: ForeignStatus) returns String
+    effects [alloc]
+  do
+    let spelling = llvmType(status.choiceType)
+    let slot = allocateSlot(edit builder, spelling)
+    instruction(edit builder, "store " + spelling + " zeroinitializer, ptr " + slot)
+    var parts = listClone(call.arguments)
+    if status.hasOutput
+      let payload = llvmPayload(builder.module, status.choiceType, status.successTag)
+      let base = payloadPointer(edit builder, StructPointer(spelling, slot), payload)
+      let outputAddress = memberAddress(edit builder, base, 0)
+      listPush(edit parts, "ptr " + outputAddress)
+    end
+    let code = emitInvocation(edit builder, withBareParameters("i32", call.bareParameters), call.symbol + "(" + joinText(parts, ", ") + ")")
+    if not builder.trapFreeRuntime
+      checkSticky(edit builder)
+    end
+    let succeeded = registerValue(edit builder, "icmp eq i32 " + code + ", 0")
+    let successLabel = freshName(edit builder)
+    let failureLabel = freshName(edit builder)
+    let joinLabel = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + succeeded + ", label %" + successLabel + ", label %" + failureLabel)
+    openBlock(edit builder, successLabel)
+    instruction(edit builder, "store i64 " + integerText(status.successTag) + ", ptr " + slot)
+    jumpTo(edit builder, joinLabel)
+    openBlock(edit builder, failureLabel)
+    instruction(edit builder, "store " + spelling + " zeroinitializer, ptr " + slot)
+    instruction(edit builder, "store i64 " + integerText(status.failureTag) + ", ptr " + slot)
+    if status.hasError
+      let failPayload = llvmPayload(builder.module, status.choiceType, status.failureTag)
+      let failBase = payloadPointer(edit builder, StructPointer(spelling, slot), failPayload)
+      let errorAddress = memberAddress(edit builder, failBase, 0)
+      let resized = integerResize(edit builder, LlvmValue(MirTypeInteger(MirInt32), code), status.errorType)
+      storeValue(edit builder, errorAddress, LlvmValue(status.errorType, resized))
+    end
+    jumpTo(edit builder, joinLabel)
+    openBlock(edit builder, joinLabel)
+    return loadValue(edit builder, LlvmValue(status.choiceType, slot))
+  end
+
+  function emitForeignCall(edit builder: LlvmBuilder, external: MirExtern, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    let rawSymbol = resolvedForeignName(builder.module, external.name)
+    let symbol = llvmCallee(builder.module, external.name)
+    let expandView = not startsWith(symbol, "native")
+    let useAggregateAbi = not startsWith(symbol, "spur_fn_")
+    var parameters = external.parameters
+    var cursor = arguments
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var mode = MirModeRead
+          var expectedType = MirTypeUnit
+          match parameters
+            case MirCons(first, rest)
+              mode = unbox(first).mode
+              expectedType = unbox(first).valueType
+              parameters = unbox(rest)
+            case MirNil
+          end
+          match unbox(head)
+            case MirArgumentPlace(place)
+              let address = placeAddress(edit builder, place)
+              listPush(edit parts, "ptr " + address.operand)
+            case MirArgumentValue(expression)
+              if expandView and foreignView(expectedType)
+                let view = expressionValue(edit builder, expression)
+                let partsView = sliceParts(edit builder, view)
+                listPush(edit parts, "ptr " + partsView.address)
+                listPush(edit parts, "i64 " + partsView.length)
+              else
+                let value = if mode == MirModeTake
+                  ownedExpression(edit builder, expression)
+                else
+                  readValue(edit builder, expression)
+                end
+                if useAggregateAbi and isForeignAggregate(expectedType)
+                  emitForeignAggregateArgument(edit builder, value, edit parts)
+                else
+                  listPush(edit parts, cAbiPassedValue(edit builder, value, true))
+                end
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let bareParameters = if isSome(indexedName(builder.module.multiExterns, rawSymbol))
+      foreignParameterTypesCore(builder.module, external, true)
+    else
+      ""
+    end
+    match foreignStatus(builder.module, external.returnType)
+      case Some(status)
+        return emitForeignStatus(edit builder, ForeignInvocation(symbol, parts, bareParameters), status)
+      case None
+    end
+    if rawSymbol == "fcntl" or rawSymbol == "open"
+      let callType = foreignReturnType(builder.module, external.returnType) + " " + foreignParameterTypes(builder.module, external)
+      let variadicResult = emitInvocation(edit builder, callType, symbol + "(" + joinText(parts, ", ") + ")")
+      if not builder.trapFreeRuntime
+        checkSticky(edit builder)
+      end
+      return variadicResult
+    end
+    if external.returnType == MirTypeUnit
+      let _ = emitInvocation(edit builder, withBareParameters("void", bareParameters), symbol + "(" + joinText(parts, ", ") + ")")
+      if not builder.trapFreeRuntime
+        checkSticky(edit builder)
+      end
+      return ""
+    end
+    let result = if useAggregateAbi and isForeignAggregate(external.returnType)
+      emitForeignAggregateCall(edit builder, ForeignInvocation(symbol, parts, bareParameters), external.returnType)
+    else if bareParameters != ""
+      let callType = withBareParameters(cAbiExtendAttribute(external.returnType) + passedType(builder.module, external.returnType), bareParameters)
+      emitInvocation(edit builder, callType, symbol + "(" + joinText(parts, ", ") + ")")
+    else
+      cAbiPassingCall(edit builder, external.returnType, symbol + "(" + joinText(parts, ", ") + ")")
+    end
+    if not builder.trapFreeRuntime
+      checkSticky(edit builder)
+    end
+    return result
+  end
+end

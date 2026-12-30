@@ -1,0 +1,428 @@
+namespace backends.devices.spirv_bindings
+  use types::mir
+
+  use ir::gpu_mir
+
+  use ir::mir_util
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_types
+
+  use backends::devices::spirv_texture
+
+  use util::text
+
+  -- SPIR-V 1.6 constants, MIR type lowering, struct layout blocks, builtin inputs,
+  -- descriptor bindings, and `spur_fault` storage.
+
+  function spirvConstantUInt32(edit emitter: SpirvEmitter, value: UInt32) returns UInt32 effects [alloc]
+  do
+    let key = "u32:" + integerText(value as Int)
+    let existing = spirvLookupInterned(emitter.constantKeys, emitter.constantIds, key)
+    if existing != 0
+      return existing
+    end
+    let uintType = spirvTypeInteger(edit emitter, 32, 0)
+    let constantId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.typesGlobals, 43, SpirvTernaryOperands(uintType, constantId, value))
+    listPush(edit emitter.constantKeys, key)
+    listPush(edit emitter.constantIds, constantId)
+    return constantId
+  end
+
+  function spirvConstantInt32(edit emitter: SpirvEmitter, value: Int32) returns UInt32 effects [alloc]
+  do
+    let key = "i32:" + integerText(value as Int)
+    let existing = spirvLookupInterned(emitter.constantKeys, emitter.constantIds, key)
+    if existing != 0
+      return existing
+    end
+    let signedType = spirvTypeInteger(edit emitter, 32, 1)
+    let constantId = spirvNextId(edit emitter)
+    let bits = (value as Int64 & 4294967295) as UInt32
+    spirvAppendThree(edit emitter.sections.typesGlobals, 43, SpirvTernaryOperands(signedType, constantId, bits))
+    listPush(edit emitter.constantKeys, key)
+    listPush(edit emitter.constantIds, constantId)
+    return constantId
+  end
+
+  function spirvConstantFloat32(edit emitter: SpirvEmitter, value: Float32) returns UInt32 effects [alloc]
+  do
+    let bits = spirvFloat32Bits(value)
+    let key = "f32:" + integerText(bits as Int)
+    let existing = spirvLookupInterned(emitter.constantKeys, emitter.constantIds, key)
+    if existing != 0
+      return existing
+    end
+    let floatType = spirvTypeFloat(edit emitter, 32)
+    let constantId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.typesGlobals, 43, SpirvTernaryOperands(floatType, constantId, bits))
+    listPush(edit emitter.constantKeys, key)
+    listPush(edit emitter.constantIds, constantId)
+    return constantId
+  end
+
+  function spirvConstantBool(edit emitter: SpirvEmitter, truth: Bool) returns UInt32 effects [alloc]
+  do
+    let key = if truth
+      "bool:true"
+    else
+      "bool:false"
+    end
+    let existing = spirvLookupInterned(emitter.constantKeys, emitter.constantIds, key)
+    if existing != 0
+      return existing
+    end
+    let boolType = spirvTypeBool(edit emitter)
+    let constantId = spirvNextId(edit emitter)
+    let opcode: UInt32 = if truth
+      41
+    else
+      42
+    end
+    spirvAppendTwo(edit emitter.sections.typesGlobals, opcode, SpirvTernaryOperands(boolType, constantId, 0))
+    listPush(edit emitter.constantKeys, key)
+    listPush(edit emitter.constantIds, constantId)
+    return constantId
+  end
+
+  function spirvTypeFixedArray(edit emitter: SpirvEmitter, operands: SpirvTernaryOperands) returns UInt32 effects [alloc]
+  do
+    let key = "array:" + integerText(operands.firstId as Int) + ":" + integerText(operands.secondId as Int) + ":" + integerText(operands.thirdId as Int)
+    let existing = spirvLookupInterned(emitter.typeKeys, emitter.typeIds, key)
+    if existing != 0
+      return existing
+    end
+    let lengthId = spirvConstantUInt32(edit emitter, operands.secondId)
+    let typeId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.typesGlobals, 28, SpirvTernaryOperands(typeId, operands.firstId, lengthId))
+    if operands.thirdId > 0
+      spirvDecorate(edit emitter, SpirvDecorationItem(typeId, 6, operands.thirdId, true))
+    end
+    listPush(edit emitter.typeKeys, key)
+    listPush(edit emitter.typeIds, typeId)
+    return typeId
+  end
+
+  function spirvTypeFunction(
+    edit emitter: SpirvEmitter,
+    returnTypeId: UInt32,
+    parameterTypeIds: List<UInt32>
+  ) returns UInt32
+    effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    listPush(edit parts, integerText(returnTypeId as Int))
+    for index in 0..listLength(parameterTypeIds)
+      listPush(edit parts, integerText(listGet(parameterTypeIds, index) as Int))
+    end
+    let key = "function:" + joinText(parts, ",")
+    let existing = spirvLookupInterned(emitter.typeKeys, emitter.typeIds, key)
+    if existing != 0
+      return existing
+    end
+    let typeId = spirvNextId(edit emitter)
+    var operands: List<UInt32> = listNew()
+    listPush(edit operands, typeId)
+    listPush(edit operands, returnTypeId)
+    for index in 0..listLength(parameterTypeIds)
+      listPush(edit operands, listGet(parameterTypeIds, index))
+    end
+    spirvAppendInstruction(edit emitter.sections.typesGlobals, 33, operands)
+    listPush(edit emitter.typeKeys, key)
+    listPush(edit emitter.typeIds, typeId)
+    return typeId
+  end
+
+  function spirvNamedMathType(edit emitter: SpirvEmitter, name: String) returns UInt32 effects [alloc]
+  do
+    if name == "Float16"
+      return spirvTypeFloat(edit emitter, 16)
+    end
+    let isHalf = name == "Vec2h" or name == "Vec4h"
+    let isFloat = name == "Vec2f" or name == "Vec3f" or name == "Vec4f"
+    let isSigned = name == "Vec2i" or name == "Vec3i" or name == "Vec4i"
+    let isUnsigned = name == "Vec2u" or name == "Vec3u" or name == "Vec4u"
+    if isHalf or isFloat or isSigned or isUnsigned
+      let lanes: UInt32 = if containsText(name, "2")
+        2
+      else if containsText(name, "3")
+        3
+      else
+        4
+      end
+      let scalarType = if isHalf
+        spirvTypeFloat(edit emitter, 16)
+      else if isFloat
+        spirvTypeFloat(edit emitter, 32)
+      else if isSigned
+        spirvTypeInteger(edit emitter, 32, 1)
+      else
+        spirvTypeInteger(edit emitter, 32, 0)
+      end
+      return spirvTypeVector(edit emitter, scalarType, lanes)
+    end
+    if name == "Mat2f" or name == "Mat3f" or name == "Mat4f"
+      let order: UInt32 = if name == "Mat2f"
+        2
+      else if name == "Mat3f"
+        3
+      else
+        4
+      end
+      let floatType = spirvTypeFloat(edit emitter, 32)
+      let columnType = spirvTypeVector(edit emitter, floatType, order)
+      return spirvTypeMatrix(edit emitter, columnType, order)
+    end
+    return 0
+  end
+
+  function spirvStructType(edit emitter: SpirvEmitter, recordName: String, decorateLayout: Bool) returns UInt32
+    effects [alloc]
+  do
+    let key = "struct:" + recordName + ":" + (if decorateLayout
+      "layout"
+    else
+      "plain"
+    end)
+    let existing = spirvLookupInterned(emitter.typeKeys, emitter.typeIds, key)
+    if existing != 0
+      return existing
+    end
+    match findRecordDeclaration(emitter.records, recordName)
+      case None
+        return spirvFail(edit emitter, "unknown SPIR-V record type " + recordName)
+      case Some(declaration)
+        match declaration.fields
+          case MirNil
+            return spirvFail(edit emitter, "unsupported SPIR-V feature: GPU resource handle or empty record type " + recordName)
+          else
+        end
+        let gpuLayout = backends::devices::gpu_layout_emit::gpuLayoutForRecord(emitter.records, emitter.choices, recordName)
+        var memberIds: List<UInt32> = listNew()
+        var memberOffsets: List<UInt32> = listNew()
+        var cursor = declaration.fields
+        var runningOffset: UInt32 = 0
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let field = unbox(head)
+              let fieldTypeId = if decorateLayout
+                spirvLayoutMirType(edit emitter, field.valueType)
+              else
+                spirvMirType(edit emitter, field.valueType)
+              end
+              listPush(edit memberIds, fieldTypeId)
+              let fallback = if field.offset > 0 or runningOffset == 0
+                field.offset
+              else
+                runningOffset
+              end
+              let offsetValue = backends::devices::gpu_layout_emit::gpuFieldStd430Offset(gpuLayout, field.name, fallback)
+              listPush(edit memberOffsets, offsetValue)
+              runningOffset = offsetValue + 16
+              cursor = unbox(tail)
+          end
+        end
+        let structId = spirvNextId(edit emitter)
+        var operands: List<UInt32> = listNew()
+        listPush(edit operands, structId)
+        for index in 0..listLength(memberIds)
+          listPush(edit operands, listGet(memberIds, index))
+        end
+        spirvAppendInstruction(edit emitter.sections.typesGlobals, 30, operands)
+        spirvRecordName(edit emitter, structId, recordName)
+        if decorateLayout
+          for index in 0..listLength(memberOffsets)
+            spirvDecorateMember(edit emitter, SpirvMemberDecoration(structId, index as UInt32, 35, listGet(memberOffsets, index)))
+          end
+        end
+        listPush(edit emitter.typeKeys, key)
+        listPush(edit emitter.typeIds, structId)
+        return structId
+    end
+  end
+
+  private function spirvNamedOrRecord(edit emitter: SpirvEmitter, name: String, decorateLayout: Bool) returns UInt32
+    effects [alloc]
+  do
+    let mathId = spirvNamedMathType(edit emitter, name)
+    if mathId != 0
+      return mathId
+    end
+    return spirvStructType(edit emitter, name, decorateLayout)
+  end
+
+  function spirvMirType(edit emitter: SpirvEmitter, valueType: MirType) returns UInt32 effects [alloc]
+  do
+    return match valueType
+      case MirTypeUnit
+        spirvTypeVoid(edit emitter)
+      case MirTypeBool
+        spirvTypeBool(edit emitter)
+      case MirTypeInteger(width)
+        match width
+          case MirInt32
+            spirvTypeInteger(edit emitter, 32, 1)
+          case MirUInt32
+            spirvTypeInteger(edit emitter, 32, 0)
+          case MirInt64
+            spirvTypeInteger(edit emitter, 64, 1)
+          case MirUInt64
+            spirvTypeInteger(edit emitter, 64, 0)
+          case MirInt16
+            spirvTypeInteger(edit emitter, 16, 1)
+          case MirUInt16
+            spirvTypeInteger(edit emitter, 16, 0)
+          else
+            spirvTypeInteger(edit emitter, 32, 1)
+        end
+      case MirTypeFloat32
+        spirvTypeFloat(edit emitter, 32)
+      case MirTypeFloat64
+        spirvTypeFloat(edit emitter, 64)
+      case MirTypeChoice(_)
+        spirvTypeInteger(edit emitter, 32, 0)
+      case MirTypeArray(element, length)
+        let elementId = spirvMirType(edit emitter, unbox(element))
+        spirvTypeFixedArray(edit emitter, SpirvTernaryOperands(elementId, length, 0))
+      case MirTypeRecord(name)
+        spirvNamedOrRecord(edit emitter, name, false)
+      case MirTypeContainer(name, _)
+        spirvNamedOrRecord(edit emitter, name, false)
+      else
+        spirvFail(edit emitter, "unsupported SPIR-V MIR type")
+    end
+  end
+
+  function spirvLayoutMirType(edit emitter: SpirvEmitter, valueType: MirType) returns UInt32 effects [alloc]
+  do
+    return match valueType
+      case MirTypeArray(element, length)
+        let elementId = spirvLayoutMirType(edit emitter, unbox(element))
+        let stride = backends::devices::gpu_layout_emit::gpuTypeArrayStride(emitter.records, emitter.choices, unbox(element))
+        spirvTypeFixedArray(edit emitter, SpirvTernaryOperands(elementId, length, stride))
+      case MirTypeRecord(name)
+        spirvNamedOrRecord(edit emitter, name, true)
+      case MirTypeContainer(name, _)
+        spirvNamedOrRecord(edit emitter, name, true)
+      else
+        spirvMirType(edit emitter, valueType)
+    end
+  end
+
+  function spirvEnsureFaultGlobal(edit emitter: SpirvEmitter) returns UInt32 effects [alloc]
+  do
+    if emitter.faultVariableId != 0
+      let faultId = emitter.faultVariableId
+      spirvAddInterfaceId(edit emitter, faultId)
+      return faultId
+    end
+    let uintType = spirvTypeInteger(edit emitter, 32, 0)
+    let blockId = spirvNextId(edit emitter)
+    spirvAppendTwo(edit emitter.sections.typesGlobals, 30, SpirvTernaryOperands(blockId, uintType, 0))
+    spirvDecorate(edit emitter, SpirvDecorationItem(blockId, 2, 0, false))
+    spirvDecorateMember(edit emitter, SpirvMemberDecoration(blockId, 0, 35, 0))
+    let pointerType = spirvTypePointer(edit emitter, 12, blockId)
+    let variableId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 12))
+    spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 34, 0, true))
+    let faultBinding: UInt32 = if emitter.faultBindingIndex >= 31
+      emitter.faultBindingIndex
+    else
+      31
+    end
+    spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 33, faultBinding, true))
+    spirvRecordName(edit emitter, variableId, "spur_fault")
+    emitter.faultVariableId = variableId
+    spirvAddInterfaceId(edit emitter, variableId)
+    return variableId
+  end
+
+  function spirvEnsureBuiltinInput(edit emitter: SpirvEmitter, key: String, builtinCode: UInt32) returns UInt32
+    effects [alloc]
+  do
+    let existing = spirvLookupInterned(emitter.builtinKeys, emitter.builtinIds, key)
+    if existing != 0
+      spirvAddInterfaceId(edit emitter, existing)
+      return existing
+    end
+    let uintType = spirvTypeInteger(edit emitter, 32, 0)
+    let valueType = if builtinCode == 29 or builtinCode == 42 or builtinCode == 43
+      uintType
+    else
+      spirvTypeVector(edit emitter, uintType, 3)
+    end
+    let pointerType = spirvTypePointer(edit emitter, 1, valueType)
+    let variableId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 1))
+    spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 11, builtinCode, true))
+    spirvRecordName(edit emitter, variableId, key)
+    listPush(edit emitter.builtinKeys, key)
+    listPush(edit emitter.builtinIds, variableId)
+    spirvAddInterfaceId(edit emitter, variableId)
+    return variableId
+  end
+
+  function spirvDeclareBinding(edit emitter: SpirvEmitter, binding: GpuNormalizedBinding) effects [alloc]
+  do
+    let strideBytes = binding.strideBytes
+    match binding.bindingKind
+      case GpuUniform
+        let elementTypeId = spirvLayoutMirType(edit emitter, binding.elementType)
+        let wrapperId = spirvNextId(edit emitter)
+        spirvAppendTwo(edit emitter.sections.typesGlobals, 30, SpirvTernaryOperands(wrapperId, elementTypeId, 0))
+        spirvDecorate(edit emitter, SpirvDecorationItem(wrapperId, 2, 0, false))
+        spirvDecorateMember(edit emitter, SpirvMemberDecoration(wrapperId, 0, 35, 0))
+        let pointerType = spirvTypePointer(edit emitter, 2, wrapperId)
+        let variableId = spirvNextId(edit emitter)
+        spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 2))
+        spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 34, 0, true))
+        spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 33, binding.bindingIndex as UInt32, true))
+        spirvRecordName(edit emitter, variableId, binding.parameterName)
+        spirvAddInterfaceId(edit emitter, variableId)
+        listPush(edit emitter.bindings, SpirvBindingEntry(binding.parameterName, variableId, pointerType, elementTypeId, binding.elementType, 2, GpuUniform, true, 0))
+      case GpuTexture2d
+        spirvDeclareOpaqueBinding(edit emitter, binding)
+      case GpuSampler
+        spirvDeclareOpaqueBinding(edit emitter, binding)
+      case GpuWorkgroup
+        let elementTypeId = spirvMirType(edit emitter, binding.elementType)
+        let slots: UInt32 = if binding.workgroupSlots > 0
+          binding.workgroupSlots
+        else
+          256
+        end
+        let arrayType = spirvTypeFixedArray(edit emitter, SpirvTernaryOperands(elementTypeId, slots, 0))
+        let pointerType = spirvTypePointer(edit emitter, 4, arrayType)
+        let variableId = spirvNextId(edit emitter)
+        spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 4))
+        spirvRecordName(edit emitter, variableId, binding.parameterName)
+        spirvAddInterfaceId(edit emitter, variableId)
+        listPush(edit emitter.bindings, SpirvBindingEntry(binding.parameterName, variableId, pointerType, elementTypeId, binding.elementType, 4, GpuWorkgroup, false, slots))
+      else
+        let elementTypeId = spirvLayoutMirType(edit emitter, binding.elementType)
+        let runtimeArray = spirvTypeRuntimeArray(edit emitter, elementTypeId, strideBytes)
+        let blockId = spirvNextId(edit emitter)
+        spirvAppendTwo(edit emitter.sections.typesGlobals, 30, SpirvTernaryOperands(blockId, runtimeArray, 0))
+        spirvDecorate(edit emitter, SpirvDecorationItem(blockId, 2, 0, false))
+        spirvDecorateMember(edit emitter, SpirvMemberDecoration(blockId, 0, 35, 0))
+        let pointerType = spirvTypePointer(edit emitter, 12, blockId)
+        let variableId = spirvNextId(edit emitter)
+        spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 12))
+        spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 34, 0, true))
+        spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 33, binding.bindingIndex as UInt32, true))
+        if binding.bindingKind == GpuStorageRead
+          spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 24, 0, false))
+        end
+        spirvRecordName(edit emitter, variableId, binding.parameterName)
+        spirvAddInterfaceId(edit emitter, variableId)
+        listPush(edit emitter.bindings, SpirvBindingEntry(binding.parameterName, variableId, pointerType, elementTypeId, binding.elementType, 12, binding.bindingKind, true, 0))
+    end
+  end
+end

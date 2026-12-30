@@ -1,0 +1,328 @@
+namespace pkg.resolve
+  use types::span
+
+  use types::diag
+
+  use util::text
+
+  -- pkg.resolve: deterministic multi-file module graph, import resolution, the Stage 0 unit
+  -- order (pkg/resolve_scc.spur: mutual `use` imports form one component, never an error) and
+  -- `--stdlib` reachability. Pure `effects [alloc]`: shell/ callers pass the module list in.
+  -- Path helpers live in pkg/resolve_path.spur (same namespace).
+  record ModuleNode
+    id: Int
+    namespacePath: String
+    filePath: String
+    imports: List<String>
+    isStdlib: Bool
+  end
+
+  -- `order` holds every node id; `groups[k]` is the component index of `order[k]`
+  -- (nondecreasing; modules that share an index import each other).
+  record ResolveResult
+    order: List<Int>
+    groups: List<Int>
+    diagnostics: List<Diagnostic>
+  end
+
+  record PreparedImport
+    raw: String
+    canonical: String
+  end
+
+  -- The canonical-order view every graph pass shares: `canonical[i]` is node `i`'s canonical
+  -- namespace ("" when invalid) and `permutation` the canonical iteration order (`canonicalOrder`).
+  record GraphContext
+    nodes: List<ModuleNode>
+    canonical: List<String>
+    permutation: List<Int>
+    imports: List<List<PreparedImport>>
+    index: NamespaceIndex
+  end
+
+  -- `raw` with canonical `namespacePath` (the raw text is kept when it is invalid, for diagnostics),
+  -- canonical sorted unique imports and the Stage 0 stdlib flag (`raw.isStdlib` is ignored).
+  function newModuleNode(raw: ModuleNode) returns ModuleNode effects [alloc]
+  do
+    let canonical = normalizeModulePath(raw.namespacePath)
+    var imps: List<String> = listNew()
+    for importIndex in 0..listLength(raw.imports)
+      let imp = normalizeModulePath(listGet(raw.imports, importIndex))
+      if imp != ""
+        insertSortedUnique(edit imps, imp)
+      end
+    end
+    var namespacePath = canonical
+    if canonical == ""
+      namespacePath = raw.namespacePath
+    end
+    return ModuleNode(
+      id: raw.id,
+      namespacePath: namespacePath,
+      filePath: raw.filePath,
+      imports: imps,
+      isStdlib: isStdlibNamespace(canonical),
+    )
+  end
+
+  function quoteNode(node: ModuleNode) returns String effects [alloc]
+  do
+    return "`" + node.namespacePath + "` (" + node.filePath + ")"
+  end
+
+  -- A node with its canonical namespace, ordered by (canonical nsPath, raw nsPath, filePath, id).
+  record NodeKey
+    canonical: String
+    node: ModuleNode
+  end
+
+  function nodeBefore(left: NodeKey, right: NodeKey) returns Bool
+  do
+    if left.canonical != right.canonical
+      return left.canonical < right.canonical
+    end
+    if left.node.namespacePath != right.node.namespacePath
+      return left.node.namespacePath < right.node.namespacePath
+    end
+    if left.node.filePath != right.node.filePath
+      return left.node.filePath < right.node.filePath
+    end
+    return left.node.id < right.node.id
+  end
+
+  -- Node indices sorted by `nodeBefore`: the only iteration order used, so every diagnostic
+  -- sequence is independent of the input permutation.
+  function canonicalOrder(nodes: List<ModuleNode>, canonical: List<String>) returns List<Int> effects [alloc]
+  do
+    var permutation: List<Int> = listNew()
+    var scratch: List<Int> = listNew()
+    let count = listLength(nodes)
+    for position in 0..count
+      listPush(edit permutation, position)
+      listPush(edit scratch, position)
+    end
+    var width = 1
+    while width < count
+      var start = 0
+      while start < count
+        let middle = min(start + width, count)
+        let finish = min(middle + width, count)
+        var left = start
+        var right = middle
+        for slot in start..finish
+          var takeRight = left == middle
+          if left < middle and right < finish
+            let leftId = listGet(permutation, left)
+            let rightId = listGet(permutation, right)
+            let leftKey = NodeKey(listGet(canonical, leftId), listGet(nodes, leftId))
+            let rightKey = NodeKey(listGet(canonical, rightId), listGet(nodes, rightId))
+            takeRight = nodeBefore(rightKey, leftKey)
+          end
+          if takeRight
+            listSet(edit scratch, slot, listGet(permutation, right))
+            right = right + 1
+          else
+            listSet(edit scratch, slot, listGet(permutation, left))
+            left = left + 1
+          end
+        end
+        start = finish
+      end
+      for position in 0..count
+        listSet(edit permutation, position, listGet(scratch, position))
+      end
+      width = width * 2
+    end
+    return permutation
+  end
+
+  -- Diagnostic codes: 4101 invalid path (error), 4103 duplicate file (error), 4104 unresolved import
+  -- (warning: Stage 0 accepts a `use` that opens nothing). Like Stage 0, one namespace may span
+  -- several files (4102 is retired) and `use` cycles are legal; 4105 is reserved for package
+  -- dependency cycles (pkg.manifest_validate).
+  function reportDuplicates(graph: GraphContext, edit diagnostics: List<Diagnostic>) effects [alloc]
+  do
+    var files = util::text_index::newTextIndex()
+    var remaining: List<Int> = listNew()
+    let count = listLength(graph.permutation)
+    for position in 0..count
+      let node = listGet(graph.nodes, listGet(graph.permutation, position))
+      let slot = util::text_index::indexFirstText(edit files, node.filePath, listLength(remaining))
+      if slot < 0
+        listPush(edit remaining, 1)
+      else
+        let updatedValue = listGet(remaining, slot) + 1
+        listSet(edit remaining, slot, updatedValue)
+      end
+    end
+
+    for position in 0..count
+      let node = listGet(graph.nodes, listGet(graph.permutation, position))
+      let slot = util::text_index::textPosition(files, node.filePath)
+      let later = listGet(remaining, slot) - 1
+      listSet(edit remaining, slot, later)
+      for occurrence in 0..later
+        let duplicate = makeError(4103, dummySpan(), "file `" + node.filePath + "` is listed more than once")
+        listPush(edit diagnostics, withHint(duplicate, "pass each canonical file once (Stage 0 deduplicates the input set)"))
+      end
+    end
+  end
+
+  function lastSegment(path: String) returns String effects [alloc]
+  do
+    var start = stringLength(path)
+    while start > 0 and stringByteAt(path, start - 1) as Int != 58
+      start = start - 1
+    end
+    return stringSlice(path, start, stringLength(path))
+  end
+
+  function unresolvedHint(graph: GraphContext, importPath: String) returns String effects [alloc]
+  do
+    let suggestion = util::text_index::textPosition(graph.index.suffixes, lastSegment(importPath))
+    if suggestion >= 0
+      return "did you mean `" + listGet(graph.canonical, suggestion) + "`?"
+    end
+    if isStdlibNamespace(importPath) and not graph.index.hasStandard
+      return "pass `--stdlib` (or set $SPUR_STDLIB_DIR) so standard-library modules join the module graph"
+    end
+    return "no input file declares `namespace " + importPath + "`; add it to the inputs or the manifest `sources`"
+  end
+
+  -- `imports` deduplicated (one raw text per canonical path; invalid paths by exact text) and
+  -- sorted by (canonical path, raw text): invalid paths first.
+  function sortedImports(imports: List<String>) returns List<PreparedImport> effects [alloc]
+  do
+    var seen = util::text_index::newTextIndex()
+    var keys: List<String> = listNew()
+    var kept: List<PreparedImport> = listNew()
+    for importIndex in 0..listLength(imports)
+      let raw = listGet(imports, importIndex)
+      let canonical = normalizeModulePath(raw)
+      var key = canonical
+      if canonical == ""
+        key = " " + raw
+      end
+      if util::text_index::indexFirstText(edit seen, key, 0) < 0
+        listPush(edit keys, key)
+        listPush(edit kept, PreparedImport(raw: raw, canonical: canonical))
+      end
+    end
+    let order = sortIndicesByText(keys)
+    var sorted: List<PreparedImport> = listNew()
+    for orderIndex in 0..listLength(order)
+      listPush(edit sorted, listGet(kept, listGet(order, orderIndex)))
+    end
+    return sorted
+  end
+
+  -- Canonical imports of every file sharing position `position`'s namespace (a split namespace is one
+  -- module); only `position`'s own imports when its namespace is invalid.
+  function namespaceImports(graph: GraphContext, position: Int) returns List<String> effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    var seen = util::text_index::newTextIndex()
+    for other in position..namespaceEnd(graph, position)
+      let imports = listGet(graph.imports, listGet(graph.permutation, other))
+      for importIndex in 0..listLength(imports)
+        let canonical = listGet(imports, importIndex).canonical
+        if canonical != "" and util::text_index::indexFirstText(edit seen, canonical, 0) < 0
+          listPush(edit paths, canonical)
+        end
+      end
+    end
+    return paths
+  end
+
+  function importFound(index: NamespaceIndex, path: String) returns Bool effects [alloc]
+  do
+    return util::text_index::textPosition(index.prefixes, path) >= 0
+  end
+
+  -- Invalid (4101) and unresolved (4104) diagnostics for one file's own imports, walked in
+  -- `sortedImports` order.
+  function reportImports(graph: GraphContext, nodeIndex: Int, edit diagnostics: List<Diagnostic>) effects [alloc]
+  do
+    let node = listGet(graph.nodes, nodeIndex)
+    let imports = listGet(graph.imports, nodeIndex)
+    for importIndex in 0..listLength(imports)
+      let prepared = listGet(imports, importIndex)
+      let canonical = prepared.canonical
+      if canonical == ""
+        let message = "invalid import path `" + prepared.raw + "` in module " + quoteNode(node)
+        listPush(edit diagnostics, makeError(4101, dummySpan(), message))
+      end
+      if canonical != "" and not importFound(graph.index, canonical)
+        let message = "unresolved import `" + canonical + "` in module " + quoteNode(node)
+        listPush(edit diagnostics, withHint(makeWarning(4104, dummySpan(), message), unresolvedHint(graph, canonical)))
+      end
+    end
+  end
+
+  -- Edges `dep -> dependent` over canonical positions (deduplicated); an import resolves to
+  -- every module whose namespace equals it or lies under it (`use a` opens `a::*`). Edges use
+  -- the namespace-wide imports and never join two files of one namespace; diagnostics walk each
+  -- file's own imports in `sortedImports` order.
+  function buildEdges(graph: GraphContext, edit edges: List<GraphEdge>, edit diagnostics: List<Diagnostic>)
+    effects [alloc]
+  do
+    let count = listLength(graph.permutation)
+    var linked: List<Int> = listNew()
+    for position in 0..count
+      listPush(edit linked, -1)
+    end
+    var start = 0
+    while start < count
+      let finish = namespaceEnd(graph, start)
+      let positions = resolvedPositions(graph, start, edit linked)
+      for position in start..finish
+        reportImports(graph, listGet(graph.permutation, position), edit diagnostics)
+        for slot in 0..listLength(positions)
+          listPush(edit edges, GraphEdge(fromId: listGet(positions, slot), toId: position))
+        end
+      end
+      start = finish
+    end
+  end
+
+  -- Deterministic multi-file resolution: invalid / duplicate-file / unresolved diags and the
+  -- Stage 0 unit order over every node (`groups` marks mutually importing components), with
+  -- the smallest ready (nsPath, filePath, id) first. Import cycles produce no diagnostics.
+  function resolveModuleGraph(nodes: List<ModuleNode>) returns ResolveResult effects [alloc]
+  do
+    var diagnostics: List<Diagnostic> = listNew()
+    var canonical: List<String> = listNew()
+    var imports: List<List<PreparedImport>> = listNew()
+    for nodeIndex in 0..listLength(nodes)
+      let node = listGet(nodes, nodeIndex)
+      listPush(edit canonical, normalizeModulePath(node.namespacePath))
+      listPush(edit imports, sortedImports(node.imports))
+    end
+    let permutation = canonicalOrder(nodes, canonical)
+    let graph = GraphContext(
+      nodes: nodes,
+      canonical: canonical,
+      permutation: permutation,
+      imports: imports,
+      index: namespaceIndex(canonical, permutation),
+    )
+    for position in 0..listLength(graph.permutation)
+      let node = listGet(nodes, listGet(graph.permutation, position))
+      if listGet(canonical, listGet(graph.permutation, position)) == ""
+        let message = "invalid module namespace `" + node.namespacePath + "` in `" + node.filePath + "`"
+        listPush(edit diagnostics, makeError(4101, dummySpan(), message))
+      end
+    end
+    reportDuplicates(graph, edit diagnostics)
+    var edges: List<GraphEdge> = listNew()
+    buildEdges(graph, edit edges, edit diagnostics)
+    let unitResult = unitOrder(graph, edges)
+    return ResolveResult(order: unitResult.order, groups: unitResult.groups, diagnostics: diagnostics)
+  end
+
+  -- One import edge `fromId -> toId` over canonical positions.
+  record GraphEdge
+    fromId: Int
+    toId: Int
+  end
+end

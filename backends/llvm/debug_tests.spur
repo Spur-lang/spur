@@ -1,0 +1,288 @@
+namespace backends.llvm.debug_tests
+  use types::mir
+
+  use types::span
+
+  use kernels::effect
+
+  use util::text
+
+  use backends::llvm::debug_metadata
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_emit
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  private function oneStatement(statement: MirStatement) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(statement), own(MirNil))
+  end
+
+  private function prependStatement(head: MirStatement, tail: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(head), own(tail))
+  end
+
+  private function sampleDebugModule() returns MirModule effects [alloc]
+  do
+    let integerType = MirTypeInteger(MirInt64)
+    let numerator = MirParameter("numerator", integerType, MirModeRead)
+    let denominator = MirParameter("denominator", integerType, MirModeRead)
+    let parameters = MirCons(own(numerator), own(MirCons(own(denominator), own(MirNil))))
+    let isZero = MirExpression(MirExpressionBinary(MirOperatorEqual, own(MirExpression(MirExpressionLocal("denominator"), integerType)), own(MirExpression(MirExpressionInteger(0), integerType))), MirTypeBool)
+    let quotient = MirExpression(MirExpressionBinary(MirOperatorDivide, own(MirExpression(MirExpressionLocal("numerator"), integerType)), own(MirExpression(MirExpressionLocal("denominator"), integerType))), integerType)
+    let divideBody = prependStatement(MirTrapIf(isZero, DivZero, "demo:divzero"), prependStatement(MirLet("answer", integerType, quotient), oneStatement(MirReturn(Some(MirExpression(MirExpressionLocal("answer"), integerType))))))
+    let divideSpan = Span(0 as UInt32, 12 as UInt32, 3 as UInt32, 0 as UInt32, 0 as UInt32)
+    let divideFunction = MirFunction("demo::divide", parameters, integerType, effectNone(), divideBody, Some(divideSpan), mirOriginUser())
+    let arguments = MirCons(own(MirArgumentValue(MirExpression(MirExpressionInteger(84), integerType))), own(MirCons(own(MirArgumentValue(MirExpression(MirExpressionInteger(2), integerType))), own(MirNil))))
+    let callExpression = MirExpression(MirExpressionCall("demo::divide", arguments), integerType)
+    let mainBody = oneStatement(MirReturn(Some(callExpression)))
+    let mainSpan = Span(1 as UInt32, 20 as UInt32, 1 as UInt32, 0 as UInt32, 0 as UInt32)
+    let mainFunction = MirFunction("demo::main", MirNil, integerType, effectNone(), mainBody, Some(mainSpan), mirOriginUser())
+    let functions = MirCons(own(divideFunction), own(MirCons(own(mainFunction), own(MirNil))))
+    var trapSites: List<TrapSite> = listNew()
+    let trapSpan = Span(0 as UInt32, 15 as UInt32, 5 as UInt32, 0 as UInt32, 0 as UInt32)
+    listPush(edit trapSites, TrapSite("demo::divide", trapSpan, DivZero, "denominator == 0"))
+    return MirModule(MirNil, MirNil, MirNil, functions, trapSites)
+  end
+
+  test "debug metadata disabled emits byte-identical IR with zero DWARF overhead" effects [alloc]
+  do
+    let module = sampleDebugModule()
+    let plain = emitLlvmShards(module, "demo::main", LlvmOutput("arm64-apple-macosx14.0.0", 1, false, false))
+    let disabled = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, false, listNew(), ""))
+    assertEq(listLength(plain.errors), 0)
+    assertEq(listLength(disabled.errors), 0)
+    assertEq(plain.llvmText, disabled.llvmText)
+    assert(not containsText(plain.llvmText, "!DICompileUnit"))
+    assert(not containsText(plain.llvmText, "!dbg"))
+    assert(not containsText(plain.llvmText, "@spur_runtime_record_trap_site"))
+    assert(not containsText(plain.llvmText, "@spur_runtime_report_trap"))
+  end
+
+  test "debug metadata enabled emits DWARF compile unit subprograms locals locations and trap hooks" effects [alloc]
+  do
+    let module = sampleDebugModule()
+    var paths: List<String> = listNew()
+    listPush(edit paths, "/workspace/src/math.spur")
+    listPush(edit paths, "/workspace/src/main.spur")
+    let options = LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, paths, "/workspace")
+    let emitted = emitLlvmDebugShards(module, "demo::main", options)
+    assertEq(listLength(emitted.errors), 0)
+    let text = emitted.llvmText
+    assert(containsText(text, "!llvm.dbg.cu = !{!0}"))
+    assert(containsText(text, "!llvm.module.flags = !{!2, !3}"))
+    assert(containsText(text, "!DICompileUnit(language: DW_LANG_C99, file: !1, producer: \"spur3\""))
+    assert(containsText(text, "!DIFile(filename: \"math.spur\", directory: \"src\")"))
+    assert(containsText(text, "!DIFile(filename: \"main.spur\", directory: \"src\")"))
+    assert(not containsText(text, "/workspace"))
+    assert(containsText(text, "!DISubprogram(name: \"demo::divide\", linkageName: \"spur_fn_demo_3a_3adivide\", scope: !18, file: !18, line: 12"))
+    assert(containsText(text, "!DISubprogram(name: \"demo::main\", linkageName: \"spur_fn_demo_3a_3amain\", scope: !19, file: !19, line: 20"))
+    assert(containsText(text, "!DISubprogram(name: \"main\", linkageName: \"main\""))
+    assert(containsText(text, "!{!4, !4, !4}"))
+    assert(containsText(text, "!DISubroutineType(types: !"))
+    assert(containsText(text, "!DILocation(line: 14, column: 3, scope:"))
+    assert(containsText(text, "!DILocation(line: 15, column: 3, scope:"))
+    assert(containsText(text, "!DILocalVariable(name: \"numerator\", arg: 1"))
+    assert(containsText(text, "!DILocalVariable(name: \"denominator\", arg: 2"))
+    assert(containsText(text, "!DILocalVariable(name: \"answer\", scope:"))
+    assert(containsText(text, "call void @llvm.dbg.declare(metadata ptr "))
+    assert(containsText(text, "!DILocation(line: 15, column: 5, scope:"))
+    assert(containsText(text, "call void @spur_runtime_record_trap_site(ptr "))
+    assert(containsText(text, "call void @spur_runtime_report_trap(i64 "))
+    assert(containsText(text, "uwtable \"frame-pointer\"=\"all\""))
+    assert(containsText(text, ", !dbg !"))
+  end
+
+  test "symbol unit debug emission attaches DWARF metadata cleanly per function" effects [alloc]
+  do
+    let module = sampleDebugModule()
+    var paths: List<String> = listNew()
+    listPush(edit paths, "src/math.spur")
+    listPush(edit paths, "src/main.spur")
+    let target = SymbolTarget("arm64-apple-macosx14.0.0", 0, "test debug", false, false, false, false)
+    let context = DebugSourceContext(true, paths, "/workspace")
+    let program = symbolProgramWithDebug(module, target, context)
+    match module.functions
+      case MirCons(head, _)
+        let piece = planSymbolUnit(program, unbox(head))
+        let emitted = emitSymbolUnit(program, piece, head)
+        assertEq(listLength(emitted.errors), 0)
+        assert(containsText(emitted.llvmText, "!DICompileUnit("))
+        assert(containsText(emitted.llvmText, "!DISubprogram(name: \"demo::divide\""))
+        assert(containsText(emitted.llvmText, "!DILocation(line: 15, column: 5"))
+        assert(containsText(emitted.llvmText, "!DILocalVariable(name: \"answer\""))
+      case MirNil
+        assert(false)
+    end
+  end
+
+  test "splitFilePath and escapeMetadataText normalize paths and quotes" effects [alloc]
+  do
+    let remapped = splitFilePath("/work/dev/app/main.spur", "/work/dev")
+    assertEq(remapped.filename, "main.spur")
+    assertEq(remapped.directory, "app")
+    let unrooted = splitFilePath("/work/dev/app/main.spur", "/fallback")
+    assertEq(unrooted.filename, "main.spur")
+    assertEq(unrooted.directory, ".")
+    let windowsRemapped = splitFilePath("C:\\Users\\runner\\repo\\src\\math.spur", "c:/Users/runner/repo")
+    assertEq(windowsRemapped.filename, "math.spur")
+    assertEq(windowsRemapped.directory, "src")
+    let windowsUnrooted = splitFilePath("C:\\Users\\runner\\repo\\main.spur", ".")
+    assertEq(windowsUnrooted.filename, "main.spur")
+    assertEq(windowsUnrooted.directory, ".")
+    let uncPath = splitFilePath("\\\\server\\share\\pkg\\main.spur", ".")
+    assertEq(uncPath.filename, "main.spur")
+    assertEq(uncPath.directory, ".")
+    let relativeNormalized = splitFilePath("src\\nested\\..\\./main.spur", ".")
+    assertEq(relativeNormalized.filename, "main.spur")
+    assertEq(relativeNormalized.directory, "src")
+    let bareAbsoluteFallback = splitFilePath("hello.spur", "/work")
+    assertEq(bareAbsoluteFallback.filename, "hello.spur")
+    assertEq(bareAbsoluteFallback.directory, ".")
+    let bareRelativeFallback = splitFilePath("hello.spur", "examples")
+    assertEq(bareRelativeFallback.filename, "hello.spur")
+    assertEq(bareRelativeFallback.directory, "examples")
+    assertEq(escapeMetadataText("a\"b\\c"), "a\\\"b\\\\c")
+    assertEq(debugDisplayName("amount$1", 1), "amount")
+    assertEq(debugDisplayName("saved$3", 0), "")
+    assertEq(debugDisplayName("fee$2", 0), "fee")
+    var sites: List<TrapSite> = listNew()
+    listPush(edit sites, TrapSite("transferFee", Span(0 as UInt32, 36 as UInt32, 3 as UInt32, 0 as UInt32, 0 as UInt32), Contract, "requires"))
+    listPush(edit sites, TrapSite("transferFee", Span(0 as UInt32, 37 as UInt32, 3 as UInt32, 0 as UInt32, 0 as UInt32), Contract, "ensures"))
+    assertEq(computeBodyStartLine(35, sites), 39)
+  end
+
+  test "DWARF emits exact Int16 UInt16 Int128 UInt128 widths and real statement line numbers" effects [alloc]
+  do
+    let source = "function narrow(first: Int16, second: UInt128) returns UInt128\ndo\n\n\n  return second\nend\n"
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let entries: List<String> = listNew()
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), noProvedFacts())
+    let module = match lowerFlatMir(edit checked, take request)
+      case MirReady(ready)
+        ready
+      case MirFailed(_, _)
+        assert(false)
+        MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+    var paths: List<String> = listNew()
+    listPush(edit paths, "/workspace/narrow.spur")
+    let debugged = emitLlvmDebugShards(module, "", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, paths, "/workspace"))
+    assertEq(listLength(debugged.errors), 0)
+    assert(containsText(debugged.llvmText, "!14 = !DIBasicType(name: \"Int16\", size: 16, encoding: DW_ATE_signed)"))
+    assert(containsText(debugged.llvmText, "!15 = !DIBasicType(name: \"UInt16\", size: 16, encoding: DW_ATE_unsigned)"))
+    assert(containsText(debugged.llvmText, "!16 = !DIBasicType(name: \"Int128\", size: 128, encoding: DW_ATE_signed)"))
+    assert(containsText(debugged.llvmText, "!17 = !DIBasicType(name: \"UInt128\", size: 128, encoding: DW_ATE_unsigned)"))
+    assert(containsText(debugged.llvmText, "!{!17, !14, !17}"))
+    assert(containsText(debugged.llvmText, "!DILocalVariable(name: \"first\", arg: 1,"))
+    assert(containsText(debugged.llvmText, ", type: !14)"))
+    assert(containsText(debugged.llvmText, "!DILocalVariable(name: \"second\", arg: 2,"))
+    assert(containsText(debugged.llvmText, ", type: !17)"))
+    assert(containsText(debugged.llvmText, "!DILocation(line: 5, column: 3, scope:"))
+    assert(not containsText(debugged.llvmText, "!DILocation(line: 3,"))
+    let plain = emitLlvmShards(module, "", LlvmOutput("arm64-apple-macosx14.0.0", 1, false, false))
+    let disabled = emitLlvmDebugShards(module, "", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, false, listNew(), ""))
+    assertEq(plain.llvmText, disabled.llvmText)
+    assert(not containsText(plain.llvmText, "!dbg"))
+  end
+
+  test "QA-54 DWARF path normalization produces byte-identical IR across macOS Linux and Windows checkouts" effects [alloc]
+  do
+    let module = sampleDebugModule()
+    var macPaths: List<String> = listNew()
+    listPush(edit macPaths, "/Users/alice/dev/spur-checkout/src/math.spur")
+    listPush(edit macPaths, "/Users/alice/dev/spur-checkout/app/main.spur")
+    var linuxPaths: List<String> = listNew()
+    listPush(edit linuxPaths, "/home/runner/work/spur/spur/src/math.spur")
+    listPush(edit linuxPaths, "/home/runner/work/spur/spur/app/main.spur")
+    var windowsPaths: List<String> = listNew()
+    listPush(edit windowsPaths, "C:\\Users\\runneradmin\\work\\spur\\src\\math.spur")
+    listPush(edit windowsPaths, "C:\\Users\\runneradmin\\work\\spur\\app\\main.spur")
+    var relativePaths: List<String> = listNew()
+    listPush(edit relativePaths, "./src/./math.spur")
+    listPush(edit relativePaths, "app\\nested\\..\\main.spur")
+
+    let macEmitted = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, macPaths, "."))
+    let linuxEmitted = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, linuxPaths, "."))
+    let windowsEmitted = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, windowsPaths, "."))
+    let relativeEmitted = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, relativePaths, "."))
+
+    assertEq(listLength(macEmitted.errors), 0)
+    assertEq(macEmitted.llvmText, linuxEmitted.llvmText)
+    assertEq(macEmitted.llvmText, windowsEmitted.llvmText)
+    assertEq(macEmitted.llvmText, relativeEmitted.llvmText)
+    assert(containsText(macEmitted.llvmText, "!DIFile(filename: \"math.spur\", directory: \"src\")"))
+    assert(containsText(macEmitted.llvmText, "!DIFile(filename: \"main.spur\", directory: \"app\")"))
+    assert(containsText(macEmitted.llvmText, "src/math.spur"))
+    assert(not containsText(macEmitted.llvmText, "/Users/"))
+    assert(not containsText(macEmitted.llvmText, "/home/"))
+    assert(not containsText(macEmitted.llvmText, "C:"))
+    assert(not containsText(macEmitted.llvmText, "runneradmin"))
+
+    var singleMac: List<String> = listNew()
+    listPush(edit singleMac, "/Users/alice/tmp/hello.spur")
+    var singleWindows: List<String> = listNew()
+    listPush(edit singleWindows, "D:\\builds\\runner\\hello.spur")
+    let macSingle = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, singleMac, "."))
+    let winSingle = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, singleWindows, "."))
+    assertEq(macSingle.llvmText, winSingle.llvmText)
+    assert(containsText(macSingle.llvmText, "!DIFile(filename: \"hello.spur\", directory: \".\")"))
+    assert(not containsText(macSingle.llvmText, "/Users/"))
+    assert(not containsText(macSingle.llvmText, "D:"))
+
+    let target = SymbolTarget("arm64-apple-macosx14.0.0", 0, "qa54 symbol debug", false, false, false, false)
+    let macUnitProgram = symbolProgramWithDebug(module, target, DebugSourceContext(true, macPaths, "."))
+    let winUnitProgram = symbolProgramWithDebug(module, target, DebugSourceContext(true, windowsPaths, "."))
+    match module.functions
+      case MirCons(head, _)
+        let macPiece = planSymbolUnit(macUnitProgram, unbox(head))
+        let winPiece = planSymbolUnit(winUnitProgram, unbox(head))
+        let macUnit = emitSymbolUnit(macUnitProgram, macPiece, head)
+        let winUnit = emitSymbolUnit(winUnitProgram, winPiece, head)
+        assertEq(listLength(macUnit.errors), 0)
+        assertEq(macUnit.llvmText, winUnit.llvmText)
+        assert(containsText(macUnit.llvmText, "!DIFile(filename: \"math.spur\", directory: \"src\")"))
+        assert(not containsText(macUnit.llvmText, "/Users/"))
+        assert(not containsText(macUnit.llvmText, "C:"))
+      case MirNil
+        assert(false)
+    end
+  end
+
+  test "QA-54 bare filesystem roots never leak host path segments" effects [alloc]
+  do
+    let unixSplit = splitFilePath("/Users/alice/project/main.spur", "/")
+    assertEq(unixSplit.filename, "main.spur")
+    assertEq(unixSplit.directory, ".")
+
+    let windowsSplit = splitFilePath("C:\\Users\\alice\\project\\main.spur", "C:\\")
+    assertEq(windowsSplit.filename, "main.spur")
+    assertEq(windowsSplit.directory, ".")
+
+    let module = sampleDebugModule()
+    var unixSingle: List<String> = listNew()
+    listPush(edit unixSingle, "/Users/alice/project/main.spur")
+    var windowsSingle: List<String> = listNew()
+    listPush(edit windowsSingle, "C:\\Users\\alice\\project\\main.spur")
+    let unixEmitted = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, unixSingle, "/"))
+    let windowsEmitted = emitLlvmDebugShards(module, "demo::main", LlvmDebugOutput("arm64-apple-macosx14.0.0", 1, false, false, true, windowsSingle, "C:\\"))
+    assertEq(listLength(unixEmitted.errors), 0)
+    assertEq(unixEmitted.llvmText, windowsEmitted.llvmText)
+    assert(containsText(unixEmitted.llvmText, "!DIFile(filename: \"main.spur\", directory: \".\")"))
+    assert(not containsText(unixEmitted.llvmText, "Users"))
+    assert(not containsText(unixEmitted.llvmText, "alice"))
+    assert(not containsText(unixEmitted.llvmText, "project"))
+  end
+end

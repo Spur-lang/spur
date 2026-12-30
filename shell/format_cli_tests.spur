@@ -1,0 +1,83 @@
+namespace shell.format_cli_tests
+  use util::text
+
+  use diag::render
+
+  use shell::main
+
+  use shell::cli_args
+
+  use shell::outcome
+
+  use shell::format_cli
+
+  private function sampleFiles() returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("clean.spur", "function one() returns Int\ndo\n  return 1\nend\n"))
+    listPush(edit files, SourceFile("loose.spur", "function one()   returns Int do\n return 1\nend\n"))
+    listPush(edit files, SourceFile("broken.spur", "function one( returns\n"))
+    return files
+  end
+
+  private function formatDemo(line: String) returns ShellOutcome effects [alloc]
+  do
+    return executeShellCommand(words(line), sampleFiles())
+  end
+
+  test "fmt --check is silent for formatted files and lists the others" effects [alloc]
+  do
+    let clean = formatDemo("fmt --check clean.spur")
+    assertEq(clean.exitCode, 0)
+    assertEq(listLength(clean.outputLines) + listLength(clean.errorLines), 0)
+    let loose = formatDemo("fmt --check clean.spur loose.spur")
+    assertEq(loose.exitCode, 1)
+    assertEq(joinText(loose.outputLines, "|"), "would reformat loose.spur")
+    assertEq(listLength(loose.errorLines), 0)
+  end
+
+  test "invalid syntax exits 2 with its position and still checks the rest" effects [alloc]
+  do
+    let mixed = formatDemo("fmt --check broken.spur loose.spur")
+    assertEq(mixed.exitCode, 2)
+    assertEq(joinText(mixed.errorLines, "|"), "broken.spur:1:15: expected parameter name, found keyword `returns`")
+    assertEq(joinText(mixed.outputLines, "|"), "would reformat loose.spur")
+  end
+
+  test "fmt returns new text only for files that change" effects [alloc]
+  do
+    let report = formatFiles(sampleFiles(), FormatWrites)
+    assertEq(report.outcome.exitCode, 2)
+    assertEq(listLength(report.outcome.outputLines), 0)
+    assertEq(listLength(report.changed), 1)
+    let changed = listGet(report.changed, 0)
+    assertEq(changed.name, "loose.spur")
+    assertEq(changed.text, listGet(sampleFiles(), 0).text)
+    let printed = formatDemo("fmt --stdout loose.spur")
+    assertEq(printed.exitCode, 0)
+    assertEq(joinText(printed.outputLines, "\n") + "\n", changed.text)
+  end
+
+  test "fmt simplifies only when asked to" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    let source = "function add(edit items: List<Int>) effects [alloc]\ndo\n  let _ = listPush(items, 1)\nend\n"
+    listPush(edit files, SourceFile("filler.spur", source))
+    assertEq(executeShellCommand(words("fmt --check filler.spur"), files).exitCode, 0)
+    let checked = executeShellCommand(words("fmt --check --simplify filler.spur"), files)
+    assertEq(checked.exitCode, 1)
+    assertEq(joinText(checked.outputLines, "|"), "would reformat filler.spur")
+    let printed = executeShellCommand(words("fmt --simplify --stdout filler.spur"), files)
+    assertEq(joinText(printed.outputLines, "\n") + "\n", joinText(splitText(source, "let _ = "), ""))
+    assertEq(executeShellCommand(words("check --simplify filler.spur"), files).exitCode, 2)
+  end
+
+  test "fmt rejects options that conflict or belong to other commands" effects [alloc]
+  do
+    for line in ["fmt --check --stdout clean.spur", "check --check clean.spur", "fmt --check", "fmt --check missing.spur", "fmt loose.spur"]
+      let rejected = formatDemo(line)
+      assertEq(rejected.exitCode, 2)
+      assertEq(listLength(rejected.outputLines), 0)
+    end
+  end
+end

@@ -1,0 +1,415 @@
+namespace shell.native_entry
+  use backends::llvm::symbol_digest
+
+  use backends::llvm::symbol_emit
+
+  use shell::fs_io
+
+  use shell::standard_library
+
+  use shell::object_cache
+
+  use shell::symbol_cache
+
+  use util::text
+
+  -- `build --release` leaves every object as LLVM bitcode. The linker then optimizes each symbol along
+  -- with what it inlines from other symbols and from the C runtime (ThinLTO), and keeps the result in
+  -- `<cache>/thinlto` until one of them changes.
+  -- Triples whose platform linker supports Clang ThinLTO bitcode objects (macOS ld64 / Linux lld).
+  function supportsThinLtoTriple(triple: String) returns Bool
+  do
+    if triple == ""
+      return true
+    end
+    if containsText(triple, "wasm") or containsText(triple, "-none") or containsText(triple, "avr") or containsText(triple, "msp430")
+      return false
+    end
+    return true
+  end
+
+  function releaseCodeFlags(build: SymbolBuild, thinLtoSupported: Bool) returns String effects [alloc]
+  do
+    var flags = deadStripCodeFlags(build)
+    if build.emitDebug
+      flags = flags + " -g"
+    end
+    if build.isRelease and thinLtoSupported and not (build.noRuntime and endsWith(build.outputPath, ".o"))
+      return flags + " -flto=thin"
+    end
+    return flags
+  end
+
+  private function codeFlags(build: SymbolBuild) returns String effects [alloc]
+  do
+    return releaseCodeFlags(build, supportsThinLtoTriple(build.triple))
+  end
+
+  private function appendDebugLinkFlags(session: SymbolSession, edit command: List<String>) effects [alloc]
+  do
+    if not session.build.emitDebug
+      return
+    end
+    listPush(edit command, "-g")
+    if not session.build.noRuntime and not isDarwinTriple(session.target.triple)
+      listPush(edit command, "-rdynamic")
+    end
+  end
+
+  private function emitDebugBundle(session: SymbolSession, output: String) effects [alloc, ffi]
+  do
+    if session.build.emitDebug and isDarwinTriple(session.target.triple)
+      var dsym = words("dsymutil")
+      listPush(edit dsym, output)
+      let _ = runHostCommands(oneCommand(dsym), 0)
+    end
+  end
+
+  private function buildSourcePaths(files: List<diag::render::SourceFile>) returns List<String> effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    for index in 0..listLength(files)
+      listPush(edit paths, listGet(files, index).name)
+    end
+    return paths
+  end
+
+  private function debugSymbolProgram(session: SymbolSession, module: types::mir::MirModule) returns SymbolProgram effects [alloc]
+  do
+    if not session.build.emitDebug
+      return symbolProgram(module, session.target)
+    end
+    let context = backends::llvm::debug_metadata::DebugSourceContext(true, buildSourcePaths(session.build.files), ".")
+    return symbolProgramWithDebug(module, session.target, context)
+  end
+
+  private function stampOf(path: String) returns String effects [alloc, ffi]
+  do
+    return stampText(nativeFileStamp(asStrSlice(path)))
+  end
+
+  private function symbolVerifyMode(build: SymbolBuild) returns ir::verify_state::VerifyMode effects [alloc, ffi]
+  do
+    let fallback = if build.isRelease
+      ir::verify_state::VerifyDisabled
+    else
+      ir::verify_state::VerifyStandard
+    end
+    return ir::verify_state::parseVerifyMode(environmentText("SPUR_VERIFY_MIR"), fallback)
+  end
+
+  private function cachedVerifyRequest(
+    session: SymbolSession,
+    program: SymbolProgram,
+    module: types::mir::MirModule
+  ) returns Option<ir::pipeline::NativeCertifiedRoutineRequest>
+    effects [alloc, ffi]
+  do
+    let verifyMode = symbolVerifyMode(session.build)
+    if verifyMode == ir::verify_state::VerifyDisabled or verifyMode != ir::verify_state::VerifyStrict and not session.verifyCached
+      return None
+    end
+    let signatures = ir::verify_calls::callableSignatures(module.functions, module.externs)
+    let declarations = ir::pipeline::NativeDeclarations(signatures, program.choices, program.records)
+    return Some(ir::pipeline::NativeCertifiedRoutineRequest(declarations, session.certifiedRaw, verifyMode))
+  end
+
+  private function cachedVerifyFailure(
+    verifyRequest: Option<ir::pipeline::NativeCertifiedRoutineRequest>,
+    name: String,
+    head: Own<types::mir::MirFunction>
+  ) returns String
+    effects [alloc]
+  do
+    return match verifyRequest
+      case None
+        ""
+      case Some(request)
+        if isSome(ir::pipeline::verifyNativeRoutineCertified(request, head))
+          ""
+        else
+          name + ": MIR verification failed"
+        end
+    end
+  end
+
+  private function elideAndVerifySession(
+    edit session: SymbolSession,
+    edit program: frontend::flat_check::driver::CheckedFlatProgram,
+    take request: prove::release_elision::ReleaseElisionRequest
+  ) returns types::mir::MirModule
+    effects [alloc]
+  do
+    let verified = shell::symbol_parallel::elideReleaseModuleVerified(edit program, take request)
+    session.certifiedRaw = verified.certificates
+    return verified.module
+  end
+
+  private function emitNoRuntimeObject(
+    session: SymbolSession,
+    module: types::mir::MirModule,
+    verifyMode: ir::verify_state::VerifyMode
+  ) returns backends::llvm::builder::LlvmEmitResult
+    effects [alloc]
+  do
+    let embedded = backends::llvm::embedded_targets::isEmbeddedTarget(session.target.triple)
+    if embedded
+      let problems = backends::llvm::embedded_targets::validateEmbeddedModule(module, session.target.triple)
+      if listLength(problems) > 0
+        return backends::llvm::builder::LlvmEmitResult("", problems)
+      end
+    end
+    let paths = if session.build.emitDebug
+      buildSourcePaths(session.build.files)
+    else
+      listNew()
+    end
+    let directory = if session.build.emitDebug
+      "."
+    else
+      ""
+    end
+    let entry = if embedded
+      ""
+    else
+      session.build.entryName
+    end
+    let debug = backends::llvm::ir_emit::LlvmDebugOutput(session.target.triple, 1, false, session.target.emitNoalias, session.build.emitDebug, paths, directory)
+    let request = backends::llvm::ir_emit::LlvmCertifiedDebugOutput(debug, session.certifiedRaw, verifyMode)
+    return backends::llvm::ir_emit::emitCertifiedLlvmDebugShards(module, entry, request)
+  end
+
+  -- What stands for the compiler in the keys of objects. Bitcode never has the key of machine code.
+  private function compilerMark(build: SymbolBuild, stamp: String) returns String effects [alloc]
+  do
+    var mark = if build.isRelease
+      stamp + " thinlto"
+    else
+      stamp
+    end
+    if build.noRuntime
+      mark = mark + " noruntime"
+    end
+    if build.emitDebug
+      mark = mark + " debug"
+    end
+    if build.sizeMode
+      mark = mark + " size"
+    end
+    return mark + deadStripCompilerSuffix(build)
+  end
+
+  -- The manifest of the last build. Each mode has its own, so neither makes the other link again.
+  private function buildManifestPath(build: SymbolBuild) returns String effects [alloc]
+  do
+    var path = symbolManifestPath(build.cacheFolder)
+    if build.isRelease
+      path = path + ".release"
+    end
+    if build.noRuntime
+      path = path + ".noruntime"
+    end
+    if build.emitDebug
+      path = path + ".debug"
+    end
+    if build.sizeMode
+      path = path + ".size"
+    end
+    return path + deadStripManifestSuffix(build)
+  end
+
+  -- What makes Clang link with ThinLTO. `-Xlinker` keeps a comma in the path of the cache. LLVM hardly
+  -- inlines into code that it thinks is rare. It takes even a loop for that after a few of the checks for
+  -- traps that SPUR makes, as it expects each of them to fail half of the time. So it must not guess here.
+  private function releaseLinkWords(session: SymbolSession) returns List<String> effects [alloc]
+  do
+    var options = words("-flto=thin")
+    listPush(edit options, linkOptimizationFlag(session.build))
+    let isDarwin = isDarwinTriple(session.target.triple)
+    let isWindows = isWindowsTargetTriple(session.target.triple)
+    let usesElfLld = usesLldLinker(session) and not isDarwin and not isWindows
+    if isDarwin or usesElfLld
+      if session.build.sizeMode
+        listPush(edit options, "-Wl,-mllvm,-import-instr-limit=5")
+        listPush(edit options, "-Wl,-mllvm,-inline-threshold=5")
+      else
+        listPush(edit options, "-Wl,-mllvm,-cold-callsite-rel-freq=0")
+        listPush(edit options, "-Wl,-mllvm,-import-instr-limit=300")
+        listPush(edit options, "-Wl,-mllvm,-inline-threshold=400")
+      end
+    end
+    let folder = if session.objectCache.disabled
+      ""
+    else if session.objectCache.thinLtoFolder != ""
+      session.objectCache.thinLtoFolder
+    else
+      session.build.cacheFolder + "/thinlto"
+    end
+    let cacheFlags = thinLtoCacheLinkFlags(session.target.triple, folder, usesElfLld)
+    for index in 0..listLength(cacheFlags)
+      listPush(edit options, listGet(cacheFlags, index))
+    end
+    if usesElfLld
+      listPush(edit options, "-Wl,--thinlto-jobs=" + integerText(session.linkJobs))
+    end
+    return options
+  end
+
+  -- Adds the pure-SPUR runtime to the libraries as ThinLTO bitcode objects (ABIs + groups).
+  -- @sace-calls storeObjects
+  private function useReleaseRuntime(edit session: SymbolSession) returns Bool effects [alloc, ffi]
+  do
+    let folder = runtimeSpurFolder(session.build.executablePath)
+    if folder == ""
+      session.report.failure = "the build needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+      return false
+    end
+    let targets = match runtimeStageTargets(session.build.executablePath, session.target.triple)
+      case None
+        session.report.failure = "the build needs the pure-SPUR runtime sources: run beside ./runtime or set SPUR_RUNTIME"
+        return false
+      case Some(found)
+        found
+    end
+    let compiler = stampText(compilerStamp(session.build.executablePath))
+    let irFlags = "-x ir " + codeFlags(session.build) + " --target=" + session.target.triple
+    let builtinRuntime = compilerSupportsBuiltinRuntime(session.build.executablePath, joinPath(folder, "slab_abi.spur"))
+    var releaseBatch = AbiStageBatch(listNew(), listNew(), listNew(), builtinRuntime)
+    var publishCacheKeys: List<String> = listNew()
+    for index in 0..listLength(targets)
+      let target = listGet(targets, index)
+      let sourceVersion = integerText(slabSourceHash(target.sources))
+      let deadStrip = not session.build.noDeadStrip
+      let objectKey = "thinlto-" + target.objectName + sizeObjectTag(session.build.sizeMode, deadStrip) + "-" + session.target.triple + "-" + sourceVersion + "-" + compiler
+      let unitLabel = releaseCachePrefix(session.build.sizeMode, deadStrip) + target.objectName
+      let cacheKey = releaseRuntimeCacheKey(edit session, RuntimeCacheUnit(unitLabel, builtinRuntime), target.sources)
+      listPush(edit session.libraries, symbolObjectPath(session.build.cacheFolder, objectKey))
+      let moduleObject = stagedObject(session.store, objectKey)
+      let reused = if cacheKey != "" and lookupCachedRuntimeObject(edit session, cacheKey, moduleObject)
+        if not storeObjects(edit session, oneText(objectKey))
+          return false
+        end
+        true
+      else
+        false
+      end
+      if not reused
+        let task = RuntimeQueueTask(session.build.executablePath, session.target.triple, irFlags, moduleObject + ".ll", moduleObject, objectKey, symbolVerifyMode(session.build))
+        queueRuntimeUnit(edit releaseBatch, task, target.sources)
+        listPush(edit publishCacheKeys, cacheKey)
+      end
+    end
+    if listLength(releaseBatch.outputs) == 0
+      return true
+    end
+    if not runSymbolStep(edit session, releaseBatch.emits) or not runSymbolStep(edit session, releaseBatch.compiles) or not storeObjects(edit session, releaseBatch.outputs)
+      return false
+    end
+    for index in 0..listLength(releaseBatch.outputs)
+      let key = listGet(releaseBatch.outputs, index)
+      publishCachedRuntimeObject(session, listGet(publishCacheKeys, index), symbolObjectPath(session.build.cacheFolder, key))
+    end
+    return true
+  end
+
+  -- Probes whether the host Clang + platform linker can compile and link a minimal ThinLTO bitcode object.
+  function probeThinLtoSupport(triple: String, stagingFolder: String) returns Bool effects [alloc, ffi]
+  do
+    if not supportsThinLtoTriple(triple)
+      return false
+    end
+    let objectPath = stagingFolder + "/thinlto-probe.o"
+    let outputPath = stagingFolder + "/thinlto-probe.out"
+    var compile = words("clang -x c -flto=thin -c - --target=" + triple + " -o")
+    listPush(edit compile, objectPath)
+    var compileCommands: List<HostCommand> = listNew()
+    listPush(edit compileCommands, HostCommand(compile, "", "int main(void) { return 0; }\n", 60))
+    let compileResult = listGet(runHostCommands(compileCommands, 0), 0)
+    if compileResult.exitCode != Some(0)
+      return false
+    end
+    let link = thinLtoProbeLinkCommand(ThinLtoProbeRequest(triple, objectPath, outputPath))
+    let linkResult = listGet(runHostCommands(oneCommand(link), 0), 0)
+    return linkResult.exitCode == Some(0)
+  end
+
+  -- After a failed link: when not even an empty program links, the tools are to blame and not the
+  -- sources. A release build never becomes a slower one instead.
+  -- @sace-calls driverLink
+  private function explainReleaseLink(edit session: SymbolSession) effects [alloc, ffi]
+  do
+    let object = stagedObject(session.store, "probe")
+    var compile = words("clang -x c -flto=thin -c - --target=" + session.target.triple + " -o")
+    listPush(edit compile, object)
+    var compiles: List<HostCommand> = listNew()
+    listPush(edit compiles, HostCommand(compile, "", "int main(void) { return 0; }\n", 1200))
+    let failure = session.report.failure
+    let link = oneCommand(driverLink(session, oneText(object), object + ".out"))
+    if not runSymbolStep(edit session, compiles) or not runSymbolStep(edit session, link)
+      session.report.failure = "--release needs Clang and a linker that can do ThinLTO: lld of the same LLVM version, or on macOS the Xcode tools\n" + session.report.failure
+      return
+    end
+    session.report.failure = failure
+  end
+
+  private function exampleSession(isRelease: Bool, triple: String) returns SymbolSession effects [alloc]
+  do
+    let build = SymbolBuild(listNew(), "my,cache", "app", 2, "main", triple, "", false, isRelease, false, false, false, false, false, false, false, false, listNew(), listNew(), false, false, listNew())
+    let report = SymbolBuildReport("", listNew(), 0, listNew(), listNew(), 0, listNew(), false)
+    let target = SymbolTarget(triple, 2, compilerMark(build, "7"), isRelease, false, false, false)
+    return SymbolSession(build, target, words("runtime.o"), "", report, emptyStore("my,cache"), 6, false, listNew(), ir::verify_raw::emptyCertifiedRawTable(), disabledObjectCacheSession(false, true), build.entryName)
+  end
+
+  test "both modes share a cache, but no key and no manifest" effects [alloc]
+  do
+    let plain = exampleSession(false, "x86_64-pc-linux-gnu")
+    let release = exampleSession(true, "x86_64-pc-linux-gnu")
+    assertEq(codeFlags(plain.build) + codeFlags(release.build), "-O2-O2 -ffunction-sections -fdata-sections -flto=thin")
+    assertEq(plain.target.compiler, "7 thin=1")
+    assert(release.target.callsRuntime and not plain.target.callsRuntime)
+    assert(digestText(targetSeed(plain.target)) != digestText(targetSeed(release.target)))
+    assertEq(buildManifestPath(plain.build), "my,cache/symbols.manifest")
+    assertEq(buildManifestPath(release.build), "my,cache/symbols.manifest.release")
+    assertEq(linkTemplatePath(plain), "my,cache/link.x86_64-pc-linux-gnu.7")
+    assertEq(linkTemplatePath(release), "my,cache/link.x86_64-pc-linux-gnu.7.release-6")
+    var freestanding = exampleSession(true, "thumbv7em-none-eabihf")
+    freestanding.build.noRuntime = true
+    freestanding.build.outputPath = "bump.o"
+    freestanding.target.noRuntime = true
+    freestanding.target.callsRuntime = false
+    assertEq(codeFlags(freestanding.build), "-O2 -ffunction-sections -fdata-sections")
+    assertEq(buildManifestPath(freestanding.build), "my,cache/symbols.manifest.release.noruntime")
+    assert(digestText(targetSeed(plain.target)) != digestText(targetSeed(freestanding.target)))
+    let bareLink = driverLink(freestanding, words("a.o"), "app")
+    assert(containsText(joinText(bareLink, " "), "clang -nostdlib --target=thumbv7em-none-eabihf"))
+    assert(not containsText(joinText(bareLink, " "), "-pthread"))
+    var debugSession = exampleSession(false, "x86_64-pc-linux-gnu")
+    debugSession.build.emitDebug = true
+    debugSession.build.optimization = 0
+    assertEq(codeFlags(debugSession.build), "-O0 -g")
+    assertEq(buildManifestPath(debugSession.build), "my,cache/symbols.manifest.debug")
+    assert(containsText(joinText(driverLink(debugSession, words("a.o"), "app"), " "), "-g -rdynamic"))
+  end
+
+  test "only a release build links with ThinLTO" effects [alloc]
+  do
+    let plain = driverLink(exampleSession(false, "x86_64-pc-linux-gnu"), words("a.o"), "app")
+    assertEq(joinText(plain, " "), "clang -pthread --target=x86_64-pc-linux-gnu -fuse-ld=lld -Wl,--threads=4 -Wl,--gc-sections a.o -lm -ldl -o app")
+    let linux = driverLink(exampleSession(true, "x86_64-pc-linux-gnu"), words("a.o"), "app")
+    let extra = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Wl,-mllvm,-import-instr-limit=300 -Wl,-mllvm,-inline-threshold=400 -Xlinker --thinlto-cache-dir=my,cache/thinlto -Wl,--thinlto-jobs=6"
+    assertEq(joinText(linux, " "), "clang -pthread --target=x86_64-pc-linux-gnu -fuse-ld=lld -Wl,--threads=4 -Wl,--gc-sections " + extra + " a.o -lm -ldl -o app")
+    let mac = driverLink(exampleSession(true, "arm64-apple-macosx14.0.0"), words("a.o"), "app")
+    let folder = "-flto=thin -O2 -Wl,-mllvm,-cold-callsite-rel-freq=0 -Wl,-mllvm,-import-instr-limit=300 -Wl,-mllvm,-inline-threshold=400 -Xlinker -cache_path_lto -Xlinker my,cache/thinlto"
+    assertEq(joinText(mac, " "), "clang -pthread --target=arm64-apple-macosx14.0.0 -Wl,-dead_strip " + folder + " a.o -lm -ldl -o app")
+    var noCacheLinux = exampleSession(true, "x86_64-pc-linux-gnu")
+    noCacheLinux.objectCache.disabled = true
+    assert(not containsText(joinText(driverLink(noCacheLinux, words("a.o"), "app"), " "), "--thinlto-cache-dir"))
+    var gnuLdLinux = exampleSession(true, "x86_64-pc-linux-gnu")
+    gnuLdLinux.objectCache.lldAvailable = false
+    let gnuLink = joinText(driverLink(gnuLdLinux, words("a.o"), "app"), " ")
+    assert(not containsText(gnuLink, "-fuse-ld=lld"))
+    assert(not containsText(gnuLink, "-Wl,-mllvm"))
+    assert(not containsText(gnuLink, "--thinlto-cache-dir"))
+    assert(not containsText(gnuLink, "--thinlto-jobs"))
+  end
+end

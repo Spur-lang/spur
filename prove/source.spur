@@ -1,0 +1,275 @@
+namespace prove.source
+  use ir::mir_sort
+
+  use types::fir
+
+  use types::mir
+
+  use util::text
+
+  use prove::source_skips
+
+  use backends::formal::laws
+
+  use ir::fir_lower
+
+  use ir::fir_types
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  use prove::source_verify
+
+  use kernels::effect
+
+  -- The shared lowering knows no laws, so each clause of a law is lowered as a carrier function
+  -- (`backends::formal::laws`). Here the carriers of a law become the contract of one pure
+  -- `name$law` function. That gives all clauses of a law one numbering of variables and sites. The
+  -- function is then turned back into a `FirLaw`.
+  record ProofSource
+    module: FirModule
+    errors: List<String>
+    skipped: List<String>
+  end
+
+  private function lawSuffix() returns String
+  do
+    return "$law"
+  end
+
+  private function isPromised(part: SitePart) returns Bool
+  do
+    return match part
+      case PartEnsures(_)
+        true
+      else
+        false
+    end
+  end
+
+  -- The host of a law and its contract.
+  private record LawHost
+    host: MirFunction
+    input: ProofInput
+  end
+
+  -- None if a carrier is missing: a law without one of its clauses would prove something else.
+  private function lawHost(carriers: MirNameIndex<MirFunction>, outline: LawOutline) returns Option<LawHost> effects [alloc]
+  do
+    var parameters: MirSeq<MirParameter> = MirNil
+    var effectMask = effectNone()
+    var predicates: MirSeq<PredicateBody> = MirNil
+    var position = listLength(outline.clauses)
+    while position > 0
+      position = position - 1
+      let clause = listGet(outline.clauses, position)
+      match indexedName(carriers, clause.carrier)
+        case None
+          return None
+        case Some(carrier)
+          parameters = carrier.parameters
+          effectMask = effectUnion(effectMask, carrier.effectMask)
+          predicates = MirCons(own(PredicateBody(isPromised(clause.part), carrier.body, clause.span, "")), own(predicates))
+      end
+    end
+    let name = outline.name + lawSuffix()
+    let answer = MirReturn(Some(MirExpression(MirExpressionBool(true), MirTypeBool)))
+    let host = MirFunction(
+      name: name,
+      parameters: parameters,
+      returnType: MirTypeBool,
+      effectMask: effectMask,
+      body: MirCons(own(answer), own(MirNil)),
+      span: None,
+      origin: mirOriginUser(),
+    )
+    return Some(LawHost(host, ProofInput(name, predicates, false, false)))
+  end
+
+  -- Replaces the carriers in `lowered` with one host per law. Laws that no host can stand for are
+  -- named in `skipped`. One is a law with a parameter `result`: an `ensures` binds that name and
+  -- would capture the parameter.
+  private function withLawHosts(
+    lowered: LoweredProgram,
+    outlines: List<LawOutline>,
+    edit skipped: List<String>
+  ) returns LoweredProgram
+    effects [alloc]
+  do
+    var carriers: MirNameIndex<MirFunction> = MirNameEmpty
+    var functions: MirSeq<MirFunction> = MirNil
+    var cursor = lowered.module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if isCarrierName(unbox(head).name)
+            indexName(edit carriers, unbox(head).name, head)
+          else
+            functions = MirCons(head, own(functions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var program = lowered
+    for index in 0..listLength(outlines)
+      let outline = listGet(outlines, index)
+      if outline.bindsResult
+        listPush(edit skipped, "law " + outline.name + " has a parameter named result")
+        continue
+      end
+      match lawHost(carriers, outline)
+        case Some(found)
+          functions = MirCons(own(found.host), own(functions))
+          program.contracts = MirCons(own(found.input), own(program.contracts))
+        case None
+          listPush(edit skipped, "law " + outline.name + " was not lowered")
+      end
+    end
+    program.module.functions = sortMirFunction(functions)
+    return program
+  end
+
+  -- `result` is always true here, and no law clause can name it. Branches still
+  -- carry it in their state, so it becomes a `let` instead of a parameter.
+  private function withoutResult(clauses: FirSeq<FirClause>) returns FirSeq<FirClause> effects [alloc]
+  do
+    var cursor = clauses
+    var reverse: FirSeq<FirClause> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var clause = unbox(head)
+          var bindings = clause.parameters
+          var kept: FirSeq<FirBinding> = FirNil
+          while true
+            match bindings
+              case FirNil
+                break
+              case FirCons(binding, rest)
+                if unbox(binding).hint == "result"
+                  let single: FirSeq<FirBinding> = FirCons(binding, own(FirNil))
+                  let answer = FirExpressionLiteral(FirLiteralBool(true))
+                  clause.body = FirExpressionLet(single, own(answer), own(clause.body))
+                else
+                  kept = FirCons(binding, own(kept))
+                end
+                bindings = unbox(rest)
+            end
+          end
+          clause.parameters = orderedFir(kept)
+          reverse = FirCons(own(clause), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function parameterBindings(parameters: FirSeq<FirParameter>) returns FirSeq<FirBinding> effects [alloc]
+  do
+    var cursor = parameters
+    var reverse: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          reverse = FirCons(own(unbox(head).binding), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  private function restoreLaws(source: FirModule, outlines: List<LawOutline>) returns FirModule effects [alloc]
+  do
+    var cursor = source.functions
+    var functions: FirSeq<FirFunction> = FirNil
+    var laws: FirSeq<FirLaw> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          if endsWith(concrete.name, lawSuffix())
+            let name = stringSlice(concrete.name, 0, stringLength(concrete.name) - stringLength(lawSuffix()))
+            var mode = FirProofAuto
+            for index in 0..listLength(outlines)
+              let outline = listGet(outlines, index)
+              if outline.name == name
+                mode = outline.proofMode
+              end
+            end
+            let statement = FirLaw(
+              name: name,
+              parameters: parameterBindings(concrete.parameters),
+              requiresClauses: concrete.requiresClauses,
+              letBindings: FirNil,
+              ensuresClauses: withoutResult(concrete.ensuresClauses),
+              sites: concrete.sites,
+              proofMode: mode,
+            )
+            laws = FirCons(own(statement), own(laws))
+          else
+            functions = FirCons(head, own(functions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return FirModule(source.records, source.choices, orderedFir(functions), orderedFir(laws))
+  end
+
+  function unloaded(errors: List<String>) returns ProofSource effects [alloc]
+  do
+    return ProofSource(FirModule(FirNil, FirNil, FirNil, FirNil), errors, listNew())
+  end
+
+  private function prefixed(prefix: String, names: List<String>) returns List<String> effects [alloc]
+  do
+    var texts: List<String> = listNew()
+    for index in 0..listLength(names)
+      listPush(edit texts, prefix + listGet(names, index))
+    end
+    return texts
+  end
+
+  -- What the prover needs of a program whose laws were lowered as carriers. `errors` means nothing
+  -- was loaded. `skipped` names what has no FIR: the rest of the module is still usable and calls
+  -- into it stay unknown.
+  -- @sace-calls prefixed
+  function proofSourceOf(lowered: LoweredProgram, outlines: List<LawOutline>) returns ProofSource effects [alloc]
+  do
+    if listLength(lowered.errors) > 0
+      return unloaded(lowered.errors)
+    end
+    var skipped: List<String> = listNew()
+    let program = prove::fn_contracts::normalizeClosureMir(withLawHosts(lowered, outlines, edit skipped))
+    let rejected = rejectedFunctions(program)
+    if listLength(rejected) > 0
+      return unloaded(prefixed("MIR verification failed: ", rejected))
+    end
+    let result = prepareCanonicalFir(program)
+    let attributed = attributeLoweringErrors(program, result.module, result.errors)
+    for index in 0..listLength(attributed)
+      listPush(edit skipped, listGet(attributed, index))
+    end
+    return ProofSource(restoreLaws(result.module, outlines), listNew(), skipped)
+  end
+
+  function loadProofSources(sources: List<String>) returns ProofSource effects [alloc]
+  do
+    return prepareProofFirFromSources(sources)
+  end
+
+  function loadProofModule(source: String) returns ProofSource effects [alloc]
+  do
+    var sources: List<String> = listNew()
+    listPush(edit sources, source)
+    return loadProofSources(sources)
+  end
+end

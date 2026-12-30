@@ -1,0 +1,315 @@
+namespace pkg.manifest_web
+  use types::span
+
+  use types::diag
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use pkg::manifest_fields
+
+  use pkg::manifest_paths
+
+  use pkg::manifest_web_rules
+
+  use util::text
+
+  -- Optional `web` section of `spur.manifest.json` (Stage 0 `manifest/web.rs` `WebConfig`).
+  choice GpuStage
+    StageFragment
+    StagePoints
+    StageLibrary
+  end
+
+  record WebChunk
+    name: String
+    source: String
+    entries: List<String>
+    memoryPages: Option<UInt32>
+  end
+
+  record WebShader
+    name: String
+    entry: String
+    stage: GpuStage
+  end
+
+  -- `chunks` / `shaders` are sorted by name (Stage 0 `BTreeMap` order).
+  record WebConfig
+    title: Option<String>
+    base: Option<String>
+    chunks: List<WebChunk>
+    assets: List<String>
+    runtimeDirectory: Option<String>
+    stylesheets: List<String>
+    favicon: Option<String>
+    description: Option<String>
+    shaders: List<WebShader>
+    fullscreen: Bool
+  end
+
+  function gpuStageName(stage: GpuStage) returns String
+  do
+    return match stage
+      case StageFragment
+        "fragment"
+      case StagePoints
+        "points"
+      case StageLibrary
+        "library"
+    end
+  end
+
+  function parseGpuStage(raw: String) returns Option<GpuStage>
+  do
+    for stage in [StageFragment, StagePoints, StageLibrary]
+      if gpuStageName(stage) == raw
+        return Some(stage)
+      end
+    end
+    return None
+  end
+
+  function failAt(message: Option<String>, node: JsonNode) returns Result<Unit, Diagnostic>
+  do
+    return match message
+      case Some(text)
+        Err(schemaError(node, text))
+      case None
+        Ok()
+    end
+  end
+
+  -- `memory_pages`: a JSON integer (serde `as_u64`) in `1..=1024`.
+  function memoryPagesOf(node: JsonNode) returns Option<UInt32>
+  do
+    if node.kind != JsonNumber or stringLength(node.text) > 4
+      return None
+    end
+    var pages = 0
+    for offset in 0..stringLength(node.text)
+      let byte = stringByteAt(node.text, offset)
+      if byte < 48 or byte > 57
+        return None
+      end
+      pages = pages * 10 + (byte - 48)
+    end
+    if pages < 1 or pages > 1024
+      return None
+    end
+    return Some(pages as UInt32)
+  end
+
+  function parseChunk(nodes: List<JsonNode>, at: Int) returns Result<WebChunk, Diagnostic> effects [alloc]
+  do
+    let node = listGet(nodes, at)
+    let name = node.key
+    try failAt(webChunkNameError(name), node)
+    let context = "web.chunks." + name
+    try checkObject(nodes, at, ObjectShape(context: context, allowed: "source entries memory_pages"))
+    let sourceNode = memberOf(nodes, at, "source")
+    if sourceNode < 0 or listGet(nodes, sourceNode).kind != JsonString
+      return Err(schemaError(node, context + " missing string field `source`"))
+    end
+    let source = listGet(nodes, sourceNode).text
+    try failAt(webSpurPathError(FieldText(raw: source, context: context + ".source")), listGet(nodes, sourceNode))
+    let entries = try stringListField(nodes, at, FieldContext(key: "entries", context: context + ": "))
+    let mp = memberOf(nodes, at, "memory_pages")
+    var pages: Option<UInt32> = None
+    if mp >= 0
+      pages = memoryPagesOf(listGet(nodes, mp))
+      if isNone(pages)
+        return Err(schemaError(listGet(nodes, mp), memoryPagesRule(context)))
+      end
+    end
+    return Ok(WebChunk(name: name, source: source, entries: entries, memoryPages: pages))
+  end
+
+  function parseShader(nodes: List<JsonNode>, at: Int) returns Result<WebShader, Diagnostic> effects [alloc]
+  do
+    let node = listGet(nodes, at)
+    let name = node.key
+    try failAt(webShaderNameError(name), node)
+    let context = "web.shaders." + name
+    try checkObject(nodes, at, ObjectShape(context: context, allowed: "entry stage"))
+    let en = memberOf(nodes, at, "entry")
+    if en < 0 or listGet(nodes, en).kind != JsonString
+      return Err(schemaError(node, context + " missing string field `entry`"))
+    end
+    let entry = listGet(nodes, en).text
+    try failAt(webSpurPathError(FieldText(raw: entry, context: context + ".entry")), listGet(nodes, en))
+    let stageNode = memberOf(nodes, at, "stage")
+    if stageNode < 0
+      return Ok(WebShader(name: name, entry: entry, stage: StageFragment))
+    end
+    let sn = listGet(nodes, stageNode)
+    let parsed = parseGpuStage(sn.text)
+    if sn.kind != JsonString or isNone(parsed)
+      return Err(schemaError(sn, context + ".stage must be one of \"fragment\", \"points\", \"library\""))
+    end
+    return Ok(WebShader(name: name, entry: entry, stage: unwrapOr(parsed, StageFragment)))
+  end
+
+  -- Optional string member `field` checked by the shared `webTextError` rule.
+  function webText(nodes: List<JsonNode>, obj: Int, field: WebTextField) returns Result<Option<String>, Diagnostic>
+    effects [alloc]
+  do
+    let at = memberOf(nodes, obj, webTextKey(field))
+    if at < 0
+      return Ok(None)
+    end
+    let node = listGet(nodes, at)
+    var text = ""
+    if node.kind == JsonString
+      text = node.text
+    end
+    try failAt(webTextError(field, text), node)
+    return Ok(Some(text))
+  end
+
+  function webChunks(nodes: List<JsonNode>, obj: Int) returns Result<List<WebChunk>, Diagnostic> effects [alloc]
+  do
+    var out: List<WebChunk> = listNew()
+    let at = memberOf(nodes, obj, "chunks")
+    if at < 0
+      return Ok(out)
+    end
+    if listGet(nodes, at).kind != JsonObject
+      return Err(schemaError(listGet(nodes, at), "`web.chunks` must be a JSON object"))
+    end
+    var folded: List<String> = listNew()
+    let kids = sortedMembers(nodes, at)
+    for childIndex in 0..listLength(kids)
+      let node = listGet(nodes, listGet(kids, childIndex))
+      if listHas(folded, asciiLower(node.key))
+        let why = " collides on case-insensitive file systems)"
+        return Err(schemaError(node, "web chunk names must differ in more than letter case (`" + node.key + "`" + why))
+      end
+      listPush(edit folded, asciiLower(node.key))
+      listPush(edit out, try parseChunk(nodes, listGet(kids, childIndex)))
+    end
+    return Ok(out)
+  end
+
+  function webShaders(nodes: List<JsonNode>, obj: Int) returns Result<List<WebShader>, Diagnostic> effects [alloc]
+  do
+    var out: List<WebShader> = listNew()
+    let at = memberOf(nodes, obj, "shaders")
+    if at < 0
+      return Ok(out)
+    end
+    if listGet(nodes, at).kind != JsonObject
+      return Err(schemaError(listGet(nodes, at), "`web.shaders` must be a JSON object"))
+    end
+    let kids = sortedMembers(nodes, at)
+    for childIndex in 0..listLength(kids)
+      listPush(edit out, try parseShader(nodes, listGet(kids, childIndex)))
+    end
+    return Ok(out)
+  end
+
+  function webStylesheets(nodes: List<JsonNode>, obj: Int) returns Result<List<String>, Diagnostic> effects [alloc]
+  do
+    let list = try stringListField(nodes, obj, FieldContext(key: "stylesheets", context: "web: "))
+    try failAt(webStylesheetsError(list), listGet(nodes, obj))
+    return Ok(list)
+  end
+
+  function webFavicon(nodes: List<JsonNode>, obj: Int) returns Result<Option<String>, Diagnostic> effects [alloc]
+  do
+    let at = memberOf(nodes, obj, "favicon")
+    if at < 0
+      return Ok(None)
+    end
+    let node = listGet(nodes, at)
+    if node.kind != JsonString
+      return Err(schemaError(node, "web.favicon must be a path string"))
+    end
+    try failAt(webFaviconError(node.text), node)
+    return Ok(Some(node.text))
+  end
+
+  -- Stage 0 `parse_web`: field checks run in declaration order.
+  function parseWeb(nodes: List<JsonNode>, at: Int) returns Result<WebConfig, Diagnostic> effects [alloc]
+  do
+    let node = listGet(nodes, at)
+    if node.kind != JsonObject
+      return Err(schemaError(node, "field `web` must be a JSON object"))
+    end
+    let allowed = "title base chunks assets runtime_dir stylesheets favicon description shaders fullscreen"
+    let bad = firstUnknownMember(nodes, at, allowed)
+    if bad >= 0
+      return Err(schemaError(listGet(nodes, bad), "unknown `web` field `" + listGet(nodes, bad).key + "`"))
+    end
+    let title = try webText(nodes, at, WebTitle)
+    let base = try webText(nodes, at, WebBase)
+    let chunks = try webChunks(nodes, at)
+    let assets = try stringListField(nodes, at, FieldContext(key: "assets", context: "web: "))
+    for assetIndex in 0..listLength(assets)
+      try failAt(relativePathError(FieldText(raw: listGet(assets, assetIndex), context: "web.assets")), node)
+    end
+    let runtimeDirectory = try webText(nodes, at, WebRuntimeDirectory)
+    let stylesheets = try webStylesheets(nodes, at)
+    let favicon = try webFavicon(nodes, at)
+    let description = try webText(nodes, at, WebDescription)
+    let shaders = try webShaders(nodes, at)
+    let fullscreenNode = memberOf(nodes, at, "fullscreen")
+    var fullscreen = false
+    if fullscreenNode >= 0
+      if listGet(nodes, fullscreenNode).kind != JsonBool
+        return Err(schemaError(listGet(nodes, fullscreenNode), "`web.fullscreen` must be `true` or `false`"))
+      end
+      fullscreen = listGet(nodes, fullscreenNode).text == "true"
+    end
+    return Ok(WebConfig(
+      title: title,
+      base: base,
+      chunks: chunks,
+      assets: assets,
+      runtimeDirectory: runtimeDirectory,
+      stylesheets: stylesheets,
+      favicon: favicon,
+      description: description,
+      shaders: shaders,
+      fullscreen: fullscreen,
+    ))
+  end
+
+  function webDefaultTitle(config: WebConfig) returns String
+  do
+    return unwrapOr(config.title, "SPUR Web App")
+  end
+
+  function webDefaultBase(config: WebConfig) returns String
+  do
+    return unwrapOr(config.base, "./")
+  end
+
+  function webRuntimeScriptPath(config: WebConfig) returns String effects [alloc]
+  do
+    return match config.runtimeDirectory
+      case Some(directory)
+        if endsWith(directory, "/")
+          directory + "spur_web_runtime.mjs"
+        else
+          directory + "/spur_web_runtime.mjs"
+        end
+      case None
+        "spur_web_runtime.mjs"
+    end
+  end
+
+  function webBundleUsesGpu(config: WebConfig) returns Bool
+  do
+    return listLength(config.shaders) > 0 or config.fullscreen
+  end
+
+  function webPrimaryChunkName(config: WebConfig) returns String
+  do
+    if listLength(config.chunks) > 0
+      return listGet(config.chunks, 0).name
+    end
+    return "app"
+  end
+end

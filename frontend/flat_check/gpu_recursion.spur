@@ -1,0 +1,335 @@
+namespace frontend.flat_check.gpu_recursion
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_driver
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  private record RecursionState
+    ownerName: String
+    stageKind: Int
+    active: List<Int>
+    visited: List<Int>
+    reported: Bool
+  end
+
+  private record GpuIntrinsicSite
+    nodeId: Int
+    callee: Int
+    stageKind: Int
+  end
+
+  function hasGpuInteger(items: List<Int>, target: Int) returns Bool
+  do
+    for position in 0..listLength(items)
+      if listGet(items, position) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function safeTargetOf(walk: SafetyWalk, nodeId: Int) returns Int
+  do
+    if nodeId <= 0 or nodeId < walk.firstNode
+      return 0
+    end
+    let slot = nodeSlot(walk.firstNode, nodeId)
+    if slot < 0 or slot >= listLength(walk.nodeTargets)
+      return 0
+    end
+    return listGet(walk.nodeTargets, slot) as Int
+  end
+
+  -- Resolves the callee declaration row of a `tagCall` node across current and imported namespaces.
+  function resolveGpuCallDeclaration(walk: SafetyWalk, callNodeId: Int, namespacePath: Int) returns Int
+  do
+    let direct = safeTargetOf(walk, callNodeId)
+    if direct > 0
+      return direct
+    end
+    let calleeNodeId = leftOf(nodeOf(walk, callNodeId))
+    let fromCallee = safeTargetOf(walk, calleeNodeId)
+    if fromCallee > 0
+      return fromCallee
+    end
+    if calleeNodeId == 0
+      return 0
+    end
+    let calleeNode = nodeOf(walk, calleeNodeId)
+    if nodeTag(calleeNode) != tagName() or hasFlag(calleeNode, flagQualified())
+      return 0
+    end
+    let symbol = rightOf(calleeNode)
+    let scoped = memberEntry(walk.index, namespacePath, symbol).functionRow
+    if scoped > 0
+      return scoped
+    end
+    return memberEntry(walk.index, 0, symbol).functionRow
+  end
+
+  -- Short name of the callee function at `callNodeId`, or "".
+  function gpuCallNameOf(walk: SafetyWalk, callNodeId: Int, declaration: Int) returns String effects [alloc]
+  do
+    if declaration > 0 and declaration < listLength(walk.index.declarations)
+      let row = listGet(walk.index.declarations, declaration)
+      if row.path != 0
+        return symbolName(walk.index, pathSymbol(walk.index, row.path))
+      end
+    end
+    let calleeNodeId = leftOf(nodeOf(walk, callNodeId))
+    if calleeNodeId == 0
+      return ""
+    end
+    let calleeNode = nodeOf(walk, calleeNodeId)
+    if nodeTag(calleeNode) == tagName() and not hasFlag(calleeNode, flagQualified())
+      return symbolName(walk.index, rightOf(calleeNode))
+    end
+    return ""
+  end
+
+  private function checkGpuStageIntrinsic(edit walk: SafetyWalk, site: GpuIntrinsicSite) effects [alloc]
+  do
+    if site.callee > 0 and site.callee < walk.index.builtins.firstDeclaration
+      return
+    end
+    let calleeName = gpuCallNameOf(walk, site.nodeId, site.callee)
+    if calleeName == "gpuVertexIndex" or calleeName == "gpuInstanceIndex"
+      if site.stageKind != gpuStageVertex()
+        let message = "`" + calleeName + "` is only valid in `gpu vertex` shaders"
+        let hint = if site.stageKind == 0
+          "move `" + calleeName + "()` into a `gpu vertex` shader function"
+        else
+          "pass vertex or instance indices from a `gpu vertex` shader instead of calling `" + calleeName + "()` here"
+        end
+        reportNode(edit walk.index, stageSafety(), Note(site.nodeId, message, hint))
+      end
+      return
+    end
+    if calleeName == "textureSample"
+      if site.stageKind != gpuStageFragment()
+        let message = "implicit-LOD `textureSample` is only valid in `gpu fragment` shaders"
+        let hint = if site.stageKind == 0
+          "move `textureSample(...)` into a `gpu fragment` shader function"
+        else
+          "use `textureSampleLevel(texture, samplerState, coordinate, levelOfDetail)` in `gpu vertex` and `gpu compute` shaders"
+        end
+        reportNode(edit walk.index, stageSafety(), Note(site.nodeId, message, hint))
+      end
+      return
+    end
+    if calleeName == "textureSampleLevel" and site.stageKind == 0
+      let message = "`textureSampleLevel` is only valid inside a `gpu` shader function"
+      reportNode(edit walk.index, stageSafety(), Note(site.nodeId, message, "move `textureSampleLevel(...)` into a `gpu vertex`, `gpu fragment`, or `gpu compute` shader"))
+    end
+  end
+
+  private function scanChildren(edit walk: SafetyWalk, listId: Int, edit state: RecursionState) effects [alloc]
+  do
+    let count = childListLength(walk.index.tree, listId)
+    for position in 0..count
+      let childId = childAt(walk.index.tree, listId, position)
+      scanNode(edit walk, childId, edit state)
+    end
+  end
+
+  private function scanCallNode(edit walk: SafetyWalk, nodeId: Int, edit state: RecursionState) effects [alloc]
+  do
+    let node = nodeOf(walk, nodeId)
+    let currentRow = listGet(walk.index.declarations, listGet(state.active, listLength(state.active) - 1))
+    let namespacePath = pathParent(walk.index, currentRow.path)
+    let callee = resolveGpuCallDeclaration(walk, nodeId, namespacePath)
+    checkGpuStageIntrinsic(edit walk, GpuIntrinsicSite(nodeId, callee, state.stageKind))
+    if state.stageKind != 0 and callee > 0 and callee < walk.index.builtins.firstDeclaration
+      if hasGpuInteger(state.active, callee)
+        let calleeName = declarationName(walk.index, callee)
+        let message = "recursion is not allowed in GPU shader `" + state.ownerName + "` (recursive call to `" + calleeName + "`)"
+        reportNode(edit walk.index, stageSafety(), Note(nodeId, message, "replace recursion with a bounded `for` or `while` loop"))
+        state.reported = true
+        return
+      end
+      if not hasGpuInteger(state.visited, callee)
+        let calleeRow = listGet(walk.index.declarations, callee)
+        if declarationKind(calleeRow) == declaredFunction() and not declarationHas(calleeRow, declarationExtern())
+          listPush(edit state.active, callee)
+          let calleeNode = nodeOf(walk, calleeRow.node)
+          let calleeBody = partOf(walk.index.tree, rightOf(calleeNode), 4)
+          scanChildren(edit walk, calleeBody, edit state)
+          let calleeOverrides = partOf(walk.index.tree, rightOf(calleeNode), 5)
+          for overrideIndex in 0..childListLength(walk.index.tree, calleeOverrides)
+            let overrideBody = rightOf(nodeOf(walk, childAt(walk.index.tree, calleeOverrides, overrideIndex)))
+            scanChildren(edit walk, overrideBody, edit state)
+          end
+          let popped = listLength(state.active) - 1
+          var trimmed: List<Int> = listNew()
+          for index in 0..popped
+            listPush(edit trimmed, listGet(state.active, index))
+          end
+          state.active = trimmed
+          listPush(edit state.visited, callee)
+        end
+      end
+    end
+    let typeCount = nodeExtra(node)
+    let totalArguments = childListLength(walk.index.tree, rightOf(node))
+    for position in typeCount..totalArguments
+      let argumentNode = childAt(walk.index.tree, rightOf(node), position)
+      let argumentRow = nodeOf(walk, argumentNode)
+      let argumentValueId = if nodeTag(argumentRow) == tagArgument()
+        leftOf(argumentRow)
+      else
+        argumentNode
+      end
+      scanNode(edit walk, argumentValueId, edit state)
+    end
+  end
+
+  private function scanNode(edit walk: SafetyWalk, nodeId: Int, edit state: RecursionState) effects [alloc]
+  do
+    if nodeId == 0 or state.reported
+      return
+    end
+    let node = nodeOf(walk, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagCall()
+      scanCallNode(edit walk, nodeId, edit state)
+    else if tag == tagLet() or tag == tagVariable()
+      let valueId = rightOf(node)
+      let unwrapped = if valueId != 0 and nodeTag(nodeOf(walk, valueId)) == tagAnnotated()
+        leftOf(nodeOf(walk, valueId))
+      else
+        valueId
+      end
+      scanNode(edit walk, unwrapped, edit state)
+    else if tag == tagLetPattern() or tag == tagAssign() or tag == tagBinary() or tag == tagIndex()
+      scanNode(edit walk, leftOf(node), edit state)
+      scanNode(edit walk, rightOf(node), edit state)
+    else if tag == tagIf()
+      scanNode(edit walk, leftOf(node), edit state)
+      let thenBody = partOf(walk.index.tree, rightOf(node), 0)
+      scanChildren(edit walk, thenBody, edit state)
+      if hasFlag(node, flagSecond())
+        let elseBody = partOf(walk.index.tree, rightOf(node), 1)
+        scanChildren(edit walk, elseBody, edit state)
+      end
+    else if tag == tagIfLet()
+      let scrutineeId = partOf(walk.index.tree, rightOf(node), 0)
+      let thenBody = partOf(walk.index.tree, rightOf(node), 1)
+      scanNode(edit walk, scrutineeId, edit state)
+      scanChildren(edit walk, thenBody, edit state)
+      if hasFlag(node, flagSecond())
+        let elseBody = partOf(walk.index.tree, rightOf(node), 2)
+        scanChildren(edit walk, elseBody, edit state)
+      end
+    else if tag == tagWhile()
+      scanNode(edit walk, leftOf(node), edit state)
+      let invariants = partOf(walk.index.tree, rightOf(node), 0)
+      scanChildren(edit walk, invariants, edit state)
+      let measure = partOf(walk.index.tree, rightOf(node), 1)
+      scanNode(edit walk, measure, edit state)
+      let loopBody = partOf(walk.index.tree, rightOf(node), 2)
+      scanChildren(edit walk, loopBody, edit state)
+    else if tag == tagFor()
+      let startId = partOf(walk.index.tree, rightOf(node), 0)
+      let finishId = partOf(walk.index.tree, rightOf(node), 1)
+      let invariants = partOf(walk.index.tree, rightOf(node), 2)
+      let loopBody = partOf(walk.index.tree, rightOf(node), 3)
+      scanNode(edit walk, startId, edit state)
+      scanNode(edit walk, finishId, edit state)
+      scanChildren(edit walk, invariants, edit state)
+      scanChildren(edit walk, loopBody, edit state)
+    else if tag == tagMatch()
+      scanNode(edit walk, leftOf(node), edit state)
+      let armCount = childListLength(walk.index.tree, rightOf(node))
+      for position in 0..armCount
+        let arm = nodeOf(walk, childAt(walk.index.tree, rightOf(node), position))
+        let patternId = leftOf(arm)
+        if patternId != 0 and nodeTag(nodeOf(walk, patternId)) == tagPatternGuard()
+          let guardId = rightOf(nodeOf(walk, patternId))
+          scanNode(edit walk, guardId, edit state)
+        end
+        scanChildren(edit walk, rightOf(arm), edit state)
+      end
+    else if tag == tagReturn() or tag == tagDefer() or tag == tagUnary() or tag == tagTry() or tag == tagOld() or tag == tagCast() or tag == tagUnitWrap() or tag == tagFieldAccess() or tag == tagGroup() or tag == tagDecreases() or tag == tagArrayRepeat()
+      scanNode(edit walk, leftOf(node), edit state)
+    else if tag == tagArray() or tag == tagInterpolated()
+      scanChildren(edit walk, leftOf(node), edit state)
+    else if tag == tagQuantifier()
+      let lowerId = partOf(walk.index.tree, leftOf(node), 0)
+      let upperId = partOf(walk.index.tree, leftOf(node), 1)
+      let bodyId = partOf(walk.index.tree, leftOf(node), 2)
+      scanNode(edit walk, lowerId, edit state)
+      scanNode(edit walk, upperId, edit state)
+      scanNode(edit walk, bodyId, edit state)
+    else if tag == tagUnsafeBlock()
+      scanChildren(edit walk, rightOf(node), edit state)
+    else if tag == tagLambda()
+      let lambdaBody = partOf(walk.index.tree, leftOf(node), 2)
+      scanChildren(edit walk, lambdaBody, edit state)
+    end
+  end
+
+  -- Rejects GPU-only stage intrinsics called inside ordinary CPU functions or tests.
+  function checkCpuGpuIntrinsics(edit walk: SafetyWalk, body: Int) effects [alloc]
+  do
+    let owner = siteName(walk.index)
+    var active: List<Int> = listNew()
+    listPush(edit active, walk.index.site.declaration)
+    var state = RecursionState(owner, 0, active, listNew(), false)
+    scanChildren(edit walk, body, edit state)
+  end
+
+  -- Rejects stage-invalid GPU intrinsics inside a single expression (such as a contract or default value).
+  function checkStageGpuIntrinsicsNode(edit walk: SafetyWalk, nodeId: Int, stageKind: Int) effects [alloc]
+  do
+    if nodeId == 0
+      return
+    end
+    let owner = siteName(walk.index)
+    var active: List<Int> = listNew()
+    listPush(edit active, walk.index.site.declaration)
+    var state = RecursionState(owner, stageKind, active, listNew(), false)
+    scanNode(edit walk, nodeId, edit state)
+  end
+
+  -- Rejects GPU-only stage intrinsics inside a single CPU expression (contracts, laws, invariants, predicates).
+  function checkCpuGpuIntrinsicsNode(edit walk: SafetyWalk, nodeId: Int) effects [alloc]
+  do
+    checkStageGpuIntrinsicsNode(edit walk, nodeId, 0)
+  end
+
+  -- Rejects direct, mutual, and helper recursion and stage-mismatched intrinsics reachable from a
+  -- `gpu` shader function across both its default body and every `target(...)` override body.
+  function checkGpuRecursion(edit walk: SafetyWalk, row: DeclarationRow) effects [alloc]
+  do
+    let functionNode = nodeOf(walk, row.node)
+    let body = partOf(walk.index.tree, rightOf(functionNode), 4)
+    let overrides = partOf(walk.index.tree, rightOf(functionNode), 5)
+    let owner = siteName(walk.index)
+    var active: List<Int> = listNew()
+    listPush(edit active, walk.index.site.declaration)
+    let stageNodeId = functionGpuStage(walk.index.tree, functionNode)
+    let stageKind = if stageNodeId != 0
+      nodeExtra(nodeOf(walk, stageNodeId))
+    else
+      0
+    end
+    var state = RecursionState(owner, stageKind, active, listNew(), false)
+    scanChildren(edit walk, body, edit state)
+    for position in 0..childListLength(walk.index.tree, overrides)
+      let changed = rightOf(nodeOf(walk, childAt(walk.index.tree, overrides, position)))
+      state.reported = false
+      scanChildren(edit walk, changed, edit state)
+    end
+  end
+end

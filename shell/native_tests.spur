@@ -1,0 +1,276 @@
+namespace shell.native_tests
+  use types::span
+
+  use kernels::scan
+
+  use diag::render
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::literals
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use backends::formal::laws
+
+  use ir::flat_emit
+
+  use util::text
+
+  use backends::llvm::abi
+
+  -- `functionName` is what the test is called in the rewritten source.
+  record NativeTest
+    shownName: String
+    functionName: String
+  end
+
+  -- Sources in which every selected test is an ordinary function, so that
+  -- `emit llvm` compiles it like any other code.
+  record NativeTestPlan
+    files: List<SourceFile>
+    tests: List<NativeTest>
+  end
+
+  -- False when no test in `source` can match, which is much cheaper to see than
+  -- to parse. Every word of the filter comes from a namespace or a test name, and
+  -- no escape can spell a letter, so the source must hold each word too.
+  function mayHoldMatch(source: String, filterPattern: String) returns Bool effects [alloc]
+  do
+    if not containsText(source, "test")
+      return false
+    end
+    var start = 0
+    for index in 0..stringLength(filterPattern) + 1
+      if index < stringLength(filterPattern) and isIdentifierContinueAscii(stringByteAt(filterPattern, index))
+        continue
+      end
+      if index > start and not containsText(source, stringSlice(filterPattern, start, index))
+        return false
+      end
+      start = index + 1
+    end
+    return true
+  end
+
+  -- What a `test` node is called, as reports show it. `space` is its namespace.
+  private function writtenTestName(source: String, node: AstNode, space: String) returns String effects [alloc]
+  do
+    let quote = leftOf(node)
+    let name = unescapedText(source, ByteRange(quote + 1, tokenEndAt(source, quote) - 1))
+    return nameWithin(space, name)
+  end
+
+  -- The tests of a checked program that match, under the names that lowering gives them.
+  function programTests(index: FlatIndex, filterPattern: String) returns List<NativeTest> effects [alloc]
+  do
+    return programTestsInFiles(index, filterPattern, 0)
+  end
+
+  function isTargetTestFile(index: FlatIndex, file: Int, fileLimit: Int) returns Bool
+  do
+    var hasStdlib = false
+    var hasNonStdlib = false
+    for position in 0..index.programFiles
+      if fileOriginOf(index, position) == OriginStdlib
+        hasStdlib = true
+      else
+        hasNonStdlib = true
+      end
+    end
+    if hasStdlib and hasNonStdlib
+      return fileOriginOf(index, file) != OriginStdlib
+    end
+    if fileLimit <= 0 or fileLimit >= index.programFiles
+      return true
+    end
+    return file < fileLimit
+  end
+
+  function programTestsInFiles(index: FlatIndex, filterPattern: String, fileLimit: Int) returns List<NativeTest>
+    effects [alloc]
+  do
+    var tests: List<NativeTest> = listNew()
+    for file in 0..index.programFiles
+      if not isTargetTestFile(index, file, fileLimit)
+        continue
+      end
+      let rows = listGet(index.files, file)
+      for declaration in rows.firstDeclaration..rows.endDeclaration
+        let row = listGet(index.declarations, declaration)
+        if declarationKind(row) != declaredTest()
+          continue
+        end
+        let space = pathName(index.types, declarationNamespace(index, row), "::")
+        let shown = writtenTestName(listGet(index.sources, file), nodeAt(index.tree, row.node), space)
+        if filterPattern == "" or containsText(shown, filterPattern)
+          listPush(edit tests, NativeTest(shown, flatTestName(index, declaration)))
+        end
+      end
+    end
+    return tests
+  end
+
+  -- The file that is rewritten at the moment: its text up to `copied` is in `parts`.
+  private record TestWriter
+    parser: FlatParser
+    plan: NativeTestPlan
+    filterPattern: String
+    source: String
+    parts: List<String>
+    copied: Int
+  end
+
+  -- `prefix` and the names of a path, joined like the qualified name of a declaration.
+  function joinedName(parser: FlatParser, prefix: String, path: Int) returns String effects [alloc]
+  do
+    let row = listGet(parser.paths.rows, path)
+    let outer = if row.first == 0
+      prefix
+    else
+      joinedName(parser, prefix, row.first)
+    end
+    return nameWithin(outer, symbolText(parser.lexer.names, row.second))
+  end
+
+  -- Only `test "name"` changes, which is always on one line, so every position
+  -- after it keeps its line.
+  private function rewriteTests(edit writer: TestWriter, items: Int, space: String) effects [alloc]
+  do
+    for position in 0..childListLength(writer.parser.tree, items)
+      let node = nodeAt(writer.parser.tree, childAt(writer.parser.tree, items, position))
+      if nodeTag(node) == tagNamespace()
+        let inner = joinedName(writer.parser, space, leftOf(node))
+        rewriteTests(edit writer, rightOf(node), inner)
+      else if nodeTag(node) == tagTest()
+        let shown = writtenTestName(writer.source, node, space)
+        if writer.filterPattern == "" or containsText(shown, writer.filterPattern)
+          let name = "spurNativeTest" + integerText(listLength(writer.plan.tests))
+          let start = nodeOffset(node)
+          listPush(edit writer.parts, stringSlice(writer.source, writer.copied, start) + "function " + name + "()")
+          writer.copied = tokenEndAt(writer.source, leftOf(node))
+          listPush(edit writer.plan.tests, NativeTest(shown, nameWithin(space, name)))
+        end
+      end
+    end
+  end
+
+  -- A file that doesn't parse is left alone: compiling it reports why.
+  private function planFile(edit writer: TestWriter, file: SourceFile) effects [alloc]
+  do
+    if not mayHoldMatch(file.text, writer.filterPattern)
+      listPush(edit writer.plan.files, file)
+      return
+    end
+    let problems = listLength(writer.parser.diagnostics)
+    let parsed = parseFile(edit writer.parser, file.text, 0)
+    if listLength(writer.parser.diagnostics) > problems
+      listPush(edit writer.plan.files, file)
+      return
+    end
+    writer.source = file.text
+    writer.parts = listNew()
+    writer.copied = 0
+    rewriteTests(edit writer, parsed.items, "")
+    listPush(edit writer.parts, stringSlice(file.text, writer.copied, stringLength(file.text)))
+    listPush(edit writer.plan.files, SourceFile(file.name, joinText(writer.parts, "")))
+  end
+
+  function planNativeTests(files: List<SourceFile>, filterPattern: String) returns NativeTestPlan effects [alloc]
+  do
+    return planNativeTestsInFiles(files, filterPattern, 0)
+  end
+
+  function planNativeTestsInFiles(files: List<SourceFile>, filterPattern: String, fileLimit: Int) returns NativeTestPlan
+    effects [alloc]
+  do
+    let limit = if fileLimit > 0 and fileLimit < listLength(files)
+      fileLimit
+    else
+      listLength(files)
+    end
+    let plan = NativeTestPlan(listNew(), listNew())
+    var writer = TestWriter(newProgramParser(), plan, filterPattern, "", listNew(), 0)
+    for index in 0..listLength(files)
+      if index < limit
+        planFile(edit writer, listGet(files, index))
+      else
+        listPush(edit writer.plan.files, listGet(files, index))
+      end
+    end
+    return writer.plan
+  end
+
+  -- Few enough that small suites don't wait for Clang to start, and enough that
+  -- no module of a large one holds up the rest.
+  function testShardCount(files: List<SourceFile>) returns Int
+  do
+    var size = 0
+    for index in 0..listLength(files)
+      size = size + stringLength(listGet(files, index).text)
+    end
+    return min(64, 2 + size / 24000)
+  end
+
+  -- Hosted modules name what they call in the hosted library. The rest of the
+  -- standard library, and most other code, runs without it.
+  function filesUseHost(files: List<SourceFile>) returns Bool
+  do
+    for index in 0..listLength(files)
+      if containsText(listGet(files, index).text, "spur_std_")
+        return true
+      end
+    end
+    return false
+  end
+
+  -- A C string literal. Every byte that could mean something in C is octal.
+  private function quotedName(name: String) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..stringLength(name)
+      let byte = stringByteAt(name, index)
+      let isPlain = byte >= 32 and byte < 127 and byte != 34 and byte != 92 and byte != 63
+      if isPlain
+        listPush(edit parts, stringSlice(name, index, index + 1))
+      else
+        listPush(edit parts, "\\" + integerText(byte >> 6) + integerText(byte >> 3 & 7) + integerText(byte & 7))
+      end
+    end
+    return "\"" + joinText(parts, "") + "\""
+  end
+
+  -- The table that runtime/spur/runtime_test_runner.spur reads.
+  function nativeTestTable(tests: List<NativeTest>) returns String effects [alloc]
+  do
+    var declarations: List<String> = listNew()
+    var rows: List<String> = listNew()
+    for index in 0..listLength(tests)
+      let entry = listGet(tests, index)
+      let symbol = "spur_fn_" + llvmName(entry.functionName)
+      listPush(edit declarations, "extern void " + symbol + "(void);\n")
+      listPush(edit rows, "    {" + quotedName(entry.shownName) + ", " + symbol + "},\n")
+    end
+    let total = integerText(listLength(tests))
+    let head = "#include <stdint.h>\ntypedef struct { const char *name; void (*body)(void); } SpurTest;\n"
+    let bridge = "extern int64_t spur_runtime_take_arith_error(void);\nextern void spur_runtime_reset_runtime(void);\nextern int32_t spur_test_runner_main(int32_t argc, char **argv);\nconst SpurTest *spur_test_table_entries(void) { return spur_tests; }\nint64_t spur_test_table_count(void) { return " + total + "; }\nint64_t spur_test_take_arith_error(void) { return spur_runtime_take_arith_error(); }\nvoid spur_test_reset_runtime(void) { spur_runtime_reset_runtime(); }\nint main(int argc, char **argv) { return (int)spur_test_runner_main((int32_t)argc, argv); }\n"
+    let count = "const int64_t spur_test_count = " + total + ";\n"
+    return head + joinText(declarations, "") + "const SpurTest spur_tests[] = {\n" + joinText(rows, "") + "};\n" + bridge + count
+  end
+end

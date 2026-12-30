@@ -1,0 +1,366 @@
+namespace backends.text.c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  function placeOperand(edit builder: SourceBuilder, place: MirPlace) returns TextOperand effects [alloc]
+  do
+    return borrowedValue(edit builder, placeExpression(place)).operand
+  end
+
+  function addressText(place: TextOperand) returns String effects [alloc]
+  do
+    if startsWith(place.text, "*") and place.strength == BindsPrefix
+      return stringSlice(place.text, 1, stringLength(place.text))
+    end
+    return "&" + groupedText(place, BindsPostfix)
+  end
+
+  function viewType(valueType: MirType) returns Bool effects [alloc]
+  do
+    return match plainType(valueType)
+      case MirTypeSlice(_)
+        true
+      case MirTypeStringSlice
+        true
+      else
+        false
+    end
+  end
+
+  -- Declare a foreign C function once. Views flatten to a pointer and a length;
+  -- types without a C spelling of their own are refused.
+  function foreignSymbol(edit builder: SourceBuilder, external: MirExtern) returns String effects [alloc]
+  do
+    let symbol = unwrapOr(indexedName(builder.externAliases, external.name), llvmForeignName(external.name))
+    if startsWith(symbol, "spur_runtime_") or not claimName(edit builder.defined, "extern " + symbol)
+      return symbol
+    end
+    var formals: List<String> = listNew()
+    var cursor = external.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let formal = unbox(head)
+          if viewType(formal.valueType)
+            let element = match plainType(formal.valueType)
+              case MirTypeSlice(inner)
+                cType(edit builder, unbox(inner)) + " *"
+              else
+                "const uint8_t *"
+            end
+            listPush(edit formals, element)
+            listPush(edit formals, "int64_t")
+          else if scalarKey(plainType(formal.valueType)) != ""
+            listPush(edit formals, cType(edit builder, formal.valueType))
+          else
+            listPush(edit formals, rejectSource(edit builder, "unsupported foreign parameter of " + external.name))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(formals) == 0
+      listPush(edit formals, "void")
+    end
+    if scalarKey(plainType(external.returnType)) == ""
+      let _ = rejectSource(edit builder, "unsupported foreign result of " + external.name)
+    end
+    let result = cResultType(edit builder, external.returnType)
+    writeLine(edit builder.types, "extern " + result + " " + symbol + "(" + joinText(formals, ", ") + ");\n")
+    return symbol
+  end
+
+  function cResultType(edit builder: SourceBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    if plainType(valueType) == MirTypeUnit
+      return "void"
+    end
+    return cType(edit builder, valueType)
+  end
+
+  function ensureStringFormatPrototype(edit builder: SourceBuilder, symbol: String) effects [alloc]
+  do
+    if symbol == "spur_runtime_str_from_i64" or symbol == "spur_runtime_str_from_u64" or symbol == "spur_runtime_str_from_f64"
+      if claimName(edit builder.defined, "extern " + symbol)
+        writeLine(edit builder.types, "extern int64_t " + symbol + "(int64_t);\n")
+      end
+    else if symbol == "spur_runtime_str_from_u128"
+      if claimName(edit builder.defined, "extern " + symbol)
+        writeLine(edit builder.types, "extern int64_t spur_runtime_str_from_u128(int64_t, int64_t);\n")
+      end
+    end
+  end
+
+  function functionSymbol(name: String) returns String effects [alloc]
+  do
+    return "spur_fn_" + llvmName(name)
+  end
+
+  function callArguments(
+    edit builder: SourceBuilder,
+    arguments: MirSeq<MirArgument>,
+    parameters: MirSeq<MirParameter>
+  ) returns OperandList
+    effects [alloc]
+  do
+    var pending = newOperands()
+    var cursor = arguments
+    var formals = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var taking = false
+          match formals
+            case MirCons(first, rest)
+              taking = unbox(first).mode == MirModeTake
+              formals = unbox(rest)
+            case MirNil
+          end
+          match unbox(head)
+            case MirArgumentPlace(place)
+              let address = addressText(placeOperand(edit builder, place))
+              listPush(edit pending.items, PendingOperand("", pendingAtom(address, EffectNone), ""))
+            case MirArgumentValue(value)
+              appendOperand(edit builder, edit pending, OperandDemand(value, taking))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return pending
+  end
+
+  function callValue(edit builder: SourceBuilder, callee: String, arguments: MirSeq<MirArgument>) returns PendingValue
+    effects [alloc]
+  do
+    let unsupported = textUnsupportedCallDiagnostic(LanguageC11, callee)
+    if unsupported != ""
+      return pendingAtom(rejectSource(edit builder, unsupported), EffectNone)
+    end
+    match indexedName(builder.externals, callee)
+      case Some(external)
+        let simdSymbol = ir::simd_operations::simdIntrinsicSymbol(llvmForeignName(external.name))
+        if simdSymbol != ""
+          let pending = callArguments(edit builder, arguments, MirNil)
+          let values = settleOperands(edit builder, pending)
+          return c11SimdCallWithValues(edit builder, simdSymbol, values)
+        end
+        let symbol = foreignSymbol(edit builder, external)
+        let pending = callArguments(edit builder, arguments, MirNil)
+        let values = settleOperands(edit builder, pending)
+        var flattened: List<PendingValue> = listNew()
+        var formals = external.parameters
+        for index in 0..listLength(values)
+          let value = listGet(values, index)
+          var formalType = MirTypeUnit
+          match formals
+            case MirCons(first, rest)
+              formalType = unbox(first).valueType
+              formals = unbox(rest)
+            case MirNil
+          end
+          if viewType(formalType)
+            let view = stableValue(edit builder, value, formalType)
+            listPush(edit flattened, pendingAtom(memberText(view.operand, "data"), view.effect))
+            listPush(edit flattened, pendingAtom(memberText(view.operand, "length"), view.effect))
+          else
+            listPush(edit flattened, value)
+          end
+        end
+        return invocation(symbol, flattened, EffectMutates)
+      case None
+        match indexedName(builder.routines, callee)
+          case Some(routine)
+            let pending = callArguments(edit builder, arguments, routine.parameters)
+            let values = settleOperands(edit builder, pending)
+            return invocation(functionSymbol(callee), values, EffectMutates)
+          case None
+            return pendingAtom(rejectSource(edit builder, "unknown callee " + callee), EffectNone)
+        end
+    end
+  end
+
+  record ElementStore
+    sequence: MirExpression
+    index: MirExpression
+    value: MirExpression
+  end
+
+  -- The new value is complete before the bounds test, and the test before the old
+  -- element is released. Under `--fault=flag`, bounds and fault state are checked
+  -- structurally before any store so element 0 is never corrupted on OOB.
+  function storeElement(edit builder: SourceBuilder, store: ElementStore) returns PendingValue effects [alloc]
+  do
+    let elementType = store.value.valueType
+    let base = borrowedValue(edit builder, store.sequence)
+    var pending = newOperands()
+    appendOperand(edit builder, edit pending, OperandDemand(store.index, false))
+    appendOperand(edit builder, edit pending, OperandDemand(store.value, true))
+    let values = settleOperands(edit builder, pending)
+    let position = listGet(values, 0)
+    var value = listGet(values, 1)
+    let parts = sequenceParts(edit builder, base.operand, store.sequence.valueType)
+    let spelling = cType(edit builder, elementType)
+    let bounded = literalWithin(store.index, parts.length)
+    let release = valueHook(edit builder, elementType, "drop")
+    let isSecret = ir::verify_state::typeContainsSecret(builder.records, builder.choices, elementType)
+    var spilled = false
+    if not bounded and effectRank(value.effect) >= 2 or release != ""
+      value = spillValue(edit builder, value, spelling)
+      spilled = true
+    end
+    let scrub = if spilled and isSecret
+      scrubHelper(edit builder)
+    else
+      ""
+    end
+    if faultFlagModeActive(builder)
+      if effectRank(position.effect) >= 2 or effectRank(value.effect) >= 2 or effectRank(base.effect) >= 2
+        markFaultExitUsed(edit builder)
+        if scrub != "" or hasNestedSecretOwner(builder)
+          openBrace(edit builder.output, "if (spur_fault_code != 0u)")
+          if scrub != ""
+            line(edit builder, scrub + "(&" + value.operand.text + ", sizeof " + value.operand.text + ");")
+          end
+          emitNestedSecretScrubs(edit builder)
+          line(edit builder, "goto spur_fault_exit;")
+          closeBrace(edit builder.output, "")
+        else
+          line(edit builder, "if (spur_fault_code != 0u) goto spur_fault_exit;")
+        end
+      end
+      let subscript = if bounded
+        position.operand.text
+      else
+        let indexSlot = temporaryName(edit builder)
+        let offsetText = indexText(edit builder, position, store.index.valueType)
+        line(edit builder, "int64_t " + indexSlot + " = " + offsetText + ";")
+        openBrace(edit builder.output, "if (" + indexSlot + " < 0 || " + indexSlot + " >= " + parts.length + ")")
+        markFaultExitUsed(edit builder)
+        line(edit builder, "spur_set_fault(5);")
+        if scrub != ""
+          line(edit builder, scrub + "(&" + value.operand.text + ", sizeof " + value.operand.text + ");")
+        end
+        emitNestedSecretScrubs(edit builder)
+        line(edit builder, "goto spur_fault_exit;")
+        closeBrace(edit builder.output, "")
+        indexSlot
+      end
+      let element = parts.data + "[" + subscript + "]"
+      if release == ""
+        line(edit builder, element + " = " + value.operand.text + ";")
+      else
+        let slot = temporaryName(edit builder)
+        line(edit builder, spelling + " *" + slot + " = &" + element + ";")
+        line(edit builder, release + "(" + slot + ");")
+        line(edit builder, "*" + slot + " = " + value.operand.text + ";")
+      end
+      if scrub != ""
+        line(edit builder, scrub + "(&" + value.operand.text + ", sizeof " + value.operand.text + ");")
+      end
+      return base
+    end
+    let subscript = if bounded
+      position.operand.text
+    else
+      indexHelper(edit builder) + "(" + indexText(edit builder, position, store.index.valueType) + ", " + parts.length + ")"
+    end
+    let element = parts.data + "[" + subscript + "]"
+    if release == ""
+      line(edit builder, element + " = " + value.operand.text + ";")
+    else
+      let slot = temporaryName(edit builder)
+      line(edit builder, spelling + " *" + slot + " = &" + element + ";")
+      line(edit builder, release + "(" + slot + ");")
+      line(edit builder, "*" + slot + " = " + value.operand.text + ";")
+    end
+    if scrub != ""
+      line(edit builder, scrub + "(&" + value.operand.text + ", sizeof " + value.operand.text + ");")
+    end
+    return base
+  end
+
+  function sliceStore(edit builder: SourceBuilder, operands: MirSeq<MirExpression>) returns PendingValue effects [alloc]
+  do
+    match fixedOperands(operands)
+      case ThreeOperands(sequence, index, value)
+        return storeElement(edit builder, ElementStore(sequence, index, value))
+      else
+        return pendingAtom(rejectSource(edit builder, "invalid slice assignment"), EffectNone)
+    end
+  end
+
+  record FaultArraySetRequest
+    place: MirPlace
+    index: MirExpression
+    value: MirExpression
+    mayFault: MirNameIndex<Bool>
+  end
+
+  function emitFaultArraySet(edit builder: SourceBuilder, request: FaultArraySetRequest) effects [alloc]
+  do
+    let floor = builder.ownerCount
+    let elementType = request.value.valueType
+    let sequence = placeExpression(request.place)
+    let base = borrowedValue(edit builder, sequence)
+    let position = faultFlagValue(edit builder, request.mayFault, request.index)
+    let parts = sequenceParts(edit builder, base.operand, sequence.valueType)
+    let bounded = literalWithin(request.index, parts.length)
+    var indexExpression = position.operand.text
+    if not bounded
+      let indexSlot = temporaryName(edit builder)
+      let offsetText = indexText(edit builder, position, request.index.valueType)
+      line(edit builder, "int64_t " + indexSlot + " = " + offsetText + ";")
+      indexExpression = indexSlot
+    end
+    var replacement = faultFlagValue(edit builder, request.mayFault, request.value)
+    let spelling = cType(edit builder, elementType)
+    let release = valueHook(edit builder, elementType, "drop")
+    let isSecret = ir::verify_state::typeContainsSecret(builder.records, builder.choices, elementType)
+    var spilled = false
+    if release != "" or not bounded and effectRank(replacement.effect) >= 2
+      replacement = spillValue(edit builder, replacement, spelling)
+      spilled = true
+    end
+    let scrub = if spilled and isSecret
+      scrubHelper(edit builder)
+    else
+      ""
+    end
+    if not bounded
+      openBrace(edit builder.output, "if (" + indexExpression + " < 0 || " + indexExpression + " >= " + parts.length + ")")
+      markFaultExitUsed(edit builder)
+      line(edit builder, "spur_set_fault(5);")
+      if scrub != ""
+        line(edit builder, scrub + "(&" + replacement.operand.text + ", sizeof " + replacement.operand.text + ");")
+      end
+      emitNestedSecretScrubs(edit builder)
+      line(edit builder, "goto spur_fault_exit;")
+      closeBrace(edit builder.output, "")
+    end
+    let element = parts.data + "[" + indexExpression + "]"
+    if release == ""
+      line(edit builder, element + " = " + replacement.operand.text + ";")
+    else
+      let slot = temporaryName(edit builder)
+      line(edit builder, spelling + " *" + slot + " = &" + element + ";")
+      line(edit builder, release + "(" + slot + ");")
+      line(edit builder, "*" + slot + " = " + replacement.operand.text + ";")
+    end
+    if scrub != ""
+      line(edit builder, scrub + "(&" + replacement.operand.text + ", sizeof " + replacement.operand.text + ");")
+    end
+    closeStatement(edit builder, floor)
+  end
+end

@@ -1,0 +1,347 @@
+namespace backends.formal.lean
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_blocks
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  use backends::formal::order
+
+  use backends::formal::output
+
+  record LeanPart
+    name: String
+    resultType: String
+    binder: LeanBinder
+    body: String
+  end
+
+  -- `body` as the definition of one part of `loop`, over the locals around it and its state.
+  private function leanDefinePart(edit state: LeanState, loop: LeanLoop, part: LeanPart) effects [alloc]
+  do
+    let parameters = state.trail.parameters + loop.parameters
+    let extra = if loop.rangeStart != ""
+      " (current : Int)"
+    else
+      ""
+    end
+    let header = "def " + leanLoopPart(loop.name, part.name) + parameters + extra + " (" + part.binder.name + " : " + part.binder.typeText + ")"
+    let text = header + " : " + part.resultType + " :=\n  " + part.binder.split + part.body + "\n\n"
+    state.trail.definitions = state.trail.definitions + text
+  end
+
+  -- What holds at the loop head: every invariant, and what the types of the state leave unsaid.
+  private function leanHolds(edit state: LeanState, names: FirSeq<FirBinding>, invariants: FirSeq<FirExpression>) returns String
+    effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    var bindings = names
+    while true
+      match bindings
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let fact = leanDomain(unbox(head))
+          if fact != ""
+            listPush(edit parts, fact)
+          end
+          bindings = unbox(tail)
+      end
+    end
+    var cursor = invariants
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          listPush(edit parts, leanReturned(leanRun(edit state, unbox(head)), "Bool") + "true")
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) == 0
+      return "True"
+    end
+    return joinText(parts, " ∧\n  ")
+  end
+
+  private function leanMeasure(edit state: LeanState, measure: Option<Own<FirExpression>>) returns String effects [alloc]
+  do
+    match measure
+      case Some(value)
+        let bound = unbox(value)
+        match unwrapOr(termType(TermScope(state.module, state.bindings), bound), FirTypeUnit)
+          case FirTypeInteger(width)
+            return "val (SpurRuntime.result ((" + leanRun(edit state, bound) + ") : Except SpurRuntime.Fault " + leanWidth(width) + "))"
+          else
+        end
+      case None
+    end
+    return leanRejected(edit state, "loop without an integer measure")
+  end
+
+  -- One pass: run the body, or leave with the state `head` where the condition fails.
+  private function leanPass(edit state: LeanState, loop: FirExpression, head: String) returns String effects [alloc]
+  do
+    match loop
+      case FirExpressionWhile(guard, _, _, _, body, _, _)
+        let condition = unbox(guard)
+        let isPure = isTotal(condition)
+        let first = listLength(state.trail.loops)
+        let test = if isPure
+          leanTerm(edit state, condition)
+        else
+          leanRun(edit state, condition)
+        end
+        leanLearnTest(edit state, LeanNote(FirNil, condition, test), first)
+        let rest = " then\n  (" + leanRun(edit state, unbox(body)) + ")\n  else .ok (SpurRuntime.Step.done " + head + ")"
+        if isPure
+          return "if " + test + rest
+        end
+        return "SpurRuntime.bind (" + test + ") fun (entered : Bool) =>\n  if entered" + rest
+      case FirExpressionForRange(loopVariable, _, _, _, _, _, _, body)
+        let indexType = leanType(edit state, loopVariable.valueType)
+        let binding = "let " + leanVariable(loopVariable) + " : " + indexType + " := (ofInt current : " + indexType + ");\n  "
+        return binding + leanRun(edit state, unbox(body))
+      else
+        return leanRejected(edit state, "loop")
+    end
+  end
+
+  -- A bounded `for index in start..finish` loop as a structural `SpurRuntime.forRange` fold.
+  private function leanRangeLoop(edit state: LeanState, source: FirExpression) returns String effects [alloc]
+  do
+    match source
+      case FirExpressionForRange(loopVariable, rangeStart, rangeEnd, invariants, _, names, initial, _)
+        let name = state.trail.owner + ".loop." + integerText(state.trail.count)
+        state.trail.count = state.trail.count + 1
+        let first = listLength(state.trail.loops)
+        let start = leanTerm(edit state, packValues(initial))
+        let low = "val " + leanTerm(edit state, unbox(rangeStart))
+        let high = "val " + leanTerm(edit state, unbox(rangeEnd))
+        var loop = leanSurroundings(edit state, name, source)
+        loop.rangeStart = low
+        loop.rangeEnd = high
+        let outer = state.bindings
+        let known = listClone(state.trail.facts)
+        let binder = leanBinder(edit state, names)
+        loop.stateType = binder.typeText
+        state.bindings = scopeWith(state.bindings, prepend(loopVariable, FirNil))
+        let holds = leanHolds(edit state, names, invariants)
+        leanDefinePart(edit state, loop, LeanPart("holds", "Prop", binder, holds))
+        let pass = leanPass(edit state, source, "")
+        leanDefinePart(edit state, loop, LeanPart("pass", "Except SpurRuntime.Fault (SpurRuntime.Step " + binder.typeText + ")", binder, pass))
+        state.bindings = outer
+        state.trail.facts = known
+        for index in first..listLength(state.trail.loops)
+          listPush(edit loop.callees, listGet(state.trail.loops, index).name)
+        end
+        listPush(edit state.trail.loops, loop)
+        return "SpurRuntime.forRange (" + low + ") (" + high + ") " + leanApply(leanLoopPart(name, "pass"), loop.variables) + " " + start
+      else
+        return leanRejected(edit state, "loop")
+    end
+  end
+
+  -- A loop as a computation of its last state. Its definitions go to the trail, those of the loops
+  -- inside it first.
+  function leanLoop(edit state: LeanState, source: FirExpression) returns String effects [alloc]
+  do
+    if not state.trail.isActive
+      return leanRejected(edit state, "loop in a contract")
+    end
+    match source
+      case FirExpressionForRange(_, _, _, _, _, _, _, _)
+        return leanRangeLoop(edit state, source)
+      case FirExpressionWhile(_, invariants, _, measure, _, names, initial)
+        let name = state.trail.owner + ".loop." + integerText(state.trail.count)
+        state.trail.count = state.trail.count + 1
+        let first = listLength(state.trail.loops)
+        let start = leanTerm(edit state, packValues(initial))
+        var loop = leanSurroundings(edit state, name, source)
+        let outer = state.bindings
+        let known = listClone(state.trail.facts)
+        let binder = leanBinder(edit state, names)
+        loop.stateType = binder.typeText
+        let holds = leanHolds(edit state, names, invariants)
+        leanDefinePart(edit state, loop, LeanPart("holds", "Prop", binder, holds))
+        let bound = leanMeasure(edit state, measure)
+        leanDefinePart(edit state, loop, LeanPart("measure", "Int", binder, bound))
+        let head = leanTerm(edit state, packedVariables(names))
+        var applied = listClone(loop.variables)
+        listPush(edit applied, head)
+        var owned: List<String> = listNew()
+        listPush(edit owned, leanLoopPart(name, "holds"))
+        let statement = leanApply(leanLoopPart(name, "holds"), applied)
+        let promised = mentionedKeys(FirExpressionTuple(invariants))
+        listPush(edit state.trail.facts, LeanFact(bindingKeys(names), promised, statement, owned, listNew()))
+        let pass = leanPass(edit state, source, head)
+        leanDefinePart(edit state, loop, LeanPart("pass", "Except SpurRuntime.Fault (SpurRuntime.Step " + binder.typeText + ")", binder, pass))
+        state.bindings = outer
+        state.trail.facts = known
+        for index in first..listLength(state.trail.loops)
+          listPush(edit loop.callees, listGet(state.trail.loops, index).name)
+        end
+        listPush(edit state.trail.loops, loop)
+        return "SpurRuntime.loop " + leanApply(leanLoopPart(name, "pass"), loop.variables) + " " + start
+      else
+        return leanRejected(edit state, "loop")
+    end
+  end
+
+  -- Whether one of the lemmas `names` is about a loop.
+  function namesLoop(known: LeanKnowledge, names: List<String>) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(names)
+      match factsOf(known, listGet(names, index))
+        case Some(facts)
+          if facts.isLoop
+            return true
+          end
+        case None
+      end
+    end
+    return false
+  end
+
+  private function leanLoopSearch(scope: LeanScope) returns String effects [alloc]
+  do
+    var opened = listClone(scope.opened)
+    appendNames(edit opened, scope.delayed)
+    let definitions = "[" + joinText(opened, ", ") + "]"
+    if listLength(scope.lemmas) == 0
+      return "spur_pass " + definitions
+    end
+    var lemmas: List<String> = listNew()
+    for index in 0..listLength(scope.lemmas)
+      listPush(edit lemmas, leanQuoted(listGet(scope.lemmas, index) + ".returns"))
+    end
+    return "spur_loop [" + joinText(lemmas, ", ") + "] " + definitions
+  end
+
+  private function leanRangeEvalSearch(scope: LeanScope) returns String effects [alloc]
+  do
+    var opened = listClone(scope.opened)
+    appendNames(edit opened, scope.delayed)
+    return "spur_range_eval [" + joinText(opened, ", ") + "]"
+  end
+
+  -- The proof of a goal that meets a loop. No amount of opening gets past one, so its lemma is
+  -- always at hand. Calls are closed as in `leanProof`.
+  function leanLoopProof(edit used: List<String>, known: LeanKnowledge, roots: LeanRoots) returns String effects [alloc]
+  do
+    let modular = leanModularScope(known, roots)
+    let eager = leanClosedScope(known, LeanReach(roots, listNew(), true))
+    appendNames(edit used, modular.used)
+    appendNames(edit used, eager.used)
+    var attempts: List<String> = listNew()
+    listPush(edit attempts, leanLoopSearch(modular))
+    if not listHas(attempts, leanLoopSearch(eager))
+      listPush(edit attempts, leanLoopSearch(eager))
+    end
+    if listLength(modular.lemmas) > 0 or listLength(eager.opened) > 0
+      listPush(edit attempts, leanRangeEvalSearch(eager))
+    end
+    return "  first\n    | " + joinText(attempts, "\n    | ") + "\n\n"
+  end
+
+  private function leanRangeTheorem(edit document: LeanDocument, loop: LeanLoop) effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    listPush(edit parts, leanLoopPart(loop.name, "pass"))
+    listPush(edit parts, leanLoopPart(loop.name, "holds"))
+    if startsWith(loop.rangeStart, "val (ofInt (") and startsWith(loop.rangeEnd, "val (ofInt (")
+      listPush(edit document.known.facts, LeanFacts(loop.name, listNew(), listNew(), loop.callees, listNew(), parts, false, true))
+      return
+    end
+    let holds = leanApply(leanLoopPart(loop.name, "holds"), loop.variables)
+    let pass = leanApply(leanLoopPart(loop.name, "pass"), loop.variables)
+    let bounds = "\n    (current : Int) (state : " + loop.stateType + ") (low : " + loop.rangeStart + " ≤ current) (high : current < " + loop.rangeEnd + ")"
+    let binders = loop.binders + bounds + " (start : " + holds + " current state)"
+    var roots = LeanRoots("", listClone(loop.opened), listClone(loop.callees), listNew(), "", listNew())
+    match factsOf(document.known, loop.owner)
+      case Some(facts)
+        appendNames(edit roots.clauses, facts.requiresNames)
+        appendNames(edit roots.callees, facts.requiresCallees)
+      case None
+    end
+    appendNames(edit roots.clauses, parts)
+    var used: List<String> = listNew()
+    let proof = leanLoopProof(edit used, document.known, roots)
+    let claim = binders + " :\n    SpurRuntime.advances (" + pass + " current state) fun next =>\n      " + holds + " (current + 1) next := by\n"
+    leanAddTheorem(edit document, FormalTheorem(loop.name + ".pass", "theorem " + leanQuoted(loop.name + ".pass") + claim + proof, used))
+    let run = "(SpurRuntime.forRange (" + loop.rangeStart + ") (" + loop.rangeEnd + ") " + pass + " state)"
+    let ends = "SpurRuntime.isOk " + run + " = true"
+    let empty = "(" + loop.rangeEnd + " ≤ " + loop.rangeStart + " ∧ SpurRuntime.result " + run + " = state)"
+    let done = "∃ current prev, " + loop.rangeStart + " ≤ current ∧ current < " + loop.rangeEnd + " ∧ " + holds + " current prev ∧ SpurRuntime.leaves (" + pass + " current prev) (SpurRuntime.result " + run + ")"
+    let ran = "(" + loop.rangeStart + " < " + loop.rangeEnd + " ∧ (" + holds + " (" + loop.rangeEnd + ") (SpurRuntime.result " + run + ") ∨ " + done + "))"
+    let ended = ends + " ∧\n      (" + ends + " → " + empty + " ∨ " + ran + ")"
+    let returnBinders = loop.binders + "\n    (state : " + loop.stateType + ") (start : " + holds + " (" + loop.rangeStart + ") state)"
+    let every = "fun current state low high start => " + leanApply(leanQuoted(loop.name + ".pass"), loop.applied) + " current state low high start"
+    let rule = " :=\n  SpurRuntime.forRange_rule (" + loop.rangeStart + ") (" + loop.rangeEnd + ") " + pass + " " + holds + " (" + every + ") state start\n\n"
+    var cited: List<String> = listNew()
+    listPush(edit cited, loop.name + ".pass")
+    leanAddTheorem(edit document, FormalTheorem(loop.name + ".returns", "theorem " + leanQuoted(loop.name + ".returns") + returnBinders + " :\n    " + ended + rule, cited))
+    listPush(edit document.known.facts, LeanFacts(loop.name, listNew(), listNew(), loop.callees, listNew(), parts, false, true))
+    listPush(edit document.known.described, loop.name)
+  end
+
+  private function leanLoopTheorem(edit document: LeanDocument, loop: LeanLoop) effects [alloc]
+  do
+    if loop.rangeStart != ""
+      leanRangeTheorem(edit document, loop)
+      return
+    end
+    let holds = leanApply(leanLoopPart(loop.name, "holds"), loop.variables)
+    let measure = leanApply(leanLoopPart(loop.name, "measure"), loop.variables)
+    let pass = leanApply(leanLoopPart(loop.name, "pass"), loop.variables)
+    let kept = "(" + holds + " next) ∧ 0 ≤ (" + measure + " state) ∧ (" + measure + " next) < (" + measure + " state)"
+    let binders = loop.binders + "\n    (state : " + loop.stateType + ") (start : " + holds + " state)"
+    var roots = LeanRoots("", listClone(loop.opened), listClone(loop.callees), listNew(), "", listNew())
+    match factsOf(document.known, loop.owner)
+      case Some(facts)
+        appendNames(edit roots.clauses, facts.requiresNames)
+        appendNames(edit roots.callees, facts.requiresCallees)
+      case None
+    end
+    var parts: List<String> = listNew()
+    listPush(edit parts, leanLoopPart(loop.name, "pass"))
+    listPush(edit parts, leanLoopPart(loop.name, "holds"))
+    appendNames(edit roots.clauses, parts)
+    listPush(edit roots.clauses, leanLoopPart(loop.name, "measure"))
+    var used: List<String> = listNew()
+    let proof = leanLoopProof(edit used, document.known, roots)
+    let claim = binders + " :\n    SpurRuntime.advances (" + pass + " state) fun next =>\n      " + kept + " := by\n"
+    leanAddTheorem(edit document, FormalTheorem(loop.name + ".pass", "theorem " + leanQuoted(loop.name + ".pass") + claim + proof, used))
+    let run = "(SpurRuntime.loop " + pass + " state)"
+    let ends = "SpurRuntime.isOk " + run + " = true"
+    let last = "∃ last, " + holds + " last ∧ SpurRuntime.leaves (" + pass + " last) (SpurRuntime.result " + run + ")"
+    let ended = ends + " ∧\n      (" + ends + " → " + last + ")"
+    let every = "fun state start => " + leanApply(leanQuoted(loop.name + ".pass"), loop.applied) + " state start"
+    let rule = " :=\n  SpurRuntime.loop_rule _ _ " + measure + " (" + every + ") state start\n\n"
+    var cited: List<String> = listNew()
+    listPush(edit cited, loop.name + ".pass")
+    leanAddTheorem(edit document, FormalTheorem(loop.name + ".returns", "theorem " + leanQuoted(loop.name + ".returns") + binders + " :\n    " + ended + rule, cited))
+    listPush(edit document.known.facts, LeanFacts(loop.name, listNew(), listNew(), loop.callees, listNew(), parts, false, true))
+    listPush(edit document.known.described, loop.name)
+  end
+
+  -- The claim that every pass keeps what holds and shrinks the measure, then what follows for the
+  -- loop by `SpurRuntime.loop_rule`: it ends, in a state where a pass that starts from what holds leaves.
+  function leanLoopTheorems(edit document: LeanDocument, owner: String) effects [alloc]
+  do
+    for index in 0..listLength(document.loops)
+      let loop = listGet(document.loops, index)
+      if loop.owner == owner
+        leanLoopTheorem(edit document, loop)
+      end
+    end
+  end
+end

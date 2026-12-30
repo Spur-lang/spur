@@ -1,0 +1,274 @@
+namespace frontend.flat_check.extern_functions
+  use types::span
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::extern_standard
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::effect_sets
+
+  -- Rules for `extern` functions: only types that C can pass, and declared effects.
+  function typeParameterNames(index: FlatIndex, row: DeclarationRow) returns String effects [alloc]
+  do
+    var names: List<String> = listNew()
+    for position in 0..childListLength(index.tree, row.typeParameters)
+      listPush(edit names, symbolName(index, childAt(index.tree, row.typeParameters, position)))
+    end
+    return joinText(names, ", ")
+  end
+
+  -- The effect bits of a function, in the order of `types::rowEffects`.
+  function declaredEffects(index: FlatIndex, row: DeclarationRow) returns Int
+  do
+    return nodeExtra(nodeAt(index.tree, row.node))
+  end
+
+  -- The keywords of C that no function can be named after.
+  function isForeignKeyword(name: String) returns Bool effects [alloc]
+  do
+    let keywords = words("alignas alignof auto bool break case char const continue default do double else enum extern false float for goto if inline int long nullptr register restrict return short signed sizeof static static_assert struct switch thread_local true typedef typeof union unsigned void volatile while")
+    return listHas(keywords, name)
+  end
+
+  function checkExtern(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
+  do
+    let owner = siteName(index)
+    if row.typeParameters != 0
+      let message = "`extern` functions cannot be generic (type parameters `" + typeParameterNames(index, row) + "`)"
+      reportNode(edit index, stageWellFormed(), Note(row.node, message, "use concrete types in the signature"))
+    end
+    if declarationHas(row, declarationLinkName())
+      let linkNode = nodeAt(index.tree, row.node)
+      let linkName = symbolName(index, partOf(index.tree, rightOf(linkNode), 6))
+      if startsWith(linkName, "spur_runtime_")
+        let message = "extern link names starting with `spur_runtime_` are reserved for the SPUR runtime: `" + owner + "`"
+        reportNode(edit index, stageWellFormed(), Note(row.node, message, ""))
+      else if startsWith(linkName, "spur_std_")
+        let message = "extern link names starting with `spur_std_` are reserved for the SPUR standard library: `" + owner + "`"
+        reportNode(edit index, stageWellFormed(), Note(row.node, message, ""))
+      else if isForeignKeyword(linkName)
+        let message = "extern link name `" + linkName + "` is a C keyword"
+        reportNode(edit index, stageWellFormed(), Note(row.node, message, "choose a non-keyword C symbol name"))
+      end
+    else
+      let name = symbolName(index, pathSymbol(index, row.path))
+      if startsWith(name, "spur_runtime_")
+        if not isTrustedRuntimeNamespace(index, row) or not isRuntimeExtern(index, row, name)
+          let message = "extern function names starting with `spur_runtime_` are reserved for the SPUR runtime: `" + owner + "`"
+          reportNode(edit index, stageWellFormed(), Note(row.node, message, ""))
+        end
+        return
+      end
+      if startsWith(name, "spur_std_")
+        checkStandardExtern(edit index, row, name)
+        return
+      end
+      if isForeignKeyword(name)
+        let message = "extern function name `" + name + "` is a C keyword"
+        reportNode(edit index, stageWellFormed(), Note(row.node, message, "rename it: a C header must escape the keyword, so its prototype could not name the linked symbol"))
+      end
+    end
+    if declaredEffects(index, row) & 32 == 0
+      let message = "extern function `" + owner + "` must declare effects [ffi]"
+      reportNode(edit index, stageWellFormed(), Note(row.node, message, "add `effects [ffi]` to the extern (its callers need `ffi` in their effects too)"))
+    end
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(index.parameters, position)
+      if not isForeignParameter(index, parameter)
+        reportForeign(edit index, parameter.node, parameter.valueType)
+      end
+    end
+    if not isForeignReturn(index, row.valueType)
+      reportForeign(edit index, row.node, row.valueType)
+    end
+    checkStatusWidth(edit index, row)
+  end
+
+  function reportForeign(edit index: FlatIndex, node: Int, valueType: Int) effects [alloc]
+  do
+    let message = "type `" + formatType(index.types, valueType) + "` is not C-ABI safe in extern `" + siteName(index) + "`"
+    reportNode(edit index, stageWellFormed(), Note(node, message, ""))
+  end
+
+  -- The runtime calls for fibers, scopes and channels (`runtime/c_shim/spur_runtime_fiber.h`), for the
+  -- standard library and tests to declare. Pointers are `Int` in SPUR, or a `Scope`, and each may wait or reach
+  -- another thread, so it has to declare `concurrent`.
+  function fiberExterns() returns String effects [alloc]
+  do
+    var table = "\nspur_runtime_chan_clone_sender(read Int) returns Int\nspur_runtime_chan_close_receiver(read Int) returns Unit\nspur_runtime_chan_close_sender(read Int) returns Unit\nspur_runtime_chan_drop(read Int) returns Unit\n"
+    table = table + "spur_runtime_chan_new_plain(read Int) returns Int\nspur_runtime_chan_new(read Int) returns Int\nspur_runtime_chan_recv(read Int, edit Int) returns Int\nspur_runtime_chan_recv(read Int, read Int) returns Int\nspur_runtime_chan_send(read Int, read Int) returns Int\n"
+    table = table + "spur_runtime_fiber_current() returns Int\nspur_runtime_fiber_is_cancelled() returns Int\nspur_runtime_fiber_park() returns Unit\nspur_runtime_fiber_sleep_ms(read Int) returns Int\nspur_runtime_fiber_spawn(read Int, read Int, read Int) returns Int\n"
+    table = table + "spur_runtime_fiber_wake(read Int) returns Unit\nspur_runtime_fiber_yield() returns Unit\nspur_runtime_sched_init(read Int) returns Unit\nspur_runtime_sched_shutdown() returns Unit\n"
+    table = table + "spur_runtime_scope_cancel(edit Scope) returns Unit\nspur_runtime_scope_cancel(read Int) returns Unit\nspur_runtime_scope_enter() returns Int\nspur_runtime_scope_exit(read Int) returns Int\nspur_runtime_select(read Int, read Int) returns Int\n"
+    table = table + "spur_runtime_share_promote(read Int) returns Int\nspur_runtime_worker_drain_remote() returns Unit\nspur_runtime_worker_register() returns Unit\n"
+    return table
+  end
+
+  -- The runtime calls for sleeps, sockets and name lookups (`runtime/c_shim/spur_runtime_reactor.h`). A host
+  -- is a `String`. A failed receive gives `Bytes` without a value, and `spur_runtime_net_last_error` why.
+  function reactorExterns() returns String effects [alloc]
+  do
+    var table = "\nspur_runtime_net_close(read Int) returns Int\nspur_runtime_net_last_error() returns Int\nspur_runtime_reactor_shutdown() returns Unit\n"
+    table = table + "spur_runtime_tcp_accept(read Int, read Int) returns Int\nspur_runtime_tcp_connect(read String, read Int, read Int) returns Int\nspur_runtime_tcp_listen(read String, read Int) returns Int\n"
+    table = table + "spur_runtime_tcp_local_port(read Int) returns Int\nspur_runtime_tcp_read(read Int, read Int, read Int) returns Bytes\nspur_runtime_tcp_write(read Int, read Bytes, read Int) returns Int\n"
+    table = table + "spur_runtime_udp_bind(read String, read Int) returns Int\nspur_runtime_udp_local_port(read Int) returns Int\nspur_runtime_udp_recv(read Int, read Int, read Int) returns Bytes\n"
+    return table + "spur_runtime_udp_send_to(read Int, read String, read Int, read Bytes) returns Int\n"
+  end
+
+  -- Whether a source may declare this call of the fiber runtime. Those for sockets also need `net`, and
+  -- `alloc` if they return new bytes.
+  function isConcurrentExtern(effectBits: Int, written: String) returns Bool effects [alloc]
+  do
+    if effectBits & concurrentBit() == 0
+      return false
+    end
+    if containsText(fiberExterns(), written)
+      return true
+    end
+    let needed = if endsWith(written, " returns Bytes\n")
+      networkBit() | allocationBit()
+    else
+      networkBit()
+    end
+    return effectBits & needed == needed and containsText(reactorExterns(), written)
+  end
+
+  -- Internal `spur_runtime_*` linkage names are permitted strictly by explicit verified `SourceOrigin`
+  -- provenance (never relative user file paths spoofing `tests/`, `runtime/`, or `stdlib/`).
+  function isTrustedRuntimeNamespace(index: FlatIndex, row: DeclarationRow) returns Bool effects [alloc]
+  do
+    let origin = fileOriginOf(index, index.site.file)
+    if origin == OriginUser
+      return false
+    end
+    var current = pathParent(index, row.path)
+    if current == 0
+      return origin == OriginCompilerInternal
+    end
+    while pathParent(index, current) != 0
+      current = pathParent(index, current)
+    end
+    let root = symbolName(index, pathSymbol(index, current))
+    return match origin
+      case OriginUser
+        false
+      case OriginStdlib
+        root == "stdlib"
+      case OriginCompilerRuntime
+        root == "runtime"
+      case OriginRuntimeAbi
+        root == "runtime"
+      case OriginCompilerInternal
+        root == "runtime" or root == "stdlib" or root == "backends" or root == "tests" or root == "shell"
+    end
+  end
+
+  -- The runtime calls that a source may declare itself.
+  function isRuntimeExtern(index: FlatIndex, row: DeclarationRow, name: String) returns Bool effects [alloc]
+  do
+    let allowed = "\nspur_runtime_live_allocations() returns Int\nspur_runtime_pool_drop(read Int) returns Int\nspur_runtime_bytes_drop(read Bytes) returns Int\nspur_runtime_hash_init() returns UInt64\nspur_runtime_hash_mix(read UInt64, read Int) returns UInt64\nspur_runtime_dec_hash(read UInt64, read Decimal) returns UInt64\n"
+    let needsHeap = name == "spur_runtime_pool_drop" or name == "spur_runtime_bytes_drop"
+    if needsHeap and declaredEffects(index, row) & 1 == 0
+      return false
+    end
+    let written = "\n" + signatureText(index, row) + "\n"
+    return containsText(allowed, written) or isConcurrentExtern(declaredEffects(index, row), written)
+  end
+
+  function isForeignInteger(id: Int) returns Bool
+  do
+    return isIntegerScalar(id) and scalarWidth(id) <= 64
+  end
+
+  -- Numbers, `Bool`, and arrays, records and plain choices of those. `depth` stops recursive types.
+  function isForeignPlain(index: FlatIndex, id: Int, depth: Int) returns Bool
+  do
+    if depth > 32
+      return false
+    end
+    let peeled = peeledType(index, id)
+    if peeled < scalarTypeCount()
+      return isForeignInteger(peeled) or peeled == typeBool() or peeled >= typeFloat() and peeled <= typeFloat64()
+    end
+    let row = typeAt(index.types, peeled)
+    if rowKind(row) == kindArrayType()
+      return isForeignPlain(index, row.first, depth + 1)
+    end
+    let declared = declaredOf(index.types, peeled)
+    if row.second != 0 or declared.flowCount != 0
+      return false
+    end
+    let run = frontend::flat_check::program::storedFields(index, listGet(index.declarations, declared.declaration))
+    if declared.kind == declaredChoice()
+      return run.count == 0
+    end
+    if declared.kind != declaredRecord()
+      return false
+    end
+    for position in run.first..run.first + run.count
+      if not isForeignPlain(index, listGet(index.fields, position).valueType, depth + 2)
+        return false
+      end
+    end
+    return true
+  end
+
+  function isForeignParameter(index: FlatIndex, parameter: ParameterRow) returns Bool
+  do
+    let peeled = peeledType(index, parameter.valueType)
+    if peeled == typeStringSlice()
+      return parameter.mode != 1
+    end
+    if kindOf(index.types, peeled) == kindSliceType()
+      return parameter.mode != 1 and isForeignPlain(index, typeAt(index.types, peeled).first, 1)
+    end
+    return isForeignPlain(index, peeled, 0)
+  end
+
+  function isForeignReturn(index: FlatIndex, id: Int) returns Bool
+  do
+    let peeled = peeledType(index, id)
+    let row = typeAt(index.types, peeled)
+    if rowKind(row) == kindOptionType()
+      return isForeignPlain(index, row.first, 1)
+    end
+    if rowKind(row) == kindResultType()
+      return isForeignPlain(index, row.first, 1) and isForeignInteger(peeledType(index, row.second))
+    end
+    return peeled == typeUnit() or isForeignPlain(index, peeled, 1)
+  end
+
+  -- C returns the status of a `Result` as `int32_t`.
+  function checkStatusWidth(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
+  do
+    let returned = typeAt(index.types, peeledType(index, row.valueType))
+    if rowKind(returned) != kindResultType()
+      return
+    end
+    let failure = peeledType(index, returned.second)
+    if isForeignInteger(failure) and (failure >= typeUInt8() or scalarWidth(failure) < 32)
+      let message = "`Result` error type `" + formatType(index.types, failure) + "` of extern function `" + siteName(index) + "` cannot hold its C `int32_t` status"
+      reportNode(edit index, stageWellFormed(), Note(row.node, message, "declare the error type as `Int32` (or `Int64` / `Int`)"))
+    end
+  end
+end

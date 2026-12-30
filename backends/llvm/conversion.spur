@@ -1,0 +1,339 @@
+namespace backends.llvm.conversion
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  function unwrapSecret(valueType: MirType) returns MirType effects [alloc]
+  do
+    return match valueType
+      case MirTypeSecret(inner)
+        unwrapSecret(unbox(inner))
+      else
+        valueType
+    end
+  end
+
+  function llvmSigned(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        mirIntegerSigned(width)
+      case MirTypeSecret(inner)
+        llvmSigned(unbox(inner))
+      else
+        false
+    end
+  end
+
+  function llvmBits(valueType: MirType) returns Int
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        mirIntegerBits(width) as Int
+      case MirTypeBool
+        1
+      case MirTypeSecret(inner)
+        llvmBits(unbox(inner))
+      else
+        64
+    end
+  end
+
+  function floating(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeFloat32
+        true
+      case MirTypeFloat64
+        true
+      case MirTypeSecret(inner)
+        floating(unbox(inner))
+      else
+        false
+    end
+  end
+
+  function llvmInteger(value: Int128) returns String effects [alloc]
+  do
+    if value < 0
+      return "-" + unsignedText((-(value + 1)) as UInt128 + 1)
+    end
+    return unsignedText(value as UInt128)
+  end
+
+  -- LLVM spells both floating formats as exact binary64 hexadecimal constants.
+  function llvmDouble(value: Float64) returns String effects [alloc]
+  do
+    if value != value
+      return "0x7FF8000000000000"
+    end
+    var magnitude = value
+    var sign = 0
+    if value < 0.0
+      magnitude = -value
+      sign = 2048
+    end
+    if magnitude == 0.0
+      return "0.0"
+    end
+    var exponent = 1023
+    while magnitude >= 2.0 and exponent < 2047
+      magnitude = magnitude / 2.0
+      exponent = exponent + 1
+    end
+    while magnitude < 1.0 and exponent > 1
+      magnitude = magnitude * 2.0
+      exponent = exponent - 1
+    end
+    if exponent == 2047
+      magnitude = 1.0
+    end
+    if magnitude < 1.0
+      exponent = 0
+    else
+      magnitude = magnitude - 1.0
+    end
+    let header = exponent + sign
+    var result = "0x" + hexDigitChar(header / 256) + hexDigitChar(header / 16) + hexDigitChar(header)
+    for index in 0..13
+      magnitude = magnitude * 16.0
+      let digit = magnitude as Int
+      result = result + hexDigitChar(digit)
+      magnitude = magnitude - digit as Float64
+    end
+    return result
+  end
+
+  -- Round a Float64 literal to IEEE-754 binary32 and spell it as an LLVM binary64 hex constant.
+  function llvmFloat(value: Float64) returns String effects [alloc]
+  do
+    if value != value
+      return "0x7FF8000000000000"
+    end
+    var magnitude = value
+    var sign = 0
+    if value < 0.0
+      magnitude = -value
+      sign = 2048
+    end
+    if magnitude == 0.0
+      return "0.0"
+    end
+    var exponent = 1023
+    while magnitude >= 2.0 and exponent < 2047
+      magnitude = magnitude / 2.0
+      exponent = exponent + 1
+    end
+    while magnitude < 1.0 and exponent > 1
+      magnitude = magnitude * 2.0
+      exponent = exponent - 1
+    end
+    var expUnbiased = exponent - 1023
+    if exponent == 2047 or expUnbiased > 127
+      if sign > 0
+        return "0xFFF0000000000000"
+      end
+      return "0x7FF8000000000000"
+    end
+    if expUnbiased < -126
+      if expUnbiased < -150
+        if sign > 0
+          return "-0.0"
+        end
+        return "0.0"
+      end
+      var scaledSubnormal = magnitude
+      var steps = 23 + expUnbiased + 126
+      while steps > 0
+        scaledSubnormal = scaledSubnormal * 2.0
+        steps = steps - 1
+      end
+      while steps < 0
+        scaledSubnormal = scaledSubnormal / 2.0
+        steps = steps + 1
+      end
+      var subnormalMantissa = scaledSubnormal as Int
+      let subnormalFraction = scaledSubnormal - subnormalMantissa as Float64
+      if subnormalFraction > 0.5 or subnormalFraction == 0.5 and subnormalMantissa % 2 == 1
+        subnormalMantissa = subnormalMantissa + 1
+      end
+      if subnormalMantissa == 0
+        if sign > 0
+          return "-0.0"
+        end
+        return "0.0"
+      end
+      var exact = subnormalMantissa as Float64
+      for index in 0..149
+        exact = exact / 2.0
+      end
+      if sign > 0
+        exact = -exact
+      end
+      return llvmDouble(exact)
+    end
+    let scaled = (magnitude - 1.0) * 8388608.0
+    var mantissa = scaled as Int
+    let frac = scaled - mantissa as Float64
+    if frac > 0.5 or frac == 0.5 and mantissa % 2 == 1
+      mantissa = mantissa + 1
+    end
+    if mantissa == 8388608
+      mantissa = 0
+      expUnbiased = expUnbiased + 1
+      if expUnbiased > 127
+        if sign > 0
+          return "0xFFF0000000000000"
+        end
+        return "0x7FF8000000000000"
+      end
+    end
+    let header = expUnbiased + 1023 + sign
+    let top24 = mantissa * 2
+    return "0x" + hexDigitChar(header / 256) + hexDigitChar(header / 16) + hexDigitChar(header) + hexDigitChar(top24 / 1048576) + hexDigitChar(top24 / 65536) + hexDigitChar(top24 / 4096) + hexDigitChar(top24 / 256) + hexDigitChar(top24 / 16) + hexDigitChar(top24) + "0000000"
+  end
+
+  function integerResize(edit builder: LlvmBuilder, value: LlvmValue, target: MirType) returns String effects [alloc]
+  do
+    if llvmBits(value.valueType) == llvmBits(target)
+      return value.operand
+    end
+    var operation = "zext "
+    if llvmSigned(value.valueType)
+      operation = "sext "
+    end
+    if llvmBits(target) < llvmBits(value.valueType)
+      operation = "trunc "
+    end
+    return registerValue(edit builder, operation + typed(value) + " to " + llvmType(target))
+  end
+
+  function extendedInteger(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    var operation = "zext "
+    if llvmSigned(value.valueType)
+      operation = "sext "
+    end
+    return registerValue(edit builder, operation + typed(value) + " to i129")
+  end
+
+  function floatRangeFailure(edit builder: LlvmBuilder, value: LlvmValue, target: MirType) returns String effects [alloc]
+  do
+    var operand = value.operand
+    if unwrapSecret(value.valueType) == MirTypeFloat32
+      operand = registerValue(edit builder, "fpext float " + operand + " to double")
+    end
+    let integral = registerValue(edit builder, "call double @llvm.trunc.f64(double " + operand + ")")
+    var bits = llvmBits(target)
+    if llvmSigned(target)
+      bits = bits - 1
+    end
+    var limit = 1.0
+    while bits > 0
+      limit = limit * 2.0
+      bits = bits - 1
+    end
+    var lower = "0.0"
+    if llvmSigned(target)
+      lower = llvmDouble(-limit)
+    end
+    let below = registerValue(edit builder, "fcmp ult double " + integral + ", " + lower)
+    let above = registerValue(edit builder, "fcmp uge double " + integral + ", " + llvmDouble(limit))
+    return registerValue(edit builder, "or i1 " + below + ", " + above)
+  end
+
+  function numericCast(edit builder: LlvmBuilder, value: LlvmValue, target: MirType) returns String effects [alloc]
+  do
+    let sourceType = unwrapSecret(value.valueType)
+    let targetType = unwrapSecret(target)
+    if sourceType == targetType
+      return value.operand
+    end
+    let conversion = typed(value) + " to " + llvmType(targetType)
+    if floating(targetType)
+      if sourceType == MirTypeFloat32 or sourceType == MirTypeFloat64
+        let floatKind = llvmType(sourceType)
+        var integerKind = "i64"
+        var quietMask = "2251799813685248"
+        var floatOperation = "fptrunc "
+        if sourceType == MirTypeFloat32
+          integerKind = "i32"
+          quietMask = "4194304"
+          floatOperation = "fpext "
+        end
+        let unordered = registerValue(edit builder, "fcmp uno " + floatKind + " " + value.operand + ", " + value.operand)
+        let rawBits = registerValue(edit builder, "bitcast " + floatKind + " " + value.operand + " to " + integerKind)
+        let quietBits = registerValue(edit builder, "or " + integerKind + " " + rawBits + ", " + quietMask)
+        let quietValue = registerValue(edit builder, "bitcast " + integerKind + " " + quietBits + " to " + floatKind)
+        let safeOperand = registerValue(edit builder, "select i1 " + unordered + ", " + floatKind + " " + quietValue + ", " + floatKind + " " + value.operand)
+        return registerValue(edit builder, floatOperation + floatKind + " " + safeOperand + " to " + llvmType(targetType))
+      end
+      var operation = "uitofp "
+      if llvmSigned(sourceType)
+        operation = "sitofp "
+      end
+      return registerValue(edit builder, operation + conversion)
+    end
+    if floating(sourceType)
+      let failure = floatRangeFailure(edit builder, value, targetType)
+      trapWhen(edit builder, failure, 3)
+      if llvmSigned(targetType)
+        return registerValue(edit builder, "fptosi " + conversion)
+      end
+      return registerValue(edit builder, "fptoui " + conversion)
+    end
+
+    -- One extra bit makes signed and unsigned 128-bit round trips comparable.
+    let narrowed = integerResize(edit builder, value, targetType)
+    let original = extendedInteger(edit builder, value)
+    let restored = extendedInteger(edit builder, LlvmValue(targetType, narrowed))
+    let failed = registerValue(edit builder, "icmp ne i129 " + original + ", " + restored)
+    trapWhen(edit builder, failed, 3)
+    return narrowed
+  end
+
+  function llvmCast(edit builder: LlvmBuilder, value: LlvmValue, target: MirType) returns String effects [alloc]
+  do
+    let sourceType = unwrapSecret(value.valueType)
+    let targetType = unwrapSecret(target)
+    if sourceType == targetType
+      return value.operand
+    end
+    if targetType == MirTypeDecimal
+      var source = MirTypeInteger(MirInt64)
+      var symbol = "spur_runtime_dec_from_int"
+      if not llvmSigned(sourceType)
+        source = MirTypeInteger(MirUInt64)
+        symbol = "spur_runtime_dec_from_u64"
+      end
+      if floating(sourceType)
+        source = MirTypeFloat64
+        symbol = "spur_runtime_dec_from_f64"
+      end
+      let converted = numericCast(edit builder, value, source)
+      let result = emitInvocation(edit builder, "i64", symbol + "(" + llvmType(source) + " " + converted + ")")
+      checkSticky(edit builder)
+      return result
+    end
+    if sourceType == MirTypeDecimal
+      var source = MirTypeInteger(MirInt64)
+      var symbol = "spur_runtime_dec_to_int"
+      if not llvmSigned(targetType)
+        source = MirTypeInteger(MirUInt64)
+        symbol = "spur_runtime_dec_to_u64"
+      end
+      if floating(targetType)
+        source = MirTypeFloat64
+        symbol = "spur_runtime_dec_to_f64"
+      end
+      let result = emitInvocation(edit builder, llvmType(source), symbol + "(" + typed(value) + ")")
+      checkSticky(edit builder)
+      return numericCast(edit builder, LlvmValue(source, result), targetType)
+    end
+    return numericCast(edit builder, value, targetType)
+  end
+end

@@ -1,0 +1,423 @@
+namespace ir.fir_blocks
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use ir::fir_types
+
+  use util::text
+
+  use ir::fir_operations
+
+  use ir::arith_origin
+
+  use ir::fir_expression
+
+  choice FirStep
+    BindStep(bindings: FirSeq<FirBinding>, value: FirExpression)
+    GuardStep(site: UInt32, predicate: FirExpression, fault: TrapCode)
+  end
+
+  choice BlockExit
+    FunctionExit
+    BranchExit(state: FirSeq<FirBinding>)
+    LoopExit(state: FirSeq<FirBinding>)
+  end
+
+  private record FirLoopInput
+    statements: MirSeq<MirStatement>
+    state: FirSeq<FirBinding>
+    temps: MirSeq<TempOrigin>
+  end
+
+  private record FirBlockInput
+    statements: MirSeq<MirStatement>
+    exit: BlockExit
+    temps: MirSeq<TempOrigin>
+  end
+
+  function visibleState(locals: FirSeq<FirBinding>) returns FirSeq<FirBinding> effects [alloc]
+  do
+    var cursor = locals
+    var names: List<String> = listNew()
+    var ordered: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let name = unbox(head).hint
+          if name != "" and not listHas(names, name)
+            ordered = FirCons(head, own(ordered))
+            listPush(edit names, name)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ordered
+  end
+
+  function stateValues(edit context: FirContext, bindings: FirSeq<FirBinding>) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    var cursor = bindings
+    var reverse: FirSeq<FirExpression> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let value = readVariable(edit context, unbox(head).hint)
+          reverse = FirCons(own(value), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function rebindState(edit context: FirContext, bindings: FirSeq<FirBinding>) returns FirSeq<FirBinding> effects [alloc]
+  do
+    var cursor = bindings
+    var reverse: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let current = unbox(head)
+          let binding = newBinding(edit context, current.hint, current.valueType)
+          reverse = FirCons(own(binding), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function packValues(values: FirSeq<FirExpression>) returns FirExpression effects [alloc]
+  do
+    match values
+      case FirNil
+        return FirExpressionLiteral(FirLiteralUnit)
+      case FirCons(head, tail)
+        match unbox(tail)
+          case FirNil
+            return unbox(head)
+          else
+            return FirExpressionTuple(values)
+        end
+    end
+  end
+
+  function applySteps(steps: FirSeq<FirStep>, endValue: FirExpression) returns FirExpression effects [alloc]
+  do
+    var cursor = steps
+    var value = endValue
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match unbox(head)
+            case BindStep(bindings, expression)
+              value = FirExpressionLet(bindings, own(expression), own(value))
+            case GuardStep(site, condition, fault)
+              value = FirExpressionCheck(site, own(condition), fault, own(value))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return value
+  end
+
+  function firPattern(edit context: FirContext, pattern: MirPattern) returns FirPattern effects [alloc]
+  do
+    return match pattern
+      case MirPatternWildcard
+        FirPatternWildcard
+      case MirPatternBool(flag)
+        FirPatternBool(flag)
+      case MirPatternInteger(value)
+        FirPatternInteger(value)
+      case MirPatternVariant(name, tag, bindings)
+        var cursor = bindings
+        var reverse: FirSeq<FirPatternBinding> = FirNil
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let member = unbox(head)
+              let valueType = firType(edit context, member.valueType)
+              let binding = newBinding(edit context, member.local, valueType)
+              reverse = FirCons(own(FirPatternBinding(member.field, binding)), own(reverse))
+              cursor = unbox(tail)
+          end
+        end
+        FirPatternVariant(name, tag, orderedFir(reverse))
+    end
+  end
+
+  -- `break` and `continue` hand back the state of the loop around them, at any
+  -- depth of branches.
+  private function firLoopBody(edit context: FirContext, input: FirLoopInput) returns FirExpression effects [alloc]
+  do
+    let enclosing = context.loop
+    context.loop = Some(input.state)
+    let body = firBlockWithTemps(edit context, FirBlockInput(input.statements, LoopExit(input.state), input.temps))
+    context.loop = enclosing
+    return body
+  end
+
+  private function loopSignal(edit context: FirContext, signal: FirPrimitive) returns FirExpression effects [alloc]
+  do
+    match context.loop
+      case Some(state)
+        return FirExpressionPrimitive(signal, oneOperand(packValues(stateValues(edit context, state))))
+      case None
+        listPush(edit context.errors, "break or continue outside a loop")
+        return FirExpressionLiteral(FirLiteralUnit)
+    end
+  end
+
+  -- @sace-calls firLoopBody
+  function firControl(edit context: FirContext, statement: MirStatement, temps: MirSeq<TempOrigin>) returns FirStep
+    effects [alloc]
+  do
+    let outer = context.locals
+    let state = visibleState(outer)
+    var value = FirExpressionLiteral(FirLiteralUnit)
+    match statement
+      case MirIf(condition, positive, negative)
+        let predicate = firExpressionWithTemps(edit context, condition, temps)
+        let thenValue = firBlockWithTemps(edit context, FirBlockInput(positive, BranchExit(state), temps))
+        context.locals = outer
+        let elseValue = firBlockWithTemps(edit context, FirBlockInput(negative, BranchExit(state), temps))
+        value = FirExpressionIfThenElse(own(predicate), own(thenValue), own(elseValue))
+      case MirMatch(scrutinee, arms)
+        let subject = firExpressionWithTemps(edit context, scrutinee, temps)
+        var cursor = arms
+        var reverse: FirSeq<FirArm> = FirNil
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              context.locals = outer
+              let arm = unbox(head)
+              let pattern = firPattern(edit context, arm.pattern)
+              let armTemps = rememberPatternOrigins(temps, arm.pattern)
+              let body = firBlockWithTemps(edit context, FirBlockInput(arm.body, BranchExit(state), armTemps))
+              reverse = FirCons(own(FirArm(pattern, body)), own(reverse))
+              cursor = unbox(tail)
+          end
+        end
+        value = FirExpressionMatch(own(subject), orderedFir(reverse))
+      case MirWhile(condition, statements)
+        let initial = stateValues(edit context, state)
+        let parameters = rebindState(edit context, state)
+        let predicate = firExpressionWithTemps(edit context, condition, temps)
+        let promise = loopPromise(edit context, statements)
+        let body = firLoopBody(edit context, FirLoopInput(statements, state, temps))
+        value = FirExpressionWhile(own(predicate), promise.invariants, FirNil, promise.measure, own(body), parameters, initial)
+      case MirForRange(name, valueType, start, finish, statements)
+        let first = firExpressionWithTemps(edit context, start, temps)
+        let last = firExpressionWithTemps(edit context, finish, temps)
+        let initial = stateValues(edit context, state)
+        let parameters = rebindState(edit context, state)
+        let concrete = firType(edit context, valueType)
+        let binder = newBinding(edit context, name, concrete)
+        let loopTemps = rememberForOrigin(temps, ForOrigin(name, start, finish))
+        let body = firLoopBody(edit context, FirLoopInput(statements, state, loopTemps))
+        value = FirExpressionForRange(binder, own(first), own(last), FirNil, FirNil, parameters, initial, own(body))
+      else
+        listPush(edit context.errors, "unsupported FIR control transfer")
+    end
+    context.locals = outer
+    return BindStep(rebindState(edit context, state), value)
+  end
+
+  function bindValue(edit context: FirContext, place: MirPlace, value: FirExpression) returns FirStep effects [alloc]
+  do
+    var cursor = place
+    var updated = value
+    while true
+      match cursor
+        case PlaceLocal(name, source)
+          let valueType = firType(edit context, source)
+          let binding = newBinding(edit context, name, valueType)
+          return BindStep(FirCons(own(binding), own(FirNil)), updated)
+        case PlaceField(base, field, _)
+          let parent = unbox(base)
+          let oldValue = placeValue(edit context, parent)
+          updated = FirExpressionWith(own(oldValue), field, own(updated))
+          cursor = parent
+      end
+    end
+    return BindStep(FirNil, updated)
+  end
+
+  function placeValue(edit context: FirContext, place: MirPlace) returns FirExpression effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        readVariable(edit context, name)
+      case PlaceField(base, field, _)
+        FirExpressionField(own(placeValue(edit context, unbox(base))), field)
+    end
+  end
+
+  function firStep(edit context: FirContext, statement: MirStatement, temps: MirSeq<TempOrigin>) returns FirStep
+    effects [alloc]
+  do
+    match statement
+      case MirLet(name, source, expression)
+        let value = firExpressionWithTemps(edit context, expression, temps)
+        return bindValue(edit context, PlaceLocal(name, source), value)
+      case MirAssign(place, expression)
+        let value = firExpressionWithTemps(edit context, expression, temps)
+        return bindValue(edit context, place, value)
+      case MirArraySet(place, index, expression)
+        let array = placeValue(edit context, place)
+        let offset = firExpressionWithTemps(edit context, index, temps)
+        let value = firExpressionWithTemps(edit context, expression, temps)
+        let arguments: FirSeq<FirExpression> = FirCons(own(array), own(twoOperands(offset, value)))
+        let updated = FirExpressionPrimitive(FirPrimitiveArraySet, arguments)
+        let source = match place
+          case PlaceLocal(_, valueType)
+            valueType
+          case PlaceField(_, _, valueType)
+            valueType
+        end
+        match source
+          case MirTypeArray(_, length)
+            let valid = FirExpressionPrimitive(FirPrimitiveIndexValid(length), oneOperand(offset))
+            let checked = checkedValue(edit context, CheckInput(SiteArrayBounds, Bounds, valid), updated)
+            return bindValue(edit context, place, checked)
+          else
+            listPush(edit context.errors, "unsupported sequence assignment")
+            return BindStep(FirNil, updated)
+        end
+      case MirExpressionStatement(expression)
+        let value = firExpressionWithTemps(edit context, expression, temps)
+        let concrete = firType(edit context, expression.valueType)
+        let binding = newBinding(edit context, "", concrete)
+        return BindStep(FirCons(own(binding), own(FirNil)), value)
+      case MirTrapIf(condition, code, _)
+        let kind = match code
+          case Assert
+            SiteAssert
+          case Contract
+            SiteContract
+          else
+            listPush(edit context.errors, "runtime trap in proof MIR")
+            SiteRuntime
+        end
+        let failed = firExpressionWithTemps(edit context, condition, temps)
+        let valid = FirExpressionPrimitive(FirPrimitiveNot, oneOperand(failed))
+        return GuardStep(recordSite(edit context, kind), valid, code)
+      else
+        return firControl(edit context, statement, temps)
+    end
+  end
+
+  -- What a function hands back: its result, then the final value of every
+  -- `edit` parameter. A return at any depth packs the same shape.
+  function functionResult(edit context: FirContext, returned: FirExpression) returns FirExpression effects [alloc]
+  do
+    let edits = context.edits
+    return packValues(FirCons(own(returned), own(stateValues(edit context, edits))))
+  end
+
+  function finishBlock(edit context: FirContext, exit: BlockExit, value: Option<FirExpression>) returns FirExpression
+    effects [alloc]
+  do
+    match exit
+      case FunctionExit
+        let returned = unwrapOr(value, FirExpressionLiteral(FirLiteralUnit))
+        return FirExpressionReturn(own(functionResult(edit context, returned)))
+      case BranchExit(state)
+        match value
+          case Some(returned)
+            return FirExpressionReturn(own(functionResult(edit context, returned)))
+          case None
+            return packValues(stateValues(edit context, state))
+        end
+      case LoopExit(state)
+        match value
+          case Some(returned)
+            return FirExpressionPrimitive(FirPrimitiveLoopReturn, oneOperand(functionResult(edit context, returned)))
+          case None
+            return FirExpressionPrimitive(FirPrimitiveLoopNext, oneOperand(packValues(stateValues(edit context, state))))
+        end
+    end
+  end
+
+  -- @sace-calls loopSignal
+  private function firBlockWithTemps(edit context: FirContext, input: FirBlockInput) returns FirExpression effects [alloc]
+  do
+    var cursor = input.statements
+    let exit = input.exit
+    var steps: FirSeq<FirStep> = FirNil
+    var temps = input.temps
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          match statement
+            case MirReturn(value)
+              var returned = FirExpressionLiteral(FirLiteralUnit)
+              match value
+                case Some(expression)
+                  match threadEditCall(edit context, EditCallInput(expression, ""), edit steps)
+                    case Some(resultBinding)
+                      returned = FirExpressionVariable(resultBinding.variableId)
+                    case None
+                      returned = firExpressionWithTemps(edit context, expression, temps)
+                  end
+                case None
+              end
+              return applySteps(steps, finishBlock(edit context, exit, Some(returned)))
+            case MirBreak
+              return applySteps(steps, loopSignal(edit context, FirPrimitiveLoopBreak))
+            case MirContinue
+              return applySteps(steps, loopSignal(edit context, FirPrimitiveLoopNext))
+            case MirLet(name, _, expression)
+              let nextTemps = rememberTempOrigin(temps, name, expression)
+              match threadEditCall(edit context, EditCallInput(expression, name), edit steps)
+                case Some(_)
+                case None
+                  steps = FirCons(own(firStep(edit context, statement, temps)), own(steps))
+              end
+              temps = nextTemps
+            case MirAssign(place, expression)
+              match threadEditCall(edit context, EditCallInput(expression, ""), edit steps)
+                case Some(resultBinding)
+                  steps = FirCons(own(bindValue(edit context, place, FirExpressionVariable(resultBinding.variableId))), own(steps))
+                case None
+                  steps = FirCons(own(firStep(edit context, statement, temps)), own(steps))
+              end
+            case MirExpressionStatement(expression)
+              match threadEditCall(edit context, EditCallInput(expression, ""), edit steps)
+                case Some(_)
+                case None
+                  steps = FirCons(own(firStep(edit context, statement, temps)), own(steps))
+              end
+            else
+              steps = FirCons(own(firStep(edit context, statement, temps)), own(steps))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return applySteps(steps, finishBlock(edit context, exit, None))
+  end
+
+  function firBlock(edit context: FirContext, statements: MirSeq<MirStatement>, exit: BlockExit) returns FirExpression
+    effects [alloc]
+  do
+    return firBlockWithTemps(edit context, FirBlockInput(statements, exit, MirNil))
+  end
+end

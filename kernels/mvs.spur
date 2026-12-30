@@ -1,0 +1,403 @@
+namespace kernels.mvs
+  -- ROLE: Wired decision API (frontend/flat_check/{mvs_*,linear_joins,closure_captures}.spur) + bounded 2-binding proof model.
+  choice AccessMode
+    ModeRead
+    ModeEdit
+    ModeTake
+  end
+
+  choice JoinVerdict
+    JoinLive
+    JoinMoved
+    JoinRejectPartialConsume
+  end
+
+  choice BindingMutability
+    BindingImmutable
+    BindingMutable
+  end
+
+  choice OwnershipKind
+    OwnershipOwned
+    OwnershipRead
+    OwnershipEdit
+    OwnershipTake
+  end
+
+  record PlaceBinding
+    mutability: BindingMutability
+    ownership: OwnershipKind
+  end
+
+  choice PlaceVerdict
+    VerdictAllow
+    VerdictRejectImmutable
+    VerdictRejectBorrowedTake
+  end
+
+  function wellFormedBinding(binding: PlaceBinding) returns Bool
+    ensures result == (binding.ownership == OwnershipOwned or binding.ownership == OwnershipRead and binding.mutability == BindingImmutable or binding.ownership == OwnershipEdit and binding.mutability == BindingMutable or binding.ownership == OwnershipTake and binding.mutability == BindingImmutable)
+  do
+    return binding.ownership == OwnershipOwned or binding.ownership == OwnershipRead and binding.mutability == BindingImmutable or binding.ownership == OwnershipEdit and binding.mutability == BindingMutable or binding.ownership == OwnershipTake and binding.mutability == BindingImmutable
+  end
+
+  -- Representation-independent place-access decision shared by the live checker and Lean proofs.
+  function decidePlaceAccess(binding: PlaceBinding, request: AccessMode) returns PlaceVerdict
+    ensures request == ModeRead implies result == VerdictAllow
+    ensures request == ModeEdit and binding.mutability == BindingMutable and (binding.ownership == OwnershipOwned or binding.ownership == OwnershipEdit) implies result == VerdictAllow
+    ensures request == ModeEdit and (binding.mutability == BindingImmutable or binding.ownership == OwnershipRead or binding.ownership == OwnershipTake) implies result == VerdictRejectImmutable
+    ensures request == ModeTake and (binding.ownership == OwnershipOwned or binding.ownership == OwnershipTake) implies result == VerdictAllow
+    ensures request == ModeTake and (binding.ownership == OwnershipRead or binding.ownership == OwnershipEdit) implies result == VerdictRejectBorrowedTake
+  do
+    if request == ModeRead
+      return VerdictAllow
+    else if request == ModeEdit and binding.mutability == BindingMutable and (binding.ownership == OwnershipOwned or binding.ownership == OwnershipEdit)
+      return VerdictAllow
+    else if request == ModeEdit
+      return VerdictRejectImmutable
+    else if binding.ownership == OwnershipOwned or binding.ownership == OwnershipTake
+      return VerdictAllow
+    end
+    return VerdictRejectBorrowedTake
+  end
+
+  law placeAccessRules(mutability: BindingMutability, ownership: OwnershipKind)
+    ensures decidePlaceAccess(PlaceBinding(mutability, ownership), ModeRead) == VerdictAllow
+    ensures decidePlaceAccess(PlaceBinding(BindingImmutable, ownership), ModeEdit) == VerdictRejectImmutable
+    ensures decidePlaceAccess(PlaceBinding(BindingMutable, OwnershipOwned), ModeEdit) == VerdictAllow and decidePlaceAccess(PlaceBinding(BindingMutable, OwnershipEdit), ModeEdit) == VerdictAllow
+    ensures decidePlaceAccess(PlaceBinding(BindingMutable, OwnershipRead), ModeEdit) == VerdictRejectImmutable and decidePlaceAccess(PlaceBinding(BindingMutable, OwnershipTake), ModeEdit) == VerdictRejectImmutable
+    ensures decidePlaceAccess(PlaceBinding(mutability, OwnershipRead), ModeTake) == VerdictRejectBorrowedTake and decidePlaceAccess(PlaceBinding(mutability, OwnershipEdit), ModeTake) == VerdictRejectBorrowedTake
+    ensures decidePlaceAccess(PlaceBinding(mutability, OwnershipOwned), ModeTake) == VerdictAllow and decidePlaceAccess(PlaceBinding(mutability, OwnershipTake), ModeTake) == VerdictAllow
+  end
+
+  record PlacePath
+    depth: Int
+    root: Int
+    firstField: Int
+    secondField: Int
+  end
+
+  record PlaceAccess
+    path: PlacePath
+    mode: AccessMode
+  end
+
+  function pathValid(path: PlacePath) returns Bool
+  do
+    return path.depth >= 1 and path.depth <= 3 and path.root >= 0 and path.firstField >= 0 and path.secondField >= 0 and (path.depth >= 2 or path.firstField == 0) and (path.depth == 3 or path.secondField == 0)
+  end
+
+  function pathsOverlap(leftPath: PlacePath, rightPath: PlacePath) returns Bool
+    ensures result == (leftPath.root == rightPath.root and (leftPath.depth == 1 or rightPath.depth == 1 or leftPath.firstField == rightPath.firstField and (leftPath.depth == 2 or rightPath.depth == 2 or leftPath.secondField == rightPath.secondField)))
+  do
+    return leftPath.root == rightPath.root and (leftPath.depth == 1 or rightPath.depth == 1 or leftPath.firstField == rightPath.firstField and (leftPath.depth == 2 or rightPath.depth == 2 or leftPath.secondField == rightPath.secondField))
+  end
+
+  function accessConflict(leftAccess: PlaceAccess, rightAccess: PlaceAccess) returns Bool
+    ensures result == (pathsOverlap(leftAccess.path, rightAccess.path) and (leftAccess.mode != ModeRead or rightAccess.mode != ModeRead))
+  do
+    return pathsOverlap(leftAccess.path, rightAccess.path) and (leftAccess.mode != ModeRead or rightAccess.mode != ModeRead)
+  end
+
+  function takePathValid(path: PlacePath) returns Bool
+    ensures result == (pathValid(path) and path.depth == 1)
+  do
+    return path.depth == 1 and pathValid(path)
+  end
+
+  record BranchMove
+    isMust: Bool
+    movedThen: Bool
+    movedElse: Bool
+  end
+
+  function joinLinearBranch(branch: BranchMove) returns JoinVerdict
+    ensures result == JoinRejectPartialConsume == (branch.isMust and branch.movedThen != branch.movedElse)
+    ensures result == JoinLive == (not branch.movedThen and not branch.movedElse)
+    ensures result == JoinMoved == (branch.movedThen and branch.movedElse or not branch.isMust and branch.movedThen != branch.movedElse)
+  do
+    if branch.isMust and branch.movedThen != branch.movedElse
+      return JoinRejectPartialConsume
+    else if branch.movedThen or branch.movedElse
+      return JoinMoved
+    end
+    return JoinLive
+  end
+
+  law pathsOverlapReflexiveSymmetric(leftPath: PlacePath, rightPath: PlacePath)
+    ensures pathsOverlap(leftPath, leftPath)
+    ensures pathsOverlap(leftPath, rightPath) == pathsOverlap(rightPath, leftPath)
+  end
+
+  law disjointFieldsNeverConflict(leftPath: PlacePath, leftMode: AccessMode, rightPath: PlacePath, rightMode: AccessMode)
+    requires leftPath.depth >= 2 and rightPath.depth >= 2
+    requires leftPath.firstField != rightPath.firstField
+    ensures not accessConflict(PlaceAccess(path: leftPath, mode: leftMode), PlaceAccess(path: rightPath, mode: rightMode))
+  end
+
+  law readsNeverConflict(leftPath: PlacePath, rightPath: PlacePath)
+    ensures not accessConflict(PlaceAccess(path: leftPath, mode: ModeRead), PlaceAccess(path: rightPath, mode: ModeRead))
+  end
+
+  law prefixEditAlwaysConflicts(leftPath: PlacePath, leftMode: AccessMode, rightPath: PlacePath, rightMode: AccessMode)
+    requires leftMode != ModeRead
+    ensures pathsOverlap(leftPath, rightPath) implies accessConflict(PlaceAccess(path: leftPath, mode: leftMode), PlaceAccess(path: rightPath, mode: rightMode))
+    ensures leftPath.root == rightPath.root and leftPath.depth == 1 implies accessConflict(PlaceAccess(path: leftPath, mode: leftMode), PlaceAccess(path: rightPath, mode: rightMode))
+  end
+
+  law mustPartialBranchRejected(movedThen: Bool)
+    ensures joinLinearBranch(BranchMove(true, movedThen, not movedThen)) == JoinRejectPartialConsume
+    ensures joinLinearBranch(BranchMove(true, movedThen, movedThen)) != JoinRejectPartialConsume
+    ensures joinLinearBranch(BranchMove(false, movedThen, not movedThen)) == JoinMoved
+  end
+
+  choice BindState
+    BindUninit
+    BindLive
+    BindEdit
+    BindMoved
+  end
+
+  choice StepKind
+    StepApply
+    StepBlock
+    StepSkip
+  end
+
+  -- Two bindings (`readers` = live read borrows) plus witness flags for Quint non-vacuity.
+  record MvsState
+    bindState0: BindState
+    isMust0: Bool
+    readers0: Int
+    bindState1: BindState
+    isMust1: Bool
+    readers1: Int
+    edited: Bool
+    consumed: Bool
+    blocked: Bool
+  end
+
+  record Slot
+    bindState: BindState
+    isMust: Bool
+    readers: Int
+  end
+
+  record MvsFlags
+    edited: Bool
+    consumed: Bool
+  end
+
+  function slotInvariant(bindState: BindState, isMust: Bool, readers: Int) returns Bool
+  do
+    return readers >= 0 and readers <= 4 and (bindState == BindLive or readers == 0) and (bindState != BindUninit or not isMust)
+  end
+
+  function invariantAll(state: MvsState) returns Bool
+  do
+    return slotInvariant(state.bindState0, state.isMust0, state.readers0) and slotInvariant(state.bindState1, state.isMust1, state.readers1)
+  end
+
+  -- Scope exit drops both bindings: no borrow may be live and no `must` value unconsumed.
+  function canScopeExit(state: MvsState) returns Bool
+    ensures result == (not (state.isMust0 and state.bindState0 != BindMoved) and not (state.isMust1 and state.bindState1 != BindMoved) and state.readers0 == 0 and state.readers1 == 0 and state.bindState0 != BindEdit and state.bindState1 != BindEdit)
+  do
+    return not (state.isMust0 and state.bindState0 != BindMoved) and not (state.isMust1 and state.bindState1 != BindMoved) and state.readers0 == 0 and state.readers1 == 0 and state.bindState0 != BindEdit and state.bindState1 != BindEdit
+  end
+
+  law liveMustBlocksScopeExit(state: MvsState)
+    requires state.isMust0
+    requires state.bindState0 == BindLive
+    ensures not canScopeExit(state)
+  end
+
+  law liveMustSlot1BlocksScopeExit(state: MvsState)
+    requires state.isMust1
+    requires state.bindState1 == BindLive
+    ensures not canScopeExit(state)
+  end
+
+  function slotOf(state: MvsState, slot: Int) returns Slot
+    ensures slot == 0 implies result.bindState == state.bindState0 and result.isMust == state.isMust0 and result.readers == state.readers0
+    ensures slot != 0 implies result.bindState == state.bindState1 and result.isMust == state.isMust1 and result.readers == state.readers1
+  do
+    if slot == 0
+      return Slot(state.bindState0, state.isMust0, state.readers0)
+    end
+    return Slot(state.bindState1, state.isMust1, state.readers1)
+  end
+
+  function putSlot(state: MvsState, slot: Int, contents: Slot) returns MvsState
+    ensures slot == 0 implies result.bindState0 == contents.bindState and result.isMust0 == contents.isMust and result.readers0 == contents.readers
+    ensures slot == 0 implies result.bindState1 == state.bindState1 and result.isMust1 == state.isMust1 and result.readers1 == state.readers1
+    ensures slot != 0 implies result.bindState1 == contents.bindState and result.isMust1 == contents.isMust and result.readers1 == contents.readers
+    ensures slot != 0 implies result.bindState0 == state.bindState0 and result.isMust0 == state.isMust0 and result.readers0 == state.readers0
+    ensures result.edited == state.edited and result.consumed == state.consumed and result.blocked == state.blocked
+  do
+    var updated = state
+    if slot == 0
+      updated.bindState0 = contents.bindState
+      updated.isMust0 = contents.isMust
+      updated.readers0 = contents.readers
+      return updated
+    end
+    updated.bindState1 = contents.bindState
+    updated.isMust1 = contents.isMust
+    updated.readers1 = contents.readers
+    return updated
+  end
+
+  function withFlags(state: MvsState, flags: MvsFlags) returns MvsState
+    ensures result.bindState0 == state.bindState0 and result.isMust0 == state.isMust0 and result.readers0 == state.readers0
+    ensures result.bindState1 == state.bindState1 and result.isMust1 == state.isMust1 and result.readers1 == state.readers1
+    ensures result.edited == flags.edited and result.consumed == flags.consumed and result.blocked == state.blocked
+  do
+    var updated = state
+    updated.edited = flags.edited
+    updated.consumed = flags.consumed
+    return updated
+  end
+
+  function block(state: MvsState) returns MvsState
+    ensures result.bindState0 == state.bindState0 and result.isMust0 == state.isMust0 and result.readers0 == state.readers0 and result.blocked
+    ensures result.bindState1 == state.bindState1 and result.isMust1 == state.isMust1 and result.readers1 == state.readers1
+    ensures result.edited == state.edited and result.consumed == state.consumed
+  do
+    var updated = state
+    updated.blocked = true
+    return updated
+  end
+
+  -- `let`: a fresh or moved-out name binds; shadowing an unconsumed `must` value is rejected.
+  function bindStep(bindState: BindState, isMust: Bool) returns StepKind
+    ensures result == StepApply == (bindState == BindUninit or bindState == BindMoved)
+    ensures result == StepBlock == (isMust and (bindState == BindLive or bindState == BindEdit))
+  do
+    if bindState == BindUninit or bindState == BindMoved
+      return StepApply
+    else if isMust
+      return StepBlock
+    end
+    return StepSkip
+  end
+
+  -- `read` adds a reader (cap 4), `edit`/`take` need none; edit-borrowed or moved = rejected.
+  function accessStep(bindState: BindState, readers: Int, mode: AccessMode) returns StepKind
+    ensures result == StepApply == (bindState == BindLive and (mode == ModeRead and readers < 4 or mode != ModeRead and readers == 0))
+    ensures result == StepBlock == (bindState == BindEdit or bindState == BindMoved or mode != ModeRead and bindState == BindLive and readers != 0)
+  do
+    if bindState == BindLive and (mode == ModeRead and readers < 4 or mode != ModeRead and readers == 0)
+      return StepApply
+    else if bindState == BindEdit or bindState == BindMoved or mode != ModeRead and bindState == BindLive and readers != 0
+      return StepBlock
+    end
+    return StepSkip
+  end
+
+  law editAndReadMutuallyExclusive(bindState: BindState, isMust: Bool, readers: Int)
+    ensures slotInvariant(BindEdit, isMust, readers) implies readers == 0
+    ensures readers != 0 implies accessStep(bindState, readers, ModeEdit) != StepApply
+    ensures accessStep(BindEdit, readers, ModeRead) == StepBlock
+  end
+
+  law movedNeverBorrowed(isMust: Bool, readers: Int, mode: AccessMode)
+    ensures accessStep(BindMoved, readers, mode) == StepBlock
+    ensures bindStep(BindMoved, isMust) == StepApply
+  end
+
+  function stepTo(state: MvsState, kind: StepKind, successor: MvsState) returns MvsState
+    ensures kind == StepApply implies result == successor
+    ensures kind == StepBlock implies result == block(state)
+    ensures kind == StepSkip implies result == state
+  do
+    if kind == StepApply
+      return successor
+    else if kind == StepBlock
+      return block(state)
+    end
+    return state
+  end
+
+  function initialState() returns MvsState
+    ensures invariantAll(result) and canScopeExit(result)
+    ensures not result.edited and not result.consumed and not result.blocked
+  do
+    return MvsState(BindUninit, false, 0, BindUninit, false, 0, false, false, false)
+  end
+
+  function bindVariable(state: MvsState, slot: Int, isMust: Bool) returns MvsState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result)
+    ensures bindStep(slotOf(state, slot).bindState, slotOf(state, slot).isMust) == StepApply implies result == putSlot(state, slot, Slot(BindLive, isMust, 0))
+    ensures bindStep(slotOf(state, slot).bindState, slotOf(state, slot).isMust) == StepBlock implies result == block(state)
+    ensures bindStep(slotOf(state, slot).bindState, slotOf(state, slot).isMust) == StepSkip implies result == state
+  do
+    let current = slotOf(state, slot)
+    return stepTo(state, bindStep(current.bindState, current.isMust), putSlot(state, slot, Slot(BindLive, isMust, 0)))
+  end
+
+  function beginRead(state: MvsState, slot: Int) returns MvsState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result)
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeRead) == StepApply implies result == putSlot(state, slot, Slot(BindLive, slotOf(state, slot).isMust, slotOf(state, slot).readers + 1))
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeRead) == StepBlock implies result == block(state)
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeRead) == StepSkip implies result == state
+  do
+    let current = slotOf(state, slot)
+    return stepTo(state, accessStep(current.bindState, current.readers, ModeRead), putSlot(state, slot, Slot(BindLive, current.isMust, current.readers + 1)))
+  end
+
+  function endRead(state: MvsState, slot: Int) returns MvsState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result)
+    ensures slotOf(state, slot).bindState == BindLive and slotOf(state, slot).readers > 0 implies result == putSlot(state, slot, Slot(BindLive, slotOf(state, slot).isMust, slotOf(state, slot).readers - 1))
+    ensures slotOf(state, slot).bindState != BindLive or slotOf(state, slot).readers == 0 implies result == state
+  do
+    let current = slotOf(state, slot)
+    if current.bindState == BindLive and current.readers > 0
+      return putSlot(state, slot, Slot(BindLive, current.isMust, current.readers - 1))
+    end
+    return state
+  end
+
+  function beginEdit(state: MvsState, slot: Int) returns MvsState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result)
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeEdit) == StepApply implies result == withFlags(putSlot(state, slot, Slot(BindEdit, slotOf(state, slot).isMust, 0)), MvsFlags(edited: true, consumed: state.consumed))
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeEdit) == StepBlock implies result == block(state)
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeEdit) == StepSkip implies result == state
+  do
+    let current = slotOf(state, slot)
+    return stepTo(state, accessStep(current.bindState, current.readers, ModeEdit), withFlags(putSlot(state, slot, Slot(BindEdit, current.isMust, 0)), MvsFlags(edited: true, consumed: state.consumed)))
+  end
+
+  function endEdit(state: MvsState, slot: Int) returns MvsState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result)
+    ensures slotOf(state, slot).bindState == BindEdit implies result == putSlot(state, slot, Slot(BindLive, slotOf(state, slot).isMust, 0))
+    ensures slotOf(state, slot).bindState != BindEdit implies result == state
+  do
+    let current = slotOf(state, slot)
+    if current.bindState == BindEdit
+      return putSlot(state, slot, Slot(BindLive, current.isMust, 0))
+    end
+    return state
+  end
+
+  function takeMove(state: MvsState, slot: Int) returns MvsState
+    requires slot == 0 or slot == 1
+    requires invariantAll(state)
+    ensures invariantAll(result)
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeTake) == StepApply implies result == withFlags(putSlot(state, slot, Slot(BindMoved, slotOf(state, slot).isMust, 0)), MvsFlags(edited: state.edited, consumed: state.consumed or slotOf(state, slot).isMust))
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeTake) == StepBlock implies result == block(state)
+    ensures accessStep(slotOf(state, slot).bindState, slotOf(state, slot).readers, ModeTake) == StepSkip implies result == state
+  do
+    let current = slotOf(state, slot)
+    return stepTo(state, accessStep(current.bindState, current.readers, ModeTake), withFlags(putSlot(state, slot, Slot(BindMoved, current.isMust, 0)), MvsFlags(edited: state.edited, consumed: state.consumed or current.isMust)))
+  end
+end

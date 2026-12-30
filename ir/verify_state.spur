@@ -1,0 +1,341 @@
+namespace ir.verify_state
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use kernels::mir_verify
+
+  use ir::slot_table
+
+  choice VerifyStage
+    StageLowered
+    StageElided
+    StageSecretLowered
+    StageCowLowered
+    StageOptimized
+    StageChecked
+  end
+
+  choice VerifyMode
+    VerifyDisabled
+    VerifyStandard
+    VerifyStrict
+  end
+
+  function parseVerifyMode(text: String, fallback: VerifyMode) returns VerifyMode
+  do
+    if text == "off" or text == "none" or text == "0"
+      return VerifyDisabled
+    else if text == "standard"
+      return VerifyStandard
+    else if text == "strict" or text == "all" or text == "1"
+      return VerifyStrict
+    end
+    return fallback
+  end
+
+  record MirRejection
+    stage: VerifyStage
+    functionName: String
+    span: Option<Span>
+    statementIndex: Int
+    error: MirCheckError
+  end
+
+  record MirVerifyReport
+    errors: List<MirRejection>
+  end
+
+  -- Which types a target has, asked of the kernel once instead of at every expression.
+  record AdmittedTypes
+    heap: Bool
+    wideInteger: Bool
+    doubleFloat: Bool
+    secret: Bool
+    checkedOperation: Bool
+  end
+
+  function admittedTypes(target: TargetCapabilities) returns AdmittedTypes
+  do
+    if target.hasHeap and target.hasInt128 and target.hasFloat64 and target.hasCheckedOperations and scrubsSecrets(target)
+      return AdmittedTypes(true, true, true, true, true)
+    end
+    var query = TargetOperationQuery(false, false, false, false, target.hasHeap, target.hasInt128, target.hasFloat64, target.hasCheckedOperations)
+    query.usesHeap = true
+    let heap = verifyTargetOperation(query).isValid
+    query.usesHeap = false
+    query.usesInt128 = true
+    let wideInteger = verifyTargetOperation(query).isValid
+    query.usesInt128 = false
+    query.usesFloat64 = true
+    let doubleFloat = verifyTargetOperation(query).isValid
+    query.usesFloat64 = false
+    query.usesCheckedOperation = true
+    let checkedOperation = verifyTargetOperation(query).isValid
+    return AdmittedTypes(heap, wideInteger, doubleFloat, scrubsSecrets(target), checkedOperation)
+  end
+
+  -- No type and no operation is beyond this target.
+  function admitsEverything(admitted: AdmittedTypes) returns Bool
+  do
+    return admitted.heap and admitted.wideInteger and admitted.doubleFloat and admitted.secret and admitted.checkedOperation
+  end
+
+  -- `slots` and `declared` serve one routine after another. `declared` remembers the last names that
+  -- the declarations confirmed, records in its first half and choices in the second.
+  record Verification
+    stage: VerifyStage
+    target: TargetCapabilities
+    functionName: String
+    span: Option<Span>
+    returnType: MirType
+    statementIndex: Int
+    signatures: ir::mir_util::MirNameIndex<MirExtern>
+    choices: ir::mir_util::MirNameIndex<MirChoiceDeclaration>
+    records: ir::mir_util::MirNameIndex<MirRecordDeclaration>
+    report: MirVerifyReport
+    admitted: AdmittedTypes
+    slots: SlotTable
+    declared: List<String>
+    seesSecrets: Bool
+    acceptsElidedRaw: Bool
+    requireExplicitHooks: Bool
+    sawRaw: Bool
+    sawEmptyMatch: Bool
+    hasManagedSlot: Bool
+  end
+
+  record DeclaredNames
+    signatures: ir::mir_util::MirNameIndex<MirExtern>
+    choices: ir::mir_util::MirNameIndex<MirChoiceDeclaration>
+    records: ir::mir_util::MirNameIndex<MirRecordDeclaration>
+  end
+
+  function newVerification(names: DeclaredNames, stage: VerifyStage, target: TargetCapabilities) returns Verification
+    effects [alloc]
+  do
+    var declared: List<String> = listNew()
+    for _ in 0..32
+      listPush(edit declared, "")
+    end
+    return Verification(
+      stage: stage,
+      target: target,
+      functionName: "",
+      span: None,
+      returnType: MirTypeUnit,
+      statementIndex: 0,
+      signatures: names.signatures,
+      choices: names.choices,
+      records: names.records,
+      report: MirVerifyReport(listNew()),
+      admitted: admittedTypes(target),
+      slots: newSlotTable(),
+      declared: declared,
+      seesSecrets: false,
+      acceptsElidedRaw: false,
+      requireExplicitHooks: true,
+      sawRaw: false,
+      sawEmptyMatch: false,
+      hasManagedSlot: false,
+    )
+  end
+
+  -- Only raw operations look for the guards that dominate them, and only the last stage allows those.
+  function tracksGuards(checks: Verification) returns Bool
+  do
+    return checks.stage == StageChecked and not checks.target.hasCheckedOperations
+  end
+
+  -- What a loop body must leave as it found it.
+  record LoopEntry
+    floor: Int
+    dropped: DropState
+    destroyed: DropState
+  end
+
+  -- What differs between the paths through one routine. The slots in scope are the same for all.
+  record LivePath
+    dropped: DropState
+    destroyed: DropState
+    reachable: Bool
+    loopEntry: Option<LoopEntry>
+    excluded: MirSeq<MirExpression>
+    pendingHookSlot: Int
+    pendingHookPayload: MirType
+  end
+
+  function emptyPath() returns LivePath effects [alloc]
+  do
+    return LivePath(noDrops(), noDrops(), true, None, MirNil, -1, MirTypeUnit)
+  end
+
+  function forkPath(path: LivePath) returns LivePath effects [alloc]
+  do
+    return LivePath(forkDrops(path.dropped), forkDrops(path.destroyed), path.reachable, path.loopEntry, path.excluded, path.pendingHookSlot, path.pendingHookPayload)
+  end
+
+  function modeMark(mode: MirParameterMode) returns Int
+  do
+    return match mode
+      case MirModeRead
+        slotRead()
+      case MirModeEdit
+        slotEdit()
+      case MirModeTake
+        slotTake()
+    end
+  end
+
+  function storageMark(valueType: MirType) returns Int
+  do
+    if heapStorage(valueType)
+      return slotHeap()
+    end
+    if secretStorage(valueType)
+      return slotSecret()
+    end
+    return 0
+  end
+
+  -- Adds a slot to a table and marks it live on the path in hand.
+  function bindSlot(edit table: SlotTable, edit path: LivePath, slot: SlotName) effects [alloc]
+  do
+    setDropped(edit path.dropped, table.count, false)
+    setDropped(edit path.destroyed, table.count, false)
+    pushSlot(edit table, slot.name, SlotEntry(0, 0, slot.marks, slot.valueType))
+  end
+
+  record SlotName
+    name: String
+    marks: Int
+    valueType: Int
+  end
+
+  record SlotLookup
+    index: Int
+    marks: Int
+    valueType: Int
+    dropped: Bool
+  end
+
+  function lookupSlot(table: SlotTable, path: LivePath, name: String) returns SlotLookup
+  do
+    let index = findSlot(table, name)
+    if index < 0
+      return SlotLookup(-1, slotRead(), -1, false)
+    end
+    let entry = listGet(table.entries, index)
+    return SlotLookup(index, entry.marks, entry.valueType, isDropped(path.dropped, index))
+  end
+
+  function slotMode(marks: Int) returns Int
+  do
+    return marks & 3
+  end
+
+  record Storage
+    name: String
+    valueType: MirType
+    mode: MirParameterMode
+  end
+
+  -- For the backends, which name the local behind a place.
+  function storageRoot(place: MirPlace) returns Storage effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, valueType)
+        return Storage(name, valueType, MirModeTake)
+      case PlaceField(base, _, _)
+        return storageRoot(unbox(base))
+    end
+  end
+
+  function storageType(place: MirPlace) returns MirType effects [alloc]
+  do
+    match place
+      case PlaceLocal(_, valueType)
+        return valueType
+      case PlaceField(_, _, valueType)
+        return valueType
+    end
+  end
+
+  function secretStorage(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeSecret(_)
+        return true
+      else
+        return false
+    end
+  end
+
+  function heapStorage(valueType: MirType) returns Bool
+  do
+    match valueType
+      case MirTypeOwn(_)
+        return true
+      case MirTypeContainer(name, _)
+        return name != "Id"
+      case MirTypeString
+        return true
+      case MirTypeBytes
+        return true
+      else
+        return false
+    end
+  end
+
+  private function hasGhostArms(arms: MirSeq<MirArm>) returns Bool effects [alloc]
+  do
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if hasGhostStatements(unbox(head).body)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function hasGhostStatements(statements: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          if ir::memory_operations::isGhostStatement(statement)
+            return true
+          end
+          let nested = match statement
+            case MirIf(_, thenBody, elseBody)
+              hasGhostStatements(thenBody) or hasGhostStatements(elseBody)
+            case MirWhile(_, body)
+              hasGhostStatements(body)
+            case MirForRange(_, _, _, _, body)
+              hasGhostStatements(body)
+            case MirMatch(_, arms)
+              hasGhostArms(arms)
+            else
+              false
+          end
+          if nested
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+end

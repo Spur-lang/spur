@@ -1,0 +1,336 @@
+namespace docgen.docgen_tests
+  use util::text
+
+  use diag::render
+
+  use docgen::driver
+
+  use docgen::extract
+
+  use docgen::render
+
+  private function sampleDocumentedSources() returns List<SourceFile> effects [alloc]
+  do
+    let source = "namespace physics.sim\n" + "  -- Gravitational constant in meters per second squared.\n" + "  const GRAVITY_SCALE: Int = 981\n\n" + "  -- Position and mass stored in GPU-compatible layout.\n" + "  gpu_layout record BodyUniform\n" + "    position: Vec4f\n" + "    velocity: Vec4f\n" + "  end\n\n" + "  -- Simulation step status.\n" + "  choice StepStatus\n" + "    StepReady\n" + "    StepFailed(reason: String)\n" + "  end\n\n" + "  -- Clamps a non-negative delta into a safe simulation step.\n" + "  function clampDelta(delta: Int, limit: Int) returns Int\n" + "    requires delta >= 0\n" + "    requires limit > 0\n" + "    ensures result >= 0\n" + "  do\n" + "    if delta > limit\n" + "      return limit\n" + "    end\n" + "    return delta\n" + "  end\n\n" + "  -- Allocates a printable summary label.\n" + "  function formatLabel(name: String) returns String effects [alloc]\n" + "  do\n" + "    return \"body:\" + name\n" + "  end\n\n" + "  -- Internal helper excluded from public docs.\n" + "  private function internalScratch() returns Int\n" + "  do\n" + "    return 0\n" + "  end\n\n" + "  -- Advances particle positions on the GPU.\n" + "  gpu compute(workgroup = (64, 1, 1)) function advanceBodies(uniforms: Uniform<BodyUniform>, edit output: StorageReadWrite<Vec4f>)\n" + "  do\n" + "    let body = uniformRead(uniforms)\n" + "    let lane = vec3uGet(globalInvocationId(), 0)\n" + "    storageWriteAt(edit output, lane, body.position)\n" + "  end\n" + "end\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("physics/sim.spur", source))
+    return files
+  end
+
+  private function findArtifact(artifacts: List<DocArtifact>, path: String) returns Option<String>
+  do
+    for index in 0..listLength(artifacts)
+      let artifact = listGet(artifacts, index)
+      if artifact.relativePath == path
+        return Some(artifact.content)
+      end
+    end
+    return None
+  end
+
+  test "docgen.extract captures doc comments contracts effects gpu stages records choices and consts" effects [alloc]
+  do
+    let site = extractDocumentation(sampleDocumentedSources(), defaultDocExtractOptions("Physics SDK"))
+    assert(not site.hasErrors)
+    assertEq(listLength(site.diagnostics), 0)
+    assertEq(listLength(site.modules), 1)
+    let module = listGet(site.modules, 0)
+    assertEq(module.name, "physics.sim")
+    assertEq(listLength(module.items), 6)
+    var sawClamp = false
+    var sawFormat = false
+    var sawGpu = false
+    var sawConst = false
+    var sawRecord = false
+    var sawChoice = false
+    for index in 0..listLength(module.items)
+      let item = listGet(module.items, index)
+      assert(item.shortName != "internalScratch")
+      if item.shortName == "clampDelta"
+        sawClamp = true
+        assertEq(item.kind, DocFunction)
+        assertEq(listLength(item.contracts), 3)
+        assert(containsText(listGet(item.contracts, 0), "requires delta >= 0"))
+        assert(containsText(listGet(item.contracts, 2), "ensures result >= 0"))
+        assert(containsText(item.docComment, "Clamps a non-negative delta"))
+      end
+      if item.shortName == "formatLabel"
+        sawFormat = true
+        assert(containsText(item.effectsLabel, "alloc"))
+      end
+      if item.shortName == "advanceBodies"
+        sawGpu = true
+        assertEq(item.kind, DocGpuStage)
+        assertEq(item.gpuStageLabel, "compute")
+        assert(containsText(item.signature, "gpu compute function advanceBodies"))
+      end
+      if item.shortName == "GRAVITY_SCALE"
+        sawConst = true
+        assertEq(item.kind, DocConst)
+      end
+      if item.shortName == "BodyUniform"
+        sawRecord = true
+        assertEq(item.kind, DocRecord)
+        assertEq(item.gpuStageLabel, "gpu_layout")
+      end
+      if item.shortName == "StepStatus"
+        sawChoice = true
+        assertEq(item.kind, DocChoice)
+      end
+    end
+    assert(sawClamp)
+    assert(sawFormat)
+    assert(sawGpu)
+    assert(sawConst)
+    assert(sawRecord)
+    assert(sawChoice)
+  end
+
+  test "docgen.render emits static HTML dark-light CSS Markdown and client-side search index" effects [alloc]
+  do
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "--title")
+    listPush(edit arguments, "Physics <SDK>")
+    listPush(edit arguments, "--format")
+    listPush(edit arguments, "all")
+    let outcome = executeDocCommand(arguments, sampleDocumentedSources())
+    assertEq(outcome.exitCode, 0)
+    assertEq(listLength(outcome.artifacts), 4)
+    let html = match findArtifact(outcome.artifacts, "index.html")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(html, "Physics &lt;SDK&gt;"))
+    assert(containsText(html, "spur-search"))
+    assert(containsText(html, "gpu:compute"))
+    assert(containsText(html, "requires delta &gt;= 0"))
+    let stylesheet = match findArtifact(outcome.artifacts, "style.css")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(stylesheet, "prefers-color-scheme: dark"))
+    let markdown = match findArtifact(outcome.artifacts, "API.md")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(markdown, "## Module `physics.sim`"))
+    assert(containsText(markdown, "ensures result >= 0"))
+    let searchJson = match findArtifact(outcome.artifacts, "search.json")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(searchJson, "\"name\":\"advanceBodies\""))
+    assert(containsText(searchJson, "\"gpuStage\":\"compute\""))
+  end
+
+  test "docgen.driver validates output formats and emits format-specific artifact sets" effects [alloc]
+  do
+    var htmlArguments: List<String> = listNew()
+    listPush(edit htmlArguments, "--format")
+    listPush(edit htmlArguments, "html")
+    let htmlOutcome = executeDocCommand(htmlArguments, sampleDocumentedSources())
+    assertEq(htmlOutcome.exitCode, 0)
+    assertEq(listLength(htmlOutcome.artifacts), 3)
+    var markdownArguments: List<String> = listNew()
+    listPush(edit markdownArguments, "--format")
+    listPush(edit markdownArguments, "markdown")
+    let markdownOutcome = executeDocCommand(markdownArguments, sampleDocumentedSources())
+    assertEq(markdownOutcome.exitCode, 0)
+    assertEq(listLength(markdownOutcome.artifacts), 1)
+    var invalidArguments: List<String> = listNew()
+    listPush(edit invalidArguments, "--format")
+    listPush(edit invalidArguments, "pdf")
+    let invalidOutcome = executeDocCommand(invalidArguments, sampleDocumentedSources())
+    assertEq(invalidOutcome.exitCode, 1)
+  end
+
+  test "docgen.render indexes contracts in search outputs and escapes raw html in markdown prose" effects [alloc]
+  do
+    var sources: List<SourceFile> = listNew()
+    let sample = "namespace demo.safe\n" + "  -- Comment with <tag> & \"quoted\" aé€😀 and inline `List<Int>`.\n" + "  function bounded(value: Int) returns Int\n" + "    requires value < 80\n" + "    ensures result <= 80\n" + "  do\n" + "    return value\n" + "  end\n" + "end\n"
+    listPush(edit sources, SourceFile("demo/safe.spur", sample))
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "--title")
+    listPush(edit arguments, "Safe <Docs>")
+    listPush(edit arguments, "--format")
+    listPush(edit arguments, "all")
+    let outcome = executeDocCommand(arguments, sources)
+    assertEq(outcome.exitCode, 0)
+    let html = match findArtifact(outcome.artifacts, "index.html")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(html, "data-search=\"demo::safe::bounded"))
+    assert(containsText(html, "requires value &lt; 80"))
+    let searchJson = match findArtifact(outcome.artifacts, "search.json")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(searchJson, "\"contracts\":[\"requires value < 80\",\"ensures result <= 80\"]"))
+    let markdown = match findArtifact(outcome.artifacts, "API.md")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(markdown, "# Safe &lt;Docs&gt;"))
+    assert(containsText(markdown, "&lt;tag&gt; & \"quoted\" aé€😀"))
+    assert(containsText(markdown, "`List<Int>`"))
+    assert(not containsText(markdown, "<tag>"))
+  end
+
+  test "docgen.extract preserves multiline contracts and generic type parameters across outputs" effects [alloc]
+  do
+    var sources: List<SourceFile> = listNew()
+    let sample = "namespace demo.generics\n" + "  record Box<item>\n" + "    value: item\n" + "  end\n\n" + "  choice Maybe<item>\n" + "    Present(value: item)\n" + "    Absent\n" + "  end\n\n" + "  function identity<item>(value: item) returns item\n" + "  do\n" + "    return value\n" + "  end\n\n" + "  function boundedAgain(number: Int) returns Int\n" + "    requires (number >= 0 and\n" + "      number < 100)\n" + "    ensures (result >= 0 and\n" + "      result <= 100)\n" + "  do\n" + "    return number\n" + "  end\n" + "end\n"
+    listPush(edit sources, SourceFile("demo/generics.spur", sample))
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "--format")
+    listPush(edit arguments, "all")
+    let outcome = executeDocCommand(arguments, sources)
+    assertEq(outcome.exitCode, 0)
+    let searchJson = match findArtifact(outcome.artifacts, "search.json")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(searchJson, "function identity<item>(value: item) returns item"))
+    assert(containsText(searchJson, "record Box<item>"))
+    assert(containsText(searchJson, "choice Maybe<item>"))
+    assert(containsText(searchJson, "requires (number >= 0 and number < 100)"))
+    assert(containsText(searchJson, "ensures (result >= 0 and result <= 100)"))
+    let markdown = match findArtifact(outcome.artifacts, "API.md")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(markdown, "function identity<item>(value: item) returns item"))
+    assert(containsText(markdown, "requires (number >= 0 and number < 100)"))
+    assert(containsText(markdown, "ensures (result >= 0 and result <= 100)"))
+    let html = match findArtifact(outcome.artifacts, "index.html")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(html, "function identity&lt;item&gt;(value: item) returns item"))
+    assert(containsText(html, "requires (number &gt;= 0 and number &lt; 100)"))
+    assert(containsText(html, "ensures (result &gt;= 0 and result &lt;= 100)"))
+    var bareSources: List<SourceFile> = listNew()
+    let bareCode = "namespace demo.bare\n  record Vault\n    publicId: Int\n    private secretKey: Int\n  end\n  function safeIncrement(value: Int) returns Int\n    requires value >= 0\n    return value + 1\n  end\n  function clampBare(value: Int) returns Int\n    requires value >= 0\n    if value > 10\n      return 10\n    end\n    return value\n  end\nend\n"
+    listPush(edit bareSources, SourceFile("demo/bare.spur", bareCode))
+    let bareSite = extractDocumentation(bareSources, defaultDocExtractOptions("Bare"))
+    assert(not bareSite.hasErrors)
+    let bareModule = listGet(bareSite.modules, 0)
+    var checkedVault = false
+    var checkedSafe = false
+    var checkedClamp = false
+    for itemIndex in 0..listLength(bareModule.items)
+      let item = listGet(bareModule.items, itemIndex)
+      if item.shortName == "Vault"
+        assert(containsText(item.signature, "publicId: Int"))
+        assert(not containsText(item.signature, "secretKey"))
+        assertEq(listLength(item.members), 1)
+        checkedVault = true
+      else if item.shortName == "safeIncrement"
+        assertEq(listLength(item.contracts), 1)
+        assertEq(listGet(item.contracts, 0), "requires value >= 0")
+        checkedSafe = true
+      else if item.shortName == "clampBare"
+        assertEq(listLength(item.contracts), 1)
+        assertEq(listGet(item.contracts, 0), "requires value >= 0")
+        checkedClamp = true
+      end
+    end
+    assert(checkedVault and checkedSafe and checkedClamp)
+  end
+
+  test "docgen.driver rejects syntax and check errors without emitting artifacts or prelude symbols" effects [alloc]
+  do
+    var syntaxSources: List<SourceFile> = listNew()
+    listPush(edit syntaxSources, SourceFile("bad/syntax.spur", "function identity<T>(value: T) returns T\ndo\n  return value\nend\n"))
+    let syntaxSite = extractDocumentation(syntaxSources, defaultDocExtractOptions("Broken"))
+    assert(syntaxSite.hasErrors)
+    assertEq(listLength(syntaxSite.modules), 0)
+    assert(listLength(syntaxSite.diagnostics) > 0)
+    let syntaxOutcome = executeDocCommand(listNew(), syntaxSources)
+    assertEq(syntaxOutcome.exitCode, 1)
+    assertEq(listLength(syntaxOutcome.artifacts), 0)
+    assertEq(listLength(syntaxOutcome.stdoutLines), 0)
+    assert(listLength(syntaxOutcome.stderrLines) > 0)
+    var checkSources: List<SourceFile> = listNew()
+    listPush(edit checkSources, SourceFile("bad/type.spur", "function wrongReturn() returns Int\ndo\n  return \"text\"\nend\n"))
+    let checkOutcome = executeDocCommand(listNew(), checkSources)
+    assertEq(checkOutcome.exitCode, 1)
+    assertEq(listLength(checkOutcome.artifacts), 0)
+    assert(listLength(checkOutcome.stderrLines) > 0)
+  end
+
+  test "docgen.driver emits compact 1-line AI symbol index with modes modifiers and exclude-tests" effects [alloc]
+  do
+    var sources = sampleDocumentedSources()
+    let extra = "namespace demo.linear\n" + "  -- Linear lease record.\n" + "  must c_layout record LeaseHandle\n" + "    slot: Int\n" + "  end\n" + "  compact record PackedPair\n" + "    first: Int\n" + "    second: Int\n" + "  end\n" + "  function closeLease(take lease: LeaseHandle) effects [io]\n" + "  do\n" + "    let LeaseHandle(slot) = take lease\n" + "    printInt(slot)\n" + "  end\n" + "end\n"
+    let testOnly = "namespace demo.tests\n  function helperOnlyInTests() returns Int\n  do\n    return 1\n  end\nend\n"
+    listPush(edit sources, SourceFile("demo/linear.spur", extra))
+    listPush(edit sources, SourceFile("demo/linear_tests.spur", testOnly))
+    listPush(edit sources, SourceFile("demo/tests.spur", testOnly))
+    var aiArguments: List<String> = listNew()
+    listPush(edit aiArguments, "--ai-index")
+    listPush(edit aiArguments, "--exclude-tests")
+    let outcome = executeDocCommand(aiArguments, sources)
+    assertEq(outcome.exitCode, 0)
+    assertEq(listLength(outcome.artifacts), 1)
+    let indexText = match findArtifact(outcome.artifacts, "SPUR_STDLIB_INDEX.md")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(indexText, "physics.sim::clampDelta | function clampDelta(read delta: Int, read limit: Int) returns Int effects none | requires delta >= 0; requires limit > 0; ensures result >= 0"))
+    assert(containsText(indexText, "physics.sim::formatLabel | function formatLabel(read name: String) returns String effects [alloc]"))
+    assert(containsText(indexText, "physics.sim::advanceBodies | gpu compute function advanceBodies(read uniforms: Uniform<physics::sim::BodyUniform>, edit output: StorageReadWrite<Vec4f>) returns Unit effects none"))
+    assert(containsText(indexText, "physics.sim::BodyUniform | gpu_layout record BodyUniform { position: Vec4f, velocity: Vec4f }"))
+    assert(containsText(indexText, "physics.sim::StepStatus | choice StepStatus = StepReady | StepFailed(reason: String)"))
+    assert(containsText(indexText, "physics.sim::GRAVITY_SCALE | const GRAVITY_SCALE: Int"))
+    assert(containsText(indexText, "demo.linear::LeaseHandle | must c_layout record LeaseHandle { slot: Int }"))
+    assert(containsText(indexText, "demo.linear::PackedPair | compact record PackedPair { first: Int, second: Int }"))
+    assert(containsText(indexText, "demo.linear::closeLease | function closeLease(take lease: demo::linear::LeaseHandle) returns Unit effects [io]"))
+    assert(not containsText(indexText, "internalScratch"))
+    assert(not containsText(indexText, "helperOnlyInTests"))
+    assert(not containsText(indexText, "Gravitational constant"))
+    var combinedArguments: List<String> = listNew()
+    listPush(edit combinedArguments, "--format")
+    listPush(edit combinedArguments, "markdown")
+    listPush(edit combinedArguments, "--ai-index")
+    let combined = executeDocCommand(combinedArguments, sampleDocumentedSources())
+    assertEq(combined.exitCode, 0)
+    assertEq(listLength(combined.artifacts), 2)
+    assert(isSome(findArtifact(combined.artifacts, "API.md")))
+    assert(isSome(findArtifact(combined.artifacts, "SPUR_STDLIB_INDEX.md")))
+  end
+end

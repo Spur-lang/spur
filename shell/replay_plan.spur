@@ -1,0 +1,193 @@
+namespace shell.replay_plan
+  use types::mir
+
+  use shell::itf_match
+
+  use util::text
+
+  use util::text_index
+
+  use frontend::flat::interner
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use shell::itf_replay
+
+  record PreparedReplay
+    document: JsonDocument
+    stateFields: List<String>
+    actions: List<ActionBinding>
+    invariants: List<String>
+  end
+
+  function compiledReplayPlan(prepared: PreparedReplay, module: MirModule) returns ReplayPlan effects [alloc]
+  do
+    return ReplayPlan(prepared.stateFields, prepared.actions, prepared.invariants, RecordSchema(module.records, module.choices, module.functions))
+  end
+
+  private function stateFieldNames(index: FlatIndex, stateType: Int) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    let declaration = declaredOf(index.types, stateType).declaration
+    let row = listGet(index.declarations, declaration)
+    if declarationKind(row) == declaredRecord()
+      for position in row.firstMember..row.firstMember + row.memberCount
+        listPush(edit names, symbolText(index.types.names, listGet(index.fields, position).symbol))
+      end
+    end
+    return names
+  end
+
+  -- `inv...(state) returns Bool`: what has to hold in every state of the trace.
+  private function isStateInvariant(index: FlatIndex, row: DeclarationRow, stateType: Int) returns Bool effects [alloc]
+  do
+    if row.memberCount != 1 or not sameType(index.types, row.valueType, typeBool())
+      return false
+    end
+    if not sameType(index.types, listGet(index.parameters, row.firstMember).valueType, stateType)
+      return false
+    end
+    return startsWith(symbolText(index.types.names, pathSymbol(index, row.path)), "inv")
+  end
+
+  private function isReplayable(row: DeclarationRow) returns Bool
+  do
+    let hidden = declarationHas(row, declarationDuplicate())
+    return declarationKind(row) == declaredFunction() and not hidden
+  end
+
+  private function stateInvariants(index: FlatIndex, stateType: Int) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if isReplayable(row) and isStateInvariant(index, row, stateType)
+        listPush(edit names, pathName(index.types, row.path, "::"))
+      end
+    end
+    return names
+  end
+
+  -- Every action but the first takes the state before it as its first parameter.
+  private function actionPicks(index: FlatIndex, row: DeclarationRow, initial: Bool) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    let first = if initial
+      row.firstMember
+    else
+      row.firstMember + 1
+    end
+    for position in first..row.firstMember + row.memberCount
+      listPush(edit names, symbolText(index.types.names, listGet(index.parameters, position).symbol))
+    end
+    return names
+  end
+
+  -- Adds the declaration of each function by its full name.
+  private function nameFunctions(index: FlatIndex, edit named: TextIndex) effects [alloc]
+  do
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if isReplayable(row)
+        let _ = indexFirstText(edit named, pathName(index.types, row.path, "::"), declaration)
+      end
+    end
+  end
+
+  -- The function an action calls. A trace may leave out the namespace when no other function has the name.
+  private function actionDeclaration(index: FlatIndex, edit named: TextIndex, name: String) returns Result<Int, String>
+    effects [alloc]
+  do
+    var found = textPosition(named, name)
+    if found >= 0
+      return Ok(found)
+    end
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if isReplayable(row) and symbolText(index.types.names, pathSymbol(index, row.path)) == name
+        if found >= 0
+          return Err("ambiguous replay action: " + name)
+        end
+        found = declaration
+      end
+    end
+    if found < 0
+      return Err("unknown replay action: " + name)
+    end
+    let _ = indexFirstText(edit named, name, found)
+    return Ok(found)
+  end
+
+  -- Resolve trace actions before lowering so the pipeline retains their invariant roots.
+  -- The prepared trace names every action in full.
+  -- @sace-calls actionDeclaration
+  -- @sace-calls nameFunctions
+  function prepareReplay(
+    index: FlatIndex,
+    source: String,
+    edit entries: List<String>
+  ) returns Result<PreparedReplay, String>
+    effects [alloc]
+  do
+    let document = parseJsonDoc(source, 0)
+    match document.error
+      case Some(failure)
+        return Err(failure.message)
+      case None
+    end
+    var nodes = document.nodes
+    let states = memberOf(nodes, 0, "states")
+    if states < 0 or listGet(nodes, states).kind != JsonArray
+      return Err("expected states array")
+    end
+    let steps = childrenOf(nodes, states)
+    if listLength(steps) == 0
+      return Err("empty trace")
+    end
+    var named = newTextIndex()
+    nameFunctions(index, edit named)
+    var stateType = typeUnit()
+    var actions: List<ActionBinding> = listNew()
+    for step in 0..listLength(steps)
+      let action = memberOf(nodes, listGet(steps, step), "mbt::actionTaken")
+      if action < 0 or listGet(nodes, action).kind != JsonString
+        return Err("step " + integerText(step) + ": invalid action")
+      end
+      var node = listGet(nodes, action)
+      let declaration = try actionDeclaration(index, edit named, node.text)
+      let row = listGet(index.declarations, declaration)
+      let name = pathName(index.types, row.path, "::")
+      node.text = name
+      listSet(edit nodes, action, node)
+      if listHas(entries, name)
+        continue
+      end
+      if step == 0
+        stateType = row.valueType
+      else if not sameType(index.types, stateType, row.valueType)
+        return Err("unexpected state type: " + name)
+      end
+      listPush(edit entries, name)
+      listPush(edit actions, ActionBinding(name, actionPicks(index, row, step == 0)))
+    end
+    let invariants = stateInvariants(index, stateType)
+    for position in 0..listLength(invariants)
+      listPush(edit entries, listGet(invariants, position))
+    end
+    return Ok(PreparedReplay(JsonDocument(nodes, None), stateFieldNames(index, stateType), actions, invariants))
+  end
+end

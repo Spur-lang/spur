@@ -1,0 +1,242 @@
+namespace pkg.manifest_tests
+  use types::span
+
+  use types::diag
+
+  use pkg::json_scan
+
+  use pkg::json_tree
+
+  use pkg::manifest_fields
+
+  use pkg::manifest_paths
+
+  use pkg::manifest_web
+
+  use pkg::manifest
+
+  use util::text
+
+  test "pkg.manifest_fields text predicates, sorted members, namespaces and digests" effects [alloc]
+  do
+    assert(isBlankText(" \t\n"))
+    assert(not isBlankText(" x "))
+    assert(hasControlChar("a\rb"))
+    assert(not hasControlChar("plain"))
+    assertEq(asciiLower("AbC9"), "abc9")
+    assert("a.b" < "a::b")
+    assert(not ("b" < "a"))
+    assertEq(listLength(splitText("a::::b", "::")), 3)
+    let doc = parseJsonDoc("{\"z\": 1, \"b\": 2, \"m\": 3}", 0)
+    let order = sortedMembers(doc.nodes, 0)
+    assertEq(listGet(doc.nodes, listGet(order, 0)).key, "b")
+    assertEq(listGet(doc.nodes, listGet(order, 2)).key, "z")
+    assertEq(listGet(doc.nodes, firstUnknownMember(doc.nodes, 0, "z")).key, "b")
+    match parseNamespaceSegments("acme.util")
+      case Ok(parts)
+        assertEq(joinText(parts, "::"), "acme::util")
+      case Err(_)
+        assert(false)
+    end
+    match parseNamespaceSegments("stdlib.fake")
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assertEq(message, "dependency namespace `stdlib.fake` cannot use reserved `stdlib` namespace")
+    end
+    match parseNamespaceSegments("a::b.c")
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assertEq(message, "dependency namespace `a::b.c` cannot mix `::` and `.` separators")
+    end
+    match parseNamespaceSegments("a.9x")
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assertEq(message, "invalid dependency namespace `a.9x`: segment `9x` must be an ASCII identifier")
+    end
+    let hex = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    match normalizeHexDigest(FieldText(raw: "sha256:" + hex, context: "sha256"))
+      case Ok(digest)
+        assertEq(digest, asciiLower(hex))
+      case Err(_)
+        assert(false)
+    end
+    match normalizeHexDigest(FieldText(raw: "abc", context: "content_key"))
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assertEq(message, "invalid `content_key` digest `abc`: expected 64 hex characters (optionally prefixed with `sha256:`)")
+    end
+  end
+
+  test "pkg.manifest_web GPU stage names round-trip" effects [alloc]
+  do
+    assertEq(gpuStageName(StageFragment), "fragment")
+    assert(parseGpuStage("points") == Some(StagePoints))
+    assert(parseGpuStage("library") == Some(StageLibrary))
+    assert(isNone(parseGpuStage("Fragment")))
+    let chunkEntries: List<String> = listNew()
+    let chunk = WebChunk(name: "island", source: "web/island.spur", entries: chunkEntries, memoryPages: Some(4))
+    assertEq(chunk.memoryPages, Some(4))
+  end
+
+  test "pkg.manifest schema records, target names and display label" effects [alloc]
+  do
+    var sources: List<String> = listNew()
+    listPush(edit sources, "src/main.spur")
+    var targets: List<ManifestTarget> = listNew()
+    listPush(edit targets, MtNative)
+    let emptyTexts: List<String> = listNew()
+    var dependencies: List<DependencyEntry> = listNew()
+    listPush(edit dependencies, DependencyEntry(
+      namespace: "acme::util",
+      rawKey: "acme.util",
+      path: "deps/util",
+      contentKey: None,
+      sha256: None,
+      span: dummySpan(),
+    ))
+    let manifest = PackageManifest(
+      name: "demo_app",
+      version: Some("1.2.3"),
+      sources: sources,
+      targets: targets,
+      entries: emptyTexts,
+      linkFlags: listClone(emptyTexts),
+      dependencies: dependencies,
+      web: None,
+      span: dummySpan(),
+    )
+    assertEq(displayLabel(manifest), "demo_app@1.2.3")
+    assertEq(targetName(listGet(manifest.targets, 0)), "native")
+    assertEq(targetName(MtC11), "c")
+    assertEq(listGet(manifest.dependencies, 0).namespace, "acme::util")
+    let result = ManifestResult(manifest: Some(manifest), diagnostics: listNew())
+    assertEq(listLength(result.diagnostics), 0)
+    assertEq(manifestFileName(), "spur.manifest.json")
+  end
+
+  function manifestError(source: String) returns String effects [alloc]
+  do
+    let result = parseManifestJson(source, 0)
+    if listLength(result.diagnostics) == 0
+      return ""
+    end
+    return listGet(result.diagnostics, 0).message
+  end
+
+  test "pkg.manifest parses the minimal Stage 0 dependency manifest" effects [alloc]
+  do
+    let result = parseManifestJson("{\"name\":\"util\",\"sources\":[\"src\"]}", 4)
+    assertEq(listLength(result.diagnostics), 0)
+    match result.manifest
+      case Some(manifest)
+        assertEq(manifest.name, "util")
+        assert(isNone(manifest.version))
+        assertEq(listLength(manifest.sources), 1)
+        assertEq(listGet(manifest.sources, 0), "src")
+        assertEq(listLength(manifest.targets), 0)
+        assertEq(listLength(manifest.dependencies), 0)
+        assert(isNone(manifest.web))
+        assertEq(displayLabel(manifest), "util")
+      case None
+        assert(false)
+    end
+  end
+
+  test "pkg.manifest parses the full Stage 0 demo_app fixture" effects [alloc]
+  do
+    let result = parseManifestJson("{\n  \"name\": \"demo_app\",\n  \"version\": \"1.2.3\",\n  \"sources\": [\"src/main.spur\"],\n  \"targets\": [\"native\", \"wasm\", \"c\", \"c11\", \"wgsl\"],\n  \"entries\": [\"entry\"],\n  \"link_flags\": [\"-lm\", \"vendor/libfoo.a\"],\n  \"dependencies\": {\n    \"math\": { \"path\": \"deps/math/lib.spur\" },\n    \"acme.util\": { \"path\": \"deps/util\", \"sha256\": \"sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789\" }\n  }\n}", 1)
+    assertEq(listLength(result.diagnostics), 0)
+    match result.manifest
+      case Some(manifest)
+        assertEq(displayLabel(manifest), "demo_app@1.2.3")
+        assertEq(listLength(manifest.targets), 4)
+        assert(listGet(manifest.targets, 0) == MtNative)
+        assert(listGet(manifest.targets, 2) == MtC11)
+        assert(listGet(manifest.targets, 3) == MtWgsl)
+        assertEq(listGet(manifest.entries, 0), "entry")
+        assertEq(listGet(manifest.linkFlags, 1), "vendor/libfoo.a")
+        assertEq(listLength(manifest.dependencies), 2)
+        let util = listGet(manifest.dependencies, 0)
+        assertEq(util.namespace, "acme::util")
+        assertEq(util.rawKey, "acme.util")
+        assertEq(util.path, "deps/util")
+        assertEq(unwrapOr(util.sha256, ""), "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        assert(isNone(util.contentKey))
+        assertEq(util.span.line as Int, 10)
+        assertEq(util.span.file as Int, 1)
+        assertEq(listGet(manifest.dependencies, 1).namespace, "math")
+      case None
+        assert(false)
+    end
+  end
+
+  test "pkg.manifest rejects the Stage 0 p2_manifest schema table" effects [alloc]
+  do
+    assertEq(manifestError("{\"sources\":[\"src/ok.spur\"]}"), "manifest missing valid non-empty string field `name`")
+    assertEq(manifestError("{\"name\":\"x\"}"), "manifest missing required field `sources`")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"src/ok.spur\"],\"bogus\":1}"), "unknown manifest field `bogus`")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"src/ok.spur\"],\"targets\":[\"quantum\"]}"), "unknown manifest target `quantum` (expected: native, wasm, c, wgsl)")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"src/ok.spur\"],\"dependencies\":{\"stdlib.fake\":{\"path\":\"src/ok.spur\"}}}"), "dependency namespace `stdlib.fake` cannot use reserved `stdlib` namespace")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"src/ok.spur\"],\"dependencies\":{\"m\":{\"path\":\"src/ok.spur\",\"extra\":true}}}"), "dependency `m` has unknown field `extra`")
+    assertEq(manifestError("{\"zeta\":1,\"alpha\":2,\"name\":\"x\",\"sources\":[\"a.spur\"]}"), "unknown manifest field `alpha`")
+    assertEq(manifestError("[]"), "manifest root must be a JSON object")
+    let result = parseManifestJson("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"bogus\":1}", 5)
+    let diagnostic = listGet(result.diagnostics, 0)
+    assert(isNone(result.manifest))
+    assertEq(diagnostic.code as Int, 6010)
+    assertEq(diagnostic.span.file as Int, 5)
+    assertEq(diagnostic.span.column as Int, 41)
+  end
+
+  test "pkg.manifest rejects invalid field types and values" effects [alloc]
+  do
+    assertEq(manifestError("{\"name\":5,\"sources\":[\"a.spur\"]}"), "manifest missing valid non-empty string field `name`")
+    assertEq(manifestError("{\"name\":\"a/b\",\"sources\":[\"a.spur\"]}"), "manifest missing valid non-empty string field `name`")
+    assertEq(manifestError("{\"name\":\"x\",\"version\":\"\",\"sources\":[\"a.spur\"]}"), "field `version` must be a non-empty string")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":\"src\"}"), "field `sources` must be an array of strings")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[1]}"), "`sources[0]` must be a string")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\",\" \"]}"), "`sources[1]` cannot be empty")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[]}"), "field `sources` must contain at least one source path")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"entries\":[true]}"), "`entries[0]` must be a string")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"link_flags\":[\"-Wl,-rpath\"]}"), "disallowed linker flag `-Wl,-rpath` (only `-l<safe_name>` or workspace-contained archive/object paths are allowed)")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":[]}"), "field `dependencies` must be a JSON object")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"m\":\"p\"}}"), "dependency `m` must be a JSON object")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"m\":{\"path\":\" \"}}}"), "dependency `m` missing non-empty string field `path`")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"m\":{\"path\":\"p\",\"sha256\":7}}}"), "dependency `m` field `sha256` must be a string")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"m\":{\"path\":\"p\",\"sha256\":\"zz\"}}}"), "dependency `m`: invalid `sha256` digest `zz`: expected 64 hex characters (optionally prefixed with `sha256:`)")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"a-b\":{\"path\":\"p\"}}}"), "invalid dependency namespace `a-b`: segment `a-b` must be an ASCII identifier")
+  end
+
+  test "pkg.manifest rejects duplicate dependency names and malformed JSON" effects [alloc]
+  do
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"a::b\":{\"path\":\"q\"},\"a.b\":{\"path\":\"p\"}}}"), "duplicate dependency namespace `a::b` (from `a::b`)")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"],\"dependencies\":{\"m\":{\"path\":\"p\"},\"m\":{\"path\":\"q\"}}}"), "invalid manifest JSON: duplicate JSON key `m`")
+    assertEq(manifestError("{\"name\":\"x\",\"name\":\"y\",\"sources\":[\"a.spur\"]}"), "invalid manifest JSON: duplicate JSON key `name`")
+    assertEq(manifestError("{\"name\":\"x\",}"), "invalid manifest JSON: trailing comma at line 1 column 13")
+    assertEq(manifestError(""), "invalid manifest JSON: EOF while parsing a value at line 1 column 0")
+    assertEq(manifestError("{\"name\":\"x\",\n \"sources\": ['a']}"), "invalid manifest JSON: expected value at line 2 column 14")
+    assertEq(manifestError("{\"name\":\"x\",\"sources\":[\"a.spur\"]} {}"), "invalid manifest JSON: trailing characters at line 1 column 34")
+    let result = parseManifestJson("{\"name\":\"x\",}", 2)
+    assertEq(listGet(result.diagnostics, 0).code as Int, 6001)
+    assertEq(listGet(result.diagnostics, 0).span.column as Int, 13)
+  end
+
+  -- serde_json positions: `\u` digits are consumed before validation, EOF is checked first, and
+  -- a consumed raw newline moves the error to `line + 1, column 0` (corpus-checked).
+  test "pkg.json_scan escape errors report serde_json line and column" effects [alloc]
+  do
+    assertEq(manifestError("{\"name\":\"\\u12g4\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: invalid escape at line 1 column 15")
+    assertEq(manifestError("{\"name\":\"\\u1g"), "invalid manifest JSON: EOF while parsing a string at line 1 column 13")
+    assertEq(manifestError("{\"name\":\"\\ud800\\n\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: unexpected end of hex escape at line 1 column 17")
+    assertEq(manifestError("{\"name\":\"\\ud800\\udcxz\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: invalid escape at line 1 column 21")
+    assertEq(manifestError("{\"name\":\"\\ud800x"), "invalid manifest JSON: unexpected end of hex escape at line 1 column 16")
+    assertEq(manifestError("{\"name\":\"\\u1\n23\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: invalid escape at line 2 column 2")
+    assertEq(manifestError("{\"name\":\"a\nb\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0")
+    assertEq(manifestError("{\"name\":\"\\ud800\nx\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: unexpected end of hex escape at line 2 column 0")
+    assertEq(manifestError("{\n\"name\":\"\\u12g4\",\"sources\":[\"src/ok.spur\"]}"), "invalid manifest JSON: invalid escape at line 2 column 14")
+  end
+end

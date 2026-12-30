@@ -1,0 +1,365 @@
+namespace prove.refined_params
+  use types::fir
+
+  use types::refined
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use ir::fir_types
+
+  use prove::refined_escape
+
+  use prove::refined_extract
+
+  use prove::refined_fields
+
+  use prove::refined_ids
+
+  use prove::refined_predicates
+
+  private record ChoiceAttachContext
+    program: CheckedFlatProgram
+    choiceDeclaration: FirChoiceDeclaration
+    choiceFields: List<ChoiceFieldRefinement>
+    parameterId: UInt32
+  end
+
+  private record RecordAttachContext
+    moduleValue: FirModule
+    program: CheckedFlatProgram
+    recordName: String
+    baseExpression: FirExpression
+    recordFields: List<RecordFieldRefinement>
+    escapedFields: List<EscapedFieldEntry>
+    depth: Int
+  end
+
+  private record ModuleAttachInput
+    moduleValue: FirModule
+    program: CheckedFlatProgram
+    table: SourceRefinementTable
+  end
+
+  private record ClauseAttachState
+    clauses: FirSeq<FirClause>
+    parameters: FirSeq<FirBinding>
+    nextIndex: UInt32
+    nextVariable: UInt32
+  end
+
+  -- Result of applying source-level refinements, including any predicates that could not be lowered.
+  record SourceRefinementResult
+    moduleValue: FirModule
+    skipped: List<String>
+  end
+
+  function syntheticClauseBase() returns UInt32
+  do
+    return 1000000 as UInt32
+  end
+
+  private function appendClause(clauses: FirSeq<FirClause>, clause: FirClause) returns FirSeq<FirClause> effects [alloc]
+  do
+    return match clauses
+      case FirNil
+        FirCons(own(clause), own(FirNil))
+      case FirCons(head, tail)
+        FirCons(head, own(appendClause(unbox(tail), clause)))
+    end
+  end
+
+  private function variantMatchArm(
+    edit state: ClauseAttachState,
+    variant: FirVariantDeclaration,
+    context: ChoiceAttachContext
+  ) returns Option<FirArm>
+    effects [alloc]
+  do
+    var hasRule = false
+    for index in 0..listLength(context.choiceFields)
+      let rule = listGet(context.choiceFields, index)
+      if rule.choiceName == context.choiceDeclaration.name and rule.variantName == variant.name
+        hasRule = true
+        break
+      end
+    end
+    if not hasRule
+      return None
+    end
+    var patternBindings: FirSeq<FirPatternBinding> = FirNil
+    var fieldVariableIds: List<UInt32> = listNew()
+    var fieldCursor = variant.fields
+    while true
+      match fieldCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let fieldEntry = unbox(head)
+          let freshId = state.nextVariable
+          state.nextVariable = state.nextVariable + 1 as UInt32
+          listPush(edit fieldVariableIds, freshId)
+          let binding = FirBinding(freshId, fieldEntry.valueType, fieldEntry.name)
+          patternBindings = FirCons(own(FirPatternBinding(fieldEntry.name, binding)), own(patternBindings))
+          fieldCursor = unbox(tail)
+      end
+    end
+    var combined: Option<FirExpression> = None
+    let emptyFields: List<String> = listNew()
+    for index in 0..listLength(context.choiceFields)
+      let rule = listGet(context.choiceFields, index)
+      if rule.choiceName == context.choiceDeclaration.name and rule.variantName == variant.name and rule.fieldIndex < listLength(fieldVariableIds)
+        let fieldExpression = FirExpressionVariable(listGet(fieldVariableIds, rule.fieldIndex))
+        let bindings = PredicateBindings(fieldExpression, rule.fieldWidth, emptyFields)
+        match lowerPredicateNode(context.program, rule.predicateNodeId, bindings)
+          case Some(expression)
+            combined = match combined
+              case None
+                Some(expression)
+              case Some(previous)
+                Some(FirExpressionIfThenElse(own(previous), own(expression), own(FirExpressionLiteral(FirLiteralBool(false)))))
+            end
+          case None
+        end
+      end
+    end
+    return match combined
+      case None
+        None
+      case Some(guardExpression)
+        Some(FirArm(FirPatternVariant(variant.name, variant.tag, orderedFir(patternBindings)), guardExpression))
+    end
+  end
+
+  private function attachChoiceParameter(edit state: ClauseAttachState, context: ChoiceAttachContext) effects [alloc]
+  do
+    var arms: FirSeq<FirArm> = FirNil
+    var variantCursor = context.choiceDeclaration.variants
+    var addedArm = false
+    while true
+      match variantCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match variantMatchArm(edit state, unbox(head), context)
+            case Some(arm)
+              arms = FirCons(own(arm), own(arms))
+              addedArm = true
+            case None
+          end
+          variantCursor = unbox(tail)
+      end
+    end
+    if not addedArm
+      return
+    end
+    let fallback = FirArm(FirPatternWildcard, FirExpressionLiteral(FirLiteralBool(true)))
+    arms = FirCons(own(fallback), own(arms))
+    let matchExpression = FirExpressionMatch(own(FirExpressionVariable(context.parameterId)), orderedFir(arms))
+    let clause = FirClause(state.nextIndex, None, state.parameters, matchExpression)
+    state.clauses = appendClause(state.clauses, clause)
+    state.nextIndex = state.nextIndex + 1 as UInt32
+  end
+
+  function refinedRecordAssumptionDepthLimit() returns Int
+  do
+    return 3
+  end
+
+  -- Automatically injects entry assumptions `param.field` for refined record fields
+  -- up to `refinedRecordAssumptionDepthLimit()` whenever the field does not escape via
+  -- an unchecked `edit` borrow. Stopping at depth limit omits assumptions (sound fail-closed).
+  private function attachRecordParameter(edit state: ClauseAttachState, context: RecordAttachContext) effects [alloc]
+  do
+    if context.depth > refinedRecordAssumptionDepthLimit()
+      return
+    end
+    let emptyFields: List<String> = listNew()
+    for index in 0..listLength(context.recordFields)
+      let rule = listGet(context.recordFields, index)
+      if rule.recordName == context.recordName and not isFieldEscaped(context.escapedFields, context.recordName, rule.fieldName)
+        let fieldExpression = FirExpressionField(own(context.baseExpression), rule.fieldName)
+        let bindings = PredicateBindings(fieldExpression, rule.fieldWidth, emptyFields)
+        match lowerPredicateNode(context.program, rule.predicateNodeId, bindings)
+          case Some(predicate)
+            let clause = FirClause(state.nextIndex, None, state.parameters, predicate)
+            state.clauses = appendClause(state.clauses, clause)
+            state.nextIndex = state.nextIndex + 1 as UInt32
+          case None
+        end
+      end
+    end
+    match findRecordDeclaration(context.moduleValue.records, context.recordName)
+      case None
+      case Some(declaration)
+        var fieldCursor = declaration.fields
+        while true
+          match fieldCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let fieldType = unbox(head)
+              match fieldType.valueType
+                case FirTypeRecord(nestedRecordName)
+                  let nestedBase = FirExpressionField(own(context.baseExpression), fieldType.name)
+                  let nestedContext = RecordAttachContext(context.moduleValue, context.program, nestedRecordName, nestedBase, context.recordFields, context.escapedFields, context.depth + 1)
+                  attachRecordParameter(edit state, nestedContext)
+                else
+              end
+              fieldCursor = unbox(tail)
+          end
+        end
+    end
+  end
+
+  private function attachParametersClauses(edit state: ClauseAttachState, input: ModuleAttachInput) effects [alloc]
+  do
+    var cursor = state.parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          match binding.valueType
+            case FirTypeChoice(choiceName)
+              match findChoiceDeclaration(input.moduleValue.choices, choiceName)
+                case Some(declaration)
+                  attachChoiceParameter(edit state, ChoiceAttachContext(input.program, declaration, input.table.choiceFields, binding.variableId))
+                case None
+              end
+            case FirTypeRecord(recordName)
+              let recordContext = RecordAttachContext(input.moduleValue, input.program, recordName, FirExpressionVariable(binding.variableId), input.table.recordFields, input.table.escapedFields, 0)
+              attachRecordParameter(edit state, recordContext)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function rewriteFunctions(functions: FirSeq<FirFunction>, input: ModuleAttachInput) returns FirSeq<FirFunction>
+    effects [alloc]
+  do
+    return match functions
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let concrete = unbox(head)
+        let parameters = prove::source::parameterBindings(concrete.parameters)
+        var state = ClauseAttachState(concrete.requiresClauses, parameters, syntheticClauseBase(), nextFunctionVariableId(concrete))
+        attachParametersClauses(edit state, input)
+        let updated = FirFunction(concrete.name, concrete.parameters, concrete.returnType, state.clauses, concrete.ensuresClauses, concrete.body, concrete.sites, concrete.hasTargetOverrides, concrete.isMonomorphized)
+        FirCons(own(updated), own(rewriteFunctions(unbox(tail), input)))
+    end
+  end
+
+  private function rewriteLaws(laws: FirSeq<FirLaw>, input: ModuleAttachInput) returns FirSeq<FirLaw> effects [alloc]
+  do
+    return match laws
+      case FirNil
+        FirNil
+      case FirCons(head, tail)
+        let statement = unbox(head)
+        var state = ClauseAttachState(statement.requiresClauses, statement.parameters, syntheticClauseBase(), 10000 as UInt32)
+        attachParametersClauses(edit state, input)
+        let updated = FirLaw(statement.name, statement.parameters, state.clauses, statement.letBindings, statement.ensuresClauses, statement.sites, statement.proofMode)
+        FirCons(own(updated), own(rewriteLaws(unbox(tail), input)))
+    end
+  end
+
+  private function buildFieldRefinements(
+    program: CheckedFlatProgram,
+    rules: List<RecordFieldRefinement>,
+    edit skipped: List<String>
+  ) returns FirSeq<FieldRefinement>
+    effects [alloc]
+  do
+    var refinements: FirSeq<FieldRefinement> = FirNil
+    let emptyFields: List<String> = listNew()
+    var reversedSkipped: List<String> = listNew()
+    var index = listLength(rules)
+    while index > 0
+      index = index - 1
+      let rule = listGet(rules, index)
+      let bindings = PredicateBindings(FirExpressionVariable(0), rule.fieldWidth, emptyFields)
+      match lowerPredicateNode(program, rule.predicateNodeId, bindings)
+        case Some(predicate)
+          let entry = FieldRefinement(rule.recordName, rule.fieldName, rule.refinedType, 0, predicate, None)
+          refinements = FirCons(own(entry), own(refinements))
+        case None
+          listPush(edit reversedSkipped, "refined field " + rule.recordName + "." + rule.fieldName + " (" + rule.refinedType + ") predicate was skipped")
+      end
+    end
+    var skipIndex = listLength(reversedSkipped)
+    while skipIndex > 0
+      skipIndex = skipIndex - 1
+      listPush(edit skipped, listGet(reversedSkipped, skipIndex))
+    end
+    return refinements
+  end
+
+  private function assumeWithTable(input: ModuleAttachInput) returns FirModule effects [alloc]
+  do
+    if listLength(input.table.choiceFields) == 0 and listLength(input.table.recordFields) == 0
+      return input.moduleValue
+    end
+    let functions = rewriteFunctions(input.moduleValue.functions, input)
+    let laws = rewriteLaws(input.moduleValue.laws, input)
+    return FirModule(input.moduleValue.records, input.moduleValue.choices, functions, laws)
+  end
+
+  function applyCheckedRefinements(moduleValue: FirModule, program: CheckedFlatProgram) returns SourceRefinementResult
+    effects [alloc]
+  do
+    let table = extractCheckedRefinements(program, moduleValue)
+    let withParameters = assumeWithTable(ModuleAttachInput(moduleValue, program, table))
+    var skipped: List<String> = listNew()
+    let afterFields = if listLength(table.recordFields) == 0 and listLength(table.choiceFields) == 0
+      withParameters
+    else
+      let recordRefinements = buildFieldRefinements(program, table.recordFields, edit skipped)
+      let choiceRefinements = prove::refined_variants::prependChoiceFieldRefinements(program, table.choiceFields, edit skipped)
+      let refinements = prove::refined_variants::concatFieldRefinements(recordRefinements, choiceRefinements)
+      instrumentModuleRefinedFields(withParameters, refinements).moduleValue
+    end
+    let instrumented = prove::refined_casts::instrumentModuleRefinedCasts(afterFields, program, edit skipped)
+    return SourceRefinementResult(instrumented, skipped)
+  end
+
+  function assumeRefinedParameters(moduleValue: FirModule, sources: List<String>) returns FirModule effects [alloc]
+  do
+    if not sourcesMayHaveRefinements(sources)
+      return moduleValue
+    end
+    return match checkProgramForRefinements(sources)
+      case Some(program)
+        let table = extractCheckedRefinements(program, moduleValue)
+        assumeWithTable(ModuleAttachInput(moduleValue, program, table))
+      case None
+        moduleValue
+    end
+  end
+
+  function applySourceRefinementsChecked(moduleValue: FirModule, sources: List<String>) returns SourceRefinementResult
+    effects [alloc]
+  do
+    if not sourcesMayHaveRefinements(sources)
+      return SourceRefinementResult(moduleValue, listNew())
+    end
+    return match checkProgramForRefinements(sources)
+      case Some(program)
+        applyCheckedRefinements(moduleValue, program)
+      case None
+        var skipped: List<String> = listNew()
+        listPush(edit skipped, "source refinements skipped due to check diagnostics")
+        SourceRefinementResult(moduleValue, skipped)
+    end
+  end
+
+  function applySourceRefinements(moduleValue: FirModule, sources: List<String>) returns FirModule effects [alloc]
+  do
+    return applySourceRefinementsChecked(moduleValue, sources).moduleValue
+  end
+end

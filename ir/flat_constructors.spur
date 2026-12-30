@@ -1,0 +1,305 @@
+namespace ir.flat_constructors
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_layouts
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_util
+
+  -- Records and variants: what is built, and what patterns take apart. A target is that of a node: a
+  -- record, a negated row of `variants`, or one of the builtins `Some`, `None`, `Ok` and `Err`.
+  record Construction
+    valueType: Int
+    target: Int
+  end
+
+  -- The `BuiltinId` of a target, or 0.
+  function builtinTarget(state: FlatState, target: Int) returns Int
+  do
+    let builtin = target - state.index.builtins.firstDeclaration + 1
+    if builtin > 0 and builtin < listLength(state.index.builtins.traits)
+      return builtin
+    end
+    return 0
+  end
+
+  function isPayloadBuiltin(builtin: Int) returns Bool
+  do
+    return builtin >= builtinSome() and builtin <= builtinFailure()
+  end
+
+  function isVariantTarget(state: FlatState, target: Int) returns Bool
+  do
+    return target < 0 or isPayloadBuiltin(builtinTarget(state, target))
+  end
+
+  function variantTag(state: FlatState, target: Int) returns Int
+  do
+    if target < 0
+      let owner = listGet(state.index.variants, -target).owner
+      return -target - listGet(state.index.declarations, owner).firstMember
+    end
+    let builtin = builtinTarget(state, target)
+    if builtin == builtinSome() or builtin == builtinFailure()
+      return 1
+    end
+    return 0
+  end
+
+  -- The variant as patterns name it; `owner` is the name of its choice.
+  function targetLabel(edit state: FlatState, owner: String, target: Int) returns String effects [alloc]
+  do
+    let builtin = builtinTarget(state, target)
+    let name = if target < 0
+      let symbol = listGet(state.index.variants, -target).symbol
+      flatSymbol(edit state, symbol)
+    else if builtin == builtinSome()
+      "Some"
+    else if builtin == builtinNone()
+      "None"
+    else if builtin == builtinSuccess()
+      "Ok"
+    else
+      "Err"
+    end
+    return variantLabel(owner, name)
+  end
+
+  function constructed(
+    edit state: FlatState,
+    shape: Construction,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let output = mirType(edit state, shape.valueType)
+    return match output
+      case MirTypeChoice(owner)
+        MirExpression(MirExpressionVariant(owner, variantTag(state, shape.target), fields), output)
+      case MirTypeRecord(name)
+        MirExpression(MirExpressionRecord(name, fields), output)
+      else
+        flatFailure(edit state, "constructor of another type")
+    end
+  end
+
+  -- The value inside a call argument.
+  function argumentNode(state: FlatState, id: Int) returns Int
+  do
+    let node = flatNode(state, id)
+    if nodeTag(node) == tagArgument()
+      return leftOf(node)
+    end
+    return id
+  end
+
+  -- The first field of a record or a declared variant.
+  private function firstField(state: FlatState, target: Int) returns Int
+  do
+    if target < 0
+      return listGet(state.index.variants, -target).firstField
+    end
+    return listGet(state.index.declarations, target).firstMember
+  end
+
+  -- `Record(...)` or `Variant(...)`. The arguments run in the order they are written.
+  function lowerConstruction(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let target = flatTarget(state, id)
+    let valueType = nodeType(edit state, id)
+    let builtin = builtinTarget(state, target)
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    let isRuntime = state.request.mode == ExecutableMir
+    let isRecord = target > 0 and builtin == 0
+    let first = nodeExtra(node)
+    for position in first..childListLength(state.index.tree, rightOf(node))
+      let argument = childAt(state.index.tree, rightOf(node), position)
+      let fieldIndex = fieldRowIndex(state, FieldArgument(target, argument, position - first))
+      if isRuntime and isGhostFieldIndex(state, fieldIndex)
+        continue
+      end
+      let source = argumentNode(state, argument)
+      let value = lowerValue(edit state, source)
+      let saved = savedValue(edit state, value)
+      let row = flatNode(state, argument)
+      let name = if builtin == builtinFailure()
+        "error"
+      else if builtin > 0
+        "value"
+      else if nodeTag(row) == tagArgument() and rightOf(row) != 0
+        flatSymbol(edit state, rightOf(row))
+      else
+        let symbol = listGet(state.index.fields, firstField(state, target) + position - first).symbol
+        flatSymbol(edit state, symbol)
+      end
+      if isRuntime and isRecord
+        emitRefinedFieldChecks(edit state, RefinedFieldCheck(valueType, target, fieldIndex, name, saved, source))
+      else if isRuntime and isVariantTarget(state, target)
+        let localName = match saved.kind
+          case MirExpressionLocal(slotName)
+            slotName
+          else
+            ""
+        end
+        let payloadType = if target < 0 and fieldIndex > 0
+          memberType(edit state, valueType, fieldIndex)
+        else
+          payloadOf(edit state, Construction(valueType, target), position - first)
+        end
+        if localName != "" and payloadType > 0
+          let ownerKey = if target < 0
+            let variantRow = listGet(state.index.variants, -target)
+            let choiceName = flatDeclaration(edit state, variantRow.owner)
+            let variantName = flatSymbol(edit state, variantRow.symbol)
+            choiceName + "::" + variantName
+          else if builtin == builtinSome()
+            "Option::Some"
+          else if builtin == builtinSuccess()
+            "Result::Ok"
+          else if builtin == builtinFailure()
+            "Result::Err"
+          else
+            state.instance.name
+          end
+          let payloadCheck = ir::flat_refinements::VariantPayloadCheck(ir::flat_refinements::RefinedValue(localName, payloadType, source), ownerKey, name)
+          ir::flat_refinements::emitVariantPayloadChecks(edit state, payloadCheck)
+        end
+      end
+      if builtin != builtinSuccess() or saved.valueType != MirTypeUnit
+        reverse = MirCons(own(MirFieldInitializer(name, saved)), own(reverse))
+      end
+    end
+    let built = constructed(edit state, Construction(valueType, target), orderedMir(reverse))
+    if isRuntime and isRecord
+      let recordRow = listGet(state.index.declarations, target)
+      let invariants = if recordRow.node != 0
+        partOf(state.index.tree, rightOf(flatNode(state, recordRow.node)), 2)
+      else
+        0
+      end
+      if invariants != 0 and childListLength(state.index.tree, invariants) > 0
+        let savedRecord = savedValue(edit state, built)
+        let localName = match savedRecord.kind
+          case MirExpressionLocal(name)
+            name
+          else
+            ""
+        end
+        if localName != ""
+          emitRecordInvariants(edit state, RecordInvariantTarget(valueType, target, localName, "invariant_construct"))
+        end
+        return savedRecord
+      end
+    end
+    return built
+  end
+
+  -- The type of value `position` in a variant of `owner`, a type without aliases; 0 if the variant
+  -- holds nothing there.
+  function payloadOf(edit state: FlatState, shape: Construction, position: Int) returns Int effects [alloc]
+  do
+    let builtin = builtinTarget(state, shape.target)
+    if builtin > 0
+      let row = typeAt(state.index.types, shape.valueType)
+      if builtin == builtinNone() or position > 0
+        return 0
+      end
+      if builtin == builtinFailure()
+        return row.second
+      end
+      if builtin == builtinSuccess() and row.first == typeUnit()
+        return 0
+      end
+      return row.first
+    end
+    let variant = listGet(state.index.variants, -shape.target)
+    if position >= variant.fieldCount
+      return 0
+    end
+    return memberType(edit state, shape.valueType, variant.firstField + position)
+  end
+
+  -- The field behind that value.
+  function payloadName(edit state: FlatState, target: Int, position: Int) returns String effects [alloc]
+  do
+    if target > 0
+      if builtinTarget(state, target) == builtinFailure()
+        return "error"
+      end
+      return "value"
+    end
+    let field = listGet(state.index.variants, -target).firstField + position
+    let symbol = listGet(state.index.fields, field).symbol
+    return flatSymbol(edit state, symbol)
+  end
+
+  use ir::lower_request
+
+  private function fieldRowIndex(state: FlatState, item: FieldArgument) returns Int
+  do
+    if item.target < 0
+      let variant = listGet(state.index.variants, -item.target)
+      let row = flatNode(state, item.argument)
+      if nodeTag(row) == tagArgument() and rightOf(row) != 0
+        for field in variant.firstField..variant.firstField + variant.fieldCount
+          if listGet(state.index.fields, field).symbol == rightOf(row)
+            return field
+          end
+        end
+      end
+      return variant.firstField + item.ordinal
+    end
+    if item.target == 0 or builtinTarget(state, item.target) > 0
+      return 0
+    end
+    let row = flatNode(state, item.argument)
+    if nodeTag(row) == tagArgument() and rightOf(row) != 0
+      let recordRow = listGet(state.index.declarations, item.target)
+      for field in recordRow.firstMember..recordRow.firstMember + recordRow.memberCount
+        if listGet(state.index.fields, field).symbol == rightOf(row)
+          return field
+        end
+      end
+    end
+    return firstField(state, item.target) + item.ordinal
+  end
+
+  private function isGhostFieldIndex(state: FlatState, fieldIndex: Int) returns Bool
+  do
+    if fieldIndex <= 0
+      return false
+    end
+    let fieldRow = listGet(state.index.fields, fieldIndex)
+    return fieldRow.node != 0 and hasFlag(flatNode(state, fieldRow.node), flagGhost())
+  end
+
+  use ir::flat_record_checks
+
+  private record FieldArgument
+    target: Int
+    argument: Int
+    ordinal: Int
+  end
+end

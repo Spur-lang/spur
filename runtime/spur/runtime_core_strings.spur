@@ -1,0 +1,410 @@
+namespace runtime.spur.runtime_core_strings
+  -- Pure-SPUR string construction, inline packing, views, slicing, and concatenation.
+  -- Zero traps (`@spur_runtime_has_arith_error`, `@spur_runtime_set_trap`), zero `spur_literals`.
+
+  extern function memcpy(destination: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3aglue_5fabi_3a_3aglueUtf8ValidateBytes(
+    dataAddress: UInt64,
+    byteCount: UInt64
+  ) returns UInt64
+    effects [ffi]
+
+  extern function runtime_core_set_trap(code: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_global_state() returns UInt64 effects [ffi]
+
+  extern function runtime_core_thread_state() returns UInt64 effects [ffi]
+
+  extern function runtime_core_promotion_get() returns UInt64 effects [ffi]
+
+  extern function runtime_core_fiber_borrows_get() returns UInt64 effects [ffi]
+
+  extern function runtime_core_lookup(handle: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_require_block(handle: UInt64, kind: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_bind_new(block: UInt64) returns UInt64 effects [ffi]
+
+  extern function runtime_core_new_buffer(kind: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function copy_buffer(kind: UInt32, source: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function retain_alias(handle: UInt64, kind: UInt32) returns UInt64 effects [ffi]
+
+  extern function in_bounds(block: UInt64, index: UInt64) returns Bool effects [ffi]
+
+  extern function enlist_secret() returns UInt64 effects [ffi]
+
+  private function widenByteRuntimeCoreStrings(value: UInt8) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function widenWordRuntimeCoreStrings(value: UInt32) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function isInlineString(handle: UInt64) returns Bool
+  do
+    return handle & 17870283321406128128 as UInt64 == 13835058055282163712 as UInt64
+  end
+
+  private function inlineLength(handle: UInt64) returns UInt64
+  do
+    return handle >> 56 as UInt32 & 7 as UInt64
+  end
+
+  private function shiftLeftFiftySix(length: UInt64) returns UInt64
+  do
+    return length << 56 as UInt32
+  end
+
+  private function shiftLeftByByteIndex(value: UInt64, byteIndex: UInt64) returns UInt64
+  do
+    let clamped = if byteIndex < 7 as UInt64
+      byteIndex
+    else
+      7 as UInt64
+    end
+    let bitShift = (wrappingMul(clamped, 8 as UInt64) & 63 as UInt64) as UInt32
+    return value << bitShift
+  end
+
+  private function extractInlineByte(handle: UInt64, byteIndex: UInt64) returns UInt64
+  do
+    let clamped = if byteIndex < 7 as UInt64
+      byteIndex
+    else
+      7 as UInt64
+    end
+    let bitShift = (wrappingMul(clamped, 8 as UInt64) & 63 as UInt64) as UInt32
+    return handle >> bitShift & 255 as UInt64
+  end
+
+  private function packInlineString(source: UInt64, length: UInt64) returns UInt64 effects [hw]
+  do
+    var word: UInt64 = 13835058055282163712 as UInt64 | shiftLeftFiftySix(length)
+    unsafe do
+      var index: UInt64 = 0 as UInt64
+      while index < length
+        let byte = widenByteRuntimeCoreStrings(ptrRead<UInt8>(wrappingAdd(source, index)))
+        word = word | shiftLeftByByteIndex(byte, index)
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+    end
+    return word
+  end
+
+  export "runtime_core_compare_bytes" function coreCompareBytes(first: UInt64, second: UInt64, count: UInt64) returns UInt64 effects [hw]
+  do
+    -- @sace-calls validateUtf8Span
+    return unsafe do
+      var index: UInt64 = 0 as UInt64
+      if (first | second) & 7 as UInt64 == 0 as UInt64
+        while wrappingSub(count, index) >= 8 as UInt64 and ptrRead<UInt64>(wrappingAdd(first, index)) == ptrRead<UInt64>(wrappingAdd(second, index))
+          index = wrappingAdd(index, 8 as UInt64)
+        end
+      end
+      var outcome: UInt64 = 1 as UInt64
+      while index < count and outcome == 1 as UInt64
+        let leftByte = ptrRead<UInt8>(wrappingAdd(first, index))
+        let rightByte = ptrRead<UInt8>(wrappingAdd(second, index))
+        if leftByte < rightByte
+          outcome = 0 as UInt64
+        else if leftByte > rightByte
+          outcome = 2 as UInt64
+        else
+          index = wrappingAdd(index, 1 as UInt64)
+        end
+      end
+      outcome
+    end
+  end
+
+  export "runtime_core_view_string" function coreViewString(handle: UInt64, inlineSlot: UInt64, lengthOutput: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if isInlineString(handle)
+      unsafe do
+        ptrWrite<UInt64>(inlineSlot, handle & 72057594037927935 as UInt64)
+        ptrWrite<UInt64>(lengthOutput, inlineLength(handle))
+      end
+      return inlineSlot
+    end
+    let block = runtime_core_require_block(handle, 0 as UInt64)
+    if block == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      ptrWrite<UInt64>(lengthOutput, ptrRead<UInt64>(wrappingAdd(block, 24 as UInt64)))
+      let data = ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64))
+      if data != 0 as UInt64
+        data
+      else
+        wrappingAdd(runtime_core_global_state(), 40 as UInt64)
+      end
+    end
+  end
+
+  private function validateUtf8Span(source: UInt64, length: UInt64) returns UInt64 effects [ffi]
+  do
+    if length & 9223372036854775808 as UInt64 != 0 as UInt64 or length != 0 as UInt64 and source == 0 as UInt64
+      unsafe do
+        let _ = runtime_core_set_trap(5 as UInt64)
+      end
+      return 0 as UInt64
+    end
+    let valid = spur_fn_runtime_3a_3aspur_3a_3aglue_5fabi_3a_3aglueUtf8ValidateBytes(source, length)
+    if valid == 0 as UInt64
+      unsafe do
+        let _ = runtime_core_set_trap(4 as UInt64)
+      end
+      return 0 as UInt64
+    end
+    return 1 as UInt64
+  end
+
+  export "spur_runtime_str_from_utf8" function stringFromUtf8(pointer: UInt64, length: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if (unsafe do
+      validateUtf8Span(pointer, length)
+    end) == 0 as UInt64
+      return 0 as UInt64
+    end
+    if length <= 7 as UInt64
+      return packInlineString(pointer, length)
+    end
+    return copy_buffer(0 as UInt32, pointer, length)
+  end
+
+  export "spur_runtime_str_from_utf8_owned" function stringFromUtf8Owned(pointer: UInt64, length: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      if runtime_core_promotion_get() != 0 as UInt64
+        return enlist_secret()
+      end
+    end
+    if (unsafe do
+      validateUtf8Span(pointer, length)
+    end) == 0 as UInt64
+      return 0 as UInt64
+    end
+    return unsafe do
+      let block = runtime_core_new_buffer(7 as UInt64, length)
+      if block == 0 as UInt64
+        0 as UInt64
+      else
+        ptrWrite<UInt8>(wrappingAdd(block, 44 as UInt64), 0 as UInt8)
+        ptrWrite<UInt8>(wrappingAdd(block, 46 as UInt64), 1 as UInt8)
+        let state = runtime_core_thread_state()
+        let group = widenByteRuntimeCoreStrings(ptrRead<UInt8>(wrappingAdd(block, 45 as UInt64)))
+        let arena = wrappingAdd(wrappingAdd(state, 48 as UInt64), wrappingMul(group, 24 as UInt64))
+        ptrWrite<UInt8>(wrappingAdd(arena, 16 as UInt64), 1 as UInt8)
+        if length != 0 as UInt64
+          let _ = memcpy(ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64)), pointer, length)
+        end
+        runtime_core_bind_new(block)
+      end
+    end
+  end
+
+  export "spur_runtime_str_clone" function stringClone(handle: UInt64) returns UInt64 effects [ffi]
+  do
+    if handle == 0 as UInt64 or handle & 9223372036854775808 as UInt64 != 0 as UInt64
+      return handle
+    end
+    return retain_alias(handle, 0 as UInt32)
+  end
+
+  private function stringLengthSlow(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      let block = runtime_core_lookup(handle)
+      if block != 0 as UInt64 and ptrRead<UInt8>(wrappingAdd(block, 44 as UInt64)) == 0 as UInt8
+        ptrRead<UInt64>(wrappingAdd(block, 24 as UInt64))
+      else
+        0 as UInt64
+      end
+    end
+  end
+
+  export "spur_runtime_str_len" function stringLength(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if handle != 0 as UInt64 and handle & 9223372036854775809 as UInt64 == 0 as UInt64
+      return unsafe do
+        if ptrRead<UInt8>(wrappingAdd(handle, 44 as UInt64)) == 0 as UInt8
+          ptrRead<UInt64>(wrappingAdd(handle, 24 as UInt64))
+        else
+          0 as UInt64
+        end
+      end
+    end
+    if isInlineString(handle)
+      return inlineLength(handle)
+    end
+    return stringLengthSlow(handle)
+  end
+
+  private function stringDataSlow(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if isInlineString(handle)
+      return unsafe do
+        var ring = runtime_core_fiber_borrows_get()
+        if ring == 0 as UInt64
+          ring = wrappingAdd(runtime_core_thread_state(), 2168 as UInt64)
+        end
+        let nextAddress = wrappingAdd(ring, 256 as UInt64)
+        let slotIndex = ptrRead<UInt32>(nextAddress)
+        ptrWrite<UInt32>(nextAddress, wrappingAdd(slotIndex, 1 as UInt32))
+        let slot = wrappingAdd(ring, wrappingMul(widenWordRuntimeCoreStrings(slotIndex & 31 as UInt32), 8 as UInt64))
+        ptrWrite<UInt64>(slot, handle & 72057594037927935 as UInt64)
+        slot
+      end
+    end
+    return unsafe do
+      let block = runtime_core_lookup(handle)
+      if block == 0 as UInt64 or ptrRead<UInt8>(wrappingAdd(block, 44 as UInt64)) != 0 as UInt8
+        0 as UInt64
+      else
+        let data = ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64))
+        if data != 0 as UInt64
+          data
+        else
+          wrappingAdd(runtime_core_global_state(), 40 as UInt64)
+        end
+      end
+    end
+  end
+
+  export "spur_runtime_str_data" function stringData(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if handle != 0 as UInt64 and handle & 9223372036854775809 as UInt64 == 0 as UInt64
+      return unsafe do
+        if ptrRead<UInt8>(wrappingAdd(handle, 44 as UInt64)) != 0 as UInt8
+          0 as UInt64
+        else
+          let data = ptrRead<UInt64>(wrappingAdd(handle, 16 as UInt64))
+          if data != 0 as UInt64
+            data
+          else
+            wrappingAdd(runtime_core_global_state(), 40 as UInt64)
+          end
+        end
+      end
+    end
+    return stringDataSlow(handle)
+  end
+
+  private function stringByteAtSlow(handle: UInt64, index: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if isInlineString(handle)
+      return runtime_core_set_trap(5 as UInt64)
+    end
+    return unsafe do
+      let block = runtime_core_require_block(handle, 0 as UInt64)
+      let valid = if in_bounds(block, index)
+        1 as UInt64
+      else
+        0 as UInt64
+      end
+      if valid & 255 as UInt64 != 0 as UInt64
+        widenByteRuntimeCoreStrings(ptrRead<UInt8>(wrappingAdd(ptrRead<UInt64>(wrappingAdd(block, 16 as UInt64)), index)))
+      else
+        0 as UInt64
+      end
+    end
+  end
+
+  export "spur_runtime_str_byte_at" function stringByteAt(handle: UInt64, index: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if handle != 0 as UInt64 and handle & 9223372036854775809 as UInt64 == 0 as UInt64
+      return unsafe do
+        if ptrRead<UInt8>(wrappingAdd(handle, 44 as UInt64)) == 0 as UInt8 and index < ptrRead<UInt64>(wrappingAdd(handle, 24 as UInt64))
+          widenByteRuntimeCoreStrings(ptrRead<UInt8>(wrappingAdd(ptrRead<UInt64>(wrappingAdd(handle, 16 as UInt64)), index)))
+        else
+          stringByteAtSlow(handle, index)
+        end
+      end
+    end
+    if isInlineString(handle) and index < inlineLength(handle)
+      return extractInlineByte(handle, index)
+    end
+    return stringByteAtSlow(handle, index)
+  end
+
+  export "spur_runtime_str_slice" function stringSlice(handle: UInt64, startIndex: UInt64, endIndex: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      let state = runtime_core_thread_state()
+      let data = coreViewString(handle, wrappingAdd(state, 2496 as UInt64), wrappingAdd(state, 2512 as UInt64))
+      if data == 0 as UInt64
+        0 as UInt64
+      else
+        let length = ptrRead<UInt64>(wrappingAdd(state, 2512 as UInt64))
+        if startIndex & 9223372036854775808 as UInt64 != 0 as UInt64 or endIndex & 9223372036854775808 as UInt64 != 0 as UInt64 or startIndex > endIndex or endIndex > length
+          runtime_core_set_trap(5 as UInt64)
+        else if ptrRead<UInt8>(wrappingAdd(data, startIndex)) & 192 as UInt8 == 128 as UInt8 or ptrRead<UInt8>(wrappingAdd(data, endIndex)) & 192 as UInt8 == 128 as UInt8
+          runtime_core_set_trap(5 as UInt64)
+        else
+          let sliceLength = wrappingSub(endIndex, startIndex)
+          let sliceStart = wrappingAdd(data, startIndex)
+          if sliceLength <= 7 as UInt64
+            packInlineString(sliceStart, sliceLength)
+          else
+            copy_buffer(0 as UInt32, sliceStart, sliceLength)
+          end
+        end
+      end
+    end
+  end
+
+  export "spur_runtime_str_concat" function stringConcatenate(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if isInlineString(left) and isInlineString(right)
+      let leftLength = inlineLength(left)
+      let totalLength = wrappingAdd(leftLength, inlineLength(right))
+      if totalLength <= 7 as UInt64
+        let suffix = shiftLeftByByteIndex(right & 72057594037927935 as UInt64, leftLength)
+        return 13835058055282163712 as UInt64 | shiftLeftFiftySix(totalLength) | left & 72057594037927935 as UInt64 | suffix
+      end
+    end
+    return unsafe do
+      let state = runtime_core_thread_state()
+      let firstData = coreViewString(left, wrappingAdd(state, 2496 as UInt64), wrappingAdd(state, 2512 as UInt64))
+      let secondData = coreViewString(right, wrappingAdd(state, 2504 as UInt64), wrappingAdd(state, 2520 as UInt64))
+      if firstData == 0 as UInt64 or secondData == 0 as UInt64
+        0 as UInt64
+      else
+        let firstLength = ptrRead<UInt64>(wrappingAdd(state, 2512 as UInt64))
+        let secondLength = ptrRead<UInt64>(wrappingAdd(state, 2520 as UInt64))
+        let totalLength = wrappingAdd(firstLength, secondLength)
+        if totalLength <= 7 as UInt64
+          let joined = wrappingAdd(state, 2528 as UInt64)
+          if firstLength != 0 as UInt64
+            let _ = memcpy(joined, firstData, firstLength)
+          end
+          if secondLength != 0 as UInt64
+            let _ = memcpy(wrappingAdd(joined, firstLength), secondData, secondLength)
+          end
+          packInlineString(joined, totalLength)
+        else
+          let result = runtime_core_new_buffer(0 as UInt64, totalLength)
+          if result == 0 as UInt64
+            0 as UInt64
+          else
+            let target = ptrRead<UInt64>(wrappingAdd(result, 16 as UInt64))
+            if firstLength != 0 as UInt64
+              let _ = memcpy(target, firstData, firstLength)
+            end
+            if secondLength != 0 as UInt64
+              let _ = memcpy(wrappingAdd(target, firstLength), secondData, secondLength)
+            end
+            runtime_core_bind_new(result)
+          end
+        end
+      end
+    end
+  end
+end

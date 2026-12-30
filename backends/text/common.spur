@@ -1,0 +1,392 @@
+namespace backends.text.common
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::mir_operations
+
+  use backends::caps
+
+  use backends::llvm::abi
+
+  -- Shared vocabulary of the textual source backends. A writer owns one linear
+  -- byte buffer, so output size alone decides emission time.
+  choice TextLanguage
+    LanguageC11
+  end
+
+  record TextWriter
+    content: Bytes
+    depth: Int
+  end
+
+  function newWriter(depth: Int) returns TextWriter effects [alloc]
+  do
+    return TextWriter(bytesNew(), depth)
+  end
+
+  function writeText(edit writer: TextWriter, fragment: String) effects [alloc]
+  do
+    let encoded = bytesFromString(fragment)
+    bytesAppend(edit writer.content, encoded)
+  end
+
+  -- Blank lines stay free of trailing indentation.
+  function writeLine(edit writer: TextWriter, line: String) effects [alloc]
+  do
+    if line != ""
+      let indentation = repeatText("    ", writer.depth)
+      writeText(edit writer, indentation + line)
+    end
+    writeText(edit writer, "\n")
+  end
+
+  function openBrace(edit writer: TextWriter, header: String) effects [alloc]
+  do
+    if header == ""
+      writeLine(edit writer, "{")
+    else
+      writeLine(edit writer, header + " {")
+    end
+    writer.depth = writer.depth + 1
+  end
+
+  function closeBrace(edit writer: TextWriter, trailer: String) effects [alloc]
+  do
+    writer.depth = writer.depth - 1
+    writeLine(edit writer, "}" + trailer)
+  end
+
+  -- `} else {`: leaves one block and enters its alternative at the same depth.
+  function continueBrace(edit writer: TextWriter, header: String) effects [alloc]
+  do
+    writer.depth = writer.depth - 1
+    writeLine(edit writer, "} " + header + " {")
+    writer.depth = writer.depth + 1
+  end
+
+  function writtenText(writer: TextWriter) returns String effects [alloc]
+  do
+    return bytesToString(writer.content)
+  end
+
+  -- Binding strength shared by C11 and Rust, loosest first. Where the languages
+  -- or their readers disagree (bit operators, casts), callers demand more.
+  choice BindingStrength
+    BindsLoosest
+    BindsOr
+    BindsAnd
+    BindsComparison
+    BindsBits
+    BindsShift
+    BindsSum
+    BindsProduct
+    BindsCast
+    BindsPrefix
+    BindsPostfix
+  end
+
+  function strengthRank(strength: BindingStrength) returns Int
+  do
+    return match strength
+      case BindsLoosest
+        0
+      case BindsOr
+        1
+      case BindsAnd
+        2
+      case BindsComparison
+        3
+      case BindsBits
+        4
+      case BindsShift
+        5
+      case BindsSum
+        6
+      case BindsProduct
+        7
+      case BindsCast
+        8
+      case BindsPrefix
+        9
+      case BindsPostfix
+        10
+    end
+  end
+
+  record TextOperand
+    text: String
+    strength: BindingStrength
+  end
+
+  function atomOperand(text: String) returns TextOperand
+  do
+    return TextOperand(text, BindsPostfix)
+  end
+
+  -- Parenthesize only an operand that binds more loosely than its context.
+  function groupedText(operand: TextOperand, required: BindingStrength) returns String effects [alloc]
+  do
+    if strengthRank(operand.strength) < strengthRank(required)
+      return "(" + operand.text + ")"
+    end
+    return operand.text
+  end
+
+  -- Clang and readers both expect mixed `&&`/`||` and bit operators spelled out.
+  function infixText(left: TextOperand, operator: String, right: TextOperand) returns TextOperand effects [alloc]
+  do
+    let strength = infixStrength(operator)
+    var required = BindsCast
+    if operator == "&&" or operator == "||"
+      required = BindsComparison
+      if left.strength == strength and strength == BindsAnd
+        return TextOperand(left.text + " && " + groupedText(right, required), strength)
+      end
+      if left.strength == strength and strength == BindsOr
+        return TextOperand(left.text + " || " + groupedText(right, required), strength)
+      end
+    else if strength == BindsSum or strength == BindsProduct
+      required = BindsPrefix
+    end
+    return TextOperand(groupedText(left, required) + " " + operator + " " + groupedText(right, required), strength)
+  end
+
+  function infixStrength(operator: String) returns BindingStrength
+  do
+    if operator == "||"
+      return BindsOr
+    end
+    if operator == "&&"
+      return BindsAnd
+    end
+    if operator == "&" or operator == "|" or operator == "^"
+      return BindsBits
+    end
+    if operator == "<<" or operator == ">>"
+      return BindsShift
+    end
+    if operator == "+" or operator == "-"
+      return BindsSum
+    end
+    if operator == "*" or operator == "/" or operator == "%"
+      return BindsProduct
+    end
+    return BindsComparison
+  end
+
+  -- Names every emitted file may refer to without qualification.
+  function reservedWords(language: TextLanguage) returns String
+  do
+    let _ = language
+    return " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef typeof union unsigned void volatile while asm bool true false alignas alignof constexpr nullptr static_assert thread_local noreturn NULL main errno stdin stdout stderr exit abort offsetof memcpy memcmp memset fprintf printf snprintf sprintf fflush fopen fclose malloc calloc realloc free abs labs llabs div ldiv lldiv fmod fmodf fabs fabsf sqrt sqrtf floor floorf ceil ceilf trunc truncf fmin fminf fmax fmaxf sin sinf cos cosf tan tanf exp expf log logf pow powf atan2 atan2f I NAN INFINITY EOF BUFSIZ FILENAME_MAX FOPEN_MAX L_tmpnam TMP_MAX SEEK_SET SEEK_CUR SEEK_END FILE EXIT_SUCCESS EXIT_FAILURE RAND_MAX MB_CUR_MAX HUGE_VAL HUGE_VALF HUGE_VALL FP_INFINITE FP_NAN FP_NORMAL FP_SUBNORMAL FP_ZERO MATH_ERRNO MATH_ERREXCEPT SIZE_MAX RSIZE_MAX PTRDIFF_MIN PTRDIFF_MAX WCHAR_MIN WCHAR_MAX CHAR_BIT FLT_MIN FLT_MAX DBL_MIN DBL_MAX M_PI M_E M_LN2 M_LN10 M_SQRT2 NDEBUG linux unix "
+  end
+
+  function identifierByte(byte: Int) returns Bool
+  do
+    return plainNameByte(byte) or byte == 95
+  end
+
+  -- A usable name keeps its spelling. `spur`/`Spur` belong to the generated helpers,
+  -- and C reserves `_` followed by an upper-case letter.
+  function portableName(language: TextLanguage, name: String) returns Bool effects [alloc]
+  do
+    let length = stringLength(name)
+    if length == 0 or name == "_" or startsWith(name, "spur_") or startsWith(name, "Spur")
+      return false
+    end
+    let first = stringByteAt(name, 0)
+    if first >= 48 and first <= 57
+      return false
+    end
+    if language == LanguageC11 and (first == 95 or endsWith(name, "_t") or containsText(name, "INT"))
+      return false
+    end
+    for position in 0..length
+      if not identifierByte(stringByteAt(name, position))
+        return false
+      end
+    end
+    return not containsText(reservedWords(language), " " + name + " ")
+  end
+
+  -- Injective: escaped names carry a prefix no plain name may start with.
+  function sourceName(language: TextLanguage, name: String) returns String effects [alloc]
+  do
+    if portableName(language, name)
+      return name
+    end
+    return "spur_id_" + escapedName(name)
+  end
+
+  -- MIR tells same-named locals apart with `$N`. Prefer the bare name, then
+  -- `saved_3`; the caller settles any remaining collision.
+  function localStem(language: TextLanguage, name: String, numbered: Bool) returns String effects [alloc]
+  do
+    let parts = splitText(name, "$")
+    var folded = listGet(parts, 0)
+    if folded == "" and listLength(parts) > 1
+      folded = listGet(parts, 1)
+    else if numbered
+      folded = joinText(parts, "_")
+    end
+    if portableName(language, folded)
+      return folded
+    end
+    let suffixed = folded + "_"
+    if portableName(language, suffixed)
+      return suffixed
+    end
+    return sourceName(language, name)
+  end
+
+  function flagSet(flags: MirNameIndex<Bool>, name: String) returns Bool effects [alloc]
+  do
+    return unwrapOr(indexedName(flags, name), false)
+  end
+
+  -- True the first time `name` is seen.
+  function claimName(edit flags: MirNameIndex<Bool>, name: String) returns Bool effects [alloc]
+  do
+    if flagSet(flags, name)
+      return false
+    end
+    indexName(edit flags, name, own(true))
+    return true
+  end
+
+  function textCapabilities(language: TextLanguage) returns TargetCapabilities
+  do
+    return match language
+      case LanguageC11
+        emitterCapabilitiesFor(TargetC11)
+    end
+  end
+
+  -- Unified capability diagnostic for fiber and concurrent runtime calls across
+  -- both textual source backends (C11 and Rust).
+  function textUnsupportedCallDiagnostic(language: TextLanguage, callee: String) returns String effects [alloc]
+  do
+    let target = textCapabilities(language).id
+    if supportsFeature(target, FeatureFibers)
+      return ""
+    end
+    if startsWith(callee, fiberPrefix())
+      return unsupportedFeatureDiagnostic(target, "fibers (`" + callee + "`)")
+    end
+    let parts = splitText(callee, "::")
+    let symbol = listGet(parts, listLength(parts) - 1)
+    if startsWith(symbol, "spur_runtime_chan_") or startsWith(symbol, "spur_runtime_select")
+      return unsupportedFeatureDiagnostic(target, "concurrent channel operation '" + symbol + "'")
+    end
+    if startsWith(symbol, "spur_runtime_scope_") or startsWith(symbol, "spur_runtime_fiber_") or startsWith(symbol, "spur_runtime_sched_") or startsWith(symbol, "spur_runtime_worker_") or startsWith(symbol, "spur_runtime_share_")
+      return unsupportedFeatureDiagnostic(target, "concurrent fiber operation '" + symbol + "'")
+    end
+    return ""
+  end
+
+  record TextRuntimeNeeds
+    runtime: Bool
+    traps: Bool
+    math: Bool
+  end
+
+  function finishTextEmission(errors: List<String>, source: String) returns Result<String, String> effects [alloc]
+  do
+    if listLength(errors) > 0
+      return Err(joinText(errors, "\n"))
+    end
+    return Ok(source)
+  end
+
+  private function isDebugLocationStatement(statement: MirStatement) returns Bool
+  do
+    return match statement
+      case MirExpressionStatement(value)
+        match value.kind
+          case MirExpressionRuntime(symbol, _, _)
+            symbol == ir::memory_operations::debugLocationSymbol()
+          else
+            false
+        end
+      else
+        false
+    end
+  end
+
+  private function stripDebugArms(arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reversed: MirSeq<MirArm> = MirNil
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let clean = MirArm(arm.pattern, stripTextDebugLocations(arm.body))
+          reversed = MirCons(own(clean), own(reversed))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reversed)
+  end
+
+  -- Strip LLVM-only `$ghost.debug_loc` markers when textual backends consume
+  -- `TargetLlvm`-lowered MIR so C11 and Rust neither emit nor reject them.
+  function stripTextDebugLocations(body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var reversed: MirSeq<MirStatement> = MirNil
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          if not isDebugLocationStatement(statement)
+            let cleaned = match statement
+              case MirIf(condition, thenBody, elseBody)
+                MirIf(condition, stripTextDebugLocations(thenBody), stripTextDebugLocations(elseBody))
+              case MirWhile(condition, inner)
+                MirWhile(condition, stripTextDebugLocations(inner))
+              case MirForRange(name, valueType, rangeStart, rangeEnd, inner)
+                MirForRange(name, valueType, rangeStart, rangeEnd, stripTextDebugLocations(inner))
+              case MirMatch(scrutinee, arms)
+                MirMatch(scrutinee, stripDebugArms(arms))
+              else
+                statement
+            end
+            reversed = MirCons(own(cleaned), own(reversed))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reversed)
+  end
+
+  function cleanTextRoutine(routine: MirFunction) returns MirFunction effects [alloc]
+  do
+    return MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, stripTextDebugLocations(routine.body), routine.span, routine.origin)
+  end
+
+  test "Shared text capability diagnostics reject fibers and channels uniformly" effects [alloc]
+  do
+    let cFiber = textUnsupportedCallDiagnostic(LanguageC11, "__spur_fiber_spawn")
+    assert(containsText(cFiber, "C11"))
+    assert(containsText(cFiber, "fibers"))
+
+    let cChan = textUnsupportedCallDiagnostic(LanguageC11, "std::sync::spur_runtime_chan_send")
+    assert(containsText(cChan, "C11"))
+    assert(containsText(cChan, "concurrent channel operation 'spur_runtime_chan_send'"))
+
+    let cSched = textUnsupportedCallDiagnostic(LanguageC11, "spur_runtime_fiber_yield")
+    assert(containsText(cSched, "C11"))
+    assert(containsText(cSched, "concurrent fiber operation 'spur_runtime_fiber_yield'"))
+
+    assertEq(textUnsupportedCallDiagnostic(LanguageC11, "helper"), "")
+    assertEq(textUnsupportedCallDiagnostic(LanguageC11, "spur_runtime_list_push"), "")
+  end
+end

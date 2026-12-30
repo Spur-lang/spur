@@ -1,0 +1,282 @@
+use kernels::arith
+use kernels::cow
+use kernels::decimal
+use kernels::effect
+use kernels::elide
+use kernels::intern
+use kernels::layout
+use kernels::mir_verify
+use kernels::mvs
+use kernels::pool
+use kernels::scan
+use kernels::seq
+use kernels::types
+use kernels::utf8
+
+function benchArith(iterations: Int) returns Int
+do
+  var accumulator: Int = 1234567
+  var iteration: Int = 0
+  while iteration < iterations
+    let left = (accumulator & 1048575) - 524288
+    let right = ((iteration ^ accumulator >> 3) & 1048575) - 524288
+    if addFitsI64(left, right)
+      accumulator = wrappingAdd(accumulator, wrappingAdd(left, right) & 255)
+    else
+      accumulator = wrappingAdd(accumulator, 1)
+    end
+    accumulator = wrappingAdd(accumulator, 7)
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator
+end
+
+function benchCow(iterations: Int) returns Int
+do
+  var accumulator: Int = 1
+  var index: Int = 0
+  while index < iterations
+    let referenceCount = ((accumulator ^ accumulator >> 2 ^ index) & 3) + 1
+    if decideWrite(referenceCount) == MutateInPlace
+      accumulator = wrappingAdd(accumulator, 11)
+    else
+      accumulator = wrappingAdd(accumulator, 5)
+    end
+    index = wrappingAdd(index, 1)
+  end
+  return accumulator
+end
+
+function benchDecimal(iterations: Int) returns Int
+do
+  var accumulator: UInt64 = 12345
+  var iteration: Int = 0
+  while iteration < iterations
+    let rounded = roundStep10(accumulator, RoundHalfEven)
+    accumulator = wrappingAdd(wrappingAdd(accumulator, rounded & 255), 7)
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator as Int
+end
+
+function benchEffects(n: Int) returns Int
+do
+  var acc: Int = 7
+  var i: Int = 0
+  while i < n
+    let m = acc ^ i >> 1
+    let caller = EffectMask(
+      allocate: true,
+      io: m & 1 != 0,
+      log: true,
+      network: m & 2 != 0,
+      hardware: false,
+      ffi: false,
+      concurrent: false,
+    )
+    let callee = EffectMask(
+      allocate: true,
+      io: i & 1 != 0,
+      log: m & 4 != 0,
+      network: false,
+      hardware: false,
+      ffi: false,
+      concurrent: false,
+    )
+    if effectCallAllowed(caller, callee)
+      acc = wrappingAdd(acc, 13)
+    else
+      acc = wrappingAdd(acc, 5)
+    end
+    i = wrappingAdd(i, 1)
+  end
+  return acc
+end
+
+function benchElide(iterations: Int) returns Int
+do
+  var accumulator: Int = 11
+  var iteration: Int = 0
+  while iteration < iterations
+    let mixed = accumulator ^ iteration >> 2
+    let query = ElideQuery(
+      trust: FactCertified,
+      target: ElideBodySite,
+      allowSmt: false,
+      signatureValid: true,
+      firHashMatch: mixed & 7 != 0,
+      isGeneric: false,
+      ownClauseProved: true,
+      isExported: false,
+      allModuleCurrent: true,
+      allCallersProved: true,
+      entriesResolved: true,
+      hasKeptRequires: false,
+      callSiteProved: true,
+      keptEnsuresOld: false,
+      bodyAligned: iteration & 7 != 0,
+      siteElidable: true,
+      variantClause: false,
+    )
+    if decideElide(query).allow
+      accumulator = wrappingAdd(accumulator, 11)
+    else
+      accumulator = wrappingAdd(accumulator, 5)
+    end
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator
+end
+
+function benchIntern(iterations: Int) returns Int
+do
+  let table = makeTable(4, KeyQuad(firstKey: 11, secondKey: 29, thirdKey: 47, fourthKey: 83))
+  var accumulator: Int = 11
+  var iteration: Int = 0
+  while iteration < iterations
+    let key = (accumulator ^ iteration) & 127
+    let hit = lookup(table, key)
+    if hit.found
+      accumulator = wrappingAdd(accumulator, wrappingAdd(hit.id, 19))
+    else
+      accumulator = wrappingAdd(accumulator, 7)
+    end
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator
+end
+
+function benchLayout(iterations: Int) returns Int
+do
+  var accumulator: UInt64 = 0
+  var iteration: Int = 0
+  while iteration < iterations
+    let prefixSize = accumulator & 1023
+    let step = recordFieldStep(Layout(size: prefixSize, align: 4), Layout(size: 8, align: 8))
+    accumulator = wrappingAdd(accumulator, wrappingAdd(step.nextSize, step.offset))
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator as Int
+end
+
+function benchMirVerify(iterations: Int) returns Int
+do
+  var accumulator: Int = 3
+  var iteration: Int = 0
+  while iteration < iterations
+    let mixed = accumulator ^ iteration >> 1
+    let query = LocalAccessQuery(
+      localIndex: mixed & 15,
+      localCount: 12,
+      isLive: true,
+      isDropped: false,
+      isWrite: iteration & 1 != 0,
+      isReadOnly: mixed & 7 == 0,
+    )
+    if verifyLocalAccess(query).isValid
+      accumulator = wrappingAdd(accumulator, 11)
+    else
+      accumulator = wrappingAdd(accumulator, 5)
+    end
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator
+end
+
+function benchMvs(iterations: Int) returns Int
+do
+  var accumulator: Int = 5
+  var index: Int = 0
+  while index < iterations
+    let editPath = PlacePath(depth: 2, root: 0, firstField: accumulator >> 1 & 3, secondField: 0)
+    let readPath = PlacePath(depth: 3, root: 0, firstField: (index ^ accumulator >> 3) & 3, secondField: 1)
+    if accessConflict(PlaceAccess(path: editPath, mode: ModeEdit), PlaceAccess(path: readPath, mode: ModeRead))
+      accumulator = wrappingAdd(accumulator, 11)
+    else
+      accumulator = wrappingAdd(accumulator, 5)
+    end
+    index = wrappingAdd(index, 1)
+  end
+  return accumulator
+end
+
+function benchPool(iterations: Int) returns Int
+do
+  var accumulator: Int = 1
+  var index: Int = 0
+  while index < iterations
+    let slotGeneration = (accumulator >> 1 & 3) + 1
+    let requestedGeneration = ((index ^ accumulator >> 3) & 3) + 1
+    if decideLookup(PoolSlot(tag: TagLive, generation: slotGeneration, value: 0), requestedGeneration) == PoolGranted
+      accumulator = wrappingAdd(accumulator, 11)
+    else
+      accumulator = wrappingAdd(accumulator, 5)
+    end
+    index = wrappingAdd(index, 1)
+  end
+  return accumulator
+end
+
+function benchScan(n: Int) returns Int
+do
+  var acc: Int = 48
+  var i: Int = 0
+  while i < n
+    let b = 48 + ((acc ^ i) & 63)
+    let d = digitValue(RadixHexadecimal, b)
+    acc = wrappingAdd(acc, wrappingAdd(d, 7))
+    i = wrappingAdd(i, 1)
+  end
+  return acc
+end
+
+function benchSeq(iterations: Int) returns Int
+do
+  var accumulator: Int = 17
+  var iteration: Int = 0
+  while iteration < iterations
+    let parent = SliceSpan(start: accumulator & 63, length: 128)
+    let low = (iteration ^ accumulator >> 2) & 31
+    let high = low + ((accumulator & 63) + 1)
+    let outcome = kernels::seq::sliceWithin(256, parent, SeqRange(low: low, high: high))
+    if outcome.isValid
+      accumulator = wrappingAdd(accumulator, wrappingAdd(outcome.span.start, outcome.span.length))
+    else
+      accumulator = wrappingAdd(accumulator, 1)
+    end
+    iteration = wrappingAdd(iteration, 1)
+  end
+  return accumulator
+end
+
+function benchTypes(iterations: Int) returns Int
+do
+  let expected = bareDescriptor(BaseShape(BaseInteger, 64, 0))
+  var accumulator: Int = 1
+  var index: Int = 0
+  while index < iterations
+    let actual = withRefined(withUnit(expected, accumulator >> 2 & 1), index & 3)
+    if typeAssignable(AssignRequest(expected, actual, 0)).isValid
+      accumulator = wrappingAdd(accumulator, 11)
+    else
+      accumulator = wrappingAdd(accumulator, 5)
+    end
+    index = wrappingAdd(index, 1)
+  end
+  return accumulator
+end
+
+function benchUtf8(n: Int) returns Int
+do
+  var acc: Int = 0
+  var i: Int = 0
+  while i < n
+    let b0 = 225 + (acc & 7)
+    let b1 = 128 + (acc >> 3 & 63)
+    let b2 = 128 + (i & 63)
+    let cp = decodeUtf8_3(Utf8Bytes3(b0, b1, b2))
+    acc = wrappingAdd(acc, cp & 255)
+    i = wrappingAdd(i, 1)
+  end
+  return acc
+end

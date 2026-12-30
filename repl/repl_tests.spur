@@ -1,0 +1,103 @@
+namespace repl.repl_tests
+  use util::text
+
+  use types::bc
+
+  use backends::vm::value
+
+  use repl::driver
+
+  use repl::session
+
+  use repl::syntax
+
+  use repl::value_format
+
+  test "repl syntax classifier and value formatter handle blocks bindings and VM values" effects [alloc]
+  do
+    assertEq(replBlockDepthDelta("record Point\n  horizontal: Int"), 1)
+    assertEq(replBlockDepthDelta("record Point\n  horizontal: Int\nend"), 0)
+    assertEq(replBlockDepthDelta("let text = \"if while for match function\""), 0)
+    assertEq(replBlockDepthDelta("let value = 1 -- if while end"), 0)
+    assertEq(replBlockDepthDelta("if true\n  1\nelse if false\n  2\nelse\n  3\nend"), 0)
+    assertEq(replBlockDepthDelta("if true\n  1\nelse if false\n  2"), 1)
+    let incompleteEval = evaluateReplInline("if true")
+    assertEq(incompleteEval.kind, ReplError)
+    assertEq(isDeclarationInput("const LIMIT: Int = 10"), true)
+    assertEq(isDeclarationInput("function add(left: Int, right: Int) returns Int"), true)
+    assertEq(isStatementInput("let total = 10"), true)
+    assertEq(isStatementInput("total = 20"), true)
+    assertEq(isStatementInput("total == 20"), false)
+    assertEq(formatReplValue(VmInteger(42, BytecodeInt64)), "42")
+    assertEq(formatReplValue(VmBool(true)), "true")
+    assertEq(formatReplValue(VmString("spur")), "\"spur\"")
+    assertEq(formatReplValue(VmUnit), "()")
+  end
+
+  test "repl evaluates expressions multi-line definitions and stateful bindings" effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "record Point")
+    listPush(edit lines, "  horizontal: Int")
+    listPush(edit lines, "  vertical: Int")
+    listPush(edit lines, "end")
+    listPush(edit lines, "function manhattan(point: Point) returns Int")
+    listPush(edit lines, "do")
+    listPush(edit lines, "  return point.horizontal + point.vertical")
+    listPush(edit lines, "end")
+    listPush(edit lines, "let origin = Point(3, 4)")
+    listPush(edit lines, "manhattan(origin) * 2")
+    let outputs = evaluateReplLines(lines)
+    assertEq(listLength(outputs), 4)
+    assertEq(listGet(outputs, 0), "defined")
+    assertEq(listGet(outputs, 1), "defined")
+    assertEq(listGet(outputs, 2), "bound")
+    assertEq(listGet(outputs, 3), "14: Int")
+  end
+
+  test "repl supports :type :effects :proof :reset :help and :quit commands" effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "function greet(name: String) returns String effects [alloc]")
+    listPush(edit lines, "do")
+    listPush(edit lines, "  return \"hello \" + name")
+    listPush(edit lines, "end")
+    listPush(edit lines, "let count = 21")
+    listPush(edit lines, ":type count * 2")
+    listPush(edit lines, ":effects count * 2")
+    listPush(edit lines, ":effects greet(\"world\")")
+    listPush(edit lines, ":proof count + count == 42")
+    listPush(edit lines, ":help")
+    listPush(edit lines, ":reset")
+    listPush(edit lines, "1 + 2")
+    listPush(edit lines, ":quit")
+    listPush(edit lines, "999")
+    let outputs = evaluateReplLines(lines)
+    assertEq(listLength(outputs), 9)
+    assertEq(listGet(outputs, 0), "defined")
+    assertEq(listGet(outputs, 1), "bound")
+    assertEq(listGet(outputs, 2), "Int")
+    assertEq(listGet(outputs, 3), "none")
+    assertEq(listGet(outputs, 4), "[alloc]")
+    assertEq(listGet(outputs, 5), "PROVED: count + count == 42")
+    assert(containsText(listGet(outputs, 6), ":type"))
+    assertEq(listGet(outputs, 7), "Session reset.")
+    assertEq(listGet(outputs, 8), "3: Int")
+  end
+
+  test "repl recovers cleanly from type and syntax errors without losing state" effects [alloc]
+  do
+    var session = newReplSession()
+    let bound = evaluateReplLine(edit session, "let base = 40")
+    assertEq(bound.kind, ReplOutput)
+    assertEq(bound.text, "bound")
+    let brokenExpression = evaluateReplLine(edit session, "base + \"not-an-int\"")
+    assertEq(brokenExpression.kind, ReplError)
+    assert(containsText(brokenExpression.text, "error:"))
+    let brokenDeclaration = evaluateReplLine(edit session, "function bad() returns Int do return true end")
+    assertEq(brokenDeclaration.kind, ReplError)
+    let recovered = evaluateReplLine(edit session, "base + 2")
+    assertEq(recovered.kind, ReplOutput)
+    assertEq(recovered.text, "42: Int")
+  end
+end

@@ -1,0 +1,372 @@
+namespace shell.main
+  use types::span
+
+  use types::diag
+
+  use types::mir
+
+  use shell::run_args
+
+  use util::text
+
+  use diag::render
+
+  use ir::elide_apply
+
+  use ir::pipeline
+
+  use prove::release_elision
+
+  use ir::flat_pipeline
+
+  use ir::verify_state
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::vm::value
+
+  use shell::run_output
+
+  use backends::vm::compile_bc
+
+  use backends::vm::interp
+
+  use shell::cli_args
+
+  use shell::emit_targets
+
+  use shell::target_registry
+
+  use shell::outcome
+
+  use shell::law_tests
+
+  use shell::native_laws
+
+  use shell::native_tests
+
+  use shell::symbol_impact
+
+  use shell::prove_cli
+
+  use shell::format_cli
+
+  use backends::wasm::loader
+
+  use shell::standard_library
+
+  use shell::fs_io
+
+  use shell::itf_replay
+
+  use shell::replay_plan
+
+  -- What to run, and what reports call it. `shownNames` is empty when they use the names themselves.
+  private record ShellRun
+    entries: List<String>
+    shownNames: List<String>
+    command: ShellCommand
+  end
+
+  -- The shown name of an entry or of a function that lowering made out of one.
+  private function shownFunction(run: ShellRun, name: String) returns String effects [alloc]
+  do
+    for index in 0..listLength(run.shownNames)
+      let entry = listGet(run.entries, index)
+      if name == entry or startsWith(name, entry + "$")
+        return listGet(run.shownNames, index) + stringSlice(name, stringLength(entry), stringLength(name))
+      end
+    end
+    return name
+  end
+
+  private function shellTrap(run: ShellRun, message: String, location: Option<TrapSite>) returns ShellOutcome effects [alloc]
+  do
+    match location
+      case None
+        return shellLine(message, 1)
+      case Some(site)
+        let span = site.span
+        let position = integerText(span.file as Int) + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int)
+        let offsets = integerText(span.startOffset as Int) + ".." + integerText(span.endOffset as Int)
+        return shellLine(message + " at " + shownFunction(run, site.functionName) + " " + position + " [" + offsets + "] " + site.detail, 1)
+    end
+  end
+
+  private function shellExecute(source: MirModule, run: ShellRun) returns ShellOutcome effects [alloc]
+  do
+    let command = run.command
+    let testing = command.kind == CommandTest
+    var values: List<VmValue> = listNew()
+    if command.positionalRun
+      match runValues(source, command.entryName, command.runArguments)
+        case Err(message)
+          return shellLine(message, 2)
+        case Ok(arguments)
+          values = arguments
+      end
+    end
+    let module = compileMirToBytecode(source, listGet(run.entries, 0))
+    var lines: List<String> = listNew()
+    for index in 0..listLength(run.entries)
+      let name = listGet(run.entries, index)
+      let outcome = if testing and command.simulateMode
+        backends::vm::sim_run::executeFunctionSimulated(module, name, shell::sim_fuzz_cli::parseSeedText(command.simulationSeed, 1))
+      else if testing
+        executeFunction(module, name, listNew())
+      else if command.simulateMode
+        backends::vm::sim_run::executeBytecodeSimulated(module, values, shell::sim_fuzz_cli::parseSeedText(command.simulationSeed, 1))
+      else
+        executeBytecode(module, values)
+      end
+      match outcome
+        case VmSuccess(value)
+          if command.positionalRun
+            return shellLine(name + "([" + joinText(command.runArguments, ", ") + "]) = " + shellValue(value), 0)
+          end
+          if not testing
+            return shellLine(shellValue(value), 0)
+          end
+          listPush(edit lines, "PASS " + shownFunction(run, name))
+        case VmTrapped(fault)
+          let code = integerText(trapCodeNumber(fault.code) as Int)
+          return shellTrap(run, shownFunction(run, name) + ": trap " + code + ": " + fault.message, fault.site)
+      end
+    end
+    return ShellOutcome(0, lines, listNew())
+  end
+
+  -- The entries of a command that names its own: `run`, `--entry` and code for the whole program.
+  private function commandEntries(command: ShellCommand) returns List<String> effects [alloc]
+  do
+    var entries = allRequestedEntries(command)
+    if listLength(entries) == 0 and command.kind == CommandRun
+      listPush(edit entries, "main")
+    end
+    return entries
+  end
+
+  -- `test`: the matching or selected unit tests, then such laws (single pass).
+  private function testCommand(take command: ShellCommand, take archive: SourceArchive) returns ShellOutcome effects [alloc]
+  do
+    let propertyOptions = match buildPropertyOptionsForCommand(command)
+      case Err(reason)
+        return shellLine(reason, 2)
+      case Ok(validated)
+        validated
+    end
+    let plan = runVmTestsOnlyAndPlanLaws(take command, take archive)
+    if plan.checksLaws and plan.outcome.exitCode == 0
+      return combineShellOutcomes(plan.outcome, runSelectedLawsWithPropertyOptions(plan.checked, plan.laws, propertyOptions))
+    end
+    return plan.outcome
+  end
+
+  -- `test --replay`: runs the actions of a trace and compares the states.
+  private function replayCommand(take command: ShellCommand, take archive: SourceArchive) returns ShellOutcome effects [alloc]
+  do
+    var activeArchive = archive
+    let position = sourceIndex(activeArchive.files, command.replayPath)
+    if position < 0
+      return shellLine("trace not found: " + command.replayPath, 1)
+    end
+    let trace = listGet(activeArchive.files, position).text
+    var entries = commandEntries(command)
+    let run = ShellRun(listNew(), listNew(), command)
+    match prepareReplay(activeArchive.checked.program.index, trace, edit entries)
+      case Err(message)
+        return shellLine(message, 1)
+      case Ok(prepared)
+        let request = PipelineRequest(entries, emitCapabilities(TargetVm), noProvedFacts())
+        match lowerCommandMir(edit activeArchive.checked.program, take request, run.command)
+          case MirFailed(stage, errors)
+            return pipelineFailure(TargetVm, stage, errors)
+          case MirReady(module)
+            let report = replayDocument(compileMirToBytecode(module, ""), prepared.document, compiledReplayPlan(prepared, module))
+            if not report.passed
+              return shellTrap(run, report.mismatchDetail, report.trappedSite)
+            end
+            return shellLine("replayed " + integerText(report.stepsExecuted) + " steps", 0)
+        end
+    end
+  end
+
+  -- @sace-calls dispatchEmitModule
+  private function emitModule(request: EmitModuleRequest, take command: ShellCommand) returns ShellOutcome effects [alloc]
+  do
+    return dispatchEmitModule(request, take command)
+  end
+
+  -- `run`, `build` and `emit`, and `test` with an entry.
+  private function checkedCommand(take command: ShellCommand, take archive: SourceArchive, target: TargetId) returns ShellOutcome
+    effects [alloc]
+  do
+    var activeArchive = archive
+    let route = targetRouteForName(command.targetName)
+    if command.kind == CommandEmit and route == Some(RouteFormal)
+      return shellEmission(shell::emit_parity::emitFormalWithParity(activeArchive.checked.sources, command), command.outputJson)
+    else if command.kind == CommandEmit and route == Some(RouteGpuAlways)
+      return shellEmission(emitGpuDeviceCommand(edit activeArchive, command), command.outputJson)
+    end
+    let resolvedEntries = match resolveCommandEntries(activeArchive.checked.program.index, command)
+      case Err(reason)
+        return shellLine(reason, 1)
+      case Ok(entries)
+        entries
+    end
+    let run = ShellRun(resolvedEntries, listNew(), command)
+    let targetCapabilities = ir::lower_request::capabilitiesWithOs(emitCapabilities(target), ir::lower_request::targetOsFromTriple(command.targetTriple))
+    let request = PipelineRequest(listClone(run.entries), targetCapabilities, noProvedFacts())
+    let lowered = lowerCommandMirWithReport(edit activeArchive.checked.program, take request, command)
+    return match lowered.result
+      case MirFailed(stage, errors)
+        pipelineFailure(target, stage, errors)
+      case MirReady(module)
+        if command.kind == CommandEmit or command.kind == CommandBuild
+          var emitted = emitModule(EmitModuleRequest(activeArchive.checked.program.index, module, target), take command)
+          if emitted.exitCode == 0
+            for index in 0..listLength(lowered.reportLines)
+              listPush(edit emitted.errorLines, listGet(lowered.reportLines, index))
+            end
+          end
+          emitted
+        else
+          shellExecute(module, run)
+        end
+    end
+  end
+
+  function compilerVersion() returns String
+  do
+    return "0.1.0"
+  end
+
+  -- @sace-calls shellFailure
+  -- @sace-calls proveCommand
+  function executeParsedCommand(take command: ShellCommand, files: List<SourceFile>) returns ShellOutcome effects [alloc]
+  do
+    var activeCommand = command
+    if activeCommand.showsVersion
+      return shellLine("spur " + compilerVersion(), 0)
+    end
+    if activeCommand.kind == CommandHelp
+      let presets = advertisedEmbeddedPresets()
+      return shellLine(usageText() + "\n       spur check|fmt|test FOLDER...\n       spur check --no-hints FILE...\n       spur check --coverage|--discarded [FILE...]\n       spur build [--noalias|--no-noalias] [--elide-proved|--no-elide-proved] -o PROGRAM|NAME.ll FILE...\n       spur build --no-runtime [--release] [--noalias|--no-noalias] [--elide-proved|--no-elide-proved] -o PROGRAM|NAME.o|NAME.ll FILE...\n       spur build --cache-dir PATH|--incremental -o PROGRAM FILE...\n       spur build --release [--no-elide-proved] [--cache-dir PATH|--incremental] -o PROGRAM FILE...\n       spur build --target wasm [--dts] | --target wasi|component | --target " + presets + " [--no-runtime] -o PATH FILE...\n       spur emit llvm [--target " + presets + "] [--no-runtime] [--runtime-calls] [--noalias|--no-noalias] [--elide-proved|--no-elide-proved] FILE...\n       spur test --impacted|--changed NAMES|--symbols NAMES [--cache-dir PATH] [--max-tests N] FILE...\n       spur test --simulate [--seed N] FILE...\n       spur test --fuzz [--seed N] [--max-tests N] FILE...\n       spur bindgen HEADER.h [--namespace NAME] [--out FILE.spur] [--all-headers] [--include DIR]\n       spur lsp\n       spur pkg <init|add|remove|install|update|publish|tree|audit|cache-path> [OPTIONS]\n       spur doc [--title TITLE] [--format html|markdown|all] [--output DIR] [--include-private] [--ai-index]\n       spur repl [--eval CODE] [--no-banner]\n       spur check|fmt|test|build|prove --timings FILE...\n       spur version|--version|-V", 0)
+    end
+    if activeCommand.kind != CommandFormat and activeCommand.kind != CommandBindgen and activeCommand.kind != CommandLsp and activeCommand.kind != CommandPackage and activeCommand.kind != CommandDoc and activeCommand.kind != CommandRepl
+      match resolveVirtualManifestCommand(edit activeCommand, files)
+        case Some(failure)
+          return failure
+        case None
+      end
+    end
+    let libraryError = applyVirtualStandardLibrary(edit activeCommand, files)
+    if libraryError != ""
+      return shellLine(libraryError, 1)
+    end
+    if activeCommand.kind == CommandLsp
+      return shellLine("lsp requires native stdio", 2)
+    else if activeCommand.kind == CommandPackage or activeCommand.kind == CommandDoc or activeCommand.kind == CommandRepl
+      return shellLine("command requires native CLI", 2)
+    end
+    match shell::check_report::enforceVirtualPolicyForCommand(activeCommand, files)
+      case Some(failure)
+        return failure
+      case None
+    end
+    if activeCommand.kind == CommandProve
+      return proveCommand(activeCommand, files)
+    end
+    match prepareVirtualExecution(edit activeCommand, files)
+      case Some(outcome)
+        return outcome
+      case None
+    end
+    if listLength(activeCommand.inputPaths) == 0
+      return shellLine("missing source path", 2)
+    else if activeCommand.kind == CommandBuild and isBundleBuildTarget(activeCommand.targetName)
+      return shell::bundle_build::executeVirtualBundleBuild(activeCommand, files)
+    else if activeCommand.entryName != "" and (activeCommand.replayPath != "" or activeCommand.filterPattern != "")
+      return shellLine("--entry conflicts with --filter or --replay", 2)
+    end
+    let emitting = activeCommand.kind == CommandEmit
+    let formal = emitting and isFormalTarget(activeCommand.targetName)
+    if formal and activeCommand.entryName != ""
+      return shellLine("--entry does not apply to prove or to formal targets", 2)
+    end
+    match targetCommandRefusal(activeCommand)
+      case Some(failure)
+        return failure
+      case None
+    end
+    let selected = if formal
+      Some(TargetVm)
+    else
+      shellTarget(activeCommand.targetName)
+    end
+    match selected
+      case None
+        let status = if emitting
+          1
+        else
+          2
+        end
+        return shellLine("unknown target: " + activeCommand.targetName, status)
+      case Some(target)
+        if target != TargetVm and (activeCommand.kind == CommandRun or activeCommand.kind == CommandTest)
+          return shellLine("execution requires the vm target", 2)
+        end
+        if activeCommand.targetTriple != "" and target != TargetLlvm
+          return shellLine("--triple requires llvm or native", 2)
+        end
+        if activeCommand.kind == CommandBuild and not optionsForTarget(activeCommand.targetName).allowBuild
+          return shellLine("unsupported build target: " + activeCommand.targetName, 2)
+        end
+        if emitting and target == TargetVm and not formal
+          return shellFailure("the vm target runs in process and emits nothing", activeCommand.outputJson)
+        end
+        var archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(activeCommand.inputPaths, activeCommand.inputOrigins, activeCommand.strictImports))
+        let diagnostics = archiveProblems(archive)
+        if listLength(diagnostics) > 0
+          return shellDiagnostics(files, diagnostics, activeCommand.outputJson)
+        end
+        if activeCommand.kind == CommandCheck
+          match verifyCheckCommand(edit archive.checked.program, activeCommand, target)
+            case Some(failure)
+              return failure
+            case None
+          end
+          return shell::check_report::renderCheckOutcome(activeCommand, archive.checked.sources, files)
+        end
+        if activeCommand.kind == CommandBench
+          return executeBenchCommand(take activeCommand, take archive)
+        end
+        if activeCommand.kind == CommandTest and activeCommand.fuzzMode
+          return shell::sim_fuzz_cli::runFuzzCommand(activeCommand, take archive, files)
+        end
+        if activeCommand.kind == CommandTest and activeCommand.replayPath != ""
+          return replayCommand(take activeCommand, take archive)
+        end
+        if activeCommand.kind == CommandTest and activeCommand.entryName == ""
+          return testCommand(take activeCommand, take archive)
+        end
+        return checkedCommand(take activeCommand, take archive, target)
+    end
+  end
+
+  function executeShellCommand(arguments: List<String>, files: List<SourceFile>) returns ShellOutcome effects [alloc]
+  do
+    return match parseCommandLine(listClone(arguments))
+      case Err(message)
+        shellLine(message, 2)
+      case Ok(command)
+        if command.kind == CommandFormat
+          formatVirtualFiles(command, files)
+        else
+          executeParsedCommand(take command, files)
+        end
+    end
+  end
+end

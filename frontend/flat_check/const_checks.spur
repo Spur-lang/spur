@@ -1,0 +1,409 @@
+namespace frontend.flat_check.const_checks
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::constant_predicates
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::expr_operators
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::wide_integers
+
+  -- Checks of constants against the type they are used at: integer ranges and the predicates of
+  -- refined types. The integers here are 128 bits wide, like in Stage 0.
+  -- An expression and the type it has to have.
+  record ConstantUse
+    node: Int
+    valueType: Int
+  end
+
+  function reportConstant(edit index: FlatIndex, node: Int, message: String) effects [alloc]
+  do
+    reportNode(edit index, stageBodies(), Note(node, message, ""))
+  end
+
+  -- The base of an alias, down to a type that is no alias. Units stay.
+  function refinedBase(index: FlatIndex, id: Int) returns Int
+  do
+    var current = id
+    for _ in 0..17
+      let declared = declaredOf(index.types, current)
+      if declared.kind != declaredAlias()
+        break
+      end
+      current = listGet(index.declarations, declared.declaration).valueType
+    end
+    return current
+  end
+
+  -- Like `evaluateConstant`, but literals next to a `UInt64` count as unsigned.
+  function evaluateForType(index: FlatIndex, use: ConstantUse) returns ConstantValue effects [alloc]
+  do
+    let value = evaluateConstant(index, use.node)
+    let node = nodeAt(index.tree, use.node)
+    if isConstant(value) or nodeTag(node) != tagBinary()
+      return value
+    end
+    let operator = nodeOperator(node)
+    let right = evaluateConstant(index, rightOf(node))
+    let isWide = use.valueType == typeInt128() or use.valueType == typeUInt128()
+    if isWide and (operator == kindSlash() or operator == kindPercent()) and isInteger(right) and right.number == 0
+      return ConstantValue(constantFailure(), 3002, "", use.node)
+    end
+    let left = evaluateConstant(index, leftOf(node))
+    if use.valueType != typeUInt64() or value.kind == constantFailure() or not isNatural(left) or not isNatural(right)
+      return value
+    end
+    let operands = ConstantPair(asUnsigned(left), asUnsigned(right))
+    return foldBinary(operator, operands, use.node)
+  end
+
+  function isInteger(value: ConstantValue) returns Bool
+  do
+    return value.kind == constantInteger() or value.kind == constantUnsigned()
+  end
+
+  function isNatural(value: ConstantValue) returns Bool
+  do
+    return value.kind == constantUnsigned() or value.kind == constantInteger() and value.number >= 0
+  end
+
+  function asUnsigned(value: ConstantValue) returns ConstantValue
+  do
+    return ConstantValue(constantUnsigned(), value.number, "", value.node)
+  end
+
+  -- Reports a constant operation that cannot fit the type of its result.
+  function checkConstantRange(edit index: FlatIndex, use: ConstantUse) effects [alloc]
+  do
+    let base = refinedBase(index, use.valueType)
+    if not isIntegerScalar(base)
+      return
+    end
+    let value = evaluateForType(index, ConstantUse(use.node, base))
+    let hasLimits = base != typeInteger() and base < typeInt128()
+    let name = "`" + formatType(index.types, use.valueType) + "`"
+    if value.kind == constantFailure()
+      if value.number == 3002
+        reportConstant(edit index, use.node, "constant integer division or remainder by zero")
+      else if hasLimits
+        let message = "constant integer expression overflows " + name
+        reportConstant(edit index, use.node, message)
+      end
+      return
+    end
+    if not hasLimits or not isInteger(value)
+      return
+    end
+    let number = if value.kind == constantInteger()
+      value.number as Int128
+    else
+      unsignedBits(value.number) as Int128
+    end
+    if not fitsInteger(base, number)
+      let message = "constant integer expression evaluates to `" + wideNumberText(number) + "`, which is out of range for " + name
+      reportConstant(edit index, use.node, message)
+    end
+  end
+
+  -- An integer literal, with or without a minus in front.
+  function isBareInteger(index: FlatIndex, id: Int) returns Bool
+  do
+    let node = nodeAt(index.tree, id)
+    if nodeTag(node) == tagUnary() and nodeOperator(node) == kindMinus()
+      return nodeTag(nodeAt(index.tree, leftOf(node))) == tagInteger()
+    end
+    return nodeTag(node) == tagInteger()
+  end
+
+  -- The value of an array length or a refined constant. Outer casts change nothing.
+  function constantCount(index: FlatIndex, id: Int) returns Option<Int128> effects [alloc]
+  do
+    var inner = id
+    while nodeTag(nodeAt(index.tree, inner)) == tagCast()
+      inner = leftOf(nodeAt(index.tree, inner))
+    end
+    return foldCount(index, inner, 0)
+  end
+
+  function foldCount(index: FlatIndex, id: Int, depth: Int) returns Option<Int128> effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    if depth >= 128
+      return None
+    end
+    match literalAt(index, node)
+      case Some(literal)
+        if literal.castTo != 0 and depth > 0
+          return None
+        end
+        return signedLiteral(literal.magnitude, literal.isNegative)
+      case None
+    end
+    if nodeTag(node) == tagGroup()
+      return foldCount(index, leftOf(node), depth + 1)
+    end
+    if nodeTag(node) == tagName()
+      let declaration = findConstDeclaration(index, node)
+      if declaration != 0
+        return foldCount(index, partOf(index.tree, rightOf(nodeAt(index.tree, listGet(index.declarations, declaration).node)), 1), depth + 1)
+      end
+      return None
+    end
+    if nodeTag(node) == tagUnary() and nodeOperator(node) == kindMinus()
+      return match foldCount(index, leftOf(node), depth + 1)
+        case Some(number)
+          foldWide(kindMinus(), WidePair(0, number))
+        case None
+          None
+      end
+    end
+    if nodeTag(node) != tagBinary()
+      return None
+    end
+    let left = foldCount(index, leftOf(node), depth + 1)
+    let right = foldCount(index, rightOf(node), depth + 1)
+    if isNone(left) or isNone(right)
+      return None
+    end
+    return foldWide(nodeOperator(node), WidePair(unwrapOr(left, 0), unwrapOr(right, 0)))
+  end
+
+  -- Reports a constant that breaks the predicate of a refined type. The innermost broken predicate
+  -- of a chain of aliases is the one to name.
+  function checkRefinedConstant(edit index: FlatIndex, use: ConstantUse) effects [alloc]
+  do
+    let base = refinedBase(index, use.valueType)
+    if base == use.valueType or not isIntegerScalar(base)
+      return
+    end
+    let folded = constantCount(index, use.node)
+    if isNone(folded)
+      return
+    end
+    let number = unwrapOr(folded, 0)
+    let scope = PredicateScope(number, base)
+    var broken = 0
+    var current = use.valueType
+    while current != base
+      let declaration = declaredOf(index.types, current).declaration
+      let row = listGet(index.declarations, declaration)
+      let predicate = partOf(index.tree, rightOf(nodeAt(index.tree, row.node)), 1)
+      if predicate != 0 and evaluatePredicateNode(index, predicate, scope) == PredicateBoolean(false)
+        broken = declaration
+      end
+      current = row.valueType
+    end
+    if broken == 0
+      return
+    end
+    let row = listGet(index.declarations, broken)
+    let predicate = partOf(index.tree, rightOf(nodeAt(index.tree, row.node)), 1)
+    let message = "constant value `" + wideNumberText(number) + "` violates refinement predicate of `" + pathName(index.types, row.path, "::") + "` (`" + predicateNodeText(index, predicate, 0) + "`)"
+    reportConstant(edit index, use.node, message)
+  end
+
+  -- The same where a value crosses into a declared type. Bare literals are checked where they get
+  -- their type, and a cast to this very type has been checked already.
+  function checkRefinedBoundary(edit index: FlatIndex, use: ConstantUse, castType: Int) effects [alloc]
+  do
+    if isBareInteger(index, use.node) or castType != 0 and sameType(index.types, castType, use.valueType)
+      return
+    end
+    checkRefinedConstant(edit index, use)
+  end
+
+  -- A predicate as Stage 0 prints it, in parentheses where it binds weaker than `level`.
+  function predicateNodeText(index: FlatIndex, id: Int, level: Int) returns String effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let tag = nodeTag(node)
+    if tag == tagInteger()
+      let digits = match literalAt(index, node)
+        case Some(literal)
+          unsignedText(literal.magnitude)
+        case None
+          ""
+      end
+      if hasFlag(node, flagNegative())
+        return "-" + digits
+      end
+      return digits
+    end
+    if tag == tagName() and not hasFlag(node, flagQualified())
+      return symbolName(index, rightOf(node))
+    end
+    if tag == tagBool()
+      if node.links == 1
+        return "true"
+      end
+      return "false"
+    end
+    if tag == tagCast()
+      return predicateNodeText(index, leftOf(node), 12) + " as " + typeNodeText(index, rightOf(node))
+    end
+    if tag == tagUnary()
+      let prefix = if nodeOperator(node) == kindMinus()
+        "-"
+      else if nodeOperator(node) == kindNot()
+        "not "
+      else
+        "~"
+      end
+      return prefix + predicateNodeText(index, leftOf(node), 12)
+    end
+    if tag != tagBinary()
+      return "..."
+    end
+    let operator = nodeOperator(node)
+    let own = operatorLevel(operator)
+    let leftLevel = if operator == kindIdentifier()
+      own + 1
+    else
+      own
+    end
+    let rendered = predicateNodeText(index, leftOf(node), leftLevel) + " " + operatorSymbol(operator) + " " + predicateNodeText(index, rightOf(node), own + own + 1 - leftLevel)
+    if own < level
+      return "(" + rendered + ")"
+    end
+    return rendered
+  end
+
+  function typeNodeText(index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let scalar = scalarNode(index, id)
+    if scalar != 0
+      return scalarName(scalar)
+    end
+    return writtenName(index, node)
+  end
+
+  record CyclicTarget
+    targetNode: Int
+    depth: Int
+  end
+
+  function inferConstType(index: FlatIndex, id: Int) returns Int effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let tag = nodeTag(node)
+    if tag == tagGroup()
+      return inferConstType(index, leftOf(node))
+    else if tag == tagCast() and scalarNode(index, rightOf(node)) != 0
+      return scalarNode(index, rightOf(node))
+    else if tag == tagName()
+      let declaration = findConstDeclaration(index, node)
+      if declaration != 0 and listGet(index.declarations, declaration).valueType != typeUnknown()
+        return listGet(index.declarations, declaration).valueType
+      end
+    end
+    let evaluated = evaluateConstant(index, id)
+    if evaluated.kind == constantInteger()
+      return typeInteger()
+    else if evaluated.kind == constantUnsigned()
+      return typeUInt64()
+    else if evaluated.kind == constantBoolean()
+      return typeBool()
+    else if evaluated.kind == constantText()
+      return typeString()
+    else if isConstantFloat(index, id, 0)
+      return typeFloat64()
+    end
+    return typeUnknown()
+  end
+
+  private function isCyclicConstAt(index: FlatIndex, id: Int, target: CyclicTarget) returns Bool
+  do
+    if id == 0 or target.depth >= 64
+      return false
+    end
+    let node = nodeAt(index.tree, id)
+    let tag = nodeTag(node)
+    let nextTarget = CyclicTarget(target.targetNode, target.depth + 1)
+    if tag == tagName()
+      let declaration = findConstDeclaration(index, node)
+      if declaration == 0
+        return false
+      end
+      let constNodeId = listGet(index.declarations, declaration).node
+      return constNodeId == target.targetNode or isCyclicConstAt(index, partOf(index.tree, rightOf(nodeAt(index.tree, constNodeId)), 1), nextTarget)
+    else if tag == tagGroup() or tag == tagUnary() or tag == tagCast()
+      return isCyclicConstAt(index, leftOf(node), nextTarget)
+    else if tag == tagBinary()
+      return isCyclicConstAt(index, leftOf(node), nextTarget) or isCyclicConstAt(index, rightOf(node), nextTarget)
+    end
+    return false
+  end
+
+  function checkConstDeclaration(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
+  do
+    let node = nodeAt(index.tree, row.node)
+    if nodeTag(node) != tagConst()
+      return
+    end
+    let name = pathName(index.types, row.path, "::")
+    let typeNode = partOf(index.tree, rightOf(node), 0)
+    let initializer = partOf(index.tree, rightOf(node), 1)
+    if isCyclicConstAt(index, initializer, CyclicTarget(row.node, 0))
+      reportConstant(edit index, row.node, "cyclic constant `" + name + "` cannot refer to itself")
+      return
+    end
+    let base = refinedBase(index, row.valueType)
+    let evaluated = if row.valueType != typeUnknown()
+      evaluateForType(index, ConstantUse(initializer, base))
+    else
+      evaluateConstant(index, initializer)
+    end
+    if evaluated.kind == constantFailure()
+      if evaluated.number == 3002
+        reportConstant(edit index, initializer, "constant integer division or remainder by zero")
+      else
+        reportConstant(edit index, initializer, evaluated.text)
+      end
+      return
+    end
+    if not isConstant(evaluated) and not isConstantFloat(index, initializer, 0)
+      reportConstant(edit index, initializer, "constant `" + name + "` requires a pure compile-time constant initializer")
+      return
+    end
+    if typeNode == 0 or row.valueType == typeUnknown()
+      return
+    end
+    let expectedText = "`" + formatType(index.types, row.valueType) + "`"
+    if isInteger(evaluated) and not isIntegerScalar(base)
+      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got integer constant")
+    else if isInteger(evaluated)
+      checkConstantRange(edit index, ConstantUse(initializer, row.valueType))
+      checkRefinedConstant(edit index, ConstantUse(initializer, row.valueType))
+    else if evaluated.kind == constantBoolean() and base != typeBool()
+      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got `Bool`")
+    else if evaluated.kind == constantText() and base != typeString()
+      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got `String`")
+    else if not isConstant(evaluated) and (base < typeFloat() or base > typeFloat64())
+      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got floating-point constant")
+    end
+  end
+end

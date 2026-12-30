@@ -1,0 +1,305 @@
+namespace backends.llvm.symbol_emit
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::pipeline
+
+  use ir::verify_calls
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::symbol_digest
+
+  use backends::llvm::symbol_walk
+
+  use util::text
+
+  use util::text_index
+
+  use kernels::effect
+
+  -- One LLVM module per function, so that each has an object file of its own. A unit is cut out of
+  -- the program as a small MIR module: the function, the signatures of what it calls, and the records
+  -- and choices it can reach. The key of its object is a digest of just that module, and its code is
+  -- made from nothing else, so a key can't miss a dependency: the code would not compile.
+  --   triple = what the object is for, `optimization` the level Clang gets
+  --   compiler = tells one build of this compiler from the next
+  --   callsRuntime = whether list reads stay calls. ThinLTO inlines the runtime and makes better code of it
+  --     than of the helpers in `element_reads.spur`, so a release build asks for this.
+  record SymbolTarget
+    triple: String
+    optimization: Int
+    compiler: String
+    callsRuntime: Bool
+    emitNoalias: Bool
+    elideProved: Bool
+    noRuntime: Bool
+  end
+
+  record SymbolProgram
+    target: SymbolTarget
+    seed: SymbolDigest
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    externs: MirNameIndex<MirExtern>
+    signatures: MirNameIndex<MirExtern>
+    declarations: String
+    lookup: LlvmIndex
+    threadTouch: backends::llvm::runtime_thread::ThreadTouchMap
+    debugBundle: backends::llvm::debug_metadata::DebugUnitBundle
+  end
+
+  --   callees = the functions and externs it calls
+  --   types   = the records ("r...") and choices ("c...") it can reach
+  record SymbolUnit
+    name: String
+    objectKey: String
+    callees: List<String>
+    types: List<String>
+  end
+
+  -- The version stands for the emitter wherever `compiler` does not tell its builds apart.
+  function targetSeed(target: SymbolTarget) returns SymbolDigest effects [alloc]
+  do
+    return contractSeed(target, backends::llvm::element_reads::readContract())
+  end
+
+  --   contract = what generated code takes for granted about the runtime
+  function contractSeed(target: SymbolTarget, contract: String) returns SymbolDigest
+  do
+    var seed = newDigest()
+    absorbText(edit seed, "SPURSYMBOL-10")
+    absorbText(edit seed, contract)
+    absorbWord(edit seed, if target.callsRuntime
+      1
+    else
+      0
+    end)
+    absorbWord(edit seed, if target.emitNoalias
+      1
+    else
+      0
+    end)
+    absorbWord(edit seed, if target.elideProved
+      1
+    else
+      0
+    end)
+    absorbWord(edit seed, if target.noRuntime
+      1
+    else
+      0
+    end)
+    absorbText(edit seed, if target.elideProved
+      ir::elide_apply::elisionProverVersion()
+    else
+      "none"
+    end)
+    absorbText(edit seed, target.triple)
+    absorbWord(edit seed, target.optimization)
+    absorbText(edit seed, target.compiler)
+    return seed
+  end
+
+  function symbolProgram(module: MirModule, target: SymbolTarget) returns SymbolProgram effects [alloc]
+  do
+    return symbolProgramWithDebug(module, target, backends::llvm::debug_metadata::emptyDebugContext())
+  end
+
+  function symbolProgramWithDebug(
+    module: MirModule,
+    target: SymbolTarget,
+    debugContext: backends::llvm::debug_metadata::DebugSourceContext
+  ) returns SymbolProgram
+    effects [alloc]
+  do
+    var builder = freshBuilder()
+    let signatures = callableSignatures(module.functions, MirNil)
+    let threadTouch = backends::llvm::runtime_thread::analyzeThreadTouch(module, target.callsRuntime)
+    builder.module.threadTouch = threadTouch.touches
+    builder.module.calledBySuspending = threadTouch.calledBySuspending
+    builder.module.canSetSticky = threadTouch.canSetSticky
+    builder.module.maySuspend = threadTouch.maySuspend
+    backends::llvm::llvm_total::attachTotalFunctions(edit builder.module, module)
+    indexExports(edit builder.module.exports, module.externs)
+    indexExternAliases(edit builder.module, module.externs)
+    return SymbolProgram(target, targetSeed(target), indexRecords(module.records), indexChoices(module.choices), indexExterns(module.externs), signatures, builder.declarations, builder.module, threadTouch, backends::llvm::debug_metadata::packDebugBundle(debugContext, module.trapSites))
+  end
+
+  private function indexedKeys(index: TextIndex) returns List<String> effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    for position in 0..listLength(index.slots)
+      listPush(edit keys, listGet(index.slots, position).key)
+    end
+    return keys
+  end
+
+  private function typeName(key: String) returns String effects [alloc]
+  do
+    return stringSlice(key, 1, stringLength(key))
+  end
+
+  private function walkVariants(edit walk: SymbolWalk, variants: MirSeq<MirVariantDeclaration>) effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          absorbText(edit walk.digest, variant.name)
+          absorbWord(edit walk.digest, variant.tag)
+          walkFields(edit walk, variant.fields)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Layouts name further types, which join the end of `walk.types` and get their turn.
+  private function walkLayouts(edit walk: SymbolWalk, program: SymbolProgram) effects [alloc]
+  do
+    var position = 0
+    while position < listLength(walk.types.slots)
+      let key = listGet(walk.types.slots, position).key
+      absorbText(edit walk.digest, key)
+      if startsWith(key, "r")
+        match indexedName(program.records, typeName(key))
+          case Some(item)
+            absorbFlag(edit walk.digest, item.compact)
+            absorbFlag(edit walk.digest, item.cLayout)
+            absorbWord(edit walk.digest, item.explicitAlign as Int)
+            absorbWord(edit walk.digest, item.size as Int << 8 | item.align as Int)
+            walkFields(edit walk, item.fields)
+          case None
+            absorbWord(edit walk.digest, -2)
+        end
+      else
+        match indexedName(program.choices, typeName(key))
+          case Some(item)
+            absorbWord(edit walk.digest, item.size as Int << 8 | item.align as Int)
+            absorbWord(edit walk.digest, item.tagBytes as Int)
+            walkVariants(edit walk, item.variants)
+          case None
+            absorbWord(edit walk.digest, -2)
+        end
+      end
+      position = position + 1
+    end
+  end
+
+  private function finishUnit(edit walk: SymbolWalk, program: SymbolProgram, name: String) returns SymbolUnit effects [alloc]
+  do
+    absorbText(edit walk.digest, unwrapOr(indexedName(program.lookup.exports, name), ""))
+    absorbFlag(edit walk.digest, unwrapOr(indexedName(program.threadTouch.calledBySuspending, name), false))
+    absorbWord(edit walk.digest, backends::llvm::llvm_total::functionTotalTier(program.lookup.totalFunctions, name))
+    let callees = indexedKeys(walk.callees)
+    for position in 0..listLength(callees)
+      let callee = listGet(callees, position)
+      match indexedName(program.signatures, callee)
+        case Some(signature)
+          absorbWord(edit walk.digest, 1)
+          absorbText(edit walk.digest, unwrapOr(indexedName(program.lookup.exports, callee), ""))
+          absorbFlag(edit walk.digest, unwrapOr(indexedName(program.threadTouch.byName, callee), true))
+          absorbFlag(edit walk.digest, unwrapOr(indexedName(program.threadTouch.canSetSticky, callee), true))
+          absorbFlag(edit walk.digest, unwrapOr(indexedName(program.threadTouch.maySuspend, "spur_fn_" + llvmName(callee)), true))
+          walkSignature(edit walk, signature)
+        case None
+          match indexedName(program.externs, callee)
+            case Some(signature)
+              absorbWord(edit walk.digest, 2)
+              absorbText(edit walk.digest, unwrapOr(indexedName(program.lookup.externAliases, callee), ""))
+              absorbFlag(edit walk.digest, isSome(indexedName(program.lookup.multiExterns, resolvedForeignName(program.lookup, callee))))
+              walkSignature(edit walk, signature)
+            case None
+              absorbWord(edit walk.digest, 3)
+          end
+      end
+    end
+    walkLayouts(edit walk, program)
+    return SymbolUnit(name, digestText(walk.digest), callees, indexedKeys(walk.types))
+  end
+
+  -- What a function needs and the key of its object, without making any code.
+  function planSymbolUnit(program: SymbolProgram, item: MirFunction) returns SymbolUnit effects [alloc]
+  do
+    var walk = newSymbolWalk()
+    walk.digest = program.seed
+    walkFunction(edit walk, item)
+    return finishUnit(edit walk, program, item.name)
+  end
+
+  -- The unit with `main`, which calls the entry of the program. No function of SPUR has its name.
+  function planEntryUnit(program: SymbolProgram, entryName: String) returns SymbolUnit effects [alloc]
+  do
+    var walk = newSymbolWalk()
+    walk.digest = program.seed
+    absorbText(edit walk.digest, "$main")
+    let _ = indexFirstText(edit walk.callees, entryName, 0)
+    return finishUnit(edit walk, program, "$main")
+  end
+
+  -- The MIR module of a unit. Every function in it but the unit's own stands for its signature.
+  private function unitModule(program: SymbolProgram, piece: SymbolUnit) returns MirModule effects [alloc]
+  do
+    var module = MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    match indexedName(program.lookup.exports, piece.name)
+      case Some(exported)
+        let marker = MirExtern(ir::global_operations::exportMarkerName(piece.name, exported), MirNil, MirTypeUnit, false)
+        module.externs = MirCons(own(marker), own(module.externs))
+      case None
+    end
+    for position in 0..listLength(piece.callees)
+      let callee = listGet(piece.callees, position)
+      match indexedName(program.signatures, callee)
+        case Some(signature)
+          let stub = MirFunction(callee, signature.parameters, signature.returnType, effectNone(), MirNil, None, functionOriginOf(program.lookup, callee))
+          module.functions = MirCons(own(stub), own(module.functions))
+          match indexedName(program.lookup.exports, callee)
+            case Some(exported)
+              let marker = MirExtern(ir::global_operations::exportMarkerName(callee, exported), MirNil, MirTypeUnit, false)
+              module.externs = MirCons(own(marker), own(module.externs))
+            case None
+          end
+        case None
+          match indexedName(program.externs, callee)
+            case Some(external)
+              module.externs = MirCons(own(external), own(module.externs))
+              match indexedName(program.lookup.externAliases, callee)
+                case Some(linkName)
+                  let marker = MirExtern(ir::global_operations::externAliasName(callee, linkName), MirNil, MirTypeUnit, false)
+                  module.externs = MirCons(own(marker), own(module.externs))
+                case None
+              end
+            case None
+              let _ = 0
+          end
+      end
+    end
+    for position in 0..listLength(piece.types)
+      let key = listGet(piece.types, position)
+      if startsWith(key, "r")
+        match indexedName(program.records, typeName(key))
+          case Some(item)
+            module.records = MirCons(own(item), own(module.records))
+          case None
+            let _ = 0
+        end
+      else
+        match indexedName(program.choices, typeName(key))
+          case Some(item)
+            module.choices = MirCons(own(item), own(module.choices))
+          case None
+            let _ = 0
+        end
+      end
+    end
+    return module
+  end
+end

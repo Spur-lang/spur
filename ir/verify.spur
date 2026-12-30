@@ -1,0 +1,416 @@
+namespace ir.verify
+  use types::mir
+
+  use types::span
+
+  use ir::verify_calls
+
+  use kernels::mir_verify
+
+  use backends::caps
+
+  use ir::slot_table
+
+  use ir::verify_state
+
+  use ir::verify_raw
+
+  use ir::verify_aggregates
+
+  use ir::verify_expression
+
+  use ir::verify_ownership
+
+  -- Every continuing predecessor must agree on the lifetime of outer bindings.
+  -- In particular a loop has a zero-trip edge and a back edge to the same header.
+  function requireSameLifetime(edit checks: Verification, expected: LoopEntry, actual: DropState) effects [alloc]
+  do
+    let count = expected.floor
+    if sameDrops(expected.dropped, actual, count)
+      return
+    end
+    for index in 0..count
+      if isDropped(expected.dropped, index) != isDropped(actual, index)
+        recordVerdict(edit checks, verifyLocalAccess(LocalAccessQuery(index, count, false, true, false, false)))
+      end
+    end
+  end
+
+  -- The slots in scope are again those of `joined`.
+  function joinPaths(edit checks: Verification, edit joined: LivePath, incoming: LivePath) effects [alloc]
+  do
+    if incoming.reachable
+      if joined.reachable
+        let floor = checks.slots.count
+        if not sameDrops(joined.dropped, incoming.dropped, floor)
+          requireSameLifetime(edit checks, LoopEntry(floor, forkDrops(joined.dropped), forkDrops(joined.destroyed)), incoming.dropped)
+        end
+        mergeDestroyed(edit joined.destroyed, incoming.destroyed, floor)
+      else
+        joined.dropped = forkDrops(incoming.dropped)
+        joined.destroyed = forkDrops(incoming.destroyed)
+        joined.reachable = true
+      end
+    end
+  end
+
+  function checkTrap(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirTrapIf(condition, code, _)
+        checkExpression(edit checks, edit path, condition)
+        checkSite(edit checks, SiteTrapCondition, condition.valueType == MirTypeBool)
+        let enforce = enforceScrub(checks)
+        var liveSecret = false
+        if checks.hasManagedSlot and (enforce or enforceOwnership(checks.stage))
+          var index = checks.slots.count
+          while index > 0
+            index = index - 1
+            let marks = listGet(checks.slots.entries, index).marks
+            if marks > slotTake() and slotMode(marks) == slotTake() and not isDropped(path.dropped, index)
+              if marks & slotSecret() != 0
+                liveSecret = true
+              else
+                checkObligation(edit checks, marks, true)
+              end
+            end
+          end
+        end
+        let codeNumber = trapCodeNumber(code) as Int
+        if liveSecret and enforce or codeNumber < 1 or codeNumber > 6
+          recordVerdict(edit checks, verifyRawTrap(codeNumber, liveSecret and enforce))
+        end
+        if alwaysTrue(condition)
+          path.reachable = false
+        end
+      else
+        return
+    end
+  end
+
+  function alwaysTrue(condition: MirExpression) returns Bool
+  do
+    match condition.kind
+      case MirExpressionBool(value)
+        return value
+      else
+        return false
+    end
+  end
+
+  function checkReturn(edit checks: Verification, edit path: LivePath, returned: Option<MirExpression>) effects [alloc]
+  do
+    flushPendingHooks(edit checks, edit path)
+    path.reachable = false
+    match returned
+      case None
+        let matches = checks.returnType == MirTypeUnit
+        checkSite(edit checks, SiteReturn, matches)
+      case Some(value)
+        checkExpression(edit checks, edit path, value)
+        let matches = checks.returnType == value.valueType
+        checkSite(edit checks, SiteReturn, matches)
+        match value.kind
+          case MirExpressionLocal(name)
+            let found = lookupSlot(checks.slots, path, name)
+            if found.index >= 0 and slotMode(found.marks) == slotTake()
+              setDropped(edit path.dropped, found.index, true)
+            end
+          else
+        end
+    end
+    checkEditParametersNotDestroyed(edit checks, path)
+    checkLeaving(edit checks, path, 0)
+  end
+
+  function checkStore(edit checks: Verification, edit path: LivePath, place: MirPlace) effects [alloc]
+  do
+    let valid = validPlace(checks, place)
+    checkSite(edit checks, SiteAssign, valid)
+    let found = lookupRoot(checks.slots, path, place)
+    checkRoot(edit checks, found, place)
+    match place
+      case PlaceLocal(_, _)
+        if found.index >= 0
+          if not found.dropped
+            checkObligation(edit checks, found.marks, false)
+          end
+          setDropped(edit path.dropped, found.index, false)
+        end
+      case PlaceField(_, _, _)
+        checkNotDestroyed(edit checks, path, found)
+        checkRootRead(edit checks, found, place)
+    end
+  end
+
+  function checkLoopExit(edit checks: Verification, edit path: LivePath) effects [alloc]
+  do
+    match path.loopEntry
+      case Some(entry)
+        flushPendingHooks(edit checks, edit path)
+        checkLeaving(edit checks, path, entry.floor)
+        requireSameLifetime(edit checks, entry, path.dropped)
+        if enforceOwnership(checks.stage)
+          requireSameDestroyed(edit checks, entry, path.destroyed)
+        end
+      case None
+        recordStructural(edit checks, ErrorLoopExitOutsideLoop)
+    end
+    path.reachable = false
+  end
+
+  function checkBlock(edit checks: Verification, edit path: LivePath, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    let guarded = tracksGuards(checks)
+    var remaining = body
+    -- A terminator ends the live path; post-CoW stages also reject dead tails.
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checks.statementIndex = checks.statementIndex + 1
+          let statement = unbox(head)
+          if enforceOwnership(checks.stage) and not path.reachable
+            recordStructural(edit checks, ErrorDeadAfterTerminator)
+          end
+          checkPendingHooksBefore(edit checks, edit path, statement)
+          checkStatement(edit checks, edit path, statement)
+          if guarded
+            keepGuards(edit path, statement)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    if path.reachable
+      flushPendingHooks(edit checks, edit path)
+    end
+  end
+
+  -- What the code after a statement may rely on. A branch settles that for itself.
+  function keepGuards(edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirTrapIf(condition, _, _)
+        excludeCondition(edit path, condition)
+      case MirIf(_, _, _)
+        return
+      else
+        path.excluded = MirNil
+    end
+  end
+
+  -- The first branch reports what it owes after the second, so that owing is worked out before its
+  -- slots go out of scope.
+  function checkBranches(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirIf(condition, thenBody, elseBody)
+        let floor = checks.slots.count
+        let guarded = tracksGuards(checks)
+        var positive = forkPath(path)
+        var negative = forkPath(path)
+        if guarded
+          assumeBranch(edit positive, edit negative, condition)
+        end
+        checkBlock(edit checks, edit positive, thenBody)
+        var owed: MirSeq<Int> = MirNil
+        if positive.reachable
+          owed = owedReleases(checks, positive, floor)
+        end
+        popSlots(edit checks.slots, floor)
+        checkBlock(edit checks, edit negative, elseBody)
+        checkOwed(edit checks, owed)
+        if negative.reachable
+          checkLeaving(edit checks, negative, floor)
+        end
+        popSlots(edit checks.slots, floor)
+        path.reachable = false
+        joinPaths(edit checks, edit path, positive)
+        joinPaths(edit checks, edit path, negative)
+        if guarded
+          if not positive.reachable and not ir::lower_request::hasItems(elseBody)
+            path.excluded = negative.excluded
+          else
+            path.excluded = MirNil
+          end
+        end
+      else
+        return
+    end
+  end
+
+  function checkArms(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirMatch(scrutinee, arms)
+        let floor = checks.slots.count
+        let variants = choiceVariants(checks, scrutinee.valueType)
+        if not completeMatch(scrutinee.valueType, arms, variants)
+          var missing = forkPath(path)
+          let always = mirExpressionOf(MirExpressionBool(true), MirTypeBool)
+          checkTrap(edit checks, edit missing, MirTrapIf(always, Contract, ""))
+        end
+        let entry = forkPath(path)
+        path.reachable = false
+        if not ir::lower_request::hasItems(arms)
+          checks.sawEmptyMatch = true
+        end
+        var remaining = arms
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let arm = unbox(head)
+              var branch = forkPath(entry)
+              let valid = validPattern(variants, scrutinee.valueType, arm.pattern)
+              checkSite(edit checks, SiteLet, valid)
+              bindPattern(edit checks, edit branch, arm.pattern)
+              checkBlock(edit checks, edit branch, arm.body)
+              if branch.reachable
+                checkLeaving(edit checks, branch, floor)
+              end
+              popSlots(edit checks.slots, floor)
+              joinPaths(edit checks, edit path, branch)
+              remaining = unbox(tail)
+          end
+        end
+      else
+        return
+    end
+  end
+
+  -- One trip through a body. `counter` is the variable of a range.
+  function checkLoop(edit checks: Verification, edit path: LivePath, loop: LoopBody) effects [alloc]
+  do
+    let floor = checks.slots.count
+    var inside = forkPath(path)
+    inside.excluded = MirNil
+    inside.loopEntry = Some(LoopEntry(floor, forkDrops(path.dropped), forkDrops(path.destroyed)))
+    match loop.counter
+      case Some(counter)
+        bindStorage(edit checks, edit inside, counter)
+      case None
+    end
+    checkBlock(edit checks, edit inside, loop.body)
+    if inside.reachable
+      checkLoopExit(edit checks, edit inside)
+    end
+    popSlots(edit checks.slots, floor)
+  end
+
+  record LoopBody
+    counter: Option<MirParameter>
+    body: MirSeq<MirStatement>
+  end
+
+  function checkArraySet(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirArraySet(place, index, value)
+        let found = lookupRoot(checks.slots, path, place)
+        checkNotDestroyed(edit checks, path, found)
+        checkRootRead(edit checks, found, place)
+        checkRoot(edit checks, found, place)
+        let valid = validPlace(checks, place) and integerType(index.valueType)
+        checkSite(edit checks, SiteAssign, valid)
+        checkExpression(edit checks, edit path, index)
+        checkExpression(edit checks, edit path, value)
+        let stored = storageType(place)
+        checkTargetType(edit checks, stored, true)
+        match stored
+          case MirTypeArray(element, _)
+            checkSite(edit checks, SiteAssign, unbox(element) == value.valueType)
+          case MirTypeSlice(element)
+            checkSite(edit checks, SiteAssign, unbox(element) == value.valueType)
+          else
+            checkSite(edit checks, SiteAssign, false)
+        end
+      else
+        return
+    end
+  end
+
+  function checkStatement(edit checks: Verification, edit path: LivePath, statement: MirStatement) effects [alloc]
+  do
+    match statement
+      case MirLet(name, valueType, value)
+        checkTargetType(edit checks, valueType, false)
+        checkExpression(edit checks, edit path, value)
+        checkSite(edit checks, SiteLet, valueType == value.valueType)
+        bindStorage(edit checks, edit path, MirParameter(name, valueType, MirModeTake))
+        noteFreshContainer(edit checks, edit path, value)
+      case MirAssign(place, value)
+        checkExpression(edit checks, edit path, value)
+        checkSite(edit checks, SiteAssign, placeHolds(place, value.valueType))
+        checkStore(edit checks, edit path, place)
+        if enforceOwnership(checks.stage)
+          match place
+            case PlaceLocal(name, _)
+              let found = lookupSlot(checks.slots, path, name)
+              if found.index >= 0
+                setDropped(edit path.destroyed, found.index, isZeroChoiceAssign(place, value))
+              end
+            case PlaceField(_, _, _)
+          end
+        end
+      case MirArraySet(_, _, _)
+        checkArraySet(edit checks, edit path, statement)
+      case MirIf(condition, _, _)
+        checkExpression(edit checks, edit path, condition)
+        checkSite(edit checks, SiteIfCondition, condition.valueType == MirTypeBool)
+        checkBranches(edit checks, edit path, statement)
+      case MirMatch(scrutinee, _)
+        checkExpression(edit checks, edit path, scrutinee)
+        checkArms(edit checks, edit path, statement)
+      case MirWhile(condition, body)
+        let entryDropped = forkDrops(path.dropped)
+        let entryDestroyed = forkDrops(path.destroyed)
+        checkExpression(edit checks, edit path, condition)
+        checkSite(edit checks, SiteIfCondition, condition.valueType == MirTypeBool)
+        let floor = checks.slots.count
+        var inside = forkPath(path)
+        inside.excluded = MirNil
+        inside.loopEntry = Some(LoopEntry(floor, entryDropped, entryDestroyed))
+        checkBlock(edit checks, edit inside, body)
+        if inside.reachable
+          checkLoopExit(edit checks, edit inside)
+        end
+        popSlots(edit checks.slots, floor)
+        if alwaysTrue(condition) and not loopBodyCanBreak(body)
+          path.reachable = false
+        end
+      case MirForRange(name, valueType, lower, upper, body)
+        checkTargetType(edit checks, valueType, false)
+        checkExpression(edit checks, edit path, lower)
+        checkExpression(edit checks, edit path, upper)
+        checkSite(edit checks, SiteLet, integerType(valueType) and valueType == lower.valueType and valueType == upper.valueType)
+        checkLoop(edit checks, edit path, LoopBody(Some(MirParameter(name, valueType, MirModeRead)), body))
+      case MirBreak
+        checkLoopExit(edit checks, edit path)
+      case MirContinue
+        checkLoopExit(edit checks, edit path)
+      case MirReturn(returned)
+        checkReturn(edit checks, edit path, returned)
+      case MirExpressionStatement(value)
+        checkExpression(edit checks, edit path, value)
+      case MirTrapIf(_, _, _)
+        checkTrap(edit checks, edit path, statement)
+      case MirDrop(place)
+        let found = lookupRoot(checks.slots, path, place)
+        checkNotDestroyed(edit checks, path, found)
+        checkRelease(edit checks, edit path, place)
+    end
+  end
+
+  function placeHolds(place: MirPlace, valueType: MirType) returns Bool
+  do
+    match place
+      case PlaceLocal(_, declared)
+        return declared == valueType
+      case PlaceField(_, _, declared)
+        return declared == valueType
+    end
+  end
+end

@@ -1,0 +1,162 @@
+namespace backends.formal.lean
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use backends::formal::laws
+
+  use backends::formal::output
+
+  use backends::formal::samples
+
+  test "lean text depends only on the module" effects [alloc]
+  do
+    let first = emitLeanModule(sampleModule())
+    let second = emitLeanModule(sampleModule())
+    assertEq(first.text, second.text)
+    assertEq(skippedText(first), "")
+  end
+
+  test "lean states one theorem per body and clause" effects [alloc]
+  do
+    let output = emitLeanModule(sampleModule())
+    var expected = "app::larger.ensures.0\napp::next.noFault\napp::step.noFault\napp::step.ensures.0\n"
+    expected = expected + "app::nextGrows.ensures.0"
+    assertEq(obligationNames(output), expected)
+    for index in 0..listLength(output.obligations)
+      let goal = listGet(output.obligations, index)
+      assert(startsWith(goal.text, "theorem «" + goal.name + "»"))
+      assert(containsText(goal.text, "  first\n    | spur_"))
+      assert(containsText(goal.text, "\n    | spur_prove ["))
+      assert(containsText(output.text, goal.text))
+    end
+  end
+
+  test "lean encodes records, choices and pure functions" effects [alloc]
+  do
+    let output = emitLeanModule(sampleModule())
+    assert(containsText(output.preamble, "structure Ty.«app::Pair» where\n  f_first : Int64\n  f_second : Int64\n"))
+    assert(containsText(output.preamble, "\n  | c_Bump (f_amount : Int8)\n  | c_Reset\n"))
+    assert(containsText(output.preamble, "def Fn.«app::next» («value"))
+    assert(containsText(output.preamble, " : Except SpurRuntime.Fault Int64 :=\n"))
+    assert(containsText(output.preamble, "else .error .overflow"))
+  end
+
+  test "lean never assumes what it has to prove" effects [alloc]
+  do
+    let output = emitLeanModule(sampleModule())
+    assert(not containsText(output.text, "sorry"))
+    assert(not containsText(output.text, "\naxiom "))
+    assert(not containsText(output.text, "native_decide"))
+    assert(not containsText(output.text, "bv_decide"))
+  end
+
+  test "lean skips and names what it cannot state" effects [alloc]
+  do
+    let output = emitLeanModule(unsupportedModule())
+    assertEq(obligationNames(output), "app::larger.ensures.0")
+    let skipped = skippedText(output)
+    assert(containsText(skipped, "app::total: loop"))
+    assert(containsText(skipped, "app::even: recursive"))
+    assert(containsText(skipped, "app::odd: calls `app::even`"))
+    assert(containsText(skipped, "app::user: calls `app::total`"))
+    assert(containsText(skipped, "app::unchecked: operation without its "))
+  end
+
+  -- `low` promises something, `twice` relies on it, and `same` compares two records.
+  private function layeredOutput() returns FormalOutput effects [alloc]
+  do
+    var source = "namespace app\n  record Pair\n    first: Int\n    second: Int\n  end\n"
+    source = source + "  function low(value: Int) returns Int\n    ensures result <= 10\n  do\n"
+    source = source + "    if value > 10\n      return 10\n    end\n    return value\n  end\n"
+    source = source + "  function other(value: Int) returns Int\n    ensures result == value\n  do\n    return value\n  end\n"
+    source = source + "  function twice(value: Int) returns Int\n    ensures result <= 11\n  do\n"
+    source = source + "    return max(low(value), 0) + 1\n  end\n"
+    source = source + "  function same(left: Pair, right: Pair) returns Bool\n    ensures other(1) == 1\n  do\n"
+    source = source + "    return left == right\n  end\nend\n"
+    let lowered = lowerFormalSource(source)
+    assertEq(joinText(lowered.errors, "; "), "")
+    let output = emitLeanModule(lowered.module)
+    assertEq(skippedText(output), "")
+    return output
+  end
+
+  private function goalText(output: FormalOutput, name: String) returns String effects [alloc]
+  do
+    for index in 0..listLength(output.obligations)
+      if listGet(output.obligations, index).name == name
+        return goalDocument(output, index)
+      end
+    end
+    return ""
+  end
+
+  test "lean goals come with the lemmas they cite and no others" effects [alloc]
+  do
+    let output = layeredOutput()
+    let goal = goalText(output, "app::twice.ensures.0")
+    assert(containsText(goal, "theorem «app::low.ensures.0»"))
+    assert(containsText(goal, "theorem «app::low.returns» («value"))
+    assert(containsText(goal, "SpurRuntime.holds_result (post := fun result => (Fn.«app::low.ensures.0» «value"))
+    assert(containsText(goal, "\n    | spur_brief [«app::low.returns»] ["))
+    assert(containsText(goal, "\n    | spur_compose [«app::low.returns»] ["))
+    assert(not containsText(goal, "theorem «app::other."))
+    assert(not containsText(goal, "theorem «app::twice.noFault»"))
+    assert(endsWith(goal, "\n\n"))
+    assert(containsText(output.text, "theorem «app::twice.returns»"))
+    assert(not containsText(obligationNames(output), ".returns"))
+  end
+
+  test "lean states that a requirement with a check never faults after the ones before it" effects [alloc]
+  do
+    var source = "namespace app\n  function spare(total: Int, used: Int) returns Int\n    requires total >= 0\n    requires used >= 0\n"
+    source = source + "    requires total - used >= 1\n    ensures result >= 1\n  do\n    return total - used\n  end\nend\n"
+    let lowered = lowerFormalSource(source)
+    assertEq(joinText(lowered.errors, "; "), "")
+    let output = emitLeanModule(lowered.module)
+    assertEq(obligationNames(output), "app::spare.requires.2.noFault\napp::spare.noFault\napp::spare.ensures.0")
+    let goal = listGet(output.obligations, 0)
+    assert(goal.part == PartRequires(2))
+    assert(containsText(goal.text, "(«requires.1» : ("))
+    assert(not containsText(goal.text, "(«requires.2» :"))
+    assert(containsText(goal.text, " ≠ .error fault := by\n  refine SpurRuntime.noFault ?_ fault\n"))
+  end
+
+  test "lean proves a derived equality once and never opens it again" effects [alloc]
+  do
+    let output = layeredOutput()
+    let lemma = "theorem «__spur_eq_app_cPair.decides»"
+    assert(containsText(output.text, lemma))
+    assert(containsText(output.text, "spur_equal [Fn.«__spur_eq_app_cPair», Ty.«app::Pair».mk.injEq]"))
+    assert(containsText(goalText(output, "app::same.noFault"), lemma))
+    assert(containsText(output.text, "spur_prove [Fn.«app::same», «__spur_eq_app_cPair.decides»]"))
+  end
+  test "lean registers val_inj for grind and includes record-parameter case split fallback" effects [alloc]
+  do
+    var source = "namespace app\n  record Slot\n    valid: Bool\n    epoch: UInt64\n  end\n"
+    source = source + "  function pick(first: Slot, second: Slot) returns Slot\n  do\n    if first.valid\n      return first\n    end\n    return second\n  end\n"
+    source = source + "  law pickStable(first: Slot, second: Slot)\n    ensures pick(first, second) == pick(first, second)\n  end\nend\n"
+    let lowered = lowerFormalSource(source)
+    assertEq(joinText(lowered.errors, "; "), "")
+    let output = emitLeanModule(lowered.module)
+    assert(containsText(output.text, "@[grind ->] theorem val_inj"))
+    assert(containsText(output.text, "(cases «first"))
+    assert(containsText(output.text, "<;> cases «second"))
+  end
+  test "lean prelude defines standard-axiom bitwise and shift lemmas" effects [alloc]
+  do
+    let prelude = leanPrelude()
+    assert(containsText(prelude, "theorem val_shiftRight_unsigned"))
+    assert(containsText(prelude, "theorem val_shiftLeft_unsigned"))
+    assert(containsText(prelude, "theorem bitXor_self"))
+    assert(containsText(prelude, "theorem bitNot_bitNot"))
+    assert(containsText(prelude, "theorem val_bitAnd_mask_ofInt"))
+    assert(containsText(prelude, "theorem signed_UInt64"))
+    assert(not containsText(prelude, "bv_decide"))
+    assert(not containsText(prelude, "native_decide"))
+  end
+end

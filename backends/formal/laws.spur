@@ -1,0 +1,277 @@
+namespace backends.formal.laws
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parser
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat::words
+
+  -- Laws for the formal emitters and the prover.
+  --
+  -- The shared lowering keeps functions only. So each clause of a law becomes a private `Bool`
+  -- function over the law's parameters, a carrier: the `let`s above the clause, then its condition as
+  -- the result. That is ordinary syntax, which any checker and lowering takes. `law_lift` and
+  -- `prove::source` turn the lowered carriers back into laws. The `$` in the name of a carrier cannot
+  -- occur in a source name.
+  record ClauseSource
+    carrier: String
+    part: SitePart
+    span: Span
+  end
+
+  -- A law of the program and its clauses in source order. `bindsResult` tells that a parameter has
+  -- the name `result`.
+  record LawOutline
+    name: String
+    clauses: List<ClauseSource>
+    proofMode: FirProofMode
+    bindsResult: Bool
+  end
+
+  -- What follows the name of a law in the name of its carrier for `part`.
+  function carrierSuffix(part: SitePart) returns String effects [alloc]
+  do
+    return match part
+      case PartRequires(number)
+        "$requires" + integerText(number as Int)
+      case PartEnsures(number)
+        "$ensures" + integerText(number as Int)
+      case PartBody
+        "$body"
+    end
+  end
+
+  function isCarrierName(name: String) returns Bool
+  do
+    return containsText(name, "$requires") or containsText(name, "$ensures")
+  end
+
+  -- How many clauses of each kind came before the next one.
+  record ClauseCounts
+    preconditions: UInt32
+    postconditions: UInt32
+  end
+
+  function countedPart(edit counts: ClauseCounts, isPromise: Bool) returns SitePart
+  do
+    if isPromise
+      counts.postconditions = counts.postconditions + 1
+      return PartEnsures(counts.postconditions - 1)
+    end
+    counts.preconditions = counts.preconditions + 1
+    return PartRequires(counts.preconditions - 1)
+  end
+
+  -- The tables of a parser while its laws are rewritten, and the file that is read at the moment.
+  record CarrierWriter
+    tree: SyntaxTree
+    names: PairTable
+    paths: PairTable
+    laws: List<LawOutline>
+    source: String
+    lines: List<Int>
+    fileId: UInt32
+  end
+
+  -- Replaces every law in the files of `parser` with its carriers. `sources` are the texts of those
+  -- files in order. The laws come back in source order.
+  function addLawCarriers(edit parser: FlatParser, sources: List<String>) returns List<LawOutline> effects [alloc]
+  do
+    var writer = CarrierWriter(parser.tree, parser.lexer.names, parser.paths, listNew(), "", listNew(), 0)
+    for position in 0..listLength(parser.files)
+      var file = listGet(parser.files, position)
+      writer.source = listGet(sources, position)
+      writer.lines = lineStarts(writer.source)
+      writer.fileId = file.fileId as UInt32
+      file.items = carrierItems(edit writer, file.items, "")
+      listSet(edit parser.files, position, file)
+    end
+    parser.tree = writer.tree
+    parser.lexer.names = writer.names
+    return writer.laws
+  end
+
+  -- The items of `list`, which stand in the namespace `space`, as a list without laws.
+  function carrierItems(edit writer: CarrierWriter, list: Int, space: String) returns Int effects [alloc]
+  do
+    var items: List<Int> = listNew()
+    for position in 0..childListLength(writer.tree, list)
+      let id = childAt(writer.tree, list, position)
+      let node = nodeAt(writer.tree, id)
+      if nodeTag(node) == tagLaw()
+        let name = nameWithin(space, symbolText(writer.names, leftOf(node)))
+        writeCarriers(edit writer, LawSite(node, name), edit items)
+        continue
+      end
+      if nodeTag(node) == tagNamespace()
+        let inner = nameWithin(space, joinedPath(writer, leftOf(node), "::"))
+        let members = carrierItems(edit writer, rightOf(node), inner)
+        listSet(edit writer.tree.nodes, id, AstNode(node.head, linked(leftOf(node), members)))
+      end
+      listPush(edit items, id)
+    end
+    return writeList(edit writer.tree, items)
+  end
+
+  function nameWithin(space: String, name: String) returns String effects [alloc]
+  do
+    if space == ""
+      return name
+    end
+    return space + "::" + name
+  end
+
+  function joinedPath(writer: CarrierWriter, path: Int, separator: String) returns String effects [alloc]
+  do
+    var row = listGet(writer.paths.rows, path)
+    var text = symbolText(writer.names, row.second)
+    while row.first != 0
+      row = listGet(writer.paths.rows, row.first)
+      text = symbolText(writer.names, row.second) + separator + text
+    end
+    return text
+  end
+
+  function writeList(edit tree: SyntaxTree, items: List<Int>) returns Int effects [alloc]
+  do
+    let count = listLength(items)
+    if count == 0
+      return 0
+    end
+    let list = tree.childCount
+    pushChild(edit tree, count)
+    for position in 0..count
+      pushChild(edit tree, listGet(items, position))
+    end
+    return list
+  end
+
+  record LawSite
+    node: AstNode
+    name: String
+  end
+
+  -- One carrier per clause. A clause sees the `let`s above it, so carriers share those nodes.
+  function writeCarriers(edit writer: CarrierWriter, site: LawSite, edit items: List<Int>) effects [alloc]
+  do
+    let parts = rightOf(site.node)
+    let parameters = partOf(writer.tree, parts, 0)
+    let clauses = partOf(writer.tree, parts, 1)
+    var law = LawOutline(site.name, listNew(), lawProofMode(writer, parts), namesResult(writer, parameters))
+    var locals: List<Int> = listNew()
+    var counts = ClauseCounts(0, 0)
+    for position in 0..childListLength(writer.tree, clauses)
+      let id = childAt(writer.tree, clauses, position)
+      let clause = nodeAt(writer.tree, id)
+      if nodeTag(clause) == tagLet()
+        listPush(edit locals, id)
+        continue
+      end
+      let part = countedPart(edit counts, nodeTag(clause) == tagEnsures())
+      let suffix = carrierSuffix(part)
+      listPush(edit law.clauses, ClauseSource(site.name + suffix, part, tokenSpan(writer, nodeOffset(clause))))
+      let symbol = extendedName(edit writer.names, leftOf(site.node), suffix)
+      listPush(edit items, writeCarrier(edit writer, CarrierParts(symbol, parameters, leftOf(clause)), locals))
+    end
+    listPush(edit writer.laws, law)
+  end
+
+  record CarrierParts
+    symbol: Int
+    parameters: Int
+    condition: Int
+  end
+
+  function writeCarrier(edit writer: CarrierWriter, carrier: CarrierParts, locals: List<Int>) returns Int effects [alloc]
+  do
+    let offset = nodeOffset(nodeAt(writer.tree, carrier.condition))
+    let truth = internPairRow(edit writer.names, packedName("Bool", 0), 0)
+    let output = addNode(edit writer.tree, headAt(tagTypeName(), offset), linked(0, truth))
+    var body = listClone(locals)
+    listPush(edit body, addNode(edit writer.tree, headAt(tagReturn(), offset), linked(carrier.condition, 0)))
+    let statements = writeList(edit writer.tree, body)
+    let parts = writer.tree.childCount
+    pushChild(edit writer.tree, output)
+    pushChild(edit writer.tree, 0)
+    pushChild(edit writer.tree, carrier.parameters)
+    pushChild(edit writer.tree, 0)
+    pushChild(edit writer.tree, statements)
+    pushChild(edit writer.tree, 0)
+    let head = headAt(tagFunction() | flagPrivate() | allocates(), offset)
+    return addNode(edit writer.tree, head, linked(carrier.symbol, parts))
+  end
+
+  -- The effect set `[alloc]` in the head of a function node.
+  function allocates() returns Int
+  do
+    return 65536
+  end
+
+  -- The name `symbol` with `suffix` behind it, as rows that chain like those of a long name do
+  -- (`frontend::flat::lexer::lexName`).
+  function extendedName(edit names: PairTable, symbol: Int, suffix: String) returns Int effects [alloc]
+  do
+    var extended = symbol
+    for piece in 0..(stringLength(suffix) + 7) / 8
+      extended = internPairRow(edit names, -extended, packedName(suffix, piece * 8))
+    end
+    return extended
+  end
+
+  -- Up to eight bytes of `text` from `start` on as one word of the name table.
+  function packedName(text: String, start: Int) returns Int
+  do
+    var word = 0
+    for index in start..min(stringLength(text), start + 8)
+      word = word | stringByteAt(text, index) << ((index - start) * 8 & 63)
+    end
+    return word
+  end
+
+  function lawProofMode(writer: CarrierWriter, parts: Int) returns FirProofMode effects [alloc]
+  do
+    let word = partOf(writer.tree, parts, 2)
+    if word == wordTested()
+      return FirProofTested
+    end
+    if word == wordLean()
+      return FirProofLean(joinedPath(writer, partOf(writer.tree, parts, 3), "."))
+    end
+    return FirProofAuto
+  end
+
+  function namesResult(writer: CarrierWriter, parameters: Int) returns Bool effects [alloc]
+  do
+    for position in 0..childListLength(writer.tree, parameters)
+      let parameter = nodeAt(writer.tree, childAt(writer.tree, parameters, position))
+      if symbolText(writer.names, leftOf(parameter)) == "result"
+        return true
+      end
+    end
+    return false
+  end
+
+  function tokenSpan(writer: CarrierWriter, start: Int) returns Span effects [alloc]
+  do
+    let position = positionIn(writer.lines, writer.source, start)
+    let finish = tokenEndAt(writer.source, start)
+    return Span(
+      file: writer.fileId,
+      line: position.line as UInt32,
+      column: position.column as UInt32,
+      startOffset: start as UInt32,
+      endOffset: finish as UInt32,
+    )
+  end
+end

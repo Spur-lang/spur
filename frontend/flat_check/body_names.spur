@@ -1,0 +1,395 @@
+namespace frontend.flat_check.body_names
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::calls_constructors
+
+  use frontend::flat_check::calls_payloads
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::imports
+
+  use frontend::flat_check::locals_scope
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::reports
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::effect_sets
+
+  -- Names in bodies: locals first, then whatever the program declares.
+  -- What the name node stands for when it is no local. Names repeat a lot, so the meaning of a name
+  -- is kept with the scope it was found from:
+  --   scope (24) | wanted (4) | kind (3) | row (32)
+  function meaningOf(edit checker: BodyChecker, id: Int, wanted: Int) returns NameMeaning effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let name = rightOf(node)
+    let isQualified = hasFlag(node, flagQualified())
+    let site = checker.index.site.scope << 39 | wanted << 35
+    let known = if isQualified
+      listGet(checker.names.paths, name)
+    else
+      listGet(checker.names.plain, name)
+    end
+    var meaning = NameMeaning(meansNothing(), 0)
+    if known != 0 and known >> 35 << 35 == site
+      meaning = NameMeaning(known >> 32 & 7, known & 4294967295)
+    else
+      let before = listLength(checker.index.reports.keys)
+      meaning = resolveName(edit checker.index, NameRequest(name, isQualified, id, wanted))
+      if meaning.kind != meansNothing() and before == listLength(checker.index.reports.keys)
+        let kept = site | meaning.kind << 32 | meaning.row
+        if isQualified
+          listSet(edit checker.names.paths, name, kept)
+        else
+          listSet(edit checker.names.plain, name, kept)
+        end
+      end
+    end
+    if meaning.kind == meansBuiltin() and builtinHas(checker.index.builtins, meaning.row, traitDiagnosticOnly())
+      let diagnosticName = symbolName(checker.index, name)
+      checkDiagnosticAccess(edit checker, id, diagnosticName)
+    end
+    return meaning
+  end
+
+  -- The meaning as `nodeTargets` has it: a declaration, or a variant as a negative row.
+  function targetOf(checker: BodyChecker, meaning: NameMeaning) returns Int
+  do
+    if meaning.kind == meansVariant()
+      return -meaning.row
+    end
+    if meaning.kind == meansBuiltin()
+      return checker.index.builtins.firstDeclaration + meaning.row - 1
+    end
+    return meaning.row
+  end
+
+  function checkName(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    if hasFlag(node, flagQualified())
+      match literalAt(checker.index, node)
+        case Some(bound)
+          return bound.castTo
+        case None
+          return checkGlobalName(edit checker, id, expected)
+      end
+    end
+    let position = findLocal(checker.locals, rightOf(node))
+    if position < 0
+      return checkGlobalName(edit checker, id, expected)
+    end
+    let entry = localAt(checker.locals, position)
+    let valueType = entry.valueType
+    if entry.marks & localGhost() != 0 and not checker.inGhostContext and not hasMark(checker, markContract())
+      let name = symbolName(checker.index, rightOf(node))
+      reportBody(edit checker, id, "ghost binding `" + name + "` cannot be read in runtime code")
+    end
+    if valueType == typeScope()
+      let name = symbolName(checker.index, rightOf(node))
+      reportHinted(edit checker, Note(id, "scope `" + name + "` cannot be read, copied or stored", "pass it on as `edit " + name + "`"))
+    end
+    if position < checker.captureFloor and hasFact(checker.index.types, valueType, frontend::flat_check::type_kinds::factMust())
+      checker.lowestMoved = min(checker.lowestMoved, position)
+    end
+    return valueType
+  end
+
+  private function checkQualifiedFlagsMember(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    if not hasFlag(node, flagQualified())
+      return 0
+    end
+    let fullPath = rightOf(node)
+    let ownerPath = pathParent(checker.index, fullPath)
+    if ownerPath == 0
+      return 0
+    end
+    let ownerIsQualified = pathParent(checker.index, ownerPath) != 0
+    let ownerName = if ownerIsQualified
+      ownerPath
+    else
+      pathSymbol(checker.index, ownerPath)
+    end
+    let ownerMeaning = resolveNameSilent(edit checker.index, NameRequest(ownerName, ownerIsQualified, id, wantsType()))
+    if ownerMeaning.kind != meansType()
+      return 0
+    end
+    let row = listGet(checker.index.declarations, ownerMeaning.row)
+    if declarationKind(row) != declaredFlags()
+      return 0
+    end
+    if declarationHas(row, declarationPrivate()) and not isVisible(checker.index, row)
+      let home = pathName(checker.index.types, declarationNamespace(checker.index, row), "::")
+      let flagName = declarationName(checker.index, ownerMeaning.row)
+      reportBody(edit checker, id, "flags `" + flagName + "` is private to namespace `" + home + "`")
+    end
+    let memberSymbol = pathSymbol(checker.index, fullPath)
+    let flagType = namedType(edit checker.index.types, row.declared, 0)
+    if isNone(frontend::flat_check::flags_rules::flagsMemberMask(checker.index, ownerMeaning.row, memberSymbol))
+      let flagName = declarationName(checker.index, ownerMeaning.row)
+      let memberName = symbolName(checker.index, memberSymbol)
+      reportBody(edit checker, id, "flags `" + flagName + "` has no member `" + memberName + "`")
+      return flagType
+    end
+    setNodeTarget(edit checker, id, ownerMeaning.row)
+    return flagType
+  end
+
+  function checkGlobalName(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    if not hasFlag(node, flagQualified()) and scalarOfWord(rightOf(node)) == typeUnit()
+      return typeUnit()
+    end
+    let qualifiedFlags = checkQualifiedFlagsMember(edit checker, id)
+    if qualifiedFlags != 0
+      return qualifiedFlags
+    end
+    let meaning = meaningOf(edit checker, id, wantsValue())
+    let target = targetOf(checker, meaning)
+    setNodeTarget(edit checker, id, target)
+    if meaning.kind == meansVariant()
+      return checkBareVariant(edit checker, VariantUse(id, meaning.row, expected))
+    end
+    if meaning.kind == meansBuiltin()
+      if meaning.row == builtinNone()
+        return checkNone(edit checker, id, expected)
+      end
+      if meaning.row >= builtinSome() and meaning.row <= builtinFailure()
+        let name = nodeName(checker, id)
+        reportBody(edit checker, id, "variant `" + name + "` requires 1 argument (write `" + name + "(...)`)")
+        return typeUnit()
+      end
+    end
+    if meaning.kind != meansFunction()
+      let name = resolvedName(edit checker, id, wantsValue())
+      reportBody(edit checker, id, "unknown identifier `" + name + "`")
+      return typeUnit()
+    end
+    let row = listGet(checker.index.declarations, meaning.row)
+    if declarationKind(row) == declaredGlobal()
+      let isConst = nodeTag(bodyNode(checker, row.node)) == tagConst()
+      if declarationHas(row, declarationPrivate()) and not isVisible(checker.index, row)
+        let home = pathName(checker.index.types, declarationNamespace(checker.index, row), "::")
+        let name = declarationName(checker.index, meaning.row)
+        let label = if isConst
+          "constant `"
+        else
+          "global variable `"
+        end
+        reportBody(edit checker, id, label + name + "` is private to namespace `" + home + "`")
+      end
+      if not isConst
+        let name = declarationName(checker.index, meaning.row)
+        if hasMark(checker, markContract())
+          reportBody(edit checker, id, "cannot access mutable global variable `" + name + "` inside a specification or contract")
+        else if checker.inGhostContext
+          reportBody(edit checker, id, "cannot access mutable global variable `" + name + "` inside a ghost function")
+        else
+          if not checker.inUnsafeBlock
+            reportBody(edit checker, id, "accessing global variable `" + name + "` requires an `unsafe do ... end` block or `unsafe function`")
+          end
+          if enclosingEffects(checker, id) & 16 == 0
+            let message = "effect violation: accessing mutable global variable `" + name + "` requires `effects [hw]`"
+            reportHinted(edit checker, Note(id, message, "add `hw` to the enclosing function's `effects [...]` clause"))
+          end
+        end
+      end
+      return row.valueType
+    end
+    let functionNode = bodyNode(checker, row.node)
+    if hasFlag(functionNode, flagUnsafe())
+      let name = declarationName(checker.index, meaning.row)
+      let message = "unsafe function `" + name + "` cannot be used as a function value; call it directly inside an `unsafe do ... end` block or `unsafe function`"
+      reportBody(edit checker, id, message)
+    else
+      if hasFlag(functionNode, flagGhost()) and checker.inGhostContext
+        checker.calledSelf = true
+      end
+      checkFunctionAccess(edit checker, id, meaning.row)
+    end
+    return declaredFunctionType(edit checker, meaning.row)
+  end
+
+  function checkFunctionAccess(edit checker: BodyChecker, node: Int, declaration: Int) effects [alloc]
+  do
+    let row = listGet(checker.index.declarations, declaration)
+    if declarationHas(row, declarationPrivate()) and not isVisible(checker.index, row)
+      let home = pathName(checker.index.types, declarationNamespace(checker.index, row), "::")
+      let name = declarationName(checker.index, declaration)
+      reportBody(edit checker, node, "function `" + name + "` is private to namespace `" + home + "`")
+    end
+    if declaration >= checker.index.builtins.firstDeclaration + builtinCount()
+      let builtinName = symbolName(checker.index, pathSymbol(checker.index, row.path))
+      if builtinName == "sharedIsUnique"
+        checkDiagnosticAccess(edit checker, node, builtinName)
+      end
+    end
+    let functionNode = bodyNode(checker, row.node)
+    if hasFlag(functionNode, flagUnsafe()) and not checker.inUnsafeBlock
+      let name = declarationName(checker.index, declaration)
+      reportBody(edit checker, node, "unsafe function `" + name + "` can only be called inside an `unsafe do ... end` block or `unsafe function`")
+    end
+    if hasFlag(functionNode, flagGhost())
+      if not checker.inGhostContext and not hasMark(checker, markContract())
+        let name = declarationName(checker.index, declaration)
+        reportBody(edit checker, node, "ghost function `" + name + "` cannot be called in runtime code")
+      else if checker.inGhostContext
+        checker.calledSelf = true
+      end
+    else if checker.inGhostContext
+      let isPureBuiltin = declaration >= checker.index.builtins.firstDeclaration and nodeExtra(functionNode) == 0 and not hasFlag(functionNode, flagUnsafe())
+      if not isPureBuiltin
+        let name = declarationName(checker.index, declaration)
+        let message = "ghost function cannot call non-ghost function `" + name + "` (only `ghost` functions and pure builtins are allowed)"
+        reportBody(edit checker, node, message)
+      end
+    end
+  end
+
+  -- The type of a function as a value.
+  function declaredFunctionType(edit checker: BodyChecker, declaration: Int) returns Int effects [alloc]
+  do
+    let row = listGet(checker.index.declarations, declaration)
+    var parameters = 0
+    var position = row.firstMember + row.memberCount
+    while position > row.firstMember
+      position = position - 1
+      let parameter = listGet(checker.index.parameters, position)
+      parameters = consType(edit checker.index.types, parameter.valueType << 2 | parameter.mode, parameters)
+    end
+    let effectBits = nodeExtra(bodyNode(checker, row.node)) & allEffectBits()
+    return functionType(edit checker.index.types, effectBits << 6, PairRow(parameters, row.valueType))
+  end
+
+  -- A name as it is written.
+  function nodeName(checker: BodyChecker, id: Int) returns String effects [alloc]
+  do
+    return writtenName(checker.index, bodyNode(checker, id))
+  end
+
+  -- A name with its imports and its namespace applied, for messages. The lookup may report something again, so those
+  -- reports go nowhere.
+  function resolvedName(edit checker: BodyChecker, id: Int, wanted: Int) returns String effects [alloc]
+  do
+    let path = resolvedPath(edit checker, id, wanted)
+    return pathName(checker.index.types, path, "::")
+  end
+
+  -- The same for a name that may be a variant. Those go by their namespace and their own name, and by
+  -- their choice only when another one has a variant of that name.
+  function variantName(edit checker: BodyChecker, id: Int, wanted: Int) returns String effects [alloc]
+  do
+    let meaning = meaningOf(edit checker, id, wanted)
+    if meaning.kind != meansVariant()
+      return resolvedName(edit checker, id, wanted)
+    end
+    let variant = listGet(checker.index.variants, meaning.row)
+    let home = declarationNamespace(checker.index, listGet(checker.index.declarations, variant.owner))
+    let name = symbolName(checker.index, variant.symbol)
+    if memberEntry(checker.index, home, variant.symbol).variantRow != meaning.row
+      return declarationName(checker.index, variant.owner) + "::" + name
+    end
+    if home == 0
+      return name
+    end
+    return pathName(checker.index.types, home, "::") + "::" + name
+  end
+
+  function resolvedPath(edit checker: BodyChecker, id: Int, wanted: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let request = NameRequest(rightOf(node), hasFlag(node, flagQualified()), id, wanted)
+    let path = importedPathSilent(edit checker.index, request)
+    let written = if path == 0
+      internPairRow(edit checker.index.types.paths, 0, rightOf(node))
+    else
+      path
+    end
+    let nested = findNested(checker.index, checker.index.site.namespacePath, written)
+    let entry = entryAt(checker.index, nested)
+    if entry.variantRow | entry.functionRow != 0 or entry.typeRow != 0 and wanted & wantsType() != 0
+      return nested
+    end
+    return written
+  end
+
+  -- Physical reference-count queries are internal diagnostics restricted to runtime/backend/test namespaces.
+  private function isDiagnosticNamespace(index: FlatIndex) returns Bool effects [alloc]
+  do
+    var current = index.site.namespacePath
+    if current == 0
+      return false
+    end
+    while pathParent(index, current) != 0
+      current = pathParent(index, current)
+    end
+    let root = symbolName(index, pathSymbol(index, current))
+    return root == "runtime" or root == "backends" or root == "tests"
+  end
+
+  private function checkDiagnosticAccess(edit checker: BodyChecker, id: Int, name: String) effects [alloc]
+  do
+    if checker.isMuted
+      return
+    end
+    if hasMark(checker, markContract()) or checker.inGhostContext
+      let message = "physical reference-count diagnostic `" + name + "` cannot be used in specifications, contracts, or ghost code"
+      reportNode(edit checker.index, stageResolution(), Note(id, message, ""))
+      return
+    end
+    if not isDiagnosticNamespace(checker.index)
+      let message = "physical reference-count diagnostic `" + name + "` is an internal runtime/test diagnostic and is not available in ordinary SPUR code"
+      let hint = "physical reference counts expose optimization-dependent sharing; use logical operations instead"
+      reportNode(edit checker.index, stageResolution(), Note(id, message, hint))
+    end
+  end
+
+  -- Effect bits of the innermost enclosing closure, or else the enclosing declaration.
+  private function enclosingEffects(checker: BodyChecker, id: Int) returns Int
+  do
+    let declaration = checker.index.site.declaration
+    if declaration <= 0
+      return 0
+    end
+    let declarationNode = listGet(checker.index.declarations, declaration).node
+    let targetOffset = nodeOffset(bodyNode(checker, id))
+    var candidate = id + 1
+    while candidate < declarationNode
+      let node = bodyNode(checker, candidate)
+      if nodeTag(node) == tagLambda() and nodeOffset(node) <= targetOffset
+        return nodeExtra(node) & allEffectBits()
+      end
+      candidate = candidate + 1
+    end
+    return nodeExtra(bodyNode(checker, declarationNode)) & allEffectBits()
+  end
+end

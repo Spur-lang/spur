@@ -1,0 +1,413 @@
+namespace backends.devices.msl_expr
+  use types::mir
+
+  use ir::gpu_mir
+
+  use backends::devices::gpu_lower
+
+  use backends::devices::literals
+
+  use backends::devices::msl_types
+
+  use backends::devices::msl_rt
+
+  use backends::devices::gpu_raw_ops
+
+  use util::text
+
+  -- Apple MSL 3.1 expression lowering: scalars, unified `half`/vector/matrix math,
+  -- Metal address-space reads/writes with `$unchecked` bounds elision, barriers, and simdgroups.
+
+  private function isUnsignedInteger(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeInteger(width)
+        not mirIntegerSigned(width)
+      case MirTypeChoice(_)
+        true
+      else
+        false
+    end
+  end
+
+  function mslTypeText(edit writer: MslWriter, valueType: MirType) returns String effects [alloc]
+  do
+    return match valueType
+      case MirTypeChoice(choiceName)
+        if gpuChoiceLayoutHasPayload(writer.choiceLayouts, choiceName)
+          mslIdentifier(choiceName)
+        else
+          "uint"
+        end
+      case MirTypeArray(element, length)
+        "array<" + mslTypeText(edit writer, unbox(element)) + ", " + integerText(length as Int) + ">"
+      else
+        mslMirType(edit writer, valueType)
+    end
+  end
+
+  function mslEmitExpressionList(edit writer: MslWriter, expressions: MirSeq<MirExpression>) returns List<String>
+    effects [alloc]
+  do
+    var texts: List<String> = listNew()
+    var cursor = expressions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit texts, mslEmitExpression(edit writer, unbox(head)))
+          cursor = unbox(tail)
+      end
+    end
+    return texts
+  end
+
+  private function mslEmitBufferAccess(edit writer: MslWriter, plan: GpuAccessPlan, value: MirExpression) returns String
+    effects [alloc]
+  do
+    let arguments = match value.kind
+      case MirExpressionRuntime(_, items, _)
+        items
+      else
+        MirNil
+    end
+    match arguments
+      case MirNil
+        return mslFail(edit writer, "Metal GPU intrinsic missing binding")
+      case MirCons(first, rest)
+        let target = match unbox(first).kind
+          case MirExpressionLocal(name)
+            match mslFindBinding(writer, name)
+              case Some(entry)
+                entry
+              case None
+                MslBindingEntry(name, mslLocalName(name), GpuStorageReadWrite, 0)
+            end
+          else
+            let _ = mslFail(edit writer, "non-local Metal address-space handle")
+            MslBindingEntry("", "0", GpuStorageReadWrite, 0)
+        end
+        if plan == GpuAccessUniformRead
+          return target.metalName
+        end
+        let restTexts = mslEmitExpressionList(edit writer, unbox(rest))
+        if listLength(restTexts) == 0
+          return mslFail(edit writer, "Metal buffer access missing index")
+        end
+        let indexText = listGet(restTexts, 0)
+        let isWorkgroup = plan == GpuAccessWorkgroupRead(false) or plan == GpuAccessWorkgroupRead(true) or plan == GpuAccessWorkgroupWrite(false) or plan == GpuAccessWorkgroupWrite(true)
+        let isWrite = plan == GpuAccessStorageWrite(false) or plan == GpuAccessStorageWrite(true) or plan == GpuAccessWorkgroupWrite(false) or plan == GpuAccessWorkgroupWrite(true)
+        let unchecked = not writer.allowFault or plan == GpuAccessStorageRead(true) or plan == GpuAccessStorageWrite(true) or plan == GpuAccessWorkgroupRead(true) or plan == GpuAccessWorkgroupWrite(true)
+        if isWrite and listLength(restTexts) < 2
+          return mslFail(edit writer, "Metal buffer write missing value")
+        end
+        if unchecked
+          if isWrite
+            if writer.inFaultingFunction
+              mslLine(edit writer, "if (!spur_lane_faulted) { " + target.metalName + "[" + indexText + "] = " + listGet(restTexts, 1) + "; }")
+              return ""
+            end
+            return target.metalName + "[" + indexText + "] = " + listGet(restTexts, 1)
+          end
+          return target.metalName + "[" + indexText + "]"
+        end
+        writer.usesFault = true
+        let limitText = if isWorkgroup
+          writer.usesWorkgroupBounds = true
+          integerText(writer.workgroupSlotCount) + "u"
+        else
+          writer.usesStorageBounds = true
+          "(spur_storage_limit[" + integerText(target.bufferIndex) + "u] / uint(sizeof(" + target.metalName + "[0])))"
+        end
+        let stamp = integerText(listLength(writer.bodyLines))
+        let indexName = "spur_index_" + stamp
+        mslLine(edit writer, "uint " + indexName + " = uint(" + indexText + ");")
+        if isWrite
+          mslLine(edit writer, "if (!spur_lane_faulted) { if (" + indexName + " < " + limitText + ") { " + target.metalName + "[" + indexName + "] = " + listGet(restTexts, 1) + "; } else { spur_msl_record_fault(spur_fault, 5u); spur_lane_faulted = true; } }")
+          return ""
+        end
+        let loadName = "spur_load_" + stamp
+        let valueTypeText = mslTypeText(edit writer, value.valueType)
+        mslLine(edit writer, valueTypeText + " " + loadName + " = " + valueTypeText + "{};")
+        mslLine(edit writer, "if (!spur_lane_faulted) { if (" + indexName + " < " + limitText + ") { " + loadName + " = " + target.metalName + "[" + indexName + "]; } else { spur_msl_record_fault(spur_fault, 5u); spur_lane_faulted = true; } }")
+        return loadName
+    end
+  end
+
+  private function emitGpuIntrinsic(edit writer: MslWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let barriers = ["$gpu.workgroup_barrier", "$gpu.storage_barrier", "$gpu.subgroup_barrier"]
+        let barrierCalls = ["threadgroup_barrier(mem_flags::mem_threadgroup)", "threadgroup_barrier(mem_flags::mem_device)", "simdgroup_barrier(mem_flags::mem_none)"]
+        for index in 0..3
+          if symbol == arrayGet(barriers, index)
+            return arrayGet(barrierCalls, index)
+          end
+        end
+        if symbol == "$gpu.subgroup_add" or symbol == "$gpu.subgroup_shuffle" or symbol == "$gpu.subgroup_ballot"
+          let operandTexts = joinText(mslEmitExpressionList(edit writer, arguments), ", ")
+          if symbol == "$gpu.subgroup_add"
+            return "simd_sum(" + operandTexts + ")"
+          else if symbol == "$gpu.subgroup_shuffle"
+            return "simd_shuffle(" + operandTexts + ")"
+          end
+          return "uint4(uint(simd_vote::vote_t(simd_ballot(" + operandTexts + "))), 0u, 0u, 0u)"
+        end
+        let builtinSymbols = ["$gpu.global_invocation_id", "$gpu.local_invocation_id", "$gpu.workgroup_id", "$gpu.num_workgroups", "$gpu.local_invocation_index", "$gpu.vertex_index", "$gpu.instance_index"]
+        let builtinKeys = ["global_invocation_id", "local_invocation_id", "workgroup_id", "num_workgroups", "local_invocation_index", "vertex_id", "instance_id"]
+        for index in 0..7
+          if symbol == arrayGet(builtinSymbols, index)
+            let key = arrayGet(builtinKeys, index)
+            insertSortedUnique(edit writer.builtins, key)
+            return "spur_" + key
+          end
+        end
+        if symbol == "$gpu.texture_sample" or symbol == "$gpu.texture_sample_level"
+          match arguments
+            case MirCons(first, tailOne)
+              match unbox(tailOne)
+                case MirCons(second, tailTwo)
+                  let textureName = mslBindingNameOf(edit writer, unbox(first))
+                  let samplerName = mslBindingNameOf(edit writer, unbox(second))
+                  let operands = mslEmitExpressionList(edit writer, unbox(tailTwo))
+                  return mslFormatTextureSample(edit writer, symbol, MslTextureCall(textureName, samplerName, operands))
+                case MirNil
+              end
+            case MirNil
+          end
+          return mslFail(edit writer, "Metal texture sample intrinsic " + symbol)
+        end
+        let plan = gpuClassifyAccessSymbol(symbol)
+        if plan == GpuAccessNone
+          return mslFail(edit writer, "unsupported Metal GPU intrinsic " + symbol)
+        end
+        return mslEmitBufferAccess(edit writer, plan, value)
+      else
+        return mslFail(edit writer, "invalid Metal GPU intrinsic")
+    end
+  end
+
+  private function emitSimdIntrinsic(edit writer: MslWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let operandTexts = mslEmitExpressionList(edit writer, arguments)
+        if symbol == "$simd.float16_from_f32"
+          return "half(" + listGet(operandTexts, 0) + ")"
+        else if symbol == "$simd.float16_to_f32"
+          return "float(" + listGet(operandTexts, 0) + ")"
+        else if endsWith(symbol, "_new") or endsWith(symbol, "_splat")
+          return mslTypeText(edit writer, value.valueType) + "(" + joinText(operandTexts, ", ") + ")"
+        else if endsWith(symbol, "_get") or endsWith(symbol, "_col")
+          return listGet(operandTexts, 0) + "[" + backends::devices::gpu_trap_emit::cLikeGuardIndex(writer.inFaultingFunction, listGet(operandTexts, 1)) + "]"
+        else if endsWith(symbol, "_sum")
+          let vectorText = listGet(operandTexts, 0)
+          return "(" + vectorText + ".x + " + vectorText + ".y + " + vectorText + ".z + " + vectorText + ".w)"
+        end
+        let binarySuffixes = ["_add", "_sub", "_mul", "_div"]
+        let binaryOperators = [" + ", " - ", " * ", " / "]
+        for index in 0..4
+          if endsWith(symbol, arrayGet(binarySuffixes, index)) or index == 2 and containsText(symbol, "_mul_vec")
+            return "(" + listGet(operandTexts, 0) + arrayGet(binaryOperators, index) + listGet(operandTexts, 1) + ")"
+          end
+        end
+        let suffixes = ["_dot", "_cross", "_length", "_normalize", "_fma", "_min", "_max"]
+        let metalNames = ["dot", "cross", "length", "normalize", "fma", "min", "max"]
+        for index in 0..7
+          if endsWith(symbol, arrayGet(suffixes, index))
+            return arrayGet(metalNames, index) + "(" + joinText(operandTexts, ", ") + ")"
+          end
+        end
+        return mslFail(edit writer, "unsupported MSL SIMD intrinsic " + symbol)
+      else
+        return mslFail(edit writer, "invalid MSL SIMD expression")
+    end
+  end
+
+  private function emitVariantExpression(edit writer: MslWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionVariant(choiceName, tag, fields)
+        let resolvedChoice = match expression.valueType
+          case MirTypeChoice(name)
+            name
+          else
+            choiceName
+        end
+        let tagText = mslVariantTagText(writer, resolvedChoice, tag)
+        if not gpuChoiceLayoutHasPayload(writer.choiceLayouts, resolvedChoice)
+          return tagText
+        end
+        var entries: List<String> = listNew()
+        listPush(edit entries, ".tag = " + tagText)
+        var cursor = fields
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if unbox(head).value.valueType != MirTypeUnit
+                listPush(edit entries, ".variant_" + integerText(tag as Int) + "_" + mslIdentifier(unbox(head).name) + " = " + mslEmitExpression(edit writer, unbox(head).value))
+              end
+              cursor = unbox(tail)
+          end
+        end
+        return mslIdentifier(resolvedChoice) + "{ " + joinText(entries, ", ") + " }"
+      else
+        return mslFail(edit writer, "invalid MSL variant expression")
+    end
+  end
+
+  private function mslEmitRecord(edit writer: MslWriter, recordName: String, fields: MirSeq<MirFieldInitializer>) returns String
+    effects [alloc]
+  do
+    var fieldTexts: List<String> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit fieldTexts, "." + mslIdentifier(unbox(head).name) + " = " + mslEmitExpression(edit writer, unbox(head).value))
+          cursor = unbox(tail)
+      end
+    end
+    return mslIdentifier(recordName) + "{ " + joinText(fieldTexts, ", ") + " }"
+  end
+
+  private function mslEmitCall(edit writer: MslWriter, callee: String, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    if callee == "$raw.store"
+      return match extractRawStoreParts(arguments)
+        case Some(parts)
+          let storeText = mslPlaceText(parts.place) + "[" + mslEmitExpression(edit writer, parts.index) + "] = " + mslEmitExpression(edit writer, parts.value)
+          if writer.inFaultingFunction
+            mslLine(edit writer, "if (!spur_lane_faulted) { " + storeText + "; }")
+            ""
+          else
+            storeText
+          end
+        case None
+          mslFail(edit writer, "invalid MSL raw array store")
+      end
+    end
+    var operandTexts: List<String> = listNew()
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(argumentValue)
+              listPush(edit operandTexts, mslEmitExpression(edit writer, argumentValue))
+            case MirArgumentPlace(place)
+              listPush(edit operandTexts, mslPlaceText(place))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listHas(writer.faultingFunctions, callee)
+      listPush(edit operandTexts, "spur_fault")
+      listPush(edit operandTexts, "spur_lane_faulted")
+    end
+    return mslIdentifier(callee) + "(" + joinText(operandTexts, ", ") + ")"
+  end
+
+  function mslEmitExpression(edit writer: MslWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(number)
+        if isUnsignedInteger(expression.valueType)
+          signedNumber(number) + "u"
+        else
+          signedNumber(number)
+        end
+      case MirExpressionFloat(number)
+        decimalReal(number, true) + "f"
+      case MirExpressionBool(truth)
+        if truth
+          "true"
+        else
+          "false"
+        end
+      case MirExpressionZero
+        mslTypeText(edit writer, expression.valueType) + "{}"
+      case MirExpressionLocal(name)
+        mslLocalName(name)
+      case MirExpressionField(baseBox, fieldName)
+        mslEmitExpression(edit writer, unbox(baseBox)) + "." + mslIdentifier(fieldName)
+      case MirExpressionArrayLiteral(elements)
+        mslTypeText(edit writer, expression.valueType) + "{" + joinText(mslEmitExpressionList(edit writer, elements), ", ") + "}"
+      case MirExpressionArrayGet(arrayBox, indexBox)
+        mslEmitExpression(edit writer, unbox(arrayBox)) + "[" + mslEmitExpression(edit writer, unbox(indexBox)) + "]"
+      case MirExpressionUnary(operator, operandBox)
+        let prefix = match operator
+          case MirOperatorNegate
+            "-"
+          case MirOperatorNot
+            "!"
+          case MirOperatorBitNot
+            "~"
+        end
+        "(" + prefix + mslEmitExpression(edit writer, unbox(operandBox)) + ")"
+      case MirExpressionBinary(operator, leftBox, rightBox)
+        let leftText = mslEmitExpression(edit writer, unbox(leftBox))
+        let rightText = mslEmitExpression(edit writer, unbox(rightBox))
+        if operator == MirOperatorImplies
+          "(!" + leftText + " || " + rightText + ")"
+        else
+          "(" + leftText + mslBinarySymbol(operator) + rightText + ")"
+        end
+      case MirExpressionWrapping(operator, leftBox, rightBox)
+        let symbol = match operator
+          case MirWrappingAdd
+            " + "
+          case MirWrappingSubtract
+            " - "
+          case MirWrappingMultiply
+            " * "
+        end
+        "(" + mslEmitExpression(edit writer, unbox(leftBox)) + symbol + mslEmitExpression(edit writer, unbox(rightBox)) + ")"
+      case MirExpressionCast(operandBox)
+        "static_cast<" + mslTypeText(edit writer, expression.valueType) + ">(" + mslEmitExpression(edit writer, unbox(operandBox)) + ")"
+      case MirExpressionFloatMath(operator, arguments)
+        let callee = mslFloatMathName(operator)
+        if callee == ""
+          mslFail(edit writer, "unsupported MSL float math operation")
+        else
+          callee + "(" + joinText(mslEmitExpressionList(edit writer, arguments), ", ") + ")"
+        end
+      case MirExpressionRecord(recordName, fields)
+        mslEmitRecord(edit writer, recordName, fields)
+      case MirExpressionVariant(_, _, _)
+        emitVariantExpression(edit writer, expression)
+      case MirExpressionCall(callee, arguments)
+        mslEmitCall(edit writer, callee, arguments)
+      case MirExpressionDeepClone(innerBox)
+        mslEmitExpression(edit writer, unbox(innerBox))
+      case MirExpressionRuntime(symbol, arguments, _)
+        if startsWith(symbol, "$simd.")
+          emitSimdIntrinsic(edit writer, expression)
+        else if startsWith(symbol, "$gpu.")
+          emitGpuIntrinsic(edit writer, expression)
+        else if startsWith(symbol, "$raw.")
+          let operands = mslEmitExpressionList(edit writer, arguments)
+          let castPrefix = "static_cast<" + mslTypeText(edit writer, expression.valueType) + ">"
+          let rawText = backends::devices::gpu_trap_emit::formatCLikeRawGuarded(expression, operands, backends::devices::gpu_trap_emit::CLikeRawOptions(castPrefix, writer.inFaultingFunction))
+          if rawText != ""
+            rawText
+          else
+            mslFail(edit writer, "unsupported MSL runtime intrinsic " + symbol)
+          end
+        else
+          mslFail(edit writer, "unsupported MSL runtime intrinsic " + symbol)
+        end
+      else
+        mslFail(edit writer, "unsupported MSL expression")
+    end
+  end
+end

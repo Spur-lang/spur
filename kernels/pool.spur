@@ -1,0 +1,413 @@
+namespace kernels.pool
+  -- ROLE: Standalone bounded proof model (2-slot, 3-generation Lean 4 + Quint --mbt/replay; not yet wired into compiler).
+  -- Wave 1 microkernel #13: generational handle-pool verdicts + a 2-slot Free/Live/Tombstone pool
+  -- (Lean 4 kernel-proved; Quint `--mbt` + replay). Generations are never reused: a slot freed at
+  -- `maximumGeneration()` is tombstoned permanently so stale handles never alias (no ABA wrap-around).
+  choice SlotTag
+    TagFree
+    TagLive
+    TagTombstone
+  end
+
+  record GenerationHandle
+    slot: Int
+    generation: Int
+  end
+
+  choice PoolVerdict
+    PoolGranted
+    PoolBadSlot
+    PoolStaleGeneration
+    PoolNotLive
+    PoolTombstoned
+    PoolNotFree
+    PoolFull
+  end
+
+  record PoolState
+    tag0: SlotTag
+    generation0: Int
+    value0: Int
+    tag1: SlotTag
+    generation1: Int
+    value1: Int
+    reused: Bool
+    tombstoned: Bool
+    staleRejected: Bool
+  end
+
+  -- One slot's contents (lifecycle tag, generation, value) and the pool's sticky witness flags.
+  record PoolSlot
+    tag: SlotTag
+    generation: Int
+    value: Int
+  end
+
+  record PoolFlags
+    reused: Bool
+    tombstoned: Bool
+  end
+
+  -- Saturation generation: a live slot freed at `maximumGeneration()` becomes a permanent tombstone.
+  function maximumGeneration() returns Int
+    ensures result == 3
+  do
+    return 3
+  end
+
+  -- Generations stay in `1..maximumGeneration()`; only live slots hold values; tombstones sit at the top.
+  function slotInvariant(slot: PoolSlot) returns Bool
+  do
+    let top = maximumGeneration()
+    if slot.tag == TagTombstone
+      return slot.generation == top and slot.value == 0
+    end
+    if slot.tag == TagFree
+      return slot.value == 0 and slot.generation >= 1 and slot.generation <= top
+    end
+    return slot.generation >= 1 and slot.generation <= top
+  end
+
+  function invariantAll(pool: PoolState) returns Bool
+  do
+    return slotInvariant(PoolSlot(pool.tag0, pool.generation0, pool.value0)) and slotInvariant(PoolSlot(pool.tag1, pool.generation1, pool.value1))
+  end
+
+  -- Read/write access through `(slot, requestedGeneration)`: only a live slot of the same generation answers.
+  function decideLookup(slot: PoolSlot, requestedGeneration: Int) returns PoolVerdict
+    ensures result == PoolGranted == (slot.tag == TagLive and requestedGeneration == slot.generation)
+    ensures result == PoolTombstoned == (slot.tag == TagTombstone)
+    ensures result == PoolStaleGeneration == (slot.tag != TagTombstone and requestedGeneration != slot.generation)
+    ensures result == PoolNotLive == (slot.tag != TagLive and slot.tag != TagTombstone and requestedGeneration == slot.generation)
+  do
+    if slot.tag == TagTombstone
+      return PoolTombstoned
+    end
+    if requestedGeneration != slot.generation
+      return PoolStaleGeneration
+    end
+    if slot.tag == TagLive
+      return PoolGranted
+    end
+    return PoolNotLive
+  end
+
+  -- Free shares the lookup gate: a double free or a stale-handle free is never `PoolGranted`.
+  function decideFree(slot: PoolSlot, requestedGeneration: Int) returns PoolVerdict
+    ensures result == decideLookup(slot, requestedGeneration)
+    ensures result == PoolGranted == (slot.tag == TagLive and requestedGeneration == slot.generation)
+    ensures result == PoolStaleGeneration == (slot.tag != TagTombstone and requestedGeneration != slot.generation)
+  do
+    return decideLookup(slot, requestedGeneration)
+  end
+
+  -- Only a free slot can be (re)allocated; a tombstone never comes back.
+  function decideAllocate(slotTag: SlotTag) returns PoolVerdict
+    ensures result == PoolGranted == (slotTag == TagFree)
+    ensures result == PoolNotFree == (slotTag == TagLive)
+    ensures result == PoolTombstoned == (slotTag == TagTombstone)
+  do
+    if slotTag == TagFree
+      return PoolGranted
+    end
+    if slotTag == TagLive
+      return PoolNotFree
+    end
+    return PoolTombstoned
+  end
+
+  function decideAllocateAny(pool: PoolState) returns PoolVerdict
+    ensures result == PoolFull == (pool.tag0 != TagFree and pool.tag1 != TagFree)
+    ensures result == PoolGranted == (pool.tag0 == TagFree or pool.tag1 == TagFree)
+  do
+    if pool.tag0 == TagFree or pool.tag1 == TagFree
+      return PoolGranted
+    end
+    return PoolFull
+  end
+
+  -- Resolve a packed handle against the pool: out-of-range slots are `PoolBadSlot`.
+  function lookupHandle(pool: PoolState, handle: GenerationHandle) returns PoolVerdict
+    ensures handle.slot != 0 and handle.slot != 1 implies result == PoolBadSlot
+    ensures handle.slot == 0 implies result == decideLookup(PoolSlot(pool.tag0, pool.generation0, pool.value0), handle.generation)
+    ensures handle.slot == 1 implies result == decideLookup(PoolSlot(pool.tag1, pool.generation1, pool.value1), handle.generation)
+  do
+    if handle.slot == 0
+      return decideLookup(PoolSlot(pool.tag0, pool.generation0, pool.value0), handle.generation)
+    end
+    if handle.slot == 1
+      return decideLookup(PoolSlot(pool.tag1, pool.generation1, pool.value1), handle.generation)
+    end
+    return PoolBadSlot
+  end
+
+  function initialState() returns PoolState
+    ensures invariantAll(result) and result.tag0 == TagFree and result.tag1 == TagFree
+    ensures result.generation0 == 1 and result.generation1 == 1 and result.value0 == 0 and result.value1 == 0
+    ensures not result.reused and not result.tombstoned and not result.staleRejected
+  do
+    return PoolState(
+      tag0: TagFree,
+      generation0: 1,
+      value0: 0,
+      tag1: TagFree,
+      generation1: 1,
+      value1: 0,
+      reused: false,
+      tombstoned: false,
+      staleRejected: false,
+    )
+  end
+
+  -- Slot 0 (resp. slot 1) of `after` and `before` agree on tag, generation and value.
+  function keeps0(after: PoolState, before: PoolState) returns Bool
+  do
+    return after.tag0 == before.tag0 and after.generation0 == before.generation0 and after.value0 == before.value0
+  end
+
+  function keeps1(after: PoolState, before: PoolState) returns Bool
+  do
+    return after.tag1 == before.tag1 and after.generation1 == before.generation1 and after.value1 == before.value1
+  end
+
+  -- Rewrite slot 0 (resp. 1) and the reuse/tombstone flags; sibling slot + `staleRejected` untouched.
+  function putSlot0(pool: PoolState, contents: PoolSlot, flags: PoolFlags) returns PoolState
+    ensures result.tag0 == contents.tag and result.generation0 == contents.generation and result.value0 == contents.value
+    ensures result.tag1 == pool.tag1 and result.generation1 == pool.generation1 and result.value1 == pool.value1
+    ensures result.reused == flags.reused and result.tombstoned == flags.tombstoned and result.staleRejected == pool.staleRejected
+  do
+    var updated = pool
+    updated.tag0 = contents.tag
+    updated.generation0 = contents.generation
+    updated.value0 = contents.value
+    updated.reused = flags.reused
+    updated.tombstoned = flags.tombstoned
+    return updated
+  end
+
+  function putSlot1(pool: PoolState, contents: PoolSlot, flags: PoolFlags) returns PoolState
+    ensures result.tag1 == contents.tag and result.generation1 == contents.generation and result.value1 == contents.value
+    ensures result.tag0 == pool.tag0 and result.generation0 == pool.generation0 and result.value0 == pool.value0
+    ensures result.reused == flags.reused and result.tombstoned == flags.tombstoned and result.staleRejected == pool.staleRejected
+  do
+    var updated = pool
+    updated.tag1 = contents.tag
+    updated.generation1 = contents.generation
+    updated.value1 = contents.value
+    updated.reused = flags.reused
+    updated.tombstoned = flags.tombstoned
+    return updated
+  end
+
+  -- A rejected stale handle: both slots and the other flags stay exactly as they were.
+  function markStale(pool: PoolState) returns PoolState
+    ensures result.tag0 == pool.tag0 and result.generation0 == pool.generation0 and result.value0 == pool.value0
+    ensures result.tag1 == pool.tag1 and result.generation1 == pool.generation1 and result.value1 == pool.value1
+    ensures result.reused == pool.reused and result.tombstoned == pool.tombstoned and result.staleRejected
+  do
+    var updated = pool
+    updated.staleRejected = true
+    return updated
+  end
+
+  -- One allocation request: target slot and its initial value.
+  record AllocationRequest
+    slot: Int
+    initialValue: Int
+  end
+
+  -- Allocate a free slot at its current generation; reuse = a generation >= 2 comes back.
+  function allocateSlot(pool: PoolState, request: AllocationRequest) returns PoolState
+    requires invariantAll(pool)
+    ensures invariantAll(result)
+    ensures request.slot != 0 implies keeps0(result, pool)
+    ensures request.slot != 1 implies keeps1(result, pool)
+    ensures request.slot == 0 and pool.tag0 == TagFree implies result == putSlot0(pool, PoolSlot(tag: TagLive, generation: pool.generation0, value: request.initialValue), PoolFlags(reused: pool.reused or pool.generation0 >= 2, tombstoned: pool.tombstoned))
+    ensures request.slot == 1 and pool.tag1 == TagFree implies result == putSlot1(pool, PoolSlot(tag: TagLive, generation: pool.generation1, value: request.initialValue), PoolFlags(reused: pool.reused or pool.generation1 >= 2, tombstoned: pool.tombstoned))
+    ensures request.slot == 0 and pool.tag0 != TagFree implies result == pool
+    ensures request.slot == 1 and pool.tag1 != TagFree implies result == pool
+    ensures request.slot != 0 and request.slot != 1 implies result == pool
+  do
+    if request.slot == 0 and decideAllocate(pool.tag0) == PoolGranted
+      return putSlot0(pool, PoolSlot(tag: TagLive, generation: pool.generation0, value: request.initialValue), PoolFlags(reused: pool.reused or pool.generation0 >= 2, tombstoned: pool.tombstoned))
+    end
+    if request.slot == 1 and decideAllocate(pool.tag1) == PoolGranted
+      return putSlot1(pool, PoolSlot(tag: TagLive, generation: pool.generation1, value: request.initialValue), PoolFlags(reused: pool.reused or pool.generation1 >= 2, tombstoned: pool.tombstoned))
+    end
+    return pool
+  end
+
+  -- Write through a handle: same-generation live slots update in place, stale ones are flagged.
+  function writeLive(pool: PoolState, handle: GenerationHandle, nextValue: Int) returns PoolState
+    requires invariantAll(pool)
+    ensures invariantAll(result)
+    ensures handle.slot != 0 implies keeps0(result, pool)
+    ensures handle.slot != 1 implies keeps1(result, pool)
+    ensures handle.slot == 0 and pool.tag0 == TagLive and handle.generation == pool.generation0 implies result == putSlot0(pool, PoolSlot(tag: TagLive, generation: pool.generation0, value: nextValue), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+    ensures handle.slot == 1 and pool.tag1 == TagLive and handle.generation == pool.generation1 implies result == putSlot1(pool, PoolSlot(tag: TagLive, generation: pool.generation1, value: nextValue), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+    ensures handle.slot == 0 and pool.tag0 != TagTombstone and handle.generation != pool.generation0 implies result == markStale(pool)
+    ensures handle.slot == 1 and pool.tag1 != TagTombstone and handle.generation != pool.generation1 implies result == markStale(pool)
+    ensures handle.slot == 0 and (pool.tag0 == TagTombstone or pool.tag0 == TagFree and handle.generation == pool.generation0) implies result == pool
+    ensures handle.slot == 1 and (pool.tag1 == TagTombstone or pool.tag1 == TagFree and handle.generation == pool.generation1) implies result == pool
+    ensures handle.slot != 0 and handle.slot != 1 implies result == pool
+  do
+    let verdict = lookupHandle(pool, handle)
+    if verdict == PoolStaleGeneration
+      return markStale(pool)
+    end
+    if verdict != PoolGranted
+      return pool
+    end
+    if handle.slot == 0
+      return putSlot0(pool, PoolSlot(tag: TagLive, generation: pool.generation0, value: nextValue), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+    end
+    return putSlot1(pool, PoolSlot(tag: TagLive, generation: pool.generation1, value: nextValue), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+  end
+
+  -- Free through a handle: the generation advances, or saturates into a permanent tombstone.
+  function freeSlot(pool: PoolState, handle: GenerationHandle) returns PoolState
+    requires invariantAll(pool)
+    ensures invariantAll(result)
+    ensures handle.slot != 0 implies keeps0(result, pool)
+    ensures handle.slot != 1 implies keeps1(result, pool)
+    ensures handle.slot == 0 and pool.tag0 == TagLive and handle.generation == pool.generation0 and pool.generation0 < maximumGeneration() implies result == putSlot0(pool, PoolSlot(tag: TagFree, generation: pool.generation0 + 1, value: 0), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+    ensures handle.slot == 1 and pool.tag1 == TagLive and handle.generation == pool.generation1 and pool.generation1 < maximumGeneration() implies result == putSlot1(pool, PoolSlot(tag: TagFree, generation: pool.generation1 + 1, value: 0), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+    ensures handle.slot == 0 and pool.tag0 == TagLive and handle.generation == pool.generation0 and pool.generation0 >= maximumGeneration() implies result == putSlot0(pool, PoolSlot(tag: TagTombstone, generation: pool.generation0, value: 0), PoolFlags(reused: pool.reused, tombstoned: true))
+    ensures handle.slot == 1 and pool.tag1 == TagLive and handle.generation == pool.generation1 and pool.generation1 >= maximumGeneration() implies result == putSlot1(pool, PoolSlot(tag: TagTombstone, generation: pool.generation1, value: 0), PoolFlags(reused: pool.reused, tombstoned: true))
+    ensures handle.slot == 0 and pool.tag0 != TagTombstone and handle.generation != pool.generation0 implies result == markStale(pool)
+    ensures handle.slot == 1 and pool.tag1 != TagTombstone and handle.generation != pool.generation1 implies result == markStale(pool)
+    ensures handle.slot == 0 and (pool.tag0 == TagTombstone or pool.tag0 == TagFree and handle.generation == pool.generation0) implies result == pool
+    ensures handle.slot == 1 and (pool.tag1 == TagTombstone or pool.tag1 == TagFree and handle.generation == pool.generation1) implies result == pool
+    ensures handle.slot != 0 and handle.slot != 1 implies result == pool
+  do
+    if handle.slot == 0
+      let verdict0 = decideFree(PoolSlot(pool.tag0, pool.generation0, pool.value0), handle.generation)
+      if verdict0 == PoolStaleGeneration
+        return markStale(pool)
+      end
+      if verdict0 != PoolGranted
+        return pool
+      end
+      if pool.generation0 < maximumGeneration()
+        return putSlot0(pool, PoolSlot(tag: TagFree, generation: pool.generation0 + 1, value: 0), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+      end
+      return putSlot0(pool, PoolSlot(tag: TagTombstone, generation: pool.generation0, value: 0), PoolFlags(reused: pool.reused, tombstoned: true))
+    end
+    if handle.slot != 1
+      return pool
+    end
+    let verdict1 = decideFree(PoolSlot(pool.tag1, pool.generation1, pool.value1), handle.generation)
+    if verdict1 == PoolStaleGeneration
+      return markStale(pool)
+    end
+    if verdict1 != PoolGranted
+      return pool
+    end
+    if pool.generation1 < maximumGeneration()
+      return putSlot1(pool, PoolSlot(tag: TagFree, generation: pool.generation1 + 1, value: 0), PoolFlags(reused: pool.reused, tombstoned: pool.tombstoned))
+    end
+    return putSlot1(pool, PoolSlot(tag: TagTombstone, generation: pool.generation1, value: 0), PoolFlags(reused: pool.reused, tombstoned: true))
+  end
+
+  law staleHandleNeverReadsOrFrees(tag: SlotTag, slotGeneration: Int, requestedGeneration: Int)
+    requires requestedGeneration != slotGeneration
+    ensures decideLookup(PoolSlot(tag, slotGeneration, 0), requestedGeneration) != PoolGranted
+    ensures decideFree(PoolSlot(tag, slotGeneration, 0), requestedGeneration) != PoolGranted
+    ensures tag != TagTombstone implies decideFree(PoolSlot(tag, slotGeneration, 0), requestedGeneration) == PoolStaleGeneration
+  end
+
+  -- Law fixture: a pool with clear flags from per-slot tags, generations and values.
+  function poolOf(slotZero: PoolSlot, slotOne: PoolSlot) returns PoolState
+    ensures result.tag0 == slotZero.tag and result.generation0 == slotZero.generation and result.value0 == slotZero.value
+    ensures result.tag1 == slotOne.tag and result.generation1 == slotOne.generation and result.value1 == slotOne.value
+    ensures not result.reused and not result.tombstoned and not result.staleRejected
+  do
+    return putSlot1(putSlot0(initialState(), slotZero, PoolFlags(reused: false, tombstoned: false)), slotOne, PoolFlags(reused: false, tombstoned: false))
+  end
+
+  law freeAlwaysAdvancesOrTombstones(liveGeneration: Int, liveValue: Int, otherTag: SlotTag, otherGeneration: Int, otherValue: Int)
+    requires liveGeneration >= 1 and liveGeneration <= 3
+    requires otherGeneration >= 1 and otherGeneration <= 3
+    ensures invariantAll(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) and liveGeneration < maximumGeneration() implies freeSlot(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(0, liveGeneration)).generation0 == liveGeneration + 1
+    ensures invariantAll(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) and liveGeneration == maximumGeneration() implies freeSlot(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(0, liveGeneration)).tag0 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) implies freeSlot(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(0, liveGeneration)).value0 == 0
+    ensures invariantAll(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) implies freeSlot(poolOf(PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(0, liveGeneration)).tag0 != TagLive
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue))) and liveGeneration < maximumGeneration() implies freeSlot(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue)), GenerationHandle(1, liveGeneration)).generation1 == liveGeneration + 1
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue))) and liveGeneration == maximumGeneration() implies freeSlot(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue)), GenerationHandle(1, liveGeneration)).tag1 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue))) implies freeSlot(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue)), GenerationHandle(1, liveGeneration)).value1 == 0
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue))) implies freeSlot(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagLive, generation: liveGeneration, value: liveValue)), GenerationHandle(1, liveGeneration)).tag1 != TagLive
+  end
+
+  law tombstoneIsPermanent(otherTag: SlotTag, otherGeneration: Int, otherValue: Int, slot: Int, generation: Int, value: Int)
+    requires otherGeneration >= 1 and otherGeneration <= 3
+    ensures invariantAll(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) implies allocateSlot(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), AllocationRequest(slot, value)).tag0 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) implies writeLive(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(slot: slot, generation: generation), value).tag0 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) implies freeSlot(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(slot, generation)).tag0 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue))) implies lookupHandle(poolOf(PoolSlot(tag: TagTombstone, generation: 3, value: 0), PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue)), GenerationHandle(slot: 0, generation: generation)) == PoolTombstoned
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0))) implies allocateSlot(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0)), AllocationRequest(slot, value)).tag1 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0))) implies writeLive(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0)), GenerationHandle(slot: slot, generation: generation), value).tag1 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0))) implies freeSlot(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0)), GenerationHandle(slot, generation)).tag1 == TagTombstone
+    ensures invariantAll(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0))) implies lookupHandle(poolOf(PoolSlot(tag: otherTag, generation: otherGeneration, value: otherValue), PoolSlot(tag: TagTombstone, generation: 3, value: 0)), GenerationHandle(slot: 1, generation: generation)) == PoolTombstoned
+  end
+
+  law doubleFreeRejected(pool: PoolState)
+    ensures invariantAll(pool) and pool.tag0 == TagLive implies lookupHandle(freeSlot(pool, GenerationHandle(0, pool.generation0)), GenerationHandle(slot: 0, generation: pool.generation0)) != PoolGranted
+    ensures invariantAll(pool) and pool.tag0 == TagLive implies freeSlot(freeSlot(pool, GenerationHandle(0, pool.generation0)), GenerationHandle(0, pool.generation0)).tag0 == freeSlot(pool, GenerationHandle(0, pool.generation0)).tag0
+    ensures invariantAll(pool) and pool.tag0 == TagLive implies freeSlot(freeSlot(pool, GenerationHandle(0, pool.generation0)), GenerationHandle(0, pool.generation0)).generation0 == freeSlot(pool, GenerationHandle(0, pool.generation0)).generation0
+    ensures invariantAll(pool) and pool.tag1 == TagLive implies lookupHandle(freeSlot(pool, GenerationHandle(1, pool.generation1)), GenerationHandle(slot: 1, generation: pool.generation1)) != PoolGranted
+    ensures invariantAll(pool) and pool.tag1 == TagLive implies freeSlot(freeSlot(pool, GenerationHandle(1, pool.generation1)), GenerationHandle(1, pool.generation1)).tag1 == freeSlot(pool, GenerationHandle(1, pool.generation1)).tag1
+    ensures invariantAll(pool) and pool.tag1 == TagLive implies freeSlot(freeSlot(pool, GenerationHandle(1, pool.generation1)), GenerationHandle(1, pool.generation1)).generation1 == freeSlot(pool, GenerationHandle(1, pool.generation1)).generation1
+  end
+
+  law slotIsolation(pool: PoolState, generation: Int, value: Int)
+    ensures invariantAll(pool) implies keeps1(allocateSlot(pool, AllocationRequest(0, value)), pool) and keeps0(allocateSlot(pool, AllocationRequest(1, value)), pool)
+    ensures invariantAll(pool) implies keeps1(writeLive(pool, GenerationHandle(slot: 0, generation: generation), value), pool) and keeps0(writeLive(pool, GenerationHandle(slot: 1, generation: generation), value), pool)
+    ensures invariantAll(pool) implies keeps1(freeSlot(pool, GenerationHandle(0, generation)), pool) and keeps0(freeSlot(pool, GenerationHandle(1, generation)), pool)
+  end
+
+  test "decision API: lookup/free gate, alloc verdicts, bad slot, full pool" effects none
+  do
+    assert(decideLookup(PoolSlot(TagFree, 2, 0), 2) == PoolNotLive and decideLookup(PoolSlot(TagFree, 2, 0), 1) == PoolStaleGeneration and decideLookup(PoolSlot(TagTombstone, 3, 0), 3) == PoolTombstoned)
+    assert(decideFree(PoolSlot(TagLive, 1, 0), 1) == PoolGranted and decideFree(PoolSlot(TagLive, 3, 0), 4) == PoolStaleGeneration and decideFree(PoolSlot(TagFree, 2, 0), 2) == PoolNotLive)
+    assert(maximumGeneration() == 3 and decideLookup(PoolSlot(TagLive, 2, 0), 2) == PoolGranted and decideLookup(PoolSlot(TagLive, 2, 0), 1) == PoolStaleGeneration and decideAllocate(TagFree) == PoolGranted)
+    assert(decideAllocate(TagLive) == PoolNotFree and decideAllocate(TagTombstone) == PoolTombstoned and not slotInvariant(PoolSlot(TagTombstone, 2, 0)))
+    let empty = initialState()
+    assert(invariantAll(empty) and decideAllocateAny(empty) == PoolGranted and lookupHandle(empty, GenerationHandle(slot: 2, generation: 1)) == PoolBadSlot and lookupHandle(empty, GenerationHandle(slot: -1, generation: 1)) == PoolBadSlot)
+    let full = allocateSlot(allocateSlot(empty, AllocationRequest(0, 5)), AllocationRequest(1, 6))
+    assert(decideAllocateAny(full) == PoolFull and lookupHandle(full, GenerationHandle(slot: 1, generation: 1)) == PoolGranted and lookupHandle(empty, GenerationHandle(slot: 0, generation: 1)) == PoolNotLive)
+    assert(not slotInvariant(PoolSlot(TagFree, 1, 4)) and not slotInvariant(PoolSlot(TagLive, 0, 0)) and slotInvariant(PoolSlot(TagLive, 3, 9)))
+  end
+
+  test "pool: reuse, stale rejection, double free, saturation tombstone, slot isolation" effects none
+  do
+    let empty = initialState()
+    assert(allocateSlot(empty, AllocationRequest(2, 9)) == empty and writeLive(empty, GenerationHandle(slot: 0, generation: 1), 9) == empty and freeSlot(empty, GenerationHandle(0, 1)) == empty and freeSlot(empty, GenerationHandle(-1, 1)) == empty)
+    let allocated = allocateSlot(empty, AllocationRequest(0, 10))
+    assert(allocated.tag0 == TagLive and allocated.generation0 == 1 and allocated.value0 == 10 and not allocated.reused and allocateSlot(allocated, AllocationRequest(0, 11)) == allocated)
+    let written = writeLive(allocated, GenerationHandle(slot: 0, generation: 1), 20)
+    let staleWrite = writeLive(written, GenerationHandle(slot: 0, generation: 2), 30)
+    assert(written.value0 == 20 and written.generation0 == 1 and written.tag1 == TagFree and not written.staleRejected and staleWrite.staleRejected and staleWrite.value0 == 20 and staleWrite.tag0 == TagLive)
+    let freed = freeSlot(written, GenerationHandle(0, 1))
+    assert(freed.tag0 == TagFree and freed.generation0 == 2 and freed.value0 == 0 and not freed.staleRejected and freed.tag1 == TagFree)
+    let doubleFreed = freeSlot(freed, GenerationHandle(0, 1))
+    assert(doubleFreed.staleRejected and doubleFreed.tag0 == TagFree and doubleFreed.generation0 == 2 and decideFree(PoolSlot(freed.tag0, freed.generation0, 0), 1) != PoolGranted and freeSlot(freed, GenerationHandle(0, 2)) == freed)
+    let reallocated = allocateSlot(freed, AllocationRequest(0, 40))
+    let thirdTenant = allocateSlot(freeSlot(reallocated, GenerationHandle(0, 2)), AllocationRequest(0, 50))
+    assert(reallocated.reused and reallocated.generation0 == 2 and lookupHandle(reallocated, GenerationHandle(slot: 0, generation: 1)) == PoolStaleGeneration and thirdTenant.tag0 == TagLive)
+    let saturated = freeSlot(thirdTenant, GenerationHandle(0, 3))
+    assert(thirdTenant.generation0 == 3 and thirdTenant.value0 == 50 and not thirdTenant.tombstoned and saturated.tag0 == TagTombstone and saturated.generation0 == 3 and saturated.value0 == 0 and saturated.tombstoned)
+    assert(allocateSlot(saturated, AllocationRequest(0, 1)) == saturated and writeLive(saturated, GenerationHandle(slot: 0, generation: 3), 1) == saturated and freeSlot(saturated, GenerationHandle(0, 3)) == saturated and freeSlot(saturated, GenerationHandle(0, 1)) == saturated and invariantAll(saturated))
+    assert(lookupHandle(saturated, GenerationHandle(slot: 0, generation: 3)) == PoolTombstoned and decideAllocateAny(saturated) == PoolGranted and invariantAll(staleWrite))
+    let slotOneLive = writeLive(allocateSlot(saturated, AllocationRequest(1, 60)), GenerationHandle(slot: 1, generation: 1), 61)
+    assert(slotOneLive.tag0 == TagTombstone and slotOneLive.generation0 == 3 and slotOneLive.tag1 == TagLive and slotOneLive.value1 == 61 and not slotOneLive.staleRejected and freeSlot(slotOneLive, GenerationHandle(1, 1)).generation1 == 2)
+    assert(freeSlot(slotOneLive, GenerationHandle(1, 1)).tag1 == TagFree and freeSlot(slotOneLive, GenerationHandle(1, 1)).tag0 == TagTombstone and freeSlot(slotOneLive, GenerationHandle(1, 1)).generation0 == 3)
+    let bothWritten = writeLive(allocateSlot(allocateSlot(empty, AllocationRequest(0, 77)), AllocationRequest(1, 88)), GenerationHandle(slot: 1, generation: 1), 99)
+    assert(bothWritten.tag0 == TagLive and bothWritten.value0 == 77 and bothWritten.tag1 == TagLive and bothWritten.value1 == 99)
+    let slotOneCycled = freeSlot(allocateSlot(freeSlot(bothWritten, GenerationHandle(1, 1)), AllocationRequest(1, 55)), GenerationHandle(1, 2))
+    assert(slotOneCycled.tag0 == TagLive and slotOneCycled.value0 == 77 and slotOneCycled.tag1 == TagFree and slotOneCycled.generation1 == 3 and slotOneCycled.value1 == 0)
+    let slotOneThird = allocateSlot(slotOneCycled, AllocationRequest(1, 66))
+    let saturatedOne = freeSlot(slotOneThird, GenerationHandle(1, 3))
+    assert(saturatedOne.tag0 == TagLive and saturatedOne.value0 == 77 and saturatedOne.tag1 == TagTombstone and saturatedOne.generation1 == 3 and saturatedOne.value1 == 0 and saturatedOne.tombstoned)
+    assert(allocateSlot(saturatedOne, AllocationRequest(1, 12)) == saturatedOne and writeLive(saturatedOne, GenerationHandle(slot: 1, generation: 3), 12) == saturatedOne and freeSlot(saturatedOne, GenerationHandle(1, 3)) == saturatedOne and invariantAll(saturatedOne))
+  end
+end

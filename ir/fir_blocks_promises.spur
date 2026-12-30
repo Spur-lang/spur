@@ -1,0 +1,393 @@
+namespace ir.fir_blocks
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use ir::mir_util
+
+  use ir::fir_types
+
+  use ir::fir_expression
+
+  use ir::memory_operations
+
+  use util::text
+
+  -- What a loop promises, read back from the checks lowering puts at the end of its body. The
+  -- checks stay where they are, so this is only a hint for a prover: a wrong one proves nothing.
+  record LoopPromise
+    invariants: FirSeq<FirExpression>
+    measure: Option<Own<FirExpression>>
+  end
+
+  -- `statements` as a value of the loop head, or `None` if they read a local it can't see. Leaves
+  -- no trace: the obligations of the body are numbered as if this never ran.
+  private function headValue(edit context: FirContext, statements: MirSeq<MirStatement>) returns Option<FirExpression>
+    effects [alloc]
+  do
+    let outer = context
+    context.errors = listNew()
+    context.edits = FirNil
+    let value = firBlock(edit context, statements, FunctionExit)
+    let isReadable = listLength(context.errors) == 0
+    let following = context.nextVariable
+    context = outer
+    context.nextVariable = following
+    if isReadable
+      return Some(value)
+    end
+    return None
+  end
+
+  private function returning(value: MirExpression) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(MirReturn(Some(value))), own(MirNil))
+  end
+
+  -- `value` at the loop head. `before` holds the statements before its check, the last one first.
+  -- As many as compute its parts are taken.
+  private function headClause(
+    edit context: FirContext,
+    edit before: MirSeq<MirStatement>,
+    value: MirExpression
+  ) returns Option<FirExpression>
+    effects [alloc]
+  do
+    var statements = returning(value)
+    while true
+      let clause = headValue(edit context, statements)
+      if isSome(clause)
+        return clause
+      end
+      match before
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, _)
+            case MirIf(_, _, _)
+            else
+              break
+          end
+          statements = MirCons(head, own(statements))
+          before = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- The measure in `value < saved and saved >= 0`, which `ir::mir_operations::measureTrap` checks.
+  -- Only the body knows `saved`, so no invariant looks like this.
+  private function checkedMeasure(edit context: FirContext, held: MirExpression) returns Option<MirExpression> effects [alloc]
+  do
+    match held.kind
+      case MirExpressionBinary(operator, left, right)
+        if operator != MirOperatorAnd
+          return None
+        end
+        match unbox(left).kind
+          case MirExpressionBinary(comparison, value, saved)
+            let isMeasure = comparison == MirOperatorLess and isNone(headValue(edit context, returning(unbox(saved))))
+            match unbox(right).kind
+              case MirExpressionBinary(_, bounded, _)
+                if isMeasure and unbox(bounded) == unbox(saved)
+                  return Some(unbox(value))
+                end
+              else
+            end
+          else
+        end
+      else
+    end
+    return None
+  end
+
+  -- The promise of a loop whose body is `statements`, as its head sees it: `context` already has the
+  -- state of the loop in scope.
+  function loopPromise(edit context: FirContext, statements: MirSeq<MirStatement>) returns LoopPromise effects [alloc]
+  do
+    var promise = LoopPromise(FirNil, None)
+    var before = orderedMir(statements)
+    var isLast = true
+    while true
+      match before
+        case MirNil
+          break
+        case MirCons(head, tail)
+          before = unbox(tail)
+          match unbox(head)
+            case MirContinue
+              if not isLast
+                break
+              end
+            case MirTrapIf(condition, code, _)
+              if code != Contract
+                break
+              end
+              match condition.kind
+                case MirExpressionUnary(_, held)
+                  let measure = checkedMeasure(edit context, unbox(held))
+                  match headClause(edit context, edit before, unwrapOr(measure, unbox(held)))
+                    case Some(clause)
+                      if isSome(measure)
+                        promise.measure = Some(own(clause))
+                      else
+                        promise.invariants = FirCons(own(clause), own(promise.invariants))
+                      end
+                    case None
+                      break
+                  end
+                else
+                  break
+              end
+              isLast = false
+            else
+              break
+          end
+      end
+    end
+    return promise
+  end
+
+  private function editPlacesOf(arguments: MirSeq<MirArgument>) returns MirSeq<MirPlace> effects [alloc]
+  do
+    var cursor = arguments
+    var reverse: MirSeq<MirPlace> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentPlace(place)
+              reverse = MirCons(own(place), own(reverse))
+            case MirArgumentValue(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  record EditCallInput
+    expression: MirExpression
+    resultHint: String
+  end
+
+  private function expressionAsPlace(expression: MirExpression) returns Option<MirPlace> effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        Some(PlaceLocal(name, expression.valueType))
+      case MirExpressionField(base, field)
+        match expressionAsPlace(unbox(base))
+          case Some(parent)
+            Some(PlaceField(own(parent), field, expression.valueType))
+          case None
+            None
+        end
+      else
+        None
+    end
+  end
+
+  private function mutatedMemoryArgument(symbol: String, arguments: MirSeq<MirExpression>) returns Option<MirExpression>
+    effects [alloc]
+  do
+    if symbol == memoryMoveSymbol() or symbol == memoryCopySymbol() or symbol == slotReturnSymbol()
+      match arguments
+        case MirCons(_, rest)
+          return match unbox(rest)
+            case MirCons(second, _)
+              Some(unbox(second))
+            case MirNil
+              None
+          end
+        case MirNil
+          return None
+      end
+    end
+    return match arguments
+      case MirCons(first, _)
+        Some(unbox(first))
+      case MirNil
+        None
+    end
+  end
+
+  private function threadMemorySwap(
+    edit context: FirContext,
+    input: EditCallInput,
+    edit steps: FirSeq<FirStep>
+  ) returns Option<FirBinding>
+    effects [alloc]
+  do
+    match input.expression.kind
+      case MirExpressionRuntime(_, arguments, _)
+        match arguments
+          case MirCons(first, rest)
+            match unbox(rest)
+              case MirCons(second, _)
+                let targetExpression = unbox(first)
+                let replacementExpression = unbox(second)
+                match expressionAsPlace(targetExpression)
+                  case Some(targetPlace)
+                    let oldValue = firExpression(edit context, targetExpression)
+                    let newValue = firExpression(edit context, replacementExpression)
+                    let resultType = firType(edit context, input.expression.valueType)
+                    let resultBinding = newBinding(edit context, input.resultHint, resultType)
+                    steps = FirCons(own(BindStep(FirCons(own(resultBinding), own(FirNil)), oldValue)), own(steps))
+                    steps = FirCons(own(bindValue(edit context, targetPlace, newValue)), own(steps))
+                    return Some(resultBinding)
+                  case None
+                    listPush(edit context.errors, "memorySwap target needs state threading")
+                    return None
+                end
+              case MirNil
+            end
+          case MirNil
+        end
+      else
+    end
+    return None
+  end
+
+  private function threadMemoryMutation(
+    edit context: FirContext,
+    input: EditCallInput,
+    edit steps: FirSeq<FirStep>
+  ) returns Option<FirBinding>
+    effects [alloc]
+  do
+    match input.expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let baseSymbol = ir::memory_slice_operations::baseMemorySymbol(symbol)
+        if not isMemoryMutationSymbol(baseSymbol)
+          return None
+        end
+        if baseSymbol == memorySwapSymbol()
+          return threadMemorySwap(edit context, input, edit steps)
+        end
+        match mutatedMemoryArgument(baseSymbol, arguments)
+          case Some(memoryExpression)
+            match expressionAsPlace(memoryExpression)
+              case Some(memoryPlace)
+                context.allowEditCall = true
+                let callValue = firExpression(edit context, input.expression)
+                context.allowEditCall = false
+                let resultType = firType(edit context, input.expression.valueType)
+                let resultBinding = newBinding(edit context, input.resultHint, resultType)
+                steps = FirCons(own(BindStep(FirCons(own(resultBinding), own(FirNil)), callValue)), own(steps))
+                let oldMemory = placeValue(edit context, memoryPlace)
+                let oldState = FirExpressionField(own(oldMemory), "state")
+                let nextState = FirExpressionCall("$memory.next_state", FirCons(own(oldState), own(FirNil)))
+                var updatedMemory = FirExpressionWith(own(oldMemory), "state", own(nextState))
+                if baseSymbol == ir::memory_slice_operations::sliceLendSymbol() or baseSymbol == slotLendSymbol()
+                  let oldLoans = FirExpressionField(own(oldMemory), "activeLoans")
+                  let nextLoans = FirExpressionPrimitive(FirPrimitiveAdd(FirInt64), ir::fir_operations::twoOperands(oldLoans, FirExpressionLiteral(FirLiteralInteger(1, FirInt64))))
+                  updatedMemory = FirExpressionWith(own(updatedMemory), "activeLoans", own(nextLoans))
+                end
+                if baseSymbol == ir::memory_slice_operations::sliceReturnSymbol() or baseSymbol == slotReturnSymbol()
+                  let oldLoans = FirExpressionField(own(oldMemory), "activeLoans")
+                  let nextLoans = FirExpressionPrimitive(FirPrimitiveSubtract(FirInt64), ir::fir_operations::twoOperands(oldLoans, FirExpressionLiteral(FirLiteralInteger(1, FirInt64))))
+                  updatedMemory = FirExpressionWith(own(updatedMemory), "activeLoans", own(nextLoans))
+                end
+                if baseSymbol == ir::memory_slice_operations::memoryReallocateSymbol()
+                  match arguments
+                    case MirCons(_, tail)
+                      match unbox(tail)
+                        case MirCons(second, _)
+                          let requestedCapacity = firExpression(edit context, unbox(second))
+                          let oldCapacity = FirExpressionField(own(oldMemory), "capacity")
+                          let succeeded = FirExpressionVariable(resultBinding.variableId)
+                          let nextCapacity = FirExpressionIfThenElse(own(succeeded), own(requestedCapacity), own(oldCapacity))
+                          updatedMemory = FirExpressionWith(own(updatedMemory), "capacity", own(nextCapacity))
+                        case MirNil
+                      end
+                    case MirNil
+                  end
+                end
+                steps = FirCons(own(bindValue(edit context, memoryPlace, updatedMemory)), own(steps))
+                return Some(resultBinding)
+              case None
+                listPush(edit context.errors, "memory mutation needs state threading")
+                return None
+            end
+          case None
+            listPush(edit context.errors, "memory mutation needs state threading")
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  function threadEditCall(
+    edit context: FirContext,
+    input: EditCallInput,
+    edit steps: FirSeq<FirStep>
+  ) returns Option<FirBinding>
+    effects [alloc]
+  do
+    let expression = input.expression
+    let resultHint = input.resultHint
+    match threadMemoryMutation(edit context, input, edit steps)
+      case Some(binding)
+        return Some(binding)
+      case None
+    end
+    let places: MirSeq<MirPlace> = match expression.kind
+      case MirExpressionCall(_, arguments)
+        editPlacesOf(arguments)
+      else
+        MirNil
+    end
+    match places
+      case MirNil
+        return None
+      case MirCons(_, _)
+        context.allowEditCall = true
+        let callValue = firExpression(edit context, expression)
+        context.allowEditCall = false
+        let resultType = firType(edit context, expression.valueType)
+        let resultBinding = newBinding(edit context, resultHint, resultType)
+        var reverseBindings: FirSeq<FirBinding> = FirCons(own(resultBinding), own(FirNil))
+        var writebacks: FirSeq<FirStep> = FirNil
+        var cursor = places
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let place = unbox(head)
+              match place
+                case PlaceLocal(name, source)
+                  let localType = firType(edit context, source)
+                  let updated = newBinding(edit context, name, localType)
+                  reverseBindings = FirCons(own(updated), own(reverseBindings))
+                case PlaceField(_, _, source)
+                  let fieldType = firType(edit context, source)
+                  let temp = newBinding(edit context, "", fieldType)
+                  reverseBindings = FirCons(own(temp), own(reverseBindings))
+                  writebacks = FirCons(own(bindValue(edit context, place, FirExpressionVariable(temp.variableId))), own(writebacks))
+              end
+              cursor = unbox(tail)
+          end
+        end
+        steps = FirCons(own(BindStep(orderedFir(reverseBindings), callValue)), own(steps))
+        var writeCursor = orderedFir(writebacks)
+        while true
+          match writeCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              steps = FirCons(head, own(steps))
+              writeCursor = unbox(tail)
+          end
+        end
+        return Some(resultBinding)
+    end
+  end
+end

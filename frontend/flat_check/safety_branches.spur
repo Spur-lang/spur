@@ -1,0 +1,384 @@
+namespace frontend.flat_check.safety_branches
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::effects_calls
+
+  use frontend::flat_check::linear_joins
+
+  use frontend::flat_check::linear_scopes
+
+  use frontend::flat_check::mvs_handles
+
+  use frontend::flat_check::mvs_views
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::result_handling
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_expressions
+
+  use frontend::flat_check::safety_parts
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::safety_statements
+
+  use frontend::flat_check::safety_targets
+
+  use frontend::flat_check::secret_closures
+
+  use frontend::flat_check::secret_flow
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  -- `if` and `match`, as statements and as values. `isValue` says that the last expression of each
+  -- body is what the whole gives.
+  function visitIf(edit walk: SafetyWalk, node: Int, isValue: Bool) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    visit(edit walk, leftOf(row))
+    checkCondition(edit walk, node, "if")
+    var fork = forkPaths(edit walk)
+    for position in 0..2
+      let body = partOf(walk.index.tree, rightOf(row), position)
+      let start = openScope(edit walk)
+      visitBody(edit walk, BranchBody(body, node, isValue))
+      closeScope(edit walk, start, node)
+      endPath(edit walk, edit fork)
+    end
+    joinPaths(edit walk, fork, JoinSite(node, "if"))
+  end
+
+  record BranchBody
+    list: Int
+    node: Int
+    isValue: Bool
+  end
+
+  function visitBody(edit walk: SafetyWalk, body: BranchBody) effects [alloc]
+  do
+    if not body.isValue
+      visitBlock(edit walk, body.list)
+      return
+    end
+    let start = openScope(edit walk)
+    let tail = tailOf(walk, body.list)
+    let count = childListLength(walk.index.tree, body.list)
+    if tail == 0
+      visitStatements(edit walk, body.list, count)
+    else
+      visitStatements(edit walk, body.list, count - 1)
+      if not walk.flow.hasReturned
+        visitTail(edit walk, tail)
+      end
+    end
+    closeScope(edit walk, start, body.node)
+  end
+
+  function visitTail(edit walk: SafetyWalk, tail: Int) effects [alloc]
+  do
+    visitValue(edit walk, tail)
+    checkBranchView(edit walk, tail)
+    let site = OwnerSite(typeOf(walk, tail), walk.depth)
+    checkCopy(edit walk, tail, site)
+    if endsHere(walk, tail)
+      walk.flow.hasReturned = true
+    end
+  end
+
+  function visitMatch(edit walk: SafetyWalk, node: Int, isValue: Bool) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let scrutinee = leftOf(row)
+    let known = typeOf(walk, scrutinee)
+    visitValue(edit walk, scrutinee)
+    checkScrutinee(edit walk, known, node)
+    let isTainted = walk.flow.hasTaint and leakIn(walk, scrutinee) != 0
+    let isLinearMatch = isLinear(walk, known)
+    let origin = PatternOrigin(isTainted)
+    var fork = forkPaths(edit walk)
+    for position in 0..childListLength(walk.index.tree, rightOf(row))
+      let arm = childAt(walk.index.tree, rightOf(row), position)
+      let rawPattern = leftOf(nodeOf(walk, arm))
+      let isGuarded = rawPattern != 0 and nodeTag(nodeOf(walk, rawPattern)) == tagPatternGuard()
+      let pattern = if isGuarded
+        leftOf(nodeOf(walk, rawPattern))
+      else
+        rawPattern
+      end
+      let guard = if isGuarded
+        rightOf(nodeOf(walk, rawPattern))
+      else
+        0
+      end
+      let body = rightOf(nodeOf(walk, arm))
+      let discardedTop = isLinearMatch and ignoresValue(edit walk, pattern, known)
+      if discardedTop
+        let message = "wildcard `else` arm discards linear `must` value of type `" + typeText(walk, known) + "`"
+        reportPlain(edit walk, node, message)
+      end
+      let start = openScope(edit walk)
+      if not discardedTop
+        bindPattern(edit walk, PatternUse(pattern, arm, origin), known)
+      end
+      if guard != 0
+        visitMatchGuard(edit walk, guard, arm)
+      end
+      visitBody(edit walk, BranchBody(body, arm, isValue))
+      closeScope(edit walk, start, arm)
+      endPath(edit walk, edit fork)
+    end
+    joinPaths(edit walk, fork, JoinSite(node, "match"))
+  end
+
+  function visitMatchGuard(edit walk: SafetyWalk, guard: Int, arm: Int) effects [alloc]
+  do
+    let moves = walk.moves.count
+    let hasReturned = walk.flow.hasReturned
+    visit(edit walk, guard)
+    let decided = typeOf(walk, guard)
+    checkDecision(edit walk, decided, arm)
+    var movedLinear = false
+    for position in moves..walk.moves.count
+      let entry = listGet(walk.moves.items, position)
+      if (entry & 1) == 0 and (entry >> 1) <= walk.slotCount
+        movedLinear = true
+      end
+    end
+    if movedLinear
+      let message = "cannot move (`take`) a value inside a `match` guard"
+      reportSafety(edit walk, Note(guard, message, "move linear values in the arm body instead of the guard"))
+    end
+    undoMoves(edit walk, moves)
+    walk.flow.hasReturned = hasReturned
+  end
+
+  -- An arm that does not say which variant it got loses what is in there.
+  function ignoresValue(edit walk: SafetyWalk, pattern: Int, id: Int) returns Bool effects [alloc]
+  do
+    if pattern == 0
+      return true
+    end
+    let row = nodeOf(walk, pattern)
+    let tag = nodeTag(row)
+    if tag == tagPatternGuard()
+      return ignoresValue(edit walk, leftOf(row), id)
+    end
+    if tag == tagPatternOr()
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let child = childAt(walk.index.tree, list, position)
+        if ignoresValue(edit walk, child, id)
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagPatternBind()
+      return rightOf(row) == walk.ignored
+    end
+    return tag == tagPatternWildcard() or tag == tagPatternRecord()
+  end
+
+  -- Whether a name in a pattern is a variant of the matched type instead of a new local.
+  function namesVariant(walk: SafetyWalk, symbol: Int, id: Int) returns Bool
+  do
+    let shape = shapeOf(walk.index, id)
+    let kind = kindOf(walk.index.types, shape)
+    if kind == kindOptionType()
+      let builtin = builtinOfSymbol(symbol)
+      return builtin == builtinNone() or builtin == builtinSome()
+    end
+    if kind == kindResultType()
+      let builtin = builtinOfSymbol(symbol)
+      return builtin == builtinSuccess() or builtin == builtinFailure()
+    end
+    let declared = declaredOf(walk.index.types, shape)
+    return declared.kind == declaredChoice() and findVariant(walk.index, listGet(walk.index.declarations, declared.declaration), symbol) != 0
+  end
+
+  function isVariableVariant(walk: SafetyWalk, pattern: Int, id: Int) returns Bool
+  do
+    let row = nodeOf(walk, pattern)
+    if nodeTag(row) != tagPatternVariant() or hasFlag(row, flagQualified()) or leftOf(row) != 0
+      return false
+    end
+    let symbol = rightOf(row)
+    return not namesVariant(walk, symbol, id) and symbolInitial(walk.index, symbol) >= 97
+  end
+
+  -- What is matched: whether the scrutinee carries a secret inside a closure.
+  record PatternOrigin
+    isTainted: Bool
+  end
+
+  -- `node` stands for the pattern in reports.
+  record PatternUse
+    pattern: Int
+    node: Int
+    origin: PatternOrigin
+  end
+
+  function checkLinearWildcard(edit walk: SafetyWalk, pattern: Int, id: Int) effects [alloc]
+  do
+    if pattern == 0
+      return
+    end
+    let row = nodeOf(walk, pattern)
+    let tag = nodeTag(row)
+    if tag == tagPatternGuard()
+      checkLinearWildcard(edit walk, leftOf(row), id)
+    else if tag == tagPatternWildcard()
+      if isLinear(walk, id)
+        let message = "wildcard pattern `_` discards linear `must` value of type `" + typeText(walk, id) + "`"
+        reportPlain(edit walk, pattern, message)
+      end
+    else if tag == tagPatternOr()
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let child = childAt(walk.index.tree, list, position)
+        checkLinearWildcard(edit walk, child, id)
+      end
+    else if tag == tagPatternVariant()
+      if isVariableVariant(walk, pattern, id)
+        return
+      end
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let part = childAt(walk.index.tree, list, position)
+        let valueType = payloadType(edit walk, pattern, Payload(position, id))
+        checkLinearWildcard(edit walk, part, valueType)
+      end
+    else if tag == tagPatternRecord()
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let field = nodeOf(walk, childAt(walk.index.tree, list, position))
+        let valueType = memberType(edit walk, id, leftOf(field))
+        checkLinearWildcard(edit walk, rightOf(field), valueType)
+      end
+    end
+  end
+
+  function bindLocalSymbol(edit walk: SafetyWalk, use: PatternUse, id: Int) effects [alloc]
+  do
+    let symbol = rightOf(nodeOf(walk, use.pattern))
+    var bits = linearBits(walk, id) | resultBits(walk, id)
+    if use.origin.isTainted
+      bits = bits | bitTainted()
+    end
+    -- Pattern bindings are immutable owned values; copying into `var` is CoW-safe.
+    let _ = bindSlot(edit walk, Binding(symbol, use.node, id, bits))
+  end
+
+  -- Binds the names in a pattern for a value of type `id`.
+  function bindPattern(edit walk: SafetyWalk, use: PatternUse, id: Int) effects [alloc]
+  do
+    if use.pattern == 0
+      return
+    end
+    let row = nodeOf(walk, use.pattern)
+    let tag = nodeTag(row)
+    if tag == tagPatternGuard()
+      bindPattern(edit walk, PatternUse(leftOf(row), use.node, use.origin), id)
+    else if tag == tagPatternWildcard()
+      if isLinear(walk, id)
+        let message = "wildcard pattern `_` discards linear `must` value of type `" + typeText(walk, id) + "`"
+        reportPlain(edit walk, use.node, message)
+      end
+    else if tag == tagPatternOr()
+      let list = leftOf(row)
+      let count = childListLength(walk.index.tree, list)
+      if count == 0
+        return
+      end
+      for index in 1..count
+        let branch = childAt(walk.index.tree, list, index)
+        checkLinearWildcard(edit walk, branch, id)
+      end
+      let first = childAt(walk.index.tree, list, 0)
+      bindPattern(edit walk, PatternUse(first, use.node, use.origin), id)
+    else if tag == tagPatternBind()
+      let symbol = rightOf(row)
+      if symbol == walk.ignored
+        if isLinear(walk, id)
+          let message = "wildcard pattern `_` discards linear `must` value of type `" + typeText(walk, id) + "`"
+          reportPlain(edit walk, use.node, message)
+        end
+      else if not namesVariant(walk, symbol, id)
+        bindLocalSymbol(edit walk, use, id)
+      end
+    else if tag == tagPatternVariant()
+      if isVariableVariant(walk, use.pattern, id)
+        bindLocalSymbol(edit walk, use, id)
+        return
+      end
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let part = childAt(walk.index.tree, list, position)
+        let valueType = payloadType(edit walk, use.pattern, Payload(position, id))
+        bindPattern(edit walk, PatternUse(part, use.node, use.origin), valueType)
+      end
+    else if tag == tagPatternRecord()
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let field = nodeOf(walk, childAt(walk.index.tree, list, position))
+        let valueType = memberType(edit walk, id, leftOf(field))
+        bindPattern(edit walk, PatternUse(rightOf(field), use.node, use.origin), valueType)
+      end
+    end
+  end
+
+  -- Payload `position` of a variant of `matched`.
+  record Payload
+    position: Int
+    matched: Int
+  end
+
+  function payloadType(edit walk: SafetyWalk, pattern: Int, place: Payload) returns Int effects [alloc]
+  do
+    let name = nodeOf(walk, pattern)
+    let symbol = if hasFlag(name, flagQualified())
+      pathSymbol(walk.index, rightOf(name))
+    else
+      rightOf(name)
+    end
+    let shape = shapeOf(walk.index, place.matched)
+    let row = typeAt(walk.index.types, shape)
+    if rowKind(row) == kindOptionType()
+      return row.first
+    end
+    if rowKind(row) == kindResultType()
+      if builtinOfSymbol(symbol) == builtinFailure()
+        return row.second
+      end
+      return row.first
+    end
+    let declared = declaredOf(walk.index.types, shape)
+    if declared.kind != declaredChoice()
+      return 0
+    end
+    let found = findVariant(walk.index, listGet(walk.index.declarations, declared.declaration), symbol)
+    let variant = listGet(walk.index.variants, found)
+    if found == 0 or place.position >= variant.fieldCount
+      return 0
+    end
+    let valueType = listGet(walk.index.fields, variant.firstField + place.position).valueType
+    return instanceType(edit walk, shape, valueType)
+  end
+end

@@ -1,0 +1,184 @@
+namespace frontend.flat.flat_tests
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::fiber_tags
+
+  use frontend::flat::spans
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::test_kit
+
+  use frontend::flat::tokens
+
+  test "frontend.flat.lexer reads every literal and line break" effects [alloc]
+  do
+    var parser = newParser()
+    let lines = ["0 9 007 1_000 0xFF 0b1010 0XaB 67108863 67108864 340282366920938463463374607431768211455", "1.5 1e3 2.5E-2 1_0.2_5 3..4 1 ..2 a.0", "\"\" \"plain\" \"tab\\t quote\\\" slash\\\\ café\"", "$\"\" $\"a\" $\"{x}\" $\"{{b}} {f(\"q\", 1)} c\\n\"", "+ - * / % == != < <= > >= << >> => .. :: = : , . ^ ~", "f(a) & b | c ^ d << 2 >> 1", "[0; 4] [f(x); 2]", "a -- note é" + wordBytes(11043042) + "b" + wordBytes(34242) + "c", "a\rb\r\nc\n\n\n  d"]
+    for index in 0..9
+      let _ = compareSource(edit parser, arrayGet(lines, index))
+    end
+    let mark = wordBytes(12565487)
+    let quiet = ["", "\n", mark, mark + "\n\nunit A: Int", "-- only a comment"]
+    for index in 0..5
+      assertEq(compareSource(edit parser, arrayGet(quiet, index)), 0)
+    end
+  end
+
+  test "frontend.flat.parser reads declarations" effects [alloc]
+  do
+    var parser = newParser()
+    let sources = ["use a::b\nuse c.d as short\nnamespace a.b\n  use x\n  namespace c\n    unit Cents: Int\n  end\n  private unit Kilo: a::b::Base\nend\nunit Z: Int", "type Port = Int where self > 0\nprivate type Name = String\n  where stringLength(self) > 0", "must record Lease<a, b>\n  first: a\n  second: Map<String, List<b>>\nend\nrecord Empty\nend", "choice Shape<t>\n  Dot\n  Box(width: t, height: Array<Int, 0x10>)\nend", "extern function hostClock(phase: Int) returns Int effects [ffi]", "private function apply(call: Fn(edit a, take b) returns c effects [alloc], more: FnOnce() returns d) returns Array<a, 3> effects none\ndo\nend", "function half(number: Int) returns Int\n  requires number >= 0\n  ensures result <= number\ndo\n  return number / 2\nend", "function plain()\n  one()\n  two()\nend", "function pick() returns Int\ndefault\n  return 1\ntarget(wasm)\n  return 2\ntarget(c11)\n  return 3\nend", "law order(a: Int, b: Int)\n  requires a < b\n  let sum: Int = a + b\n  ensures sum > a\n  proof lean Sal.Order.less\nend\nlaw simple()\n  ensures true\n  proof tested\nend\nlaw auto()\n  ensures true\n  proof auto\nend", "test \"adds \\\"quoted\\\" totals\" effects [alloc]\ndo\n  assert(true)\nend\ntest \"bare\"\nend"]
+    for index in 0..11
+      assertEq(firstError(edit parser, arrayGet(sources, index)), "")
+    end
+    assertEq(listLength(parser.files), 11)
+  end
+
+  test "frontend.flat.parser reads statements and patterns" effects [alloc]
+  do
+    var parser = newParser()
+    let lines = ["let a: Int = 1\n  var b = 2\n  b = b + a\n  list[0].field = 3", "let Pair(left: Inner(deep: _), right, other: name) = take whole", "if a\n    1\n  else if b\n    2\n  else\n    3\n  end", "while a < 9\n    invariant a >= 0\n    invariant b\n    decreases 9 - a\n    a = a + 1\n  end", "for i in 0..10\n    invariant i >= 0\n    continue\n  end\n  for item in items\n    break\n  end", "match a\n    case _\n      1\n    case -5\n      2\n    case true\n      3\n    case x::Some(value, _)\n      return\n    else\n      defer close(edit file)\n  end", "invariant = 1\n  decreases(2)\n  default(3)\n  target(c)\n  var.x = 4\n  defer = 5\n  defer defer f()", "(if a\n    1\n  else\n    2\n  end)\n  (match a\n    else\n      1\n  end)", "return\n  return a\n  return if a\n    b\n  else\n    c\n  end"]
+    for index in 0..9
+      assertEq(firstError(edit parser, inBody(arrayGet(lines, index))), "")
+    end
+    assertEq(firstError(edit parser, inBody("let Pair(left, right) = whole")), "")
+  end
+
+  test "frontend.flat.parser reads scopes, spawns and selects" effects [alloc]
+  do
+    var parser = newParser()
+    let lines = ["scope tasks do\n  end\n  scope inner do\n    scope deep do\n      return\n    end\n  end", "spawn(edit tasks) do\n    work()\n  end\n  spawn(edit tasks, take left,\n    take right) do end", "select\n    case recv(edit input) => value\n      print(value)\n    case recv(edit input)\n    case send(edit output, take value)\n      break\n    case after(2 * limit)\n    case cancelled\n      return\n    case closed\n  end", "select\n\n    case cancelled\n      select\n        case closed\n      end\n  end\n  next()", "scope(1)\n  spawn(2)\n  select(3)\n  let scope = spawn\n  select = scope\n  spawn = f(select)\n  scope.width = 4", "match select\n    case recv(value)\n      1\n    case closed\n      2\n  end\n  match value\n    case 1\n      f(select)\n    case cancelled\n  end"]
+    for index in 0..6
+      assertEq(firstError(edit parser, inBody(arrayGet(lines, index))), "")
+    end
+  end
+
+  test "frontend.flat.parser gives a spawned body the effects around it" effects [alloc]
+  do
+    var parser = newParser()
+    let source = "function run(edit tasks: Scope) effects [io, concurrent]\ndo\n  let quiet = function() returns Int effects [alloc] do\n    spawn(edit tasks) do end\n    return 1\n  end\n  spawn(edit tasks) do end\nend\ntest \"run\" effects [concurrent]\ndo\n  spawn(edit tasks) do end\nend"
+    assertEq(firstError(edit parser, source), "")
+    var shown = ""
+    for id in 1..parser.tree.nodeCount
+      let node = nodeAt(parser.tree, id)
+      if nodeTag(node) == tagSpawn()
+        shown = shown + integerText(nodeExtra(nodeAt(parser.tree, rightOf(node)))) + " "
+      end
+    end
+    assertEq(shown, "1 66 64 ")
+  end
+
+  test "frontend.flat.parser reads expressions" effects [alloc]
+  do
+    var parser = newParser()
+    let lines = ["a or b and c == d + e * f << 2 | g ^ h & i implies j implies k", "a\n    + b\n    and c\n  - d", "(a\n    - b\n    implies c)", "-5 + -x - not ~y * -170141183460469231731687303715884105728", "f(a, edit b, take c, name: d, other: edit e, read g, (h), -1, i + j,)", "a.b.c(1)[2](3).d as Int as Money::Cents", "100 Cents + 5 money::Euro - (x) Kilo", "(f)(1)(2)", "f<Int, Fn(edit a) returns b>(1) + g::h<List<List<Int>>>(2) < c", "a < b", "[1, 2,\n    3,\n  ] == [0; 65536]", "try parse(old(x), $\"sum {a + b} of {$\"{c}\"}{d}\", $\"{e}\", $\"{{}}\")", "forall i in 0..n => exists j in 0..i => i == j", "Int128::MIN + UInt128::MAX as UInt128", "function(edit a: Int, b: List<t>) returns Int effects [alloc]\n  do\n    return a\n  end(1, 2)", "match a\n    case Some(value)\n      if value\n        1\n      else\n        2\n      end\n    else\n      3\n  end + 1"]
+    for index in 0..16
+      assertEq(firstError(edit parser, inBody("let result = " + arrayGet(lines, index))), "")
+    end
+  end
+
+  test "frontend.flat.ast is readable without boxes" effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFile(edit parser, "private function add(edit left: a, right: Int) returns Int\ndo\n  return left + 41\nend\n", 3)
+    let tree = parser.tree
+    assertEq(syntax.fileId, 3)
+    assertEq(syntax.endNode, tree.nodeCount)
+    assertEq(childListLength(tree, syntax.items), 1)
+    let declaration = nodeAt(tree, childAt(tree, syntax.items, 0))
+    assertEq(nodeTag(declaration), tagFunction())
+    assert(hasFlag(declaration, flagPrivate()) and hasFlag(declaration, flagInferred()))
+    assertEq(symbolText(parser.lexer.names, leftOf(declaration)), "add")
+    assertEq(childListLength(tree, partOf(tree, rightOf(declaration), 1)), 1)
+    let parameter = nodeAt(tree, childAt(tree, partOf(tree, rightOf(declaration), 2), 0))
+    assert(hasFlag(parameter, flagEdit()))
+    let body = partOf(tree, rightOf(declaration), 4)
+    let sum = nodeAt(tree, leftOf(nodeAt(tree, childAt(tree, body, 0))))
+    assertEq(nodeTag(sum), tagBinary())
+    assertEq(nodeOperator(sum), kindPlus())
+    assertEq(nodeAt(tree, rightOf(sum)).links, 41)
+    let source = parser.lexer.source
+    let place = positionIn(lineStarts(source), source, nodeOffset(sum))
+    assertEq(place.line, 3)
+    assertEq(place.column, 15)
+  end
+
+  test "frontend.flat.parser reads unsafe, ghost, private fields, record invariants and decreases" effects [alloc]
+  do
+    var parser = newParser()
+    let source = "record Account\n  private balance: Int\n  ghost shadow: Int\n  private ghost audit: Int\n  ghost private mark: Int\n  invariant self.balance >= 0\n  invariant self.shadow == self.balance\nend\nprivate ghost choice ProofStep\n  Base\n  Step(value: Int)\nend\nunsafe function rawStep(count: Int) returns Int\n  requires count >= 0\n  decreases count\n  ensures result >= 0\ndo\n  unsafe do\n    let inner = count\n  end\n  let answer = unsafe do\n    count + 1\n  end\n  defer unsafe do\n    rawStep(0)\n  end\n  return (unsafe do\n    answer\n  end) + 1\nend\nghost function spec(count: Int) returns Int\n  decreases count\ndo\n  return count\nend\nunsafe extern function rawRead(address: Int) returns Int effects [ffi]\nexport \"raw_write\" unsafe function rawWrite(address: Int) returns Int\ndo\n  return address\nend\n"
+    let syntax = parseFile(edit parser, source, 9)
+    assertEq(listLength(parser.diagnostics), 0)
+    let tree = parser.tree
+    assertEq(childListLength(tree, syntax.items), 6)
+    let account = nodeAt(tree, childAt(tree, syntax.items, 0))
+    assertEq(nodeTag(account), tagRecord())
+    let fields = partOf(tree, rightOf(account), 1)
+    assertEq(childListLength(tree, fields), 4)
+    let firstField = nodeAt(tree, childAt(tree, fields, 0))
+    let secondField = nodeAt(tree, childAt(tree, fields, 1))
+    let thirdField = nodeAt(tree, childAt(tree, fields, 2))
+    let fourthField = nodeAt(tree, childAt(tree, fields, 3))
+    assert(hasFlag(firstField, flagPrivate()) and not hasFlag(firstField, flagGhost()))
+    assert(hasFlag(secondField, flagGhost()) and not hasFlag(secondField, flagPrivate()))
+    assert(hasFlag(thirdField, flagPrivate()) and hasFlag(thirdField, flagGhost()))
+    assert(hasFlag(fourthField, flagPrivate()) and hasFlag(fourthField, flagGhost()))
+    let invariants = partOf(tree, rightOf(account), 2)
+    assertEq(childListLength(tree, invariants), 2)
+    let proofChoice = nodeAt(tree, childAt(tree, syntax.items, 1))
+    assertEq(nodeTag(proofChoice), tagChoice())
+    assert(hasFlag(proofChoice, flagPrivate()) and hasFlag(proofChoice, flagGhost()))
+    let rawFunction = nodeAt(tree, childAt(tree, syntax.items, 2))
+    assertEq(nodeTag(rawFunction), tagFunction())
+    assert(hasFlag(rawFunction, flagUnsafe()) and not hasFlag(rawFunction, flagGhost()))
+    let contracts = partOf(tree, rightOf(rawFunction), 3)
+    assertEq(childListLength(tree, contracts), 3)
+    assertEq(nodeTag(nodeAt(tree, childAt(tree, contracts, 1))), tagDecreases())
+    let body = partOf(tree, rightOf(rawFunction), 4)
+    assertEq(nodeTag(nodeAt(tree, childAt(tree, body, 0))), tagUnsafeBlock())
+    let ghostFunction = nodeAt(tree, childAt(tree, syntax.items, 3))
+    assert(hasFlag(ghostFunction, flagGhost()) and not hasFlag(ghostFunction, flagUnsafe()))
+    let externFirst = nodeAt(tree, childAt(tree, syntax.items, 4))
+    let exportedSecond = nodeAt(tree, childAt(tree, syntax.items, 5))
+    assert(hasFlag(externFirst, flagUnsafe()) and hasFlag(externFirst, flagExtern()))
+    assert(hasFlag(exportedSecond, flagUnsafe()) and hasFlag(exportedSecond, flagExport()))
+    var badExtern = newParser()
+    let _ = parseFile(edit badExtern, "extern unsafe function rawWrite(address: Int) returns Int effects [ffi]\n", 11)
+    assertEq(listLength(badExtern.diagnostics), 1)
+    assert(containsText(listGet(badExtern.diagnostics, 0).message, "write `unsafe extern ...` instead of `extern unsafe`"))
+    var badLinkedExtern = newParser()
+    let _ = parseFile(edit badLinkedExtern, "extern \"raw_write\" unsafe function rawWrite(address: Int) returns Int effects [ffi]\n", 12)
+    assertEq(listLength(badLinkedExtern.diagnostics), 1)
+    assert(containsText(listGet(badLinkedExtern.diagnostics, 0).message, "write `unsafe extern \"...\" ...` instead of `extern \"...\" unsafe`"))
+    var badExport = newParser()
+    let _ = parseFile(edit badExport, "unsafe export \"raw_write\" function rawWrite(address: Int) returns Int\ndo\n  return address\nend\n", 13)
+    assertEq(listLength(badExport.diagnostics), 1)
+    assert(containsText(listGet(badExport.diagnostics, 0).message, "write `export \"...\" unsafe function` instead of `unsafe export`"))
+  end
+
+  test "frontend.flat.parser keeps unsafe, ghost, private and invariant contextual" effects [alloc]
+  do
+    var parser = newParser()
+    let source = "record Labels\n  unsafe: Int\n  ghost: Int\n  private: Bool\n  invariant: Bool\nend\nfunction useLabels(unsafe: Bool, ghost: Int, private: Int, invariant: Labels) returns Int\n  requires unsafe\ndo\n  var count = ghost + private + invariant.unsafe\n  let private = count\n  if invariant.invariant\n    count = private + invariant.ghost\n  end\n  return count\nend\n"
+    let syntax = parseFile(edit parser, source, 10)
+    assertEq(listLength(parser.diagnostics), 0)
+    let tree = parser.tree
+    let labels = nodeAt(tree, childAt(tree, syntax.items, 0))
+    let fields = partOf(tree, rightOf(labels), 1)
+    assertEq(childListLength(tree, fields), 4)
+    assertEq(partOf(tree, rightOf(labels), 2), 0)
+    for index in 0..4
+      let field = nodeAt(tree, childAt(tree, fields, index))
+      assert(not hasFlag(field, flagPrivate()) and not hasFlag(field, flagGhost()))
+    end
+  end
+end

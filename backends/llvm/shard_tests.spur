@@ -1,0 +1,193 @@
+namespace backends.llvm.llvm_tests
+  use diag::render
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::llvm::ir_emit
+
+  use kernels::effect
+
+  test "LLVM shards assign each function once and emit content addressed literals" effects [alloc]
+  do
+    let module = probeModule()
+    let options = LlvmOutput("", 4, false, false)
+    let result = emitLlvmShards(module, "caller", options)
+    assertEq(listLength(result.errors), 0)
+    assertEq(result.llvmText, emitLlvmShards(module, "caller", options).llvmText)
+    let parts = splitText(result.llvmText, "; === SPUR_LLVM_SHARD ")
+    assertEq(listLength(parts), 5)
+    let owner = listGet(parts, 1)
+    let other = listGet(parts, 3)
+    assert(startsWith(owner, "0/4 ===\n"))
+    assert(startsWith(other, "2/4 ===\n"))
+    assert(containsText(owner, "define void @spur_fn_write(ptr %"))
+    assert(containsText(owner, "declare i64 @spur_fn_caller()"))
+    assert(containsText(other, "declare void @spur_fn_write(ptr)"))
+    assert(containsText(other, "define i64 @spur_fn_caller()"))
+    assert(containsText(other, "call void @spur_fn_write(ptr "))
+    assert(containsText(owner, "define i32 @main()"))
+    assert(not containsText(other, "define i32 @main()"))
+    assert(containsText(owner, "define internal void @__spur_drop_value"))
+    assert(containsText(other, "define internal void @__spur_drop_value(ptr %address)"))
+    assert(not containsText(result.llvmText, "@spur_literal_blocks"))
+    assert(not containsText(owner, "@.spur_blk_3_616263"))
+    assert(containsText(other, "i64 -4395513236307090847"))
+    assert(not containsText(result.llvmText, "@.spur_str_3_616263"))
+    assert(containsText(result.llvmText, "@.spur_str_7_70726976617465 = linkonce_odr dso_local unnamed_addr constant"))
+    assert(not containsText(result.llvmText, "section \"spur_literals\""))
+    assert(containsText(result.llvmText, "align 8, no_sanitize_address"))
+    let elf = emitLlvmShards(module, "caller", LlvmOutput("x86_64-unknown-linux-gnu", 1, false, false))
+    assert(containsText(elf.llvmText, "section \"spur_literals\", align 8"))
+    let darwin = emitLlvmShards(module, "caller", LlvmOutput("arm64-apple-macosx14.0.0", 1, false, false))
+    assert(containsText(darwin.llvmText, "section \"__DATA_CONST,__spur_literals\", align 8"))
+    let single = emitLlvmShards(module, "caller", LlvmOutput("", 1, false, false))
+    assert(not containsText(single.llvmText, "SPUR_LLVM_SHARD"))
+    assert(containsText(single.llvmText, "linkonce_odr dso_local unnamed_addr constant"))
+  end
+
+  test "LLVM routines name the CPU baseline of their target" effects [alloc]
+  do
+    let module = probeModule()
+    let mac = emitLlvmShards(module, "caller", LlvmOutput("arm64-apple-macosx27.2.0", 1, false, false)).llvmText
+    assert(containsText(mac, "attributes #0 = { nounwind \"target-cpu\"=\"apple-m1\" \"target-features\"=\"+aes,"))
+    assert(containsText(mac, "define i64 @spur_fn_caller() #0 {"))
+    assert(containsText(mac, "define i32 @main() #0 {"))
+    assert(containsText(mac, "define internal void @__spur_drop_value(ptr %address) alwaysinline #0 {"))
+    let linux = emitLlvmShards(module, "caller", LlvmOutput("aarch64-unknown-linux-gnu", 1, false, false)).llvmText
+    assert(containsText(linux, "{ nounwind \"target-cpu\"=\"generic\" \"target-features\"=\"+fp-armv8,+neon,+v8a,-fmv\" }"))
+    let intel = emitLlvmShards(module, "caller", LlvmOutput("x86_64-pc-linux-gnu", 1, false, false)).llvmText
+    assert(containsText(intel, "{ nounwind \"target-cpu\"=\"x86-64\""))
+    assert(containsText(emitLlvmShards(module, "caller", LlvmOutput("", 1, false, false)).llvmText, "attributes #0 = { nounwind }\n"))
+  end
+
+  test "LLVM shard prototypes preserve indirect read aggregates" effects [alloc]
+  do
+    var module = probeLayouts()
+    let parameters = llvmOne(MirParameter("cell", MirTypeRecord("Cell"), MirModeRead))
+    let routine = MirFunction("inspect", parameters, MirTypeUnit, effectSingle(EffectAllocate), MirNil, None, mirOriginUser())
+    module.functions = llvmOne(routine)
+    let result = emitLlvmShards(module, "", LlvmOutput("", 2, false, false))
+    assertEq(listLength(result.errors), 0)
+    assert(containsText(result.llvmText, "define void @spur_fn_inspect(ptr readonly %"))
+    assert(not containsText(result.llvmText, "declare void @spur_fn_inspect"))
+    let local = MirExpression(MirExpressionLocal("cell"), MirTypeRecord("Cell"))
+    let arguments = llvmOne(MirArgumentValue(local))
+    let call = MirExpression(MirExpressionCall("inspect", arguments), MirTypeUnit)
+    let reader = MirFunction("reader", parameters, MirTypeUnit, effectSingle(EffectAllocate), llvmOne(MirExpressionStatement(call)), None, mirOriginUser())
+    module.functions = llvmPrepend(reader, module.functions)
+    let used = emitLlvmShards(module, "", LlvmOutput("", 2, false, false))
+    assertEq(listLength(used.errors), 0)
+    assert(containsText(used.llvmText, "declare void @spur_fn_inspect(ptr readonly)"))
+    let marker = "; === SPUR_LLVM_SHARD "
+    assertEq(listGet(splitText(result.llvmText, marker), 2), listGet(splitText(used.llvmText, marker), 2))
+  end
+
+  test "LLVM emits weak_odr linkage for runtime ABI modules only" effects [alloc]
+  do
+    let slabFunction = MirFunction("runtime::spur::slab_abi::slabCellHome", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginRuntimeAbi)
+    let glueFunction = MirFunction("runtime::spur::glue_abi::glueHandleSlot", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginRuntimeAbi)
+    let testFunction = MirFunction("runtime::spur::glue_abi_tests::helper", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginCompilerInternal)
+    let runtimeFunction = MirFunction("runtime::spur::runtime_core_slab::coreTakeCell", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginCompilerRuntime)
+    let spoofAbiFunction = MirFunction("runtime::spur::fake_abi::spoofCell", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginUser)
+    let functions = llvmPrepend(slabFunction, llvmPrepend(glueFunction, llvmPrepend(testFunction, llvmPrepend(runtimeFunction, llvmOne(spoofAbiFunction)))))
+    let module = MirModule(MirNil, MirNil, MirNil, functions, listNew())
+    let emitted = emitLlvmShards(module, "", LlvmOutput("", 1, false, false))
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "define weak_odr void @spur_fn_runtime_3a_3aspur_3a_3aslab_5fabi_3a_3aslabCellHome() #0 {"))
+    assert(containsText(emitted.llvmText, "define weak_odr void @spur_fn_runtime_3a_3aspur_3a_3aglue_5fabi_3a_3aglueHandleSlot() #0 {"))
+    assert(containsText(emitted.llvmText, "define void @spur_fn_runtime_3a_3aspur_3a_3aglue_5fabi_5ftests_3a_3ahelper() #2 {"))
+    assert(containsText(emitted.llvmText, "define void @spur_fn_runtime_3a_3aspur_3a_3aruntime_5fcore_5fslab_3a_3acoreTakeCell() #0 {"))
+    assert(containsText(emitted.llvmText, "define void @spur_fn_runtime_3a_3aspur_3a_3afake_5fabi_3a_3aspoofCell() #2 {"))
+    assert(not containsText(emitted.llvmText, "define weak_odr void @spur_fn_runtime_3a_3aspur_3a_3afake_5fabi_3a_3aspoofCell"))
+  end
+
+  test "H2 A13: sharded functionAddress emits internal prototype demand for user spur_runtime_helper" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let addressType = MirTypeInteger(MirUInt64)
+    let helper = MirFunction("spur_runtime_helper", MirNil, word, effectNone(), llvmOne(MirReturn(Some(MirExpression(MirExpressionInteger(42), word)))), None, mirOriginUser())
+    let symbolArgument = llvmOne(MirExpression(MirExpressionString("spur_runtime_helper"), MirTypeString))
+    let addressValue = MirExpression(MirExpressionRuntime("$hw.function_address", symbolArgument, false), addressType)
+    let reader = MirFunction("takeAddress", MirNil, addressType, effectNone(), llvmOne(MirReturn(Some(addressValue))), None, mirOriginUser())
+    let module = MirModule(MirNil, MirNil, MirNil, llvmPrepend(helper, llvmOne(reader)), listNew())
+    let result = emitLlvmShards(module, "", LlvmOutput("aarch64-apple-darwin", 2, false, false))
+    assertEq(listLength(result.errors), 0)
+    assert(containsText(result.llvmText, "define i64 @spur_fn_spur_5fruntime_5fhelper()"))
+    assert(containsText(result.llvmText, "ptrtoint ptr @spur_fn_spur_5fruntime_5fhelper to i64"))
+    assert(containsText(result.llvmText, "declare i64 @spur_fn_spur_5fruntime_5fhelper()"))
+  end
+
+  function emitShardedWithOrigin(source: String, origin: SourceOrigin, shards: Int) returns String effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit files, SourceFile("probe.spur", source))
+    listPush(edit origins, origin)
+    var checked = frontend::flat_check::driver::checkFlatSourcesWithOrigins(files, origins, false)
+    let request = ir::pipeline::PipelineRequest(listNew(), backends::caps::capabilitiesFor(backends::caps::TargetLlvm), ir::elide_apply::noProvedFacts())
+    let lowered = match ir::flat_pipeline::lowerFlatMir(edit checked, take request)
+      case ir::pipeline::MirReady(module)
+        module
+      case ir::pipeline::MirFailed(_, _)
+        assert(false)
+        MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+    let emitted = emitLlvmShards(lowered, "", LlvmOutput("", shards, false, false))
+    assertEq(listLength(emitted.errors), 0)
+    return emitted.llvmText
+  end
+
+  function emitWithOrigin(source: String, origin: SourceOrigin, builtinRuntime: Bool) returns String effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit files, SourceFile("probe.spur", source))
+    listPush(edit origins, origin)
+    var checked = frontend::flat_check::driver::checkFlatSourcesWithOrigins(files, origins, false)
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = ir::pipeline::PipelineRequest(listNew(), backends::caps::capabilitiesFor(backends::caps::TargetLlvm), ir::elide_apply::noProvedFacts())
+    let lowered = match ir::flat_pipeline::lowerFlatMir(edit checked, take request)
+      case ir::pipeline::MirReady(module)
+        module
+      case ir::pipeline::MirFailed(_, _)
+        assert(false)
+        MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+    let emitted = emitLlvmShardsWithProvenance(lowered, "", LlvmProvenanceOutput(LlvmOutput("", 1, false, false), builtinRuntime))
+    assertEq(listLength(emitted.errors), 0)
+    return emitted.llvmText
+  end
+
+  test "H1 A4/A6: user code spoofing runtime names gets no uwtable, no bare spur_runtime_cell_mask, and normal total scan" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let spoofTrap = MirFunction("runtime::spur::runtime_core_state::spoofTrap", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginUser)
+    let realTrap = MirFunction("runtime::spur::runtime_core_state::realTrap", MirNil, MirTypeUnit, effectNone(), MirNil, None, OriginCompilerRuntime)
+    let spoofMarker = MirExtern(ir::global_operations::exportMarkerName("runtime::spur::runtime_core_state::spoofTrap", "spur_runtime_record_trap_site"), MirNil, MirTypeUnit, false)
+    let spoofGlobal = MirFunction(ir::global_operations::globalInitializerName("runtime::spur::runtime_core_state::spur_runtime_cell_mask", false), MirNil, word, effectNone(), llvmOne(MirReturn(Some(MirExpression(MirExpressionInteger(1), word)))), None, OriginUser)
+    let spoofModule = MirModule(MirNil, MirNil, llvmOne(spoofMarker), llvmPrepend(spoofTrap, llvmOne(spoofGlobal)), listNew())
+    let spoofLlvm = emitLlvmShards(spoofModule, "", LlvmOutput("", 1, false, false)).llvmText
+    assert(not containsText(spoofLlvm, "uwtable"))
+    assert(containsText(spoofLlvm, "@spur_glob_runtime_3a_3aspur_3a_3aruntime_5fcore_5fstate_3a_3aspur_5fruntime_5fcell_5fmask ="))
+    assert(not containsText(spoofLlvm, "@spur_runtime_cell_mask ="))
+
+    let realMarker = MirExtern(ir::global_operations::exportMarkerName("runtime::spur::runtime_core_state::realTrap", "spur_runtime_record_trap_site"), MirNil, MirTypeUnit, false)
+    let realGlobal = MirFunction(ir::global_operations::globalInitializerName("runtime::spur::runtime_core_state::spur_runtime_cell_mask", false), MirNil, word, effectNone(), llvmOne(MirReturn(Some(MirExpression(MirExpressionInteger(1), word)))), None, OriginCompilerRuntime)
+    let realModule = MirModule(MirNil, MirNil, llvmOne(realMarker), llvmPrepend(realTrap, llvmOne(realGlobal)), listNew())
+    let realLlvm = emitLlvmShards(realModule, "", LlvmOutput("", 1, false, true)).llvmText
+    assert(containsText(realLlvm, "define void @spur_runtime_record_trap_site() #0 uwtable"))
+    assert(containsText(realLlvm, "@spur_runtime_cell_mask ="))
+
+    let pureReturn = llvmOne(MirReturn(Some(MirExpression(MirExpressionInteger(7), word))))
+    let spoofPure = MirFunction("runtime::spur::spoof::pureSeven", MirNil, word, effectNone(), pureReturn, None, OriginUser)
+    let runtimePure = MirFunction("runtime::spur::real::pureSeven", MirNil, word, effectNone(), pureReturn, None, OriginCompilerRuntime)
+    let totalModule = MirModule(MirNil, MirNil, MirNil, llvmPrepend(spoofPure, llvmOne(runtimePure)), listNew())
+    let totalIndex = backends::llvm::llvm_total::analyzeTotalFunctions(totalModule)
+    assertEq(backends::llvm::llvm_total::totalAttributeGroup(totalIndex, "runtime::spur::spoof::pureSeven"), " #2")
+    assertEq(backends::llvm::llvm_total::totalAttributeGroup(totalIndex, "runtime::spur::real::pureSeven"), " #0")
+  end
+end

@@ -1,0 +1,322 @@
+namespace ir.verify_expression
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::verify_calls
+
+  use kernels::mir_verify
+
+  use ir::verify_raw
+
+  use util::text
+
+  use backends::caps
+
+  use ir::slot_table
+
+  use ir::verify_aggregates
+
+  use ir::verify_state
+
+  use ir::verify_ownership
+
+  function checkedBinary(operator: MirBinaryOperator) returns Bool
+  do
+    return operator == MirOperatorAdd or operator == MirOperatorSubtract or operator == MirOperatorMultiply or operator == MirOperatorDivide or operator == MirOperatorRemainder or operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+  end
+
+  function needsExpansion(value: MirExpression) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionBinary(operator, _, _)
+        return checkedBinary(operator) and value.valueType != MirTypeFloat32 and value.valueType != MirTypeFloat64
+      case MirExpressionUnary(operator, _)
+        return operator == MirOperatorNegate and value.valueType != MirTypeFloat32 and value.valueType != MirTypeFloat64
+      case MirExpressionRotate(_, _, _)
+        return true
+      case MirExpressionCast(_)
+        return true
+      case MirExpressionArrayGet(_, _)
+        return true
+      case MirExpressionView(operator, _)
+        return operator == MirViewSliceGet or operator == MirViewSubslice or operator == MirViewStringSubslice or operator == MirViewStringByteAt
+      else
+        return false
+    end
+  end
+
+  function checkValues(edit checks: Verification, edit path: LivePath, values: MirSeq<MirExpression>) effects [alloc]
+  do
+    var remaining = values
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checkExpression(edit checks, edit path, unbox(head))
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function checkInitializers(edit checks: Verification, edit path: LivePath, fields: MirSeq<MirFieldInitializer>)
+    effects [alloc]
+  do
+    var remaining = fields
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          checkExpression(edit checks, edit path, unbox(head).value)
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function checkArguments(edit checks: Verification, edit path: LivePath, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var remaining = arguments
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              checkExpression(edit checks, edit path, value)
+            case MirArgumentPlace(place)
+              let valid = validPlace(checks, place)
+              checkSite(edit checks, SiteAssign, valid)
+              let found = lookupRoot(checks.slots, path, place)
+              checkNotDestroyed(edit checks, path, found)
+              checkRootRead(edit checks, found, place)
+              checkRoot(edit checks, found, place)
+          end
+          remaining = unbox(tail)
+      end
+    end
+  end
+
+  function checkExpression(edit checks: Verification, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    let needsCheck = checks.stage == StageChecked and not checks.admitted.checkedOperation and needsExpansion(value)
+    checkTargetType(edit checks, value.valueType, needsCheck)
+    -- The source secret constructor qualifies its operand without changing its kind.
+    match value.valueType
+      case MirTypeSecret(inner)
+        checkForm(edit checks, value, unbox(inner))
+      else
+        checkForm(edit checks, value, value.valueType)
+    end
+    checkOperands(edit checks, edit path, value)
+  end
+
+  -- What an expression must satisfy whatever is live. `payload` is its type without a secret qualifier.
+  function checkForm(edit checks: Verification, value: MirExpression, payload: MirType) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(_)
+        return
+      case MirExpressionZero
+        return
+      case MirExpressionRuntime(_, _, _)
+        return
+      case MirExpressionField(_, _)
+        let valid = validAggregate(checks, value, payload)
+        checkSite(edit checks, SiteLet, valid)
+      case MirExpressionRecord(_, _)
+        let valid = validAggregate(checks, value, payload)
+        checkSite(edit checks, SiteLet, valid)
+      case MirExpressionVariant(_, _, _)
+        let valid = validAggregate(checks, value, payload)
+        checkSite(edit checks, SiteLet, valid)
+      case MirExpressionArrayLiteral(_)
+        let valid = validAggregate(checks, value, payload)
+        checkSite(edit checks, SiteLet, valid)
+      case MirExpressionCall(callee, arguments)
+        if startsWith(callee, rawPrefix())
+          checks.sawRaw = true
+          return
+        end
+        match findCallable(checks.signatures, callee)
+          case None
+            checkSite(edit checks, SiteLet, false)
+          case Some(signature)
+            checkSite(edit checks, SiteReturn, signature.returnType == value.valueType or signature.returnType == payload)
+            checkSite(edit checks, SiteAssign, acceptsArguments(signature.parameters, arguments))
+        end
+      case MirExpressionOwnNew(operand)
+        checkSite(edit checks, SiteLet, ownsType(payload, unbox(operand).valueType))
+      case MirExpressionDeepClone(operand)
+        checkSite(edit checks, SiteLet, unbox(operand).valueType == value.valueType)
+      case MirExpressionBool(_)
+        checkSite(edit checks, SiteLet, payload == MirTypeBool)
+      case MirExpressionString(_)
+        checkSite(edit checks, SiteLet, payload == MirTypeString)
+      case MirExpressionInteger(number)
+        checkSite(edit checks, SiteLet, validInteger(number, payload))
+      case MirExpressionFloat(_)
+        checkSite(edit checks, SiteLet, payload == MirTypeFloat32 or payload == MirTypeFloat64)
+      case MirExpressionDecimalLiteral(_)
+        checkSite(edit checks, SiteLet, payload == MirTypeDecimal)
+      else
+        checkSite(edit checks, SiteLet, validOperator(value.kind, value.valueType, payload))
+    end
+  end
+
+  -- A local declared as the payload of a secret may be read as that secret.
+  function checkLocal(edit checks: Verification, found: SlotLookup, valueType: MirType) effects [alloc]
+  do
+    match valueType
+      case MirTypeSecret(inner)
+        if found.index >= 0 and holdsType(checks.slots, found.valueType, unbox(inner))
+          checkRead(edit checks, found, unbox(inner))
+          return
+        end
+      else
+    end
+    checkRead(edit checks, found, valueType)
+  end
+
+  function checkOperands(edit checks: Verification, edit path: LivePath, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(name)
+        let found = lookupSlot(checks.slots, path, name)
+        checkNotDestroyed(edit checks, path, found)
+        checkLocal(edit checks, found, value.valueType)
+      case MirExpressionField(base, _)
+        checkExpression(edit checks, edit path, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        checkValues(edit checks, edit path, elements)
+      case MirExpressionUnary(_, operand)
+        checkExpression(edit checks, edit path, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        checkExpression(edit checks, edit path, unbox(left))
+        checkExpression(edit checks, edit path, unbox(right))
+      case MirExpressionCast(operand)
+        checkExpression(edit checks, edit path, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        checkExpression(edit checks, edit path, unbox(operand))
+        checkExpression(edit checks, edit path, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        checkExpression(edit checks, edit path, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        checkExpression(edit checks, edit path, unbox(left))
+        checkExpression(edit checks, edit path, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        checkValues(edit checks, edit path, arguments)
+      case MirExpressionRecord(_, fields)
+        checkInitializers(edit checks, edit path, fields)
+      case MirExpressionVariant(_, _, fields)
+        checkInitializers(edit checks, edit path, fields)
+      case MirExpressionArrayGet(array, index)
+        checkExpression(edit checks, edit path, unbox(array))
+        checkExpression(edit checks, edit path, unbox(index))
+      case MirExpressionView(_, arguments)
+        checkValues(edit checks, edit path, arguments)
+      case MirExpressionCall(callee, arguments)
+        if startsWith(callee, rawPrefix())
+          let allowed = classifyRaw(callee) == Some(RawStore) and value.valueType == MirTypeUnit and validStore(checks, path, arguments)
+          checkSite(edit checks, SiteLet, allowed)
+        end
+        checkArguments(edit checks, edit path, arguments)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if startsWith(symbol, rawPrefix())
+          checks.sawRaw = true
+          let allowed = validRuntime(checks, path, value)
+          checkSite(edit checks, SiteLet, allowed)
+        end
+        checkValues(edit checks, edit path, arguments)
+        checkOwnershipRuntime(edit checks, edit path, value)
+      case MirExpressionOwnNew(operand)
+        checkExpression(edit checks, edit path, unbox(operand))
+      case MirExpressionUnbox(boxed, _)
+        checkExpression(edit checks, edit path, unbox(boxed))
+      case MirExpressionDeepClone(operand)
+        checkExpression(edit checks, edit path, unbox(operand))
+      else
+        return
+    end
+  end
+
+  function validOperator(kind: MirExpressionKind, result: MirType, payload: MirType) returns Bool effects [alloc]
+  do
+    match kind
+      case MirExpressionUnbox(boxed, _)
+        let owner = unbox(boxed).valueType
+        return ownsType(owner, result) or ownsType(owner, payload)
+      case MirExpressionFloatMath(operator, arguments)
+        return validFloatMath(operator, arguments, payload)
+      case MirExpressionView(operator, arguments)
+        return validView(operator, arguments, result)
+      case MirExpressionBinary(operator, left, right)
+        let first = unbox(left).valueType
+        let second = unbox(right).valueType
+        if operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+          return integerType(first) and payload == first and (second == first or second == MirTypeInteger(MirUInt32))
+        end
+        if first != second
+          return false
+        end
+        if operator == MirOperatorEqual or operator == MirOperatorNotEqual or operator == MirOperatorLess or operator == MirOperatorGreater or operator == MirOperatorLessEqual or operator == MirOperatorGreaterEqual
+          return payload == MirTypeBool and not secretStorage(first)
+        end
+        if payload != first
+          return false
+        end
+        if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+          return payload == MirTypeBool
+        end
+        if operator == MirOperatorBitAnd or operator == MirOperatorBitOr or operator == MirOperatorBitXor or operator == MirOperatorRemainder
+          return integerType(payload)
+        end
+        if payload == MirTypeString
+          return operator == MirOperatorAdd
+        end
+        return numericType(payload) and not (operator == MirOperatorDivide and payload == MirTypeDecimal)
+      case MirExpressionUnary(operator, operand)
+        if unbox(operand).valueType != payload
+          return false
+        end
+        if operator == MirOperatorNot
+          return payload == MirTypeBool
+        end
+        if operator == MirOperatorBitNot
+          return integerType(payload)
+        end
+        match payload
+          case MirTypeInteger(width)
+            return mirIntegerSigned(width)
+          else
+            return numericType(payload)
+        end
+      case MirExpressionWrapping(_, left, right)
+        return integerType(payload) and unbox(left).valueType == payload and unbox(right).valueType == payload
+      case MirExpressionRotate(_, operand, count)
+        return integerType(payload) and unbox(operand).valueType == payload and integerType(unbox(count).valueType)
+      case MirExpressionBitCount(_, operand)
+        return integerType(payload) and integerType(unbox(operand).valueType)
+      case MirExpressionCast(operand)
+        let source = unbox(operand).valueType
+        return source == payload or numericType(source) and numericType(payload)
+      case MirExpressionArrayGet(array, index)
+        let sequence = unbox(array).valueType
+        return (elementMatches(sequence, result) or elementMatches(sequence, payload)) and integerType(unbox(index).valueType)
+      else
+        return true
+    end
+  end
+
+  function ownsType(boxed: MirType, element: MirType) returns Bool effects [alloc]
+  do
+    return match boxed
+      case MirTypeOwn(inner)
+        unbox(inner) == element
+      else
+        false
+    end
+  end
+end

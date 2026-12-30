@@ -1,0 +1,413 @@
+namespace ir.flat_calls
+  use types::mir
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::builtins
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::resolve_types
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::flat_builtins
+
+  use ir::flat_closures
+
+  use ir::flat_constructors
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::mir_operations
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  -- Calls. Arguments run from left to right and each value is kept in a local, so a later argument
+  -- cannot change it. An `edit` argument is passed as a place.
+  --   values  = the argument expressions, a receiver first
+  --   modes   = the mode of each: 0 `read`, 1 `edit`, 2 `take`
+  --   builtin = its `BuiltinId`, or 0 for a function or a closure
+  record FlatCall
+    node: Int
+    values: List<Int>
+    modes: List<Int>
+    expectedTypes: List<Int>
+    builtin: Int
+  end
+
+  -- `arguments` and `operands` have the last one first. `stores` put changed slices back.
+  record PassedArguments
+    arguments: MirSeq<MirArgument>
+    operands: MirSeq<MirExpression>
+    stores: MirSeq<MirStatement>
+    diverged: Bool
+  end
+
+  function lowerCall(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let target = flatTarget(state, id)
+    if isVariantTarget(state, target)
+      return lowerConstruction(edit state, id)
+    end
+    if target == 0
+      return callClosure(edit state, id)
+    end
+    let row = listGet(state.index.declarations, target)
+    if declarationKind(row) == declaredRecord()
+      return lowerConstruction(edit state, id)
+    end
+    if state.request.mode == ExecutableMir and row.node != 0 and hasFlag(flatNode(state, row.node), flagGhost())
+      return MirExpression(MirExpressionRuntime(ghostEraseSymbol(), MirNil, false), nodeMirType(edit state, id))
+    end
+    let builtin = builtinTarget(state, target)
+    var call = FlatCall(id, listNew(), listNew(), listNew(), builtin)
+    addReceiver(state, edit call)
+    addArguments(state, edit call)
+    if builtin > 0
+      return callBuiltin(edit state, call)
+    end
+    for position in 0..min(row.memberCount, listLength(call.values))
+      listSet(edit call.modes, position, listGet(state.index.parameters, row.firstMember + position).mode)
+    end
+    if declarationHas(row, declarationExtern())
+      let isBuiltinDeclaration = state.index.builtins.firstDeclaration > 0 and target >= state.index.builtins.firstDeclaration
+      let externName = symbolText(state.index.types.names, pathSymbol(state.index, row.path))
+      if isBuiltinDeclaration and externName == "unreachable"
+        return ir::flat_declarations::lowerUnreachableCall(edit state, id)
+      end
+      if isBuiltinDeclaration and externName == "targetOs"
+        return MirExpression(MirExpressionString(activeTargetOs(state)), MirTypeString)
+      end
+      if isBuiltinDeclaration and externName == "functionAddress" and listLength(call.values) == 1
+        return lowerFunctionAddressCall(edit state, listGet(call.values, 0))
+      end
+      if isBuiltinDeclaration and ir::flat_gpu_embed::gpuShaderEmbedSymbol(externName) != ""
+        return ir::flat_gpu_embed::lowerGpuShaderEmbedCall(edit state, externName, call.values)
+      end
+      if isBuiltinDeclaration and externName == "unsafeAssume" and state.request.mode == ExecutableMir
+        return MirExpression(MirExpressionRuntime(ghostEraseSymbol(), MirNil, false), MirTypeUnit)
+      end
+      if isBuiltinDeclaration and externName == "ignoreResult"
+        let passed = passArguments(edit state, call)
+        if passed.diverged
+          return zeroValue(MirTypeUnit)
+        end
+        return finishCall(edit state, zeroValue(MirTypeUnit), passed.stores)
+      end
+      if isBuiltinDeclaration and ir::flat_hardware::isHardwareEarlyBuiltin(externName)
+        let passed = passArguments(edit state, call)
+        let output = nodeMirType(edit state, id)
+        if passed.diverged
+          return zeroValue(output)
+        end
+        let request = ir::flat_hardware::HardwareCall(externName, id, orderedMir(passed.operands), output)
+        let value = ir::flat_hardware::lowerHardwareEarlyBuiltin(edit state, request)
+        return finishCall(edit state, value, passed.stores)
+      end
+      if isBuiltinDeclaration and ir::flat_declarations::isExternIntrinsic(externName) or ir::flat_messages::isPlainChannelConstructor(edit state, externName)
+        if ir::hw_operations::hwIntrinsicSymbolForBuiltin(isBuiltinDeclaration, externName) != ""
+          call.builtin = -1
+        else if isBuiltinDeclaration and externName == "sharedRelease"
+          call.builtin = -2
+        end
+        let passed = passArguments(edit state, call)
+        let output = nodeMirType(edit state, id)
+        if passed.diverged
+          return zeroValue(output)
+        end
+        match ir::flat_declarations::finishExternIntrinsic(edit state, MemoryBuiltinCall(externName, orderedMir(passed.operands), output, false), id)
+          case Some(invocation)
+            return finishCall(edit state, invocation, passed.stores)
+          case None
+        end
+      end
+    end
+    if ir::flat_declarations::needsMappedCall(state, id, target)
+      return ir::flat_declarations::lowerMappedCall(edit state, id, target)
+    end
+    let bindings = callBindings(edit state, id, call.values)
+    for position in 0..min(row.memberCount, listLength(call.values))
+      let rawType = listGet(state.index.parameters, row.firstMember + position).valueType
+      let concrete = if listLength(bindings.symbols) == 0
+        rawType
+      else
+        frontend::flat_check::type_operations::substituteType(edit state.index.types, rawType, bindings)
+      end
+      listPush(edit call.expectedTypes, concrete)
+    end
+    let name = requestFunction(edit state, target, bindings)
+    let passed = passArguments(edit state, call)
+    let output = nodeMirType(edit state, id)
+    if passed.diverged
+      return zeroValue(output)
+    end
+    return finishCall(edit state, MirExpression(MirExpressionCall(name, orderedMir(passed.arguments)), output), passed.stores)
+  end
+
+  private function addReceiver(state: FlatState, edit call: FlatCall) effects [alloc]
+  do
+    let callee = flatNode(state, leftOf(flatNode(state, call.node)))
+    if nodeTag(callee) != tagFieldAccess()
+      return
+    end
+    listPush(edit call.values, leftOf(callee))
+    let isEdited = call.builtin > 0 and builtinHas(state.index.builtins, call.builtin, traitEditsReceiver())
+    listPush(edit call.modes, if isEdited
+      1
+    else
+      0
+    end)
+  end
+
+  private function addArguments(state: FlatState, edit call: FlatCall) effects [alloc]
+  do
+    let node = flatNode(state, call.node)
+    for position in nodeExtra(node)..childListLength(state.index.tree, rightOf(node))
+      let argument = childAt(state.index.tree, rightOf(node), position)
+      let row = flatNode(state, argument)
+      if nodeTag(row) == tagArgument()
+        listPush(edit call.values, leftOf(row))
+        listPush(edit call.modes, modeOfNode(row))
+      else
+        listPush(edit call.values, argument)
+        listPush(edit call.modes, 0)
+      end
+    end
+  end
+
+  -- @sace-calls isElementPlace
+  -- @sace-calls changedElement
+  private function passArguments(edit state: FlatState, call: FlatCall) returns PassedArguments effects [alloc]
+  do
+    var passed = PassedArguments(MirNil, MirNil, MirNil, false)
+    let catalog = state.index.builtins
+    let isChange = call.builtin > 0 and (builtinHas(catalog, call.builtin, traitEditsReceiver()) or builtinHas(catalog, call.builtin, traitMutatesHandle()))
+    let isStore = call.builtin == builtinArraySet() or call.builtin == builtinSliceSet()
+    let isView = call.builtin == builtinAsEditSlice() or call.builtin == builtinPartOfEditSlice()
+    for position in 0..listLength(call.values)
+      let isFirst = position == 0
+      let argument = listGet(call.values, position)
+      if nodeType(edit state, argument) == frontend::flat_check::scalar_types::typeNever()
+        let _ = lowerValue(edit state, argument)
+        passed.diverged = true
+        return passed
+      end
+      if listGet(call.modes, position) == 1
+        match lowerMemoryAt(edit state, argument)
+          case Some(borrowed)
+            passed.stores = MirCons(own(borrowed.writeback), own(passed.stores))
+            passed.arguments = MirCons(own(MirArgumentPlace(PlaceLocal(borrowed.slotName, borrowed.itemType))), own(passed.arguments))
+            passed.operands = MirCons(own(localValue(borrowed.slotName, borrowed.itemType)), own(passed.operands))
+            continue
+          case None
+        end
+      end
+      let value = if isFirst and isChange and not isStore and not isView and ir::flat_declarations::isElementPlace(state, argument)
+        ir::flat_branches::changedElement(edit state, argument, edit passed.stores)
+      else
+        lowerValue(edit state, argument)
+      end
+      if isFirst and isView
+        passValue(edit passed, value)
+      else if listGet(call.modes, position) == 1 or isFirst and isStore
+        let place = editedArgument(edit state, value, edit passed.stores)
+        passed.arguments = MirCons(own(MirArgumentPlace(concretePlace(place))), own(passed.arguments))
+        passed.operands = MirCons(own(place), own(passed.operands))
+      else if isFirst and isChange or call.builtin == -1 and ir::hw_operations::isDirectHardwareOperand(value) or call.builtin == -2 and isFirst
+        passValue(edit passed, value)
+      else
+        let coerced = if position < listLength(call.expectedTypes)
+          let actualType = nodeType(edit state, argument)
+          coerceFunctionValue(edit state, value, FunctionConversion(actualType, listGet(call.expectedTypes, position)))
+        else
+          value
+        end
+        let saved = savedValue(edit state, coerced)
+        passValue(edit passed, saved)
+      end
+    end
+    return passed
+  end
+
+  private function passValue(edit passed: PassedArguments, value: MirExpression) effects [alloc]
+  do
+    passed.arguments = MirCons(own(MirArgumentValue(value)), own(passed.arguments))
+    passed.operands = MirCons(own(value), own(passed.operands))
+  end
+
+  -- An `edit` argument. A view is not a place: the callee gets the view in a local, and a loop puts
+  -- its items back where they came from. Where the view starts is known by now.
+  private function editedArgument(
+    edit state: FlatState,
+    value: MirExpression,
+    edit stores: MirSeq<MirStatement>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let zero = MirExpression(MirExpressionInteger(0), word)
+    var root = value
+    var offset = zero
+    var isView = false
+    while true
+      match root.kind
+        case MirExpressionView(operation, arguments)
+          if operation == MirViewSubslice
+            let start = argumentAt(arguments, 1)
+            offset = MirExpression(MirExpressionBinary(MirOperatorAdd, own(offset), own(start)), word)
+          else if operation != MirViewAsSlice
+            break
+          end
+          isView = true
+          root = argumentAt(arguments, 0)
+        else
+          break
+      end
+    end
+    if not isView
+      return value
+    end
+    let element = match value.valueType
+      case MirTypeSlice(inner)
+        unbox(inner)
+      else
+        MirTypeUnit
+    end
+    let saved = savedValue(edit state, value)
+    let name = freshName(edit state, "writeback")
+    let position = localValue(name, word)
+    let operands: MirSeq<MirExpression> = MirCons(own(saved), own(MirCons(own(position), own(MirNil))))
+    let item = MirExpression(MirExpressionView(MirViewSliceGet, operands), element)
+    let destination = MirExpression(MirExpressionBinary(MirOperatorAdd, own(offset), own(position)), word)
+    let store = MirArraySet(concretePlace(root), destination, item)
+    let length = MirExpression(MirExpressionView(MirViewSliceLength, MirCons(own(saved), own(MirNil))), word)
+    let loop = MirForRange(name, word, zero, length, MirCons(own(store), own(MirNil)))
+    stores = MirCons(own(loop), own(stores))
+    return saved
+  end
+
+  private function finishCall(
+    edit state: FlatState,
+    invocation: MirExpression,
+    stores: MirSeq<MirStatement>
+  ) returns MirExpression
+    effects [alloc]
+  do
+    if not hasItems(stores)
+      return invocation
+    end
+    if invocation.valueType == MirTypeUnit
+      emitFlat(edit state, MirExpressionStatement(invocation))
+      appendFlat(edit state, orderedMir(stores))
+      return zeroValue(MirTypeUnit)
+    end
+    let saved = savedValue(edit state, invocation)
+    appendFlat(edit state, orderedMir(stores))
+    return saved
+  end
+
+  private function callBuiltin(edit state: FlatState, call: FlatCall) returns MirExpression effects [alloc]
+  do
+    if state.request.mode == ExecutableMir and symbolText(state.index.types.names, builtinBase() + call.builtin) == "unsafeAssume"
+      return MirExpression(MirExpressionRuntime(ghostEraseSymbol(), MirNil, false), MirTypeUnit)
+    end
+    let passed = passArguments(edit state, call)
+    let output = nodeMirType(edit state, call.node)
+    if passed.diverged
+      return zeroValue(output)
+    end
+    let isTaken = listLength(call.modes) > 0 and listGet(call.modes, 0) == 2
+    let invocation = builtinValue(edit state, BuiltinUse(call.node, call.builtin, orderedMir(passed.operands), isTaken), output)
+    return finishCall(edit state, invocation, passed.stores)
+  end
+
+  -- Calls a value. The function of a closure that is known here is called directly.
+  private function callClosure(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let callee = leftOf(flatNode(state, id))
+    let node = flatNode(state, callee)
+    let checked = nodeType(edit state, callee)
+    let signature = shapeOf(state.index, checked)
+    var leading: MirSeq<MirArgument> = MirNil
+    var name = environmentOf(edit state, signature) + "_apply"
+    if nodeTag(node) == tagLambda()
+      let hint = freshName(edit state, "lambda")
+      let closure = liftClosure(edit state, callee, hint)
+      name = closure.target
+      leading = orderedMir(closure.arguments)
+    else
+      let slot = if nodeTag(node) == tagName()
+        findSlot(state.scope.slots, rightOf(node))
+      else
+        keptCallee(edit state, callee)
+      end
+      match findFlatClosure(state.scope.closures, slot.name)
+        case Some(closure)
+          name = closure.target
+          leading = orderedMir(closure.arguments)
+        case None
+          let receiver = localValue(slot.name, mirType(edit state, signature))
+          leading = MirCons(own(MirArgumentValue(receiver)), own(MirNil))
+      end
+    end
+    var call = FlatCall(id, listNew(), listNew(), listNew(), 0)
+    addArguments(state, edit call)
+    var rest = typeAt(state.index.types, signature).first
+    for position in 0..listLength(call.modes)
+      if rest == 0
+        break
+      end
+      let encoded = listItem(state.index.types, rest)
+      listSet(edit call.modes, position, encoded & 3)
+      listPush(edit call.expectedTypes, encoded >> 2)
+      rest = listRest(state.index.types, rest)
+    end
+    let passed = passArguments(edit state, call)
+    let output = nodeMirType(edit state, id)
+    if passed.diverged
+      return zeroValue(output)
+    end
+    let orderedArguments = orderedMir(passed.arguments)
+    let contractCall = ir::flat_contracts::FunctionContractCall(ir::flat_contracts::findClosureContractType(state, callee), signature, orderedArguments)
+    ir::flat_contracts::emitFunctionTypeRequires(edit state, contractCall)
+    let completed = finishCall(edit state, MirExpression(MirExpressionCall(name, orderedMir(reverseOnto(orderedArguments, leading))), output), passed.stores)
+    return ir::flat_contracts::emitFunctionTypeEnsures(edit state, contractCall, completed)
+  end
+
+  private function keptCallee(edit state: FlatState, callee: Int) returns FlatSlot effects [alloc]
+  do
+    let valueType = nodeType(edit state, callee)
+    let value = lowerValue(edit state, callee)
+    let hint = freshName(edit state, "callback")
+    let name = freshName(edit state, hint)
+    emitFlat(edit state, MirLet(name, value.valueType, value))
+    return FlatSlot(0, name, valueType)
+  end
+
+  use ir::flat_memory_at
+
+  use ir::memory_operations
+
+  use frontend::flat::interner
+
+  use frontend::flat_check::builtin_names
+end

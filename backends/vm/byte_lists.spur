@@ -1,0 +1,199 @@
+namespace backends.vm.lists
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::containers
+
+  use types::bc
+
+  use types::span
+
+  use kernels::seq
+
+  use kernels::utf8
+
+  -- Validate before calling the host conversion: malformed guest input must
+  -- produce a guest Cast trap, never terminate the host interpreter.
+  function vmSequenceValid(data: List<UInt8>, start: Int, width: Int) returns Bool effects [alloc]
+  do
+    if width == 0 or width > listLength(data) - start
+      return false
+    end
+    if width == 1
+      return true
+    end
+    let first = listGet(data, start) as Int
+    let second = listGet(data, start + 1) as Int
+    if width == 2
+      return validUtf8_2(first, second)
+    end
+    let third = listGet(data, start + 2) as Int
+    if width == 3
+      return validUtf8_3(Utf8Bytes3(first, second, third))
+    end
+    return validUtf8_4(Utf8Bytes4(first, second, third, listGet(data, start + 3) as Int))
+  end
+
+  function vmBytesToString(data: List<UInt8>) returns VmResult effects [alloc]
+  do
+    var position = 0
+    while position < listLength(data)
+      let width = leadByteLength(listGet(data, position) as Int)
+      if not vmSequenceValid(data, position, width)
+        return vmFault(Cast)
+      end
+      position = position + width
+    end
+    var buffer = bytesNew()
+    for index in 0..listLength(data)
+      bytesPush(edit buffer, listGet(data, index))
+    end
+    let text = bytesToString(buffer)
+    return VmSuccess(VmString(text))
+  end
+
+  function vmBytesSlice(data: List<UInt8>, start: Int, limit: Int) returns VmResult effects [alloc]
+  do
+    if not makeSlice(listLength(data), SeqRange(low: start, high: limit)).isValid
+      return vmFault(Bounds)
+    end
+    var part: List<UInt8> = listNew()
+    for index in start..limit
+      listPush(edit part, listGet(data, index))
+    end
+    return VmSuccess(VmBytes(part))
+  end
+
+  function vmBytesExtend(take data: List<UInt8>, source: VmValue) returns VmResult effects [alloc]
+  do
+    var mutableData = data
+    match source
+      case VmBytes(tail)
+        for index in 0..listLength(tail)
+          listPush(edit mutableData, listGet(tail, index))
+        end
+      case VmInteger(_, _)
+        let octet = vmIndex(source)
+        if octet < 0 or octet > 255
+          return vmFault(Cast)
+        end
+        listPush(edit mutableData, octet as UInt8)
+      else
+        return vmFault(Contract)
+    end
+    return VmSuccess(VmBytes(mutableData))
+  end
+
+  function vmBytesOperation(edit heap: VmHeap, symbol: String, items: List<VmValue>) returns VmResult effects [alloc]
+  do
+    match listGet(items, 0)
+      case VmHandle(handle)
+        let slot = listGet(heap.slots, handle)
+        if slot.kind != VmHeapBytes
+          return vmFault(Contract)
+        end
+        let count = listLength(items)
+        if symbol == "spur_runtime_bytes_to_str"
+          return vmBytesToString(listGet(heap.byteBuffers, handle))
+        end
+        if symbol == "spur_runtime_bytes_utf8_count"
+          let data = listGet(heap.byteBuffers, handle)
+          var position = 0
+          var codepoints = 0
+          while position < listLength(data)
+            let width = leadByteLength(listGet(data, position) as Int)
+            if not vmSequenceValid(data, position, width)
+              return VmSuccess(vmNumber(-1 as Int128, BytecodeInt64))
+            end
+            position = position + width
+            codepoints = codepoints + 1
+          end
+          return VmSuccess(vmNumber(codepoints as Int128, BytecodeInt64))
+        end
+        if count < 2
+          return vmFault(Contract)
+        end
+        let argument = listGet(items, 1)
+        if symbol == "spur_runtime_bytes_get"
+          return vmAt(VmBytes(listGet(heap.byteBuffers, handle)), vmIndex(argument))
+        end
+        if symbol == "spur_runtime_bytes_slice" and count == 3
+          return vmBytesSlice(listGet(heap.byteBuffers, handle), vmIndex(argument), vmIndex(listGet(items, 2)))
+        end
+        if symbol == "spur_runtime_bytes_set" and count == 3
+          let position = vmIndex(argument)
+          let octet = vmIndex(listGet(items, 2))
+          if octet < 0 or octet > 255
+            return vmFault(Cast)
+          end
+          let length = listLength(listGet(heap.byteBuffers, handle))
+          if not indexInBounds(length, position)
+            return vmFault(Bounds)
+          end
+          let isShared = listGet(heap.references, slot.storage) > 1
+          var buffer = if isShared
+            let _ = vmDetachStorage(edit heap, handle)
+            listClone(listGet(heap.byteBuffers, handle))
+          else
+            let owned = listGet(heap.byteBuffers, handle)
+            listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+            owned
+          end
+          listSet(edit buffer, position, octet as UInt8)
+          listSet(edit heap.byteBuffers, handle, buffer)
+          return VmSuccess(VmBool(true))
+        end
+        var source = argument
+        if symbol == "spur_runtime_bytes_append"
+          match argument
+            case VmHandle(other)
+              if not indexInBounds(listLength(heap.slots), other)
+                return vmFault(Contract)
+              end
+              source = vmSlotValue(heap, other)
+            else
+              return vmFault(Contract)
+          end
+        else if symbol != "spur_runtime_bytes_push"
+          return vmFault(Contract)
+        end
+        match source
+          case VmBytes(_)
+          case VmInteger(_, _)
+            let octet = vmIndex(source)
+            if octet < 0 or octet > 255
+              return vmFault(Cast)
+            end
+          else
+            return vmFault(Contract)
+        end
+        let isShared = listGet(heap.references, slot.storage) > 1
+        let buffer = if isShared
+          listClone(listGet(heap.byteBuffers, handle))
+        else
+          let owned = listGet(heap.byteBuffers, handle)
+          listSet(edit heap.byteBuffers, handle, heap.emptyBytes)
+          owned
+        end
+        match vmBytesExtend(take buffer, source)
+          case VmSuccess(updated)
+            match updated
+              case VmBytes(nextBytes)
+                if isShared
+                  let _ = vmDetachStorage(edit heap, handle)
+                end
+                let size = listLength(nextBytes)
+                listSet(edit heap.byteBuffers, handle, nextBytes)
+                return VmSuccess(vmNumber(size as Int128, BytecodeInt64))
+              else
+                return vmFault(Contract)
+            end
+          case VmTrapped(fault)
+            return VmTrapped(fault)
+        end
+      else
+        return vmFault(Contract)
+    end
+  end
+end

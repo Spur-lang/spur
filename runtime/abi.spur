@@ -1,0 +1,365 @@
+namespace runtime.abi
+  use types::span
+
+  -- The 43 runtime externs a trusted SPUR module may declare: the 6 core/value calls
+  -- (`RT_DECLARABLE`) plus all 37 `RuntimeConcurrency` calls (24 fiber/channel/scope/sleep calls
+  -- with `effects [concurrent]` and 13 reactor/socket calls with `net`, plus `alloc` when
+  -- returning `Bytes`). Every other `spur_runtime_*` name is reserved.
+  extern function spur_runtime_live_allocations() returns Int
+
+  extern function spur_runtime_pool_drop(handle: Int) returns Int effects [alloc]
+
+  extern function spur_runtime_bytes_drop(handle: Bytes) returns Int effects [alloc]
+
+  extern function spur_runtime_hash_init() returns UInt64
+
+  extern function spur_runtime_hash_mix(accumulator: UInt64, word: Int) returns UInt64
+
+  extern function spur_runtime_dec_hash(accumulator: UInt64, word: Decimal) returns UInt64
+
+  extern function spur_runtime_chan_clone_sender(channel: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_chan_close_receiver(channel: Int) effects [concurrent]
+
+  extern function spur_runtime_chan_close_sender(channel: Int) effects [concurrent]
+
+  extern function spur_runtime_chan_drop(channel: Int) effects [concurrent]
+
+  extern function spur_runtime_chan_new_plain(capacity: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_chan_new(capacity: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_chan_recv(channel: Int, output: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_chan_send(channel: Int, value: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_fiber_current() returns Int effects [concurrent]
+
+  extern function spur_runtime_fiber_is_cancelled() returns Int effects [concurrent]
+
+  extern function spur_runtime_fiber_park() effects [concurrent]
+
+  extern function spur_runtime_fiber_sleep_ms(milliseconds: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_fiber_spawn(scope: Int, entry: Int, argument: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_fiber_wake(fiber: Int) effects [concurrent]
+
+  extern function spur_runtime_fiber_yield() effects [concurrent]
+
+  extern function spur_runtime_sched_init(workers: Int) effects [concurrent]
+
+  extern function spur_runtime_sched_shutdown() effects [concurrent]
+
+  extern function spur_runtime_scope_cancel(scope: Int) effects [concurrent]
+
+  extern function spur_runtime_scope_enter() returns Int effects [concurrent]
+
+  extern function spur_runtime_scope_exit(scope: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_select(arms: Int, count: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_share_promote(handle: Int) returns Int effects [concurrent]
+
+  extern function spur_runtime_worker_drain_remote() effects [concurrent]
+
+  extern function spur_runtime_worker_register() effects [concurrent]
+
+  extern function spur_runtime_net_close(handle: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_net_last_error() returns Int effects [concurrent, net]
+
+  extern function spur_runtime_reactor_shutdown() effects [concurrent, net]
+
+  extern function spur_runtime_tcp_accept(listener: Int, timeout: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_tcp_connect(host: String, port: Int, timeout: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_tcp_listen(host: String, port: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_tcp_local_port(listener: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_tcp_read(stream: Int, limit: Int, timeout: Int) returns Bytes effects [alloc, concurrent, net]
+
+  extern function spur_runtime_tcp_write(stream: Int, data: Bytes, timeout: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_udp_bind(host: String, port: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_udp_local_port(socket: Int) returns Int effects [concurrent, net]
+
+  extern function spur_runtime_udp_recv(socket: Int, limit: Int, timeout: Int) returns Bytes effects [alloc, concurrent, net]
+
+  extern function spur_runtime_udp_send_to(socket: Int, host: String, port: Int, data: Bytes) returns Int effects [concurrent, net]
+
+  -- Stage 0 `spur_mir::rt_manifest::RtTy`: the four C-ABI word types.
+  choice RuntimeType
+    RuntimeInt64
+    RuntimePointer
+    RuntimeFloat64
+    RuntimeVoid
+  end
+
+  -- Stage 0 `spur_mir::rt_manifest::RtGroup`, in `PARTS` order (11 groups), then the fiber runtime.
+  choice RuntimeGroup
+    RuntimeCore
+    RuntimeCollections
+    RuntimeOrdered
+    RuntimePool
+    RuntimeOwn
+    RuntimeDecimal
+    RuntimeBytes
+    RuntimeDirectOwn
+    RuntimeMultiWord
+    RuntimeSecret
+    RuntimeFFI
+    RuntimeConcurrency
+  end
+
+  -- One `RT_MANIFEST` row: `mayTrap` is Stage 0 `trap.is_some()` (a failing call records its
+  -- `TrapCode` in the sticky runtime error flag read by `spur_runtime_take_arith_error`).
+  record RuntimeFunction
+    name: String
+    group: RuntimeGroup
+    returnType: RuntimeType
+    argumentCount: UInt8
+    mayTrap: Bool
+  end
+
+  function runtimeGroupName(group: RuntimeGroup) returns String
+  do
+    let names = ["Core", "Collections", "Ordered", "Pool", "Own", "Decimal", "Bytes", "DirectOwn", "MultiWord", "Secret", "Ffi", "Concurrency"]
+    return arrayGet(names, runtimeGroupIndex(group) as Int)
+  end
+
+  -- `PARTS` index of a group (0..=11).
+  function runtimeGroupIndex(group: RuntimeGroup) returns UInt8
+  do
+    return match group
+      case RuntimeCore
+        0
+      case RuntimeCollections
+        1
+      case RuntimeOrdered
+        2
+      case RuntimePool
+        3
+      case RuntimeOwn
+        4
+      case RuntimeDecimal
+        5
+      case RuntimeBytes
+        6
+      case RuntimeDirectOwn
+        7
+      case RuntimeMultiWord
+        8
+      case RuntimeSecret
+        9
+      case RuntimeFFI
+        10
+      case RuntimeConcurrency
+        11
+    end
+  end
+
+  -- Decodes the sticky runtime trap flag (`0` = no trap, `1..=6` = `types.span.TrapCode`).
+  function runtimeTrapFromFlag(flag: Int) returns Option<TrapCode>
+  do
+    if flag < 1 or flag > 6
+      return None
+    end
+    let traps = [Overflow, DivZero, Cast, Contract, Bounds, Assert]
+    return Some(arrayGet(traps, flag - 1))
+  end
+
+  -- Key-kind tags stored in `Block[47]` for `Map` and `Set` handles.
+  function runtimeMapKeyAuto() returns UInt8
+  do
+    return 0
+  end
+
+  function runtimeMapKeyString() returns UInt8
+  do
+    return 1
+  end
+
+  function isRuntimeTrapFlag(flag: Int) returns Bool
+  do
+    return match runtimeTrapFromFlag(flag)
+      case Some(_)
+        true
+      case None
+        false
+    end
+  end
+
+  -- Name-free row template: a non-trapping runtime call in `group` returning an `i64` word.
+  function runtimeInt64(group: RuntimeGroup, argumentCount: UInt8) returns RuntimeFunction
+  do
+    return RuntimeFunction(name: "", group: group, returnType: RuntimeInt64, argumentCount: argumentCount, mayTrap: false)
+  end
+
+  -- `template` for a call whose failure sets the sticky runtime trap flag.
+  function runtimeTrapping(template: RuntimeFunction) returns RuntimeFunction
+  do
+    var entry = template
+    entry.mayTrap = true
+    return entry
+  end
+
+  -- `template` returning `returnType` instead of an `i64` word.
+  function runtimeReturning(template: RuntimeFunction, returnType: RuntimeType) returns RuntimeFunction
+  do
+    var entry = template
+    entry.returnType = returnType
+    return entry
+  end
+
+  function runtimeAdd(edit entries: List<RuntimeFunction>, name: String, template: RuntimeFunction) effects [alloc]
+  do
+    var entry = template
+    entry.name = name
+    listPush(edit entries, entry)
+  end
+
+  private function runtimeAddRows(edit entries: List<RuntimeFunction>, group: RuntimeGroup, encoded: String) effects [alloc]
+  do
+    let limit = stringLength(encoded)
+    var start = 0
+    while start < limit
+      var finish = start
+      while finish < limit and stringByteAt(encoded, finish) != 32
+        finish = finish + 1
+      end
+      if finish - start >= 4
+        let name = stringSlice(encoded, start, finish - 4)
+        let arity = (stringByteAt(encoded, finish - 3) - 48) as UInt8
+        let kindByte = stringByteAt(encoded, finish - 2)
+        let returnType = if kindByte == 112
+          RuntimePointer
+        else if kindByte == 102
+          RuntimeFloat64
+        else if kindByte == 118
+          RuntimeVoid
+        else
+          RuntimeInt64
+        end
+        let mayTrap = stringByteAt(encoded, finish - 1) == 49
+        listPush(edit entries, RuntimeFunction(name, group, returnType, arity, mayTrap))
+      end
+      start = finish + 1
+    end
+  end
+
+  -- `Core` (all 18 rows of Stage 0 `CORE`).
+  function runtimeAddCore(edit entries: List<RuntimeFunction>) effects [alloc]
+  do
+    runtimeAddRows(edit entries, RuntimeCore, "spur_runtime_str_from_utf8:2i0 spur_runtime_str_len:1i0 spur_runtime_str_byte_at:2i1 spur_runtime_str_slice:3i1 spur_runtime_str_concat:2i0 spur_runtime_str_eq:2i0 spur_runtime_hash_init:0i0 spur_runtime_hash_mix:2i0 spur_runtime_live_allocations:0i0")
+    runtimeAddRows(edit entries, RuntimeCore, "spur_runtime_io_print_i64:1i0 spur_runtime_io_print_str:1i0 spur_runtime_has_arith_error:0i0 spur_runtime_set_arith_error:0i0 spur_runtime_set_trap:1i0 spur_runtime_take_arith_error:0i0 spur_runtime_handle_release:2i0 spur_runtime_live_strings:0i0 spur_runtime_str_clone:1i0")
+  end
+
+  -- `List` rows of `Collections`, `Ordered` set/queue essentials, and all of `Pool` and `Own`.
+  function runtimeAddContainers(edit entries: List<RuntimeFunction>) effects [alloc]
+  do
+    runtimeAddRows(edit entries, RuntimeCollections, "spur_runtime_list_new:0i0 spur_runtime_list_clone:1i0 spur_runtime_list_drop:1i0 spur_runtime_list_push:2i0 spur_runtime_list_len:1i0 spur_runtime_list_get:2i1 spur_runtime_list_set:3i0 spur_runtime_map_new_str:0i0 spur_runtime_map_new_keyed:1i1 spur_runtime_map_get:2i1 spur_runtime_map_key_at:2i1 spur_runtime_map_val_at:2i1")
+    runtimeAddRows(edit entries, RuntimeOrdered, "spur_runtime_set_new_str:0i0 spur_runtime_set_get_at:2i1 spur_runtime_queue_pop:1i1 spur_runtime_queue_peek:1i1")
+    runtimeAddRows(edit entries, RuntimePool, "spur_runtime_pool_new:0i0 spur_runtime_pool_new_bounded:1i1 spur_runtime_pool_drop:1i0 spur_runtime_pool_alloc:2i1 spur_runtime_pool_get:2i1 spur_runtime_pool_set:3i0 spur_runtime_pool_free:2i0 spur_runtime_pool_is_live:2i0 spur_runtime_pool_len:1i0 spur_runtime_pool_capacity:1i0")
+    runtimeAddRows(edit entries, RuntimeOwn, "spur_runtime_own_new:1i0 spur_runtime_own_clone:1i0 spur_runtime_own_drop:1i0 spur_runtime_own_make_unique:1i0 spur_runtime_own_ref_count:1i1")
+  end
+
+  -- `Decimal`, `Bytes`, `DirectOwn`, `MultiWord`, `Secret` and `Ffi` representatives.
+  function runtimeAddValues(edit entries: List<RuntimeFunction>) effects [alloc]
+  do
+    runtimeAddRows(edit entries, RuntimeDecimal, "spur_runtime_dec_add:2i1 spur_runtime_dec_from_f64:1i1 spur_runtime_dec_to_f64:1f1 spur_runtime_dec_hash:2i1")
+    runtimeAddRows(edit entries, RuntimeBytes, "spur_runtime_bytes_new:0i0 spur_runtime_bytes_drop:1i0 spur_runtime_bytes_get:2i1 spur_runtime_bytes_to_str:1i1 spur_runtime_bytes_utf8_count:1i0")
+    runtimeAddRows(edit entries, RuntimeDirectOwn, "spur_runtime_list_push_unique:2i1 spur_runtime_list_drop_direct:1i1")
+    runtimeAddRows(edit entries, RuntimeMultiWord, "spur_runtime_list_push_words:3i0 spur_runtime_list_get_words:3i1")
+    runtimeAddRows(edit entries, RuntimeSecret, "spur_runtime_secret_scrub_str:1v0 spur_runtime_secret_scrub_bytes:1v0 spur_runtime_own_scrub:1v0")
+    runtimeAddRows(edit entries, RuntimeFFI, "spur_runtime_str_data:1i0 spur_runtime_bytes_data:1i0 spur_runtime_bytes_from_slice:2i1 spur_runtime_str_from_utf8_owned:2i1")
+  end
+
+  -- The rows of `Concurrency` from `runtime/c_shim/spur_runtime_{fiber,chan,share}.h`. The row of a scope,
+  -- fiber or channel counts its pointers as arguments like any other.
+  function runtimeAddConcurrency(edit entries: List<RuntimeFunction>) effects [alloc]
+  do
+    runtimeAddRows(edit entries, RuntimeConcurrency, "spur_runtime_chan_clone_sender:1p0 spur_runtime_chan_close_receiver:1v0 spur_runtime_chan_close_sender:1v0 spur_runtime_chan_drop:1v0 spur_runtime_chan_new_plain:1p1 spur_runtime_chan_new:1p1 spur_runtime_chan_recv:2i1 spur_runtime_chan_send:2i1")
+    runtimeAddRows(edit entries, RuntimeConcurrency, "spur_runtime_fiber_current:0p0 spur_runtime_fiber_is_cancelled:0i0 spur_runtime_fiber_park:0v0 spur_runtime_fiber_spawn:3i1 spur_runtime_fiber_wake:1v0 spur_runtime_fiber_yield:0v0 spur_runtime_sched_init:1v1 spur_runtime_sched_shutdown:0v0")
+    runtimeAddRows(edit entries, RuntimeConcurrency, "spur_runtime_scope_cancel:1v0 spur_runtime_scope_enter:0p1 spur_runtime_scope_exit:1i1 spur_runtime_select:2i1 spur_runtime_share_promote:1i1 spur_runtime_worker_drain_remote:0v0 spur_runtime_worker_register:0v0")
+  end
+
+  -- The rest of `Concurrency`, from `runtime/c_shim/spur_runtime_reactor.h`: sleeps and sockets. One that may
+  -- wait traps if the system has no room for its timer. A refusal of the network is only a result.
+  function runtimeAddReactor(edit entries: List<RuntimeFunction>) effects [alloc]
+  do
+    runtimeAddRows(edit entries, RuntimeConcurrency, "spur_runtime_fiber_sleep_ms:1i1 spur_runtime_net_close:1i0 spur_runtime_net_last_error:0i0 spur_runtime_reactor_shutdown:0v0 spur_runtime_tcp_accept:2i1 spur_runtime_tcp_connect:3i1 spur_runtime_tcp_listen:2i1")
+    runtimeAddRows(edit entries, RuntimeConcurrency, "spur_runtime_tcp_local_port:1i0 spur_runtime_tcp_read:3i1 spur_runtime_tcp_write:3i1 spur_runtime_udp_bind:2i1 spur_runtime_udp_local_port:1i0 spur_runtime_udp_recv:3i1 spur_runtime_udp_send_to:4i1")
+  end
+
+  -- The bootstrap ABI contract: every `Core` and `Concurrency` symbol plus representatives of the
+  -- other 10 groups, whose rows are copied from Stage 0 `crates/spur-mir/src/rt_manifest.rs`.
+  function runtimeBootstrapSymbols() returns List<RuntimeFunction> effects [alloc]
+  do
+    var entries: List<RuntimeFunction> = listNew()
+    runtimeAddCore(edit entries)
+    runtimeAddContainers(edit entries)
+    runtimeAddValues(edit entries)
+    runtimeAddConcurrency(edit entries)
+    runtimeAddReactor(edit entries)
+    return entries
+  end
+
+  -- Bitmask of the `runtimeGroupIndex` values present in `entries` (all 12 groups = 4095).
+  function runtimeGroupMask(entries: List<RuntimeFunction>) returns Int
+  do
+    var mask = 0
+    for index in 0..listLength(entries)
+      let groupBit = runtimeGroupIndex(listGet(entries, index).group) as Int
+      mask = mask | 1 << groupBit
+    end
+    return mask
+  end
+
+  function runtimeCountTrapping(entries: List<RuntimeFunction>) returns Int
+  do
+    var count = 0
+    for index in 0..listLength(entries)
+      if listGet(entries, index).mayTrap
+        count = count + 1
+      end
+    end
+    return count
+  end
+
+  test "runtime.abi groups, sticky trap flag interop with types.span, and bootstrap rows" effects [alloc]
+  do
+    assertEq(runtimeGroupName(RuntimeCore), "Core")
+    assertEq(runtimeGroupName(RuntimeMultiWord), "MultiWord")
+    assertEq(runtimeGroupName(RuntimeFFI), "Ffi")
+    assertEq(runtimeGroupIndex(RuntimeFFI) as Int, 10)
+    assertEq(runtimeGroupName(RuntimeConcurrency), "Concurrency")
+    for code in 1..7
+      match runtimeTrapFromFlag(code)
+        case Some(trapCode)
+          assertEq(trapCodeNumber(trapCode) as Int, code)
+        case None
+          assert(false)
+      end
+    end
+    assert(not isRuntimeTrapFlag(0))
+    assert(not isRuntimeTrapFlag(7))
+    let entries = runtimeBootstrapSymbols()
+    assertEq(listLength(entries), 106)
+    assertEq(runtimeGroupMask(entries), 4095)
+    assertEq(runtimeCountTrapping(entries), 44)
+    assertEq(runtimeMapKeyAuto() as Int, 0)
+    assertEq(runtimeMapKeyString() as Int, 1)
+    let first = listGet(entries, 0)
+    assertEq(first.name, "spur_runtime_str_from_utf8")
+    assertEq(first.argumentCount as Int, 2)
+    let hashMixRow = listGet(entries, 7)
+    assertEq(hashMixRow.name, "spur_runtime_hash_mix")
+    assertEq(runtimeGroupName(hashMixRow.group), "Core")
+    let mixedHash = spur_runtime_hash_mix(spur_runtime_hash_init(), 42)
+    assert(mixedHash != spur_runtime_hash_init())
+  end
+end

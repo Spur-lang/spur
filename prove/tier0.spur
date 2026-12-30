@@ -1,0 +1,337 @@
+namespace prove.tier0
+  use types::fir
+
+  use util::text
+
+  use pkg::proofs
+
+  use ir::mir_util
+
+  use prove::types
+
+  use prove::source
+
+  use prove::formula
+
+  use prove::entail
+
+  use prove::symbolic
+
+  use prove::primitives
+
+  use prove::walk
+
+  use prove::walk_state
+
+  use prove::walk_congruence
+
+  use prove::walk_calls
+
+  -- Tier 0 runs every path of an owner over exact linear terms and discharges
+  -- the sites that hold on all of them. It never refutes: an open site is
+  -- only unknown.
+  record OwnerPath
+    scope: Int
+    row: Operands
+  end
+
+  record SavedProofContext
+    savedProofs: ProofsFile
+    dependenciesHash: String
+  end
+
+  record Tier0Bundle
+    verdicts: List<ProofVerdict>
+    witnesses: List<List<String>>
+  end
+
+  private function parameterPath(edit walker: Walker, bindings: FirSeq<FirBinding>) returns OwnerPath effects [alloc]
+  do
+    var values: List<SymbolicValue> = listNew()
+    var facts = noFacts()
+    var scope = -1
+    var cursor = bindings
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          let unknown = freshValue(edit walker.table)
+          let value = typedValue(edit walker.table, unknown, binding.valueType)
+          match binding.valueType
+            case FirTypeArray(_, length)
+              let step = lengthStep(edit walker.table, value, facts)
+              facts = assume(edit walker.table, step.facts, equalTo(step.terms, prove::terms::constantLinear(length as Int128)))
+            else
+          end
+          listPush(edit values, value)
+          scope = bindVariable(edit walker, scope, BoundValue(binding, value))
+          cursor = unbox(tail)
+      end
+    end
+    return OwnerPath(scope, Operands(values, facts))
+  end
+
+  -- Paths that satisfy every `requires`, taken in order.
+  private function admittedPaths(edit walker: Walker, clauses: FirSeq<FirClause>, entry: OwnerPath) returns List<OwnerPath>
+    effects [alloc]
+  do
+    var paths: List<OwnerPath> = listNew()
+    listPush(edit paths, entry)
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          var extended: List<OwnerPath> = listNew()
+          for index in 0..listLength(paths)
+            let conditions = clauseOutcomes(edit walker, clause, listGet(paths, index).row)
+            let survivors = assumedPaths(edit walker, conditions)
+            for slot in 0..listLength(survivors)
+              listPush(edit extended, OwnerPath(entry.scope, Operands(entry.row.values, listGet(survivors, slot))))
+            end
+          end
+          paths = extended
+          cursor = unbox(tail)
+      end
+    end
+    return paths
+  end
+
+  -- Every clause on one exit path. Clauses don't lean on each other.
+  private function checkClauses(edit walker: Walker, clauses: FirSeq<FirClause>, row: Operands) effects [alloc]
+  do
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          let conditions = clauseOutcomes(edit walker, clause, row)
+          match clause.site
+            case Some(site)
+              let _ = checkOutcomes(edit walker, site, conditions)
+            case None
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function walkFunction(edit walker: Walker, concrete: FirFunction) effects [alloc]
+  do
+    if prove::fn_contracts::isContractSpecificationFunction(concrete.name)
+      return
+    end
+    let entry = parameterPath(edit walker, parameterBindings(concrete.parameters))
+    let paths = admittedPaths(edit walker, concrete.requiresClauses, entry)
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let exits = evaluate(edit walker, concrete.body, Frame(path.scope, path.row.facts))
+      for slot in 0..listLength(exits)
+        let outcome = listGet(exits, slot)
+        if outcome.signal == FlowNext or outcome.signal == FlowBreak
+          giveUp(edit walker, "loop exit outside a loop")
+        end
+        let exitInput = prove::edit_exit::ExitValuesInput(concrete, path.row.values, outcome.value)
+        let values = prove::edit_exit::exitClauseValues(edit walker.table, exitInput)
+        checkClauses(edit walker, concrete.ensuresClauses, Operands(values, outcome.facts))
+      end
+    end
+  end
+
+  -- A law `let` extends the values every clause is called with.
+  private function definedPaths(edit walker: Walker, definition: FirLetBinding, paths: List<OwnerPath>) returns List<OwnerPath>
+    effects [alloc]
+  do
+    var extended: List<OwnerPath> = listNew()
+    for index in 0..listLength(paths)
+      let path = listGet(paths, index)
+      let outcomes = evaluate(edit walker, definition.expression, Frame(path.scope, path.row.facts))
+      for slot in 0..listLength(outcomes)
+        let outcome = listGet(outcomes, slot)
+        var values = listClone(path.row.values)
+        listPush(edit values, typedValue(edit walker.table, outcome.value, definition.binding.valueType))
+        let scope = bindVariable(edit walker, path.scope, BoundValue(definition.binding, outcome.value))
+        listPush(edit extended, OwnerPath(scope, Operands(values, outcome.facts)))
+      end
+    end
+    return extended
+  end
+
+  private function walkLaw(edit walker: Walker, statement: FirLaw) effects [alloc]
+  do
+    let entry = parameterPath(edit walker, statement.parameters)
+    var paths = admittedPaths(edit walker, statement.requiresClauses, entry)
+    var cursor = statement.letBindings
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          paths = definedPaths(edit walker, unbox(head), paths)
+          cursor = unbox(tail)
+      end
+    end
+    for index in 0..listLength(paths)
+      checkClauses(edit walker, statement.ensuresClauses, listGet(paths, index).row)
+    end
+  end
+
+  function siteCount(sites: FirSeq<ObligationSite>) returns Int effects [alloc]
+  do
+    var cursor = sites
+    var count = 0
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          count = max(count, unbox(head).id as Int + 1)
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  record Tier0Result
+    states: List<SiteState>
+    witnesses: List<List<String>>
+    exactHits: List<Bool>
+    hintHits: List<Bool>
+    problem: String
+  end
+
+  private record BundleInputs
+    ownerName: String
+    siteCount: Int
+    context: SavedProofContext
+  end
+
+  private function finished(walker: Walker) returns Tier0Result effects [alloc]
+  do
+    if walker.problem == ""
+      return Tier0Result(listClone(walker.sites), listClone(walker.witnesses), listClone(walker.exactHits), listClone(walker.hintHits), "")
+    end
+    return Tier0Result(listNew(), listNew(), listNew(), listNew(), walker.problem)
+  end
+
+  private function isHeld(result: Tier0Result, site: Int) returns Bool
+  do
+    return site < listLength(result.states) and listGet(result.states, site) == SiteHeld
+  end
+
+  private function siteSteps(result: Tier0Result, site: Int) returns List<String> effects [alloc]
+  do
+    if isHeld(result, site) and site < listLength(result.witnesses)
+      return listGet(result.witnesses, site)
+    end
+    return listNew()
+  end
+
+  private function openReason(result: Tier0Result, site: Int) returns String
+  do
+    if result.problem != ""
+      return result.problem
+    end
+    if listGet(result.states, site) == SiteUnvisited
+      return "no analysed path reaches it"
+    end
+    return "not implied by linear facts"
+  end
+
+  -- Expanding callees is precise but can run out of budget; using only their
+  -- contracts is cheap. Applies 4-step `spur.proofs` replay per obligation.
+  private function combinedBundle(expanded: Tier0Result, modular: Tier0Result, inputs: BundleInputs) returns Tier0Bundle
+    effects [alloc]
+  do
+    var verdicts: List<ProofVerdict> = listNew()
+    var witnesses: List<List<String>> = listNew()
+    let packageName = if symbolPackage(inputs.ownerName) == ""
+      "root"
+    else
+      symbolPackage(inputs.ownerName)
+    end
+    for site in 0..inputs.siteCount
+      let heldExpanded = isHeld(expanded, site)
+      let heldModular = isHeld(modular, site)
+      let exactMatched = heldExpanded and site < listLength(expanded.exactHits) and listGet(expanded.exactHits, site) or heldModular and site < listLength(modular.exactHits) and listGet(modular.exactHits, site)
+      let hintMatched = heldExpanded and site < listLength(expanded.hintHits) and listGet(expanded.hintHits, site) or heldModular and site < listLength(modular.hintHits) and listGet(modular.hintHits, site)
+      let searchMatched = heldExpanded or heldModular
+      let obligationId = inputs.ownerName + "#s" + integerText(site)
+      let savedEntry = lookupProofEntry(inputs.context.savedProofs, obligationId)
+      let request = ReplayRequest(packageName, obligationId, inputs.context.dependenciesHash, inputs.context.savedProofs.minimumAcceptedVersion, exactMatched, hintMatched, searchMatched)
+      match replayProofEntry(savedEntry, request)
+        case ReplayExact(_)
+          listPush(edit verdicts, VerdictProved(TrustTier0))
+        case ReplayFromHint(_, _)
+          listPush(edit verdicts, VerdictProved(TrustTier0))
+        case ReplayFromSearch
+          listPush(edit verdicts, VerdictProved(TrustTier0))
+        case ReplayFailed(message)
+          if isSome(savedEntry)
+            listPush(edit verdicts, VerdictUnknown(message))
+          else
+            listPush(edit verdicts, VerdictUnknown(openReason(expanded, site)))
+          end
+      end
+      let steps = if heldExpanded and listLength(siteSteps(expanded, site)) > 0
+        siteSteps(expanded, site)
+      else
+        siteSteps(modular, site)
+      end
+      listPush(edit witnesses, steps)
+    end
+    return Tier0Bundle(verdicts, witnesses)
+  end
+
+  function tier0FunctionBundle(
+    functions: MirNameIndex<FirFunction>,
+    concrete: FirFunction,
+    context: SavedProofContext
+  ) returns Tier0Bundle
+    effects [alloc]
+  do
+    let subject = WalkSubject(concrete.name, siteCount(concrete.sites))
+    var expanded = newWalker(functions, subject, 4)
+    attachSavedProofs(edit expanded, context.savedProofs, context.dependenciesHash)
+    walkFunction(edit expanded, concrete)
+    var modular = newWalker(functions, subject, 0)
+    attachSavedProofs(edit modular, context.savedProofs, context.dependenciesHash)
+    walkFunction(edit modular, concrete)
+    return combinedBundle(finished(expanded), finished(modular), BundleInputs(concrete.name, subject.siteCount, context))
+  end
+
+  function tier0LawBundle(
+    functions: MirNameIndex<FirFunction>,
+    statement: FirLaw,
+    context: SavedProofContext
+  ) returns Tier0Bundle
+    effects [alloc]
+  do
+    let subject = WalkSubject(statement.name, siteCount(statement.sites))
+    var expanded = newWalker(functions, subject, 4)
+    attachSavedProofs(edit expanded, context.savedProofs, context.dependenciesHash)
+    walkLaw(edit expanded, statement)
+    var modular = newWalker(functions, subject, 0)
+    attachSavedProofs(edit modular, context.savedProofs, context.dependenciesHash)
+    walkLaw(edit modular, statement)
+    return combinedBundle(finished(expanded), finished(modular), BundleInputs(statement.name, subject.siteCount, context))
+  end
+
+  -- One verdict per site identifier.
+  function tier0Function(functions: MirNameIndex<FirFunction>, concrete: FirFunction) returns List<ProofVerdict>
+    effects [alloc]
+  do
+    return tier0FunctionBundle(functions, concrete, SavedProofContext(emptyProofsFile(), "")).verdicts
+  end
+
+  function tier0Law(functions: MirNameIndex<FirFunction>, statement: FirLaw) returns List<ProofVerdict> effects [alloc]
+  do
+    return tier0LawBundle(functions, statement, SavedProofContext(emptyProofsFile(), "")).verdicts
+  end
+end

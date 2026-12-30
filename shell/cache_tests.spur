@@ -1,0 +1,89 @@
+namespace shell.cache_tests
+  use shell::native_entry
+
+  use shell::cache_outline
+
+  use util::text
+
+  function sampleRows() returns List<CacheRow> effects [alloc]
+  do
+    var rows: List<CacheRow> = listNew()
+    listPush(edit rows, CacheRow("1", "2", "3", "4", "a::b|c|d|T1-2"))
+    listPush(edit rows, CacheRow("5", "6", "7", "8", ".|||"))
+    return rows
+  end
+
+  test "manifests give back their rows and only for the same files" effects [alloc]
+  do
+    let rows = sampleRows()
+    let paths = words("client.spur lib.spur")
+    let saved = encodeManifest(SavedCheck(rows, "3:1:2"), paths, false)
+    let known = decodeManifest(saved, paths, false).rows
+    assertEq(decodeManifest(saved, paths, false).hints, "3:1:2")
+    assertEq(listLength(known), 2)
+    for index in 0..2
+      assert(listGet(known, index) == listGet(rows, index))
+    end
+    assertEq(listLength(decodeManifest(saved, paths, true).rows), 0)
+    assertEq(listLength(decodeManifest(saved, words("lib.spur client.spur"), false).rows), 0)
+    assertEq(listLength(decodeManifest(saved, words("client.spur"), false).rows), 0)
+    assertEq(listLength(decodeManifest(saved, words("client.spur lib.spur more.spur"), false).rows), 0)
+    let truncated = stringSlice(saved, 0, stringLength(saved) - 1)
+    let broken = ["", "999999999999999999999999999999:", "1:é", "0:SPURINDEX-1\n", truncated, saved + "!"]
+    for index in 0..6
+      assertEq(listLength(decodeManifest(arrayGet(broken, index), paths, false).rows), 0)
+    end
+    assertEq(fileContentHash("hello"), 11831194018420276491)
+  end
+
+  function outlineOf(source: String) returns FileOutline effects [alloc]
+  do
+    match fileOutline(source)
+      case None
+        assert(false)
+        return outlineOf("")
+      case Some(outline)
+        return outline
+    end
+  end
+
+  test "outlines find the edges of bodies" effects [alloc]
+  do
+    let contract = "function run() returns Int\n requires (function() returns Bool do return true end)()\ndo"
+    let first = " return (function() returns Int do return 1 end)() "
+    let sections = "function pick() returns Int\n  default\n    return 1\n  target(c)\n    return 2\n  end"
+    let checked = "test \"é\" effects none do assert(true) end"
+    let law = "law holds(value: Int)\n  ensures value == value\nend"
+    let source = "namespace app\n" + contract + first + "end\n" + sections + "\n" + checked + "\n" + law + "\nend\n"
+    let outline = outlineOf(source)
+    assertEq(listLength(outline.items), 4)
+    assertEq(itemBody(outline, 0), first)
+    assertEq(itemBody(outline, 1), "default\n    return 1\n  target(c)\n    return 2\n  ")
+    assertEq(itemBody(outline, 2), " assert(true) ")
+    let texts = [contract + first + "end", sections, checked, law]
+    for index in 0..4
+      let item = listGet(outline.items, index)
+      assertEq(item.scope, "app")
+      assertEq(stringSlice(source, item.start, item.finish), arrayGet(texts, index))
+    end
+    let header = headerText(outline)
+    assert(containsText(header, contract))
+    assert(containsText(header, law))
+    assert(not containsText(header, "return 1"))
+    assert(not containsText(header, "assert"))
+    assert(not isSome(fileOutline("function broken(")))
+    assert(not isSome(fileOutline("function broken() do\nlet value =\nend\n")))
+  end
+
+  test "summaries name what a file declares, imports and refers to" effects [alloc]
+  do
+    let body = "function run() returns Int do return lib::value() end\ntest \"one\" do end\n"
+    let summary = moduleSummary(outlineOf("use base\nnamespace app.core\nuse base::text as short\n" + body + "end\n"))
+    let parts = splitText(summary, "|")
+    assertEq(listGet(parts, 0), ". app::core")
+    assertEq(listGet(parts, 1), "base base::text")
+    assertEq(listGet(parts, 2), "lib")
+    assert(startsWith(listGet(parts, 3), "T"))
+    assertEq(moduleSummary(outlineOf("")), "|||")
+  end
+end

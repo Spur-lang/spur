@@ -1,0 +1,335 @@
+namespace backends.llvm.abi
+  use types::mir
+
+  use types::span
+
+  use ir::global_operations
+
+  use ir::mir_util
+
+  use util::text
+
+  -- Indexes only answer lookups. MIR order still determines emission order.
+  record LlvmIndex
+    records: MirNameIndex<MirRecordDeclaration>
+    payloads: MirNameIndex<PayloadLayout>
+    externals: MirNameIndex<MirExtern>
+    signatures: MirNameIndex<Bool>
+    literals: MirNameIndex<String>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    unitEquality: MirNameIndex<MirType>
+    hooks: MirNameIndex<String>
+    routines: MirNameIndex<MirExtern>
+    choiceStorage: MirNameIndex<String>
+    threadTouch: MirNameIndex<Bool>
+    calledBySuspending: MirNameIndex<Bool>
+    canSetSticky: MirNameIndex<Bool>
+    maySuspend: MirNameIndex<Bool>
+    triple: String
+    pointerBits: Int
+    exports: MirNameIndex<String>
+    recordAligns: MirNameIndex<Int>
+    hasSecretAggregates: Bool
+    secretAggregates: MirNameIndex<Bool>
+    externAliases: MirNameIndex<String>
+    multiExterns: MirNameIndex<Bool>
+    totalFunctions: MirNameIndex<Int>
+    functionOrigins: MirNameIndex<SourceOrigin>
+  end
+
+  function declarationIndex(declarations: String) returns LlvmIndex effects [alloc]
+  do
+    var signatures: MirNameIndex<Bool> = MirNameEmpty
+    let lines = splitText(declarations, "\n")
+    for index in 0..listLength(lines)
+      indexName(edit signatures, listGet(lines, index), own(true))
+    end
+    return LlvmIndex(MirNameEmpty, MirNameEmpty, MirNameEmpty, signatures, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, "", 64, MirNameEmpty, MirNameEmpty, false, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty, MirNameEmpty)
+  end
+
+  function payloadKey(name: String, tag: Int64) returns String effects [alloc]
+  do
+    return name + ":" + integerText(tag)
+  end
+
+  function indexVariants(edit lookup: LlvmIndex, item: MirChoiceDeclaration, position: Int) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    var variants = item.variants
+    while true
+      match variants
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          var spelling = ""
+          match variant.fields
+            case MirCons(_, _)
+              spelling = backends::llvm::abi::variantName(item.name, variant.tag)
+              insertSortedUnique(edit lines, "\n" + spelling + " = type " + llvmFieldsForBits(variant.fields, lookup.pointerBits))
+            case MirNil
+              let _ = 0
+          end
+          let payload = PayloadLayout(position, spelling, variant.fields)
+          indexName(edit lookup.payloads, payloadKey(item.name, variant.tag), own(payload))
+          variants = unbox(tail)
+      end
+    end
+    return joinText(lines, "")
+  end
+
+  function indexLayouts(edit lookup: LlvmIndex, edit layouts: LlvmLayouts, module: MirModule) effects [alloc]
+  do
+    lookup.records = indexRecords(module.records)
+    lookup.externals = indexExterns(module.externs)
+    lookup.routines = ir::verify_calls::callableSignatures(module.functions, module.externs)
+    layouts.records = lookup.records
+    layouts.choices = indexChoices(module.choices)
+    lookup.choices = layouts.choices
+    indexExports(edit lookup.exports, module.externs)
+    indexExternAliases(edit lookup, module.externs)
+    indexSecretAggregates(edit lookup, module)
+    indexFunctionOrigins(edit lookup.functionOrigins, module.functions)
+  end
+
+  private function typeHasSecret(secrets: MirNameIndex<Bool>, valueType: MirType, checkIndex: Bool) returns Bool effects [alloc]
+  do
+    return match valueType
+      case MirTypeSecret(_)
+        true
+      case MirTypeOwn(inner)
+        typeHasSecret(secrets, unbox(inner), checkIndex)
+      case MirTypeArray(element, _)
+        typeHasSecret(secrets, unbox(element), checkIndex)
+      case MirTypeSlice(element)
+        typeHasSecret(secrets, unbox(element), checkIndex)
+      case MirTypeContainer(_, arguments)
+        argumentsHaveSecret(secrets, arguments, checkIndex)
+      case MirTypeRecord(name)
+        checkIndex and isSome(indexedName(secrets, name))
+      case MirTypeChoice(name)
+        checkIndex and isSome(indexedName(secrets, name))
+      else
+        false
+    end
+  end
+
+  private function argumentsHaveSecret(secrets: MirNameIndex<Bool>, arguments: MirSeq<MirType>, checkIndex: Bool) returns Bool
+    effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if typeHasSecret(secrets, unbox(head), checkIndex)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function fieldsHaveSecret(secrets: MirNameIndex<Bool>, fields: MirSeq<MirField>, checkIndex: Bool) returns Bool
+    effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if typeHasSecret(secrets, unbox(head).valueType, checkIndex)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function variantsHaveSecret(
+    secrets: MirNameIndex<Bool>,
+    variants: MirSeq<MirVariantDeclaration>,
+    checkIndex: Bool
+  ) returns Bool
+    effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if fieldsHaveSecret(secrets, unbox(head).fields, checkIndex)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function indexSecretAggregates(edit lookup: LlvmIndex, module: MirModule) effects [alloc]
+  do
+    var secrets: MirNameIndex<Bool> = MirNameEmpty
+    var found = false
+    var recordCursor = module.records
+    while true
+      match recordCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if fieldsHaveSecret(secrets, item.fields, false)
+            indexName(edit secrets, item.name, own(true))
+            found = true
+          end
+          recordCursor = unbox(tail)
+      end
+    end
+    var choiceCursor = module.choices
+    while true
+      match choiceCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if variantsHaveSecret(secrets, item.variants, false)
+            indexName(edit secrets, item.name, own(true))
+            found = true
+          end
+          choiceCursor = unbox(tail)
+      end
+    end
+    if not found
+      lookup.hasSecretAggregates = false
+      lookup.secretAggregates = MirNameEmpty
+      return
+    end
+    var changed = true
+    while changed
+      changed = false
+      var nextRecords = module.records
+      while true
+        match nextRecords
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let item = unbox(head)
+            if not isSome(indexedName(secrets, item.name)) and fieldsHaveSecret(secrets, item.fields, true)
+              indexName(edit secrets, item.name, own(true))
+              changed = true
+            end
+            nextRecords = unbox(tail)
+        end
+      end
+      var nextChoices = module.choices
+      while true
+        match nextChoices
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let item = unbox(head)
+            if not isSome(indexedName(secrets, item.name)) and variantsHaveSecret(secrets, item.variants, true)
+              indexName(edit secrets, item.name, own(true))
+              changed = true
+            end
+            nextChoices = unbox(tail)
+        end
+      end
+    end
+    lookup.hasSecretAggregates = true
+    lookup.secretAggregates = secrets
+  end
+
+  function indexExports(edit exports: MirNameIndex<String>, externs: MirSeq<MirExtern>) effects [alloc]
+  do
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match parseExportMarker(unbox(head).name)
+            case Some(mapping)
+              indexName(edit exports, mapping.spurName, own(mapping.exportName))
+            case None
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function indexExternAliases(edit lookup: LlvmIndex, externs: MirSeq<MirExtern>) effects [alloc]
+  do
+    var aliasCursor = externs
+    while true
+      match aliasCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match parseExternAlias(unbox(head).name)
+            case Some(mapping)
+              indexName(edit lookup.externAliases, mapping.spurName, own(mapping.exportName))
+            case None
+          end
+          aliasCursor = unbox(tail)
+      end
+    end
+    var seen: MirNameIndex<Bool> = MirNameEmpty
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let name = unbox(head).name
+          if not isMirMarker(name)
+            let symbol = resolvedForeignName(lookup, name)
+            if isSome(indexedName(seen, symbol))
+              indexName(edit lookup.multiExterns, symbol, own(true))
+            else
+              indexName(edit seen, symbol, own(true))
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function indexFunctionOrigins(edit origins: MirNameIndex<SourceOrigin>, functions: MirSeq<MirFunction>) effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          indexName(edit origins, routine.name, own(routine.origin))
+          if isGlobalInitializerFunction(routine.name)
+            indexName(edit origins, globalNameFromInitializer(routine.name), own(routine.origin))
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function functionOriginOf(module: LlvmIndex, name: String) returns SourceOrigin effects [alloc]
+  do
+    return match indexedName(module.functionOrigins, name)
+      case Some(origin)
+        origin
+      case None
+        OriginUser
+    end
+  end
+
+  function isRuntimeGlobalOrigin(module: LlvmIndex, globalName: String) returns Bool effects [alloc]
+  do
+    return isRuntimeSourceOrigin(functionOriginOf(module, globalName))
+  end
+end

@@ -1,0 +1,86 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::emit_expr
+
+  function probeComparison(operator: MirBinaryOperator, valueType: MirType) returns String effects [alloc]
+  do
+    var builder = freshBuilder()
+    let pair = LlvmPair(LlvmValue(valueType, "%first"), LlvmValue(valueType, "%second"))
+    let _ = backends::llvm::emit_ops::emitBinary(edit builder, operator, pair)
+    return bytesToString(builder.body) + joinText(builder.errors, "")
+  end
+
+  test "LLVM compares buffer and view contents, never handle words" effects [alloc]
+  do
+    let call = " = call i64 @spur_runtime_bytes_eq(i64 %first, i64 %second)\n"
+    let equal = probeComparison(MirOperatorEqual, MirTypeBytes)
+    assert(containsText(equal, call))
+    assert(containsText(equal, "icmp eq i64 %spur1, 1"))
+    let different = probeComparison(MirOperatorNotEqual, MirTypeBytes)
+    assert(containsText(different, call))
+    assert(containsText(different, "icmp ne i64 %spur1, 1"))
+    let ordered = probeComparison(MirOperatorLessEqual, MirTypeBytes)
+    assert(containsText(ordered, "call i32 @memcmp(ptr "))
+    assert(containsText(ordered, "icmp sle i32 "))
+    assert(not containsText(equal + different + ordered, "i64 %first, %second"))
+    let view = probeComparison(MirOperatorNotEqual, MirTypeStringSlice)
+    assert(containsText(view, "call i32 @memcmp(ptr "))
+    assert(containsText(view, "xor i1 "))
+  end
+
+  test "LLVM declares buffer equality once and only in modules that call it" effects [alloc]
+  do
+    let source = "function compare(left: Bytes, right: Bytes) returns Bool\ndo\nreturn left == right\nend\nfunction differ(left: Bytes, right: Bytes) returns Bool\ndo\nreturn left != right\nend\nfunction measure(data: Bytes) returns Int\ndo\nreturn bytesLength(data)\nend\n"
+    let declaration = "declare i64 @spur_runtime_bytes_eq(i64, i64)\n"
+    let whole = emitSourceToLlvm(source, 1)
+    assertEq(listLength(splitText(whole, declaration)), 2)
+    assertEq(listLength(splitText(whole, "call i64 @spur_runtime_bytes_eq(")), 3)
+    let shards = splitText(emitSourceToLlvm(source, 8), "; === SPUR_LLVM_SHARD ")
+    for index in 1..9
+      let text = listGet(shards, index)
+      assertEq(containsText(text, declaration), containsText(text, "call i64 @spur_runtime_bytes_eq("))
+    end
+  end
+
+  test "LLVM refuses a word comparison of managed containers" effects [alloc]
+  do
+    let word = llvmLiteral(0).valueType
+    let numbers = MirTypeContainer("List", llvmOne(word))
+    assertEq(probeComparison(MirOperatorEqual, numbers), "no word comparison for i64")
+    assertEq(probeComparison(MirOperatorEqual, MirTypeHandle), "no word comparison for i64")
+    assert(containsText(probeComparison(MirOperatorEqual, MirTypeContainer("Id", llvmOne(word))), "icmp eq i64 %first, %second"))
+    assert(containsText(probeComparison(MirOperatorEqual, MirTypeString), "call i64 @spur_runtime_str_eq"))
+    assert(containsText(probeComparison(MirOperatorEqual, MirTypeDecimal), "call i64 @spur_runtime_dec_eq"))
+    assert(containsText(probeComparison(MirOperatorEqual, MirTypeFloat64), "fcmp oeq double"))
+  end
+
+  test "LLVM compares only fieldless choices by tag and folds negation" effects [alloc]
+  do
+    var builder = freshBuilder()
+    let _ = setLayouts(edit builder, nestedLayouts())
+    let empty = MirExpression(MirExpressionVariant("Empty", 0, MirNil), MirTypeChoice("UnitOnly"))
+    let argument = MirArgumentValue(empty)
+    let call = MirExpressionCall("__spur_eq_UnitOnly", llvmPrepend(argument, llvmOne(argument)))
+    let equal = MirExpression(call, MirTypeBool)
+    let different = MirExpression(MirExpressionUnary(MirOperatorNot, own(equal)), MirTypeBool)
+    let _ = emitOperand(edit builder, equal)
+    let _ = emitOperand(edit builder, different)
+    let direct = MirExpression(MirExpressionBinary(MirOperatorEqual, own(empty), own(empty)), MirTypeBool)
+    let _ = emitOperand(edit builder, direct)
+    let emitted = bytesToString(builder.body)
+    assertEq(listLength(splitText(emitted, "icmp eq i64")), 3)
+    assert(not containsText(emitted, "icmp eq %spur_chc_"))
+    assert(containsText(emitted, "icmp ne i64"))
+    assert(not containsText(emitted, "call i1"))
+    let inner = MirArgumentValue(MirExpression(MirExpressionZero, MirTypeChoice("Inner")))
+    let other = MirExpressionCall("__spur_eq_Inner", llvmPrepend(inner, llvmOne(inner)))
+    assertEq(choiceEquality(edit builder, MirExpression(other, MirTypeBool), false), "")
+  end
+end

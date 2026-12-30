@@ -1,0 +1,373 @@
+namespace pkg.resolve_tests
+  use types::span
+
+  use types::diag
+
+  use pkg::resolve
+
+  use util::text
+
+  use frontend::flat::parser
+
+  -- pkg.resolve graph and split-namespace regression tests (Astra 6.3 B2, B3) plus the shared
+  -- `ModuleNode` fixture builders (`moduleNode`, `stdNode`).
+  function diagnosticsText(diagnostics: List<Diagnostic>) returns String effects [alloc]
+  do
+    var out = ""
+    for index in 0..listLength(diagnostics)
+      let diagnostic = listGet(diagnostics, index)
+      out = out + integerText(diagnostic.code as Int) + " " + diagnostic.message + " | " + unwrapOr(diagnostic.hint, "") + "\n"
+    end
+    return out
+  end
+
+  function idList(ids: List<Int>) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(ids)
+      listPush(edit parts, integerText(listGet(ids, index)))
+    end
+    return joinText(parts, ",")
+  end
+
+  -- Ids concatenated without separators (fixtures use single-digit ids).
+  function idsText(ids: List<Int>) returns String effects [alloc]
+  do
+    var text = ""
+    for index in 0..listLength(ids)
+      text = text + integerText(listGet(ids, index))
+    end
+    return text
+  end
+
+  function orderText(result: ResolveResult) returns String effects [alloc]
+  do
+    return idsText(result.order)
+  end
+
+  function reversed(nodes: List<ModuleNode>) returns List<ModuleNode> effects [alloc]
+  do
+    var out: List<ModuleNode> = listNew()
+    for index in 0..listLength(nodes)
+      listPush(edit out, listGet(nodes, listLength(nodes) - 1 - index))
+    end
+    return out
+  end
+
+  test "pkg.resolve mkModuleNode canonicalizes namespace and imports" effects [alloc]
+  do
+    var raw: List<String> = listNew()
+    listPush(edit raw, "units.span")
+    listPush(edit raw, "stdlib::fs")
+    listPush(edit raw, "units::span")
+    listPush(edit raw, "bad..path")
+    let node = newModuleNode(ModuleNode(id: 4, namespacePath: "stdlib.json", filePath: "stdlib/json/json.spur", imports: raw, isStdlib: false))
+    assertEq(node.id, 4)
+    assertEq(node.namespacePath, "stdlib::json")
+    assert(node.isStdlib)
+    assertEq(listLength(node.imports), 2)
+    assertEq(listGet(node.imports, 0), "stdlib::fs")
+    assertEq(listGet(node.imports, 1), "units::span")
+    let emptyResult = ResolveResult(order: listNew(), groups: listNew(), diagnostics: listNew())
+    assertEq(listLength(emptyResult.order), 0)
+    assert(not moduleNode(0, "app.main app/main.spur").isStdlib)
+    assertEq(moduleNode(0, "a..b bad.spur").namespacePath, "a..b")
+  end
+
+  test "pkg.resolve resolveModuleGraph orders chains and diamonds independent of input order" effects [alloc]
+  do
+    var chain: List<ModuleNode> = listNew()
+    listPush(edit chain, moduleNode(3, "app.c c.spur app.b"))
+    listPush(edit chain, moduleNode(1, "app.a a.spur"))
+    listPush(edit chain, moduleNode(2, "app.b b.spur app::a"))
+    let chainResult = resolveModuleGraph(chain)
+    assertEq(orderText(chainResult), "123")
+    assertEq(listLength(chainResult.diagnostics), 0)
+    var diamond: List<ModuleNode> = listNew()
+    listPush(edit diamond, moduleNode(4, "d d.spur c b"))
+    listPush(edit diamond, moduleNode(3, "c c.spur a"))
+    listPush(edit diamond, moduleNode(2, "b b.spur a"))
+    listPush(edit diamond, moduleNode(1, "a a.spur"))
+    var diamondShuffled: List<ModuleNode> = listNew()
+    listPush(edit diamondShuffled, listGet(diamond, 2))
+    listPush(edit diamondShuffled, listGet(diamond, 0))
+    listPush(edit diamondShuffled, listGet(diamond, 3))
+    listPush(edit diamondShuffled, listGet(diamond, 1))
+    assertEq(orderText(resolveModuleGraph(diamond)), "1234")
+    assertEq(orderText(resolveModuleGraph(diamondShuffled)), "1234")
+    var tree: List<ModuleNode> = listNew()
+    listPush(edit tree, moduleNode(7, "zed z.spur"))
+    listPush(edit tree, moduleNode(5, "mid m2.spur"))
+    listPush(edit tree, moduleNode(6, "alpha a.spur"))
+    listPush(edit tree, moduleNode(8, "lib l.spur zed"))
+    listPush(edit tree, moduleNode(9, "app app.spur lib alpha"))
+    assertEq(orderText(resolveModuleGraph(tree)), "65789")
+    var treeReversed: List<ModuleNode> = listNew()
+    for index in 0..5
+      listPush(edit treeReversed, listGet(tree, 4 - index))
+    end
+    assertEq(orderText(resolveModuleGraph(treeReversed)), "65789")
+  end
+
+  test "pkg.resolve diagnostics are independent of node and import order (audit B2)" effects [alloc]
+  do
+    var bad: List<ModuleNode> = listNew()
+    listPush(edit bad, moduleNode(1, "c..d a.spur"))
+    listPush(edit bad, moduleNode(2, "a..b z.spur"))
+    let forwardResult = resolveModuleGraph(bad)
+    let reversedResult = resolveModuleGraph(reversed(bad))
+    assertEq(diagnosticsText(forwardResult.diagnostics), diagnosticsText(reversedResult.diagnostics))
+    assertEq(diagnosticsText(forwardResult.diagnostics), "4101 invalid module namespace `a..b` in `z.spur` | \n4101 invalid module namespace `c..d` in `a.spur` | \n")
+    assertEq(idList(forwardResult.order), "2,1")
+    assertEq(idList(reversedResult.order), "2,1")
+    let fwd = ModuleNode(id: 1, namespacePath: "app", filePath: "app.spur", imports: words("z x:y y z"), isStdlib: false)
+    let back = ModuleNode(id: 1, namespacePath: "app", filePath: "app.spur", imports: words("z y x:y z"), isStdlib: false)
+    var g1: List<ModuleNode> = listNew()
+    listPush(edit g1, fwd)
+    var g2: List<ModuleNode> = listNew()
+    listPush(edit g2, back)
+    let forwardDiagnostics = diagnosticsText(resolveModuleGraph(g1).diagnostics)
+    assertEq(forwardDiagnostics, diagnosticsText(resolveModuleGraph(g2).diagnostics))
+    let hint = "no input file declares `namespace "
+    let tail = "`; add it to the inputs or the manifest `sources`\n"
+    assertEq(forwardDiagnostics, "4101 invalid import path `x:y` in module `app` (app.spur) | \n4104 unresolved import `y` in module `app` (app.spur) | " + hint + "y" + tail + "4104 unresolved import `z` in module `app` (app.spur) | " + hint + "z" + tail)
+  end
+
+  test "pkg.resolve accepts its own split namespace with 0 diagnostics (audit B3)" effects [alloc]
+  do
+    var nodes: List<ModuleNode> = listNew()
+    listPush(edit nodes, moduleNode(0, "units.span units/span.spur"))
+    listPush(edit nodes, moduleNode(1, "units.diag units/diag.spur units::span"))
+    listPush(edit nodes, moduleNode(2, "units.ty units/ty.spur units::span"))
+    listPush(edit nodes, moduleNode(3, "units.ast_expr units/ast_expr.spur units::span units::ty"))
+    listPush(edit nodes, moduleNode(4, "units.ast_stmt units/ast_stmt.spur units::span units::ty units::ast_expr"))
+    listPush(edit nodes, moduleNode(5, "pkg.manifest pkg/manifest.spur units::span units::diag"))
+    listPush(edit nodes, moduleNode(6, "pkg.resolve pkg/resolve.spur units::span units::diag"))
+    listPush(edit nodes, moduleNode(7, "pkg.resolve pkg/resolve_path.spur units::span units::diag units::ty units::ast_stmt"))
+    listPush(edit nodes, moduleNode(8, "pkg.resolve pkg/resolve_refs.spur units::ty units::ast_expr units::ast_stmt"))
+    listPush(edit nodes, moduleNode(9, "pkg.resolve pkg/resolve_roots.spur units::ty units::ast_expr units::ast_stmt"))
+    listPush(edit nodes, moduleNode(10, "pkg.resolve pkg/resolve_stdlib.spur units::span pkg::manifest"))
+    let result = resolveModuleGraph(nodes)
+    assertEq(diagnosticsText(result.diagnostics), "")
+    assertEq(idList(result.order), "0,1,5,2,3,4,6,7,8,9,10")
+    let rr = resolveModuleGraph(reversed(nodes))
+    assertEq(diagnosticsText(rr.diagnostics), "")
+    assertEq(idList(rr.order), "0,1,5,2,3,4,6,7,8,9,10")
+    listPush(edit nodes, moduleNode(11, "pkg.other pkg/resolve.spur"))
+    let dup = resolveModuleGraph(nodes)
+    assertEq(listLength(dup.diagnostics), 1)
+    assertEq(listGet(dup.diagnostics, 0).code as Int, 4103)
+  end
+
+  -- `newModuleNode` from `specification` = "<nsPath> <filePath> <import>..." (space-separated).
+  function moduleNode(id: Int, specification: String) returns ModuleNode effects [alloc]
+  do
+    let parts = words(specification)
+    var imps: List<String> = listNew()
+    for importIndex in 2..listLength(parts)
+      listPush(edit imps, listGet(parts, importIndex))
+    end
+    let file = listGet(parts, 1)
+    return newModuleNode(ModuleNode(id: id, namespacePath: listGet(parts, 0), filePath: file, imports: imps, isStdlib: false))
+  end
+
+  -- `specification` = "<nsPath> <import>..." with file `<namespacePath>.spur`.
+  function stdNode(id: Int, specification: String) returns ModuleNode effects [alloc]
+  do
+    let namespaceName = listGet(words(specification), 0)
+    return moduleNode(id, namespaceName + " " + namespaceName + ".spur" + stringSlice(specification, stringLength(namespaceName), stringLength(specification)))
+  end
+
+  test "pkg.resolve resolveModuleGraph groups use cycles and reports duplicate files and unresolved imports" effects [alloc]
+  do
+    var nodes: List<ModuleNode> = listNew()
+    listPush(edit nodes, moduleNode(1, "b b.spur c"))
+    listPush(edit nodes, moduleNode(2, "a a.spur b"))
+    listPush(edit nodes, moduleNode(3, "c c.spur a"))
+    listPush(edit nodes, moduleNode(4, "solo s.spur"))
+    listPush(edit nodes, moduleNode(5, "user u.spur a"))
+    let result = resolveModuleGraph(nodes)
+    assertEq(orderText(result), "21345")
+    assertEq(idList(result.groups), "0,0,0,1,2")
+    assertEq(listLength(result.diagnostics), 0)
+    assertEq(orderText(resolveModuleGraph(reversed(nodes))), "21345")
+    var dup: List<ModuleNode> = listNew()
+    listPush(edit dup, moduleNode(2, "x.y y2.spur stdlib.fs"))
+    listPush(edit dup, moduleNode(1, "x::y y1.spur q.y"))
+    listPush(edit dup, moduleNode(3, "w y1.spur x nothere"))
+    let rd = resolveModuleGraph(dup)
+    assertEq(orderText(rd), "123")
+    assertEq(listLength(rd.diagnostics), 4)
+    assertEq(listGet(rd.diagnostics, 0).code as Int, 4103)
+    assert(isErrorDiagnostic(listGet(rd.diagnostics, 0)))
+    assertEq(listGet(rd.diagnostics, 1).message, "unresolved import `nothere` in module `w` (y1.spur)")
+    assert(not isErrorDiagnostic(listGet(rd.diagnostics, 1)))
+    assertEq(listGet(rd.diagnostics, 2).hint, Some("did you mean `x::y`?"))
+    assertEq(listGet(rd.diagnostics, 3).message, "unresolved import `stdlib::fs` in module `x::y` (y2.spur)")
+    assert(isSome(listGet(rd.diagnostics, 3).hint))
+    var bad: List<ModuleNode> = listNew()
+    listPush(edit bad, ModuleNode(id: 0, namespacePath: "a..b", filePath: "bad.spur", imports: words("ok x:y"), isStdlib: false))
+    listPush(edit bad, moduleNode(1, "ok ok.spur"))
+    let rb = resolveModuleGraph(bad)
+    assertEq(orderText(rb), "10")
+    assertEq(listLength(rb.diagnostics), 2)
+    assertEq(listGet(rb.diagnostics, 0).code as Int, 4101)
+    assertEq(listGet(rb.diagnostics, 1).message, "invalid import path `x:y` in module `a..b` (bad.spur)")
+  end
+
+  -- Real-tree regression for the Stage 0 unit model: the `use` headers of the 24 modules that
+  -- `units.ast_expr` <-> `units.ast_stmt` and the parser expr/stmt cycle pull in, lexed and
+  -- parsed by the self-hosted frontend (`parseFileHeaders` -> `syntaxModuleNode`).
+  -- Each row is `file|dotted.namespace|use,use,...` in the real files' declaration order.
+  function realUnitRows() returns List<String> effects [alloc]
+  do
+    var rows: List<String> = listNew()
+    listPush(edit rows, "fixture/lexer/driver.spur|fixture.lexer.driver|units::span,units::diag,units::token,kernels::utf8,kernels::scan,fixture::lexer::keywords,fixture::lexer::literals,fixture::lexer::string_lit,fixture::lexer::interp_lit")
+    listPush(edit rows, "fixture/lexer/interp_lit.spur|fixture.lexer.interp_lit|units::span,units::diag,units::token,kernels::scan,kernels::utf8,fixture::lexer::literals,fixture::lexer::string_lit")
+    listPush(edit rows, "fixture/lexer/keywords.spur|fixture.lexer.keywords|units::span,units::diag,units::token")
+    listPush(edit rows, "fixture/lexer/literals.spur|fixture.lexer.literals|units::span,units::diag,units::token,kernels::scan,kernels::utf8")
+    listPush(edit rows, "fixture/lexer/string_lit.spur|fixture.lexer.string_lit|units::span,units::diag,units::token,kernels::scan,kernels::utf8,fixture::lexer::literals")
+    listPush(edit rows, "fixture/parser/cursor.spur|fixture.parser.cursor|units::span,units::diag,units::token")
+    listPush(edit rows, "fixture/parser/expr.spur|fixture.parser.expr|units::span,units::token,units::ty,units::ast_expr,fixture::parser::cursor,fixture::parser::ty,fixture::parser::pat,fixture::parser::expr_atom")
+    listPush(edit rows, "fixture/parser/expr_atom.spur|fixture.parser.expr_atom|units::span,units::token,units::ty,units::ast_expr,fixture::parser::cursor,fixture::parser::ty,fixture::parser::pat,fixture::parser::expr,fixture::parser::expr_block,fixture::parser::expr_interp")
+    listPush(edit rows, "fixture/parser/expr_block.spur|fixture.parser.expr_block|units::span,units::ty,units::ast_expr,units::ast_stmt,units::token,fixture::parser::cursor,fixture::parser::ty,fixture::parser::stmt,fixture::parser::stmt_flow,fixture::parser::expr")
+    listPush(edit rows, "fixture/parser/expr_interp.spur|fixture.parser.expr_interp|units::span,units::diag,units::token,units::ast_expr,fixture::lexer::driver,fixture::lexer::interp_lit,fixture::parser::cursor,fixture::parser::expr")
+    listPush(edit rows, "fixture/parser/pat.spur|fixture.parser.pat|units::span,units::token,units::ty,units::ast_expr,fixture::lexer::literals,fixture::parser::cursor")
+    listPush(edit rows, "fixture/parser/stmt.spur|fixture.parser.stmt|units::span,units::token,units::ty,units::ast_expr,units::ast_stmt,fixture::parser::cursor,fixture::parser::ty,fixture::parser::pat,fixture::parser::expr,fixture::parser::stmt_flow,fixture::parser::stmt_kit")
+    listPush(edit rows, "fixture/parser/stmt_flow.spur|fixture.parser.stmt_flow|units::span,units::token,units::ty,units::ast_expr,units::ast_stmt,fixture::parser::cursor,fixture::parser::pat,fixture::parser::expr,fixture::parser::stmt,fixture::parser::stmt_kit")
+    listPush(edit rows, "fixture/parser/stmt_kit.spur|fixture.parser.stmt_kit|units::span,units::token,units::ty,units::ast_expr,units::ast_stmt,fixture::lexer::keywords,fixture::parser::cursor")
+    listPush(edit rows, "fixture/parser/ty.spur|fixture.parser.ty|units::span,units::token,units::ty,units::ast_stmt,fixture::parser::cursor,fixture::parser::ty_names")
+    listPush(edit rows, "fixture/parser/ty_names.spur|fixture.parser.ty_names|units::span,units::ty")
+    listPush(edit rows, "kernels/scan.spur|kernels.scan|")
+    listPush(edit rows, "kernels/utf8.spur|kernels.utf8|")
+    listPush(edit rows, "units/ast_expr.spur|units.ast_expr|units::span,units::ty,units::ast_stmt")
+    listPush(edit rows, "units/ast_stmt.spur|units.ast_stmt|units::span,units::ty,units::ast_expr")
+    listPush(edit rows, "units/diag.spur|units.diag|units::span")
+    listPush(edit rows, "units/span.spur|units.span|")
+    listPush(edit rows, "units/token.spur|units.token|units::span")
+    listPush(edit rows, "units/ty.spur|units.ty|units::span")
+    return rows
+  end
+
+  -- `namespace <ns>` + one `use` line per import + a stub item, exactly as the real files lay out
+  -- their headers.
+  function unitSource(dotted: String, uses: String) returns String effects [alloc]
+  do
+    var source = "namespace " + dotted + "\n"
+    let parts = splitText(uses, ",")
+    for partIndex in 0..listLength(parts)
+      if listGet(parts, partIndex) != ""
+        source = source + "  use " + listGet(parts, partIndex) + "\n\n"
+      end
+    end
+    return source + "  function unitStub() returns Int\n  do\n    return 0\n  end\nend\n"
+  end
+
+  -- The `ModuleNode` of row `columns` = [file, dotted namespace, uses], whose source must be free
+  -- of errors.
+  function parsedNode(id: Int, columns: List<String>) returns ModuleNode effects [alloc]
+  do
+    var parser = newParser()
+    let text = unitSource(listGet(columns, 1), listGet(columns, 2))
+    let node = headerModuleNode(edit parser, HeaderSource(listGet(columns, 0), text, id as UInt32))
+    assertEq(listLength(parser.diagnostics), 0)
+    return node
+  end
+
+  function realUnitNodes(prefix: String, reverse: Bool) returns List<ModuleNode> effects [alloc]
+  do
+    let rows = realUnitRows()
+    var nodes: List<ModuleNode> = listNew()
+    for rowIndex in 0..listLength(rows)
+      var sourceRow = rowIndex
+      if reverse
+        sourceRow = listLength(rows) - 1 - rowIndex
+      end
+      let columns = splitText(listGet(rows, sourceRow), "|")
+      if startsWith(listGet(columns, 0), prefix)
+        listPush(edit nodes, parsedNode(sourceRow, columns))
+      end
+    end
+    return nodes
+  end
+
+  function groupOfFile(result: ResolveResult, nodes: List<ModuleNode>, file: String) returns Int
+  do
+    for orderIndex in 0..listLength(result.order)
+      for nodeIndex in 0..listLength(nodes)
+        if listGet(nodes, nodeIndex).id == listGet(result.order, orderIndex) and listGet(nodes, nodeIndex).filePath == file
+          return listGet(result.groups, orderIndex)
+        end
+      end
+    end
+    return -1
+  end
+
+  -- Files in `result.order`, `;`-joined, with `|` between components.
+  function orderFiles(result: ResolveResult, nodes: List<ModuleNode>) returns String effects [alloc]
+  do
+    var out = ""
+    for orderIndex in 0..listLength(result.order)
+      if orderIndex > 0 and listGet(result.groups, orderIndex) != listGet(result.groups, orderIndex - 1)
+        out = out + "|"
+      end
+      if orderIndex > 0 and listGet(result.groups, orderIndex) == listGet(result.groups, orderIndex - 1)
+        out = out + ";"
+      end
+      for nodeIndex in 0..listLength(nodes)
+        if listGet(nodes, nodeIndex).id == listGet(result.order, orderIndex)
+          out = out + listGet(nodes, nodeIndex).filePath
+        end
+      end
+    end
+    return out
+  end
+
+  test "pkg.resolve accepts the real units.ast_expr <-> units.ast_stmt mutual import" effects [alloc]
+  do
+    let nodes = realUnitNodes("units/", false)
+    assertEq(listLength(nodes), 6)
+    for nodeIndex in 0..listLength(nodes)
+      if listGet(nodes, nodeIndex).filePath == "units/ast_expr.spur"
+        assertEq(listGet(nodes, nodeIndex).namespacePath, "units::ast_expr")
+        assertEq(joinText(listGet(nodes, nodeIndex).imports, ","), "units::ast_stmt,units::span,units::ty")
+      end
+    end
+    let result = resolveModuleGraph(nodes)
+    assertEq(listLength(result.diagnostics), 0)
+    let want = "units/span.spur|units/diag.spur|units/token.spur|units/ty.spur|units/ast_expr.spur;units/ast_stmt.spur"
+    assertEq(orderFiles(result, nodes), want)
+    let back = realUnitNodes("units/", true)
+    assertEq(orderFiles(resolveModuleGraph(back), back), want)
+  end
+
+  test "pkg.resolve orders the real 24-module parser unit with 0 diagnostics" effects [alloc]
+  do
+    let nodes = realUnitNodes("", false)
+    assertEq(listLength(nodes), 24)
+    let result = resolveModuleGraph(nodes)
+    assertEq(listLength(result.diagnostics), 0)
+    assertEq(listLength(result.order), 24)
+    assertEq(listGet(result.groups, 23), 17)
+    let ast = groupOfFile(result, nodes, "units/ast_expr.spur")
+    assertEq(groupOfFile(result, nodes, "units/ast_stmt.spur"), ast)
+    let px = groupOfFile(result, nodes, "fixture/parser/expr.spur")
+    assert(px > ast)
+    for stem in ["stmt", "expr_atom", "expr_block", "expr_interp", "stmt_flow"]
+      assertEq(groupOfFile(result, nodes, "fixture/parser/" + stem + ".spur"), px)
+    end
+    assert(groupOfFile(result, nodes, "fixture/parser/stmt_kit.spur") < px)
+    for nodeIndex in 0..listLength(nodes)
+      let user = listGet(nodes, nodeIndex)
+      for importIndex in 0..listLength(user.imports)
+        for otherIndex in 0..listLength(nodes)
+          if listGet(nodes, otherIndex).namespacePath == listGet(user.imports, importIndex)
+            assert(groupOfFile(result, nodes, listGet(nodes, otherIndex).filePath) <= groupOfFile(result, nodes, user.filePath))
+          end
+        end
+      end
+    end
+    let back = realUnitNodes("", true)
+    assertEq(orderFiles(resolveModuleGraph(back), back), orderFiles(result, nodes))
+  end
+end

@@ -1,0 +1,369 @@
+namespace ir.verify_aggregates
+  use types::mir
+
+  use ir::mir_util
+
+  use util::text
+
+  use ir::verify_state
+
+  use ir::verify_raw
+
+  use ir::opt_constants
+
+  function recordFields(checks: Verification, owner: MirType) returns Option<MirSeq<MirField>> effects [alloc]
+  do
+    match owner
+      case MirTypeRecord(name)
+        match indexedName(checks.records, name)
+          case Some(declaration)
+            return Some(declaration.fields)
+          case None
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  function choiceVariants(checks: Verification, owner: MirType) returns Option<MirSeq<MirVariantDeclaration>>
+    effects [alloc]
+  do
+    match owner
+      case MirTypeChoice(name)
+        match indexedName(checks.choices, name)
+          case Some(declaration)
+            return Some(declaration.variants)
+          case None
+            return None
+        end
+      else
+        return None
+    end
+  end
+
+  function declaredField(fields: MirSeq<MirField>, name: String) returns Option<MirType> effects [alloc]
+  do
+    var remaining = fields
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.name == name
+            return Some(field.valueType)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  -- Whether a field of this name is declared with exactly this type.
+  function fieldHolds(fields: MirSeq<MirField>, name: String, valueType: MirType) returns Bool effects [alloc]
+  do
+    var remaining = fields
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).name == name
+            return unbox(head).valueType == valueType
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function validPlace(checks: Verification, place: MirPlace) returns Bool effects [alloc]
+  do
+    match place
+      case PlaceLocal(_, _)
+        return true
+      case PlaceField(base, name, valueType)
+        if not validPlace(checks, unbox(base))
+          return false
+        end
+        match recordFields(checks, storageType(unbox(base)))
+          case Some(fields)
+            return fieldHolds(fields, name, valueType)
+          case None
+            return false
+        end
+    end
+  end
+
+  -- Require exactly one initializer for each declared field in any order.
+  function validFields(fields: MirSeq<MirField>, values: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var remaining = values
+    var declarations = fields
+    var names = util::text_index::emptyNames()
+    var ordered = true
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if util::text_index::repeatedName(edit names, field.name)
+            return false
+          end
+          match declarations
+            case MirNil
+              return false
+            case MirCons(first, rest)
+              if ordered
+                let declaration = unbox(first)
+                ordered = declaration.name == field.name
+                if ordered and declaration.valueType != field.value.valueType
+                  return false
+                end
+              end
+              if not ordered and not fieldHolds(fields, field.name, field.value.valueType)
+                return false
+              end
+              declarations = unbox(rest)
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return match declarations
+      case MirNil
+        true
+      else
+        false
+    end
+  end
+
+  function validArrayLiteral(result: MirType, elements: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    match result
+      case MirTypeArray(element, length)
+        var remaining = elements
+        var count = 0
+        while true
+          match remaining
+            case MirNil
+              break
+            case MirCons(head, tail)
+              if unbox(head).valueType != unbox(element)
+                return false
+              end
+              count = count + 1
+              remaining = unbox(tail)
+          end
+        end
+        return count == length as Int
+      else
+        return false
+    end
+  end
+
+  -- `payload` is the result type without its secret qualifier.
+  function validAggregate(checks: Verification, value: MirExpression, payload: MirType) returns Bool effects [alloc]
+  do
+    match value.kind
+      case MirExpressionField(base, name)
+        let baseType = unbox(base).valueType
+        if isMemoryType(baseType) and name == "capacity"
+          return value.valueType == MirTypeInteger(MirInt64)
+        end
+        match recordFields(checks, baseType)
+          case Some(fields)
+            return fieldHolds(fields, name, value.valueType) or secretStorage(value.valueType) and fieldHolds(fields, name, payload)
+          case None
+            return false
+        end
+      case MirExpressionRecord(name, values)
+        match recordFields(checks, payload)
+          case Some(fields)
+            return namesType(payload, name) and validFields(fields, values)
+          case None
+            return false
+        end
+      case MirExpressionVariant(name, tag, values)
+        match choiceVariants(checks, payload)
+          case Some(variants)
+            match findVariantDeclaration(variants, tag)
+              case Some(variant)
+                return namesType(payload, name) and validFields(variant.fields, values)
+              case None
+                return false
+            end
+          case None
+            return false
+        end
+      case MirExpressionArrayLiteral(elements)
+        return validArrayLiteral(payload, elements)
+      else
+        return true
+    end
+  end
+
+  function namesType(declared: MirType, name: String) returns Bool
+  do
+    match declared
+      case MirTypeRecord(owner)
+        return owner == name
+      case MirTypeChoice(owner)
+        return owner == name
+      else
+        return false
+    end
+  end
+
+  -- `variants` are those of the subject, if it is a declared choice.
+  function validPattern(
+    variants: Option<MirSeq<MirVariantDeclaration>>,
+    subject: MirType,
+    pattern: MirPattern
+  ) returns Bool
+    effects [alloc]
+  do
+    match pattern
+      case MirPatternWildcard
+        return true
+      case MirPatternInteger(_)
+        return integerType(subject)
+      case MirPatternBool(_)
+        return subject == MirTypeBool
+      case MirPatternVariant(name, tag, bindings)
+        match variants
+          case Some(declared)
+            match findVariantDeclaration(declared, tag)
+              case Some(variant)
+                return validBindings(variant.fields, bindings) and variant.name == name
+              case None
+                return false
+            end
+          case None
+            return false
+        end
+    end
+  end
+
+  function validBindings(fields: MirSeq<MirField>, bindings: MirSeq<MirBinding>) returns Bool effects [alloc]
+  do
+    var remaining = bindings
+    while true
+      match remaining
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not fieldHolds(fields, unbox(head).field, unbox(head).valueType)
+            return false
+          end
+          remaining = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function validInteger(number: Int128, result: MirType) returns Bool
+  do
+    match result
+      case MirTypeInteger(width)
+        return width == MirInt128 or width == MirUInt128 or literalFits(number, width)
+      else
+        return false
+    end
+  end
+
+  function validFloatMath(operator: MirFloatOperation, arguments: MirSeq<MirExpression>, result: MirType) returns Bool
+    effects [alloc]
+  do
+    if result != MirTypeFloat32 and result != MirTypeFloat64
+      return false
+    end
+    let sample = operator == MirFloatSampleRed or operator == MirFloatSampleGreen or operator == MirFloatSampleBlue or operator == MirFloatSampleAlpha
+    if sample and result != MirTypeFloat32
+      return false
+    end
+    let binary = sample or operator == MirFloatMinimum or operator == MirFloatMaximum or operator == MirFloatArcTangent2 or operator == MirFloatPower
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        return not binary and first.valueType == result
+      case TwoOperands(first, second)
+        return binary and first.valueType == result and second.valueType == result
+      else
+        return false
+    end
+  end
+
+  function validView(operator: MirViewOperation, arguments: MirSeq<MirExpression>, result: MirType) returns Bool
+    effects [alloc]
+  do
+    let payload = match result
+      case MirTypeSecret(inner)
+        unbox(inner)
+      else
+        result
+    end
+    let word = MirTypeInteger(MirInt64)
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        let receiver = first.valueType
+        match operator
+          case MirViewAsSlice
+            match receiver
+              case MirTypeArray(element, _)
+                return payload == MirTypeSlice(element)
+              case MirTypeContainer(group, elementArguments)
+                if group != "List"
+                  return false
+                end
+                return match elementArguments
+                  case MirCons(element, tail)
+                    match unbox(tail)
+                      case MirNil
+                        payload == MirTypeSlice(element)
+                      else
+                        false
+                    end
+                  else
+                    false
+                end
+              else
+                return false
+            end
+          case MirViewSliceLength
+            return viewType(receiver) and payload == word
+          case MirViewAsStringSlice
+            return receiver == MirTypeString and payload == MirTypeStringSlice
+          case MirViewStringLength
+            return receiver == MirTypeStringSlice and payload == word
+          else
+            return false
+        end
+      case TwoOperands(first, second)
+        let receiver = first.valueType
+        let stringView = receiver == MirTypeStringSlice
+        match operator
+          case MirViewSliceGet
+            return integerType(second.valueType) and not stringView and viewType(receiver) and (elementMatches(receiver, result) or elementMatches(receiver, payload))
+          case MirViewStringByteAt
+            return stringView and integerType(second.valueType) and payload == word
+          case MirViewStringEquals
+            return stringView and second.valueType == receiver and payload == MirTypeBool
+          else
+            return false
+        end
+      case ThreeOperands(first, second, third)
+        if not integerType(second.valueType) or not integerType(third.valueType) or payload != first.valueType
+          return false
+        end
+        if payload == MirTypeStringSlice
+          return operator == MirViewStringSubslice
+        end
+        return operator == MirViewSubslice and viewType(payload)
+      case InvalidArity
+        return false
+    end
+  end
+
+  use ir::memory_operations
+end

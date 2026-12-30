@@ -1,0 +1,306 @@
+namespace backends.llvm.storage
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::calls
+
+  -- Runtime calls that change the container in their first argument and require CoW detachment.
+  -- A `_unique` call has already proved that nobody shares the container.
+  function changesContainer(symbol: String) returns Bool
+  do
+    return ir::ownership_plan::classifyRuntimeOwnership(symbol).mutationKind == ir::ownership_plan::MutationCowDetach
+  end
+
+  -- Authoritative LLVM predicate for any runtime call that mutates or invalidates the container
+  -- or handle in its first argument (used by read-window loan analysis).
+  function mutatesContainer(symbol: String) returns Bool
+  do
+    let effect = ir::ownership_plan::classifyRuntimeOwnership(symbol)
+    if effect.mutationKind == ir::ownership_plan::MutationCowDetach or effect.mutationKind == ir::ownership_plan::MutationUniqueInPlace or effect.mutationKind == ir::ownership_plan::MutationExplicitDrop or effect.mutationKind == ir::ownership_plan::MutationSharedControl
+      return true
+    end
+    return effect.container == ir::ownership_plan::ContainerBytes and not backends::llvm::emit_expr::readsHandles(symbol)
+  end
+
+  function copiesOnWrite(valueType: MirType) returns Bool
+  do
+    return ir::ownership_plan::containerOfType(valueType) != ir::ownership_plan::ContainerNone
+  end
+
+  function isUniqueFreshContainer(builder: LlvmBuilder, container: MirExpression) returns Bool
+  do
+    return match container.kind
+      case MirExpressionLocal(name)
+        ir::cow_values::isUniqueFreshLocal(builder.uniqueFresh, name)
+      else
+        false
+    end
+  end
+
+  function emitOwnershipIntrinsic(
+    edit builder: LlvmBuilder,
+    symbol: String,
+    arguments: MirSeq<MirExpression>
+  ) returns Bool
+    effects [alloc]
+  do
+    if symbol == ir::ownership_plan::detachSymbol()
+      match ir::mir_util::fixedOperands(arguments)
+        case ir::mir_util::OneOperand(target)
+          if not isUniqueFreshContainer(builder, target)
+            let changed = changedContainer(edit builder, target)
+            let _ = detachedContainer(edit builder, changed)
+          end
+        else
+      end
+      return true
+    end
+    if symbol == ir::ownership_plan::installHooksSymbol()
+      return true
+    end
+    return false
+  end
+
+  function emitOwnershipStatement(edit builder: LlvmBuilder, statement: MirStatement) returns Bool effects [alloc]
+  do
+    return match statement
+      case MirExpressionStatement(expression)
+        match expression.kind
+          case MirExpressionRuntime(symbol, arguments, _)
+            emitOwnershipIntrinsic(edit builder, symbol, arguments)
+          else
+            false
+        end
+      else
+        false
+    end
+  end
+
+  -- The container that a call is about to change. `address` is the slot of its handle, or empty
+  -- when `value` is no container that a write has to detach.
+  record ChangedContainer
+    value: LlvmValue
+    address: String
+  end
+
+  -- Finds the slot before the other arguments run. A temporary gets a slot of its own, so changing
+  -- it changes no container that it was read from.
+  function changedContainer(edit builder: LlvmBuilder, container: MirExpression) returns ChangedContainer effects [alloc]
+  do
+    let valueType = container.valueType
+    if not copiesOnWrite(valueType)
+      return ChangedContainer(expressionValue(edit builder, container), "")
+    end
+    if mutableHandlePlace(builder.borrowed, container)
+      let place = expressionAddress(edit builder, container)
+      return ChangedContainer(place, place.operand)
+    end
+    let owned = ownedExpression(edit builder, container)
+    let slot = LlvmValue(valueType, spillValue(edit builder, owned))
+    trackSlot(edit builder, slot, true)
+    return ChangedContainer(slot, slot.operand)
+  end
+
+  -- Pool handles (`kind == 6`) point directly to their block without an indirection cell.
+  -- Keep unique private-block mutations zero-call fast by checking `flags & 4 == 0` BEFORE
+  -- reading `ownerCount`, and route shared or multi-owner detaches to `@spur_runtime_pool_cow`.
+  private function detachedPool(edit builder: LlvmBuilder, container: ChangedContainer) returns LlvmValue effects [alloc]
+  do
+    let valueType = container.value.valueType
+    requestDeclaration(edit builder, "i64 @runtime_core_require_block(i64, i64)")
+    requestDeclaration(edit builder, "i64 @spur_runtime_pool_cow(i64)")
+    let shared = loadValue(edit builder, container.value)
+    let outputSlot = allocateSlot(edit builder, "i64")
+    instruction(edit builder, "store i64 0, ptr " + outputSlot)
+    let block = emitInvocation(edit builder, "i64", "runtime_core_require_block(i64 " + shared + ", i64 6)")
+    let validBlock = registerValue(edit builder, "icmp ne i64 " + block + ", 0")
+    let checkFlagsLabel = freshName(edit builder)
+    let checkCountLabel = freshName(edit builder)
+    let uniqueLabel = freshName(edit builder)
+    let slowCowLabel = freshName(edit builder)
+    let finishLabel = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + validBlock + ", label %" + checkFlagsLabel + ", label %" + finishLabel)
+    openBlock(edit builder, checkFlagsLabel)
+    let blockAddress = registerValue(edit builder, "inttoptr i64 " + block + " to ptr")
+    let flagsAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + blockAddress + ", i64 46")
+    let flagsByte = registerValue(edit builder, "load atomic i8, ptr " + flagsAddress + " monotonic, align 1")
+    let sharedMask = registerValue(edit builder, "and i8 " + flagsByte + ", 4")
+    let privateBlock = registerValue(edit builder, "icmp eq i8 " + sharedMask + ", 0")
+    finishBlock(edit builder, "br i1 " + privateBlock + ", label %" + checkCountLabel + ", label %" + slowCowLabel)
+    openBlock(edit builder, checkCountLabel)
+    let countAddress = registerValue(edit builder, "getelementptr inbounds i8, ptr " + blockAddress + ", i64 40")
+    let ownerCount = registerValue(edit builder, "load i32, ptr " + countAddress + ", align 4")
+    let singleOwner = registerValue(edit builder, "icmp eq i32 " + ownerCount + ", 1")
+    finishBlock(edit builder, "br i1 " + singleOwner + ", label %" + uniqueLabel + ", label %" + slowCowLabel)
+    openBlock(edit builder, uniqueLabel)
+    instruction(edit builder, "store i64 " + shared + ", ptr " + outputSlot)
+    jumpTo(edit builder, finishLabel)
+    openBlock(edit builder, slowCowLabel)
+    let cowHandle = emitInvocation(edit builder, "i64", "spur_runtime_pool_cow(i64 " + shared + ")")
+    instruction(edit builder, "store i64 " + cowHandle + ", ptr " + outputSlot)
+    jumpTo(edit builder, finishLabel)
+    openBlock(edit builder, finishLabel)
+    let detached = loadValue(edit builder, LlvmValue(valueType, outputSlot))
+    let failed = registerValue(edit builder, "icmp eq i64 " + detached + ", 0")
+    let kept = registerValue(edit builder, "select i1 " + failed + ", i64 " + shared + ", i64 " + detached)
+    storeValue(edit builder, container.address, LlvmValue(valueType, kept))
+    return LlvmValue(valueType, detached)
+  end
+
+  -- Detaches the container from its other owners and puts the handle to write through back into its
+  -- slot. Call this last: an argument may share the container, or change what the slot holds. A
+  -- failed call leaves the slot as it was, and the write then reports the trap.
+  function detachedContainer(edit builder: LlvmBuilder, container: ChangedContainer) returns LlvmValue effects [alloc]
+  do
+    if container.address == ""
+      return container.value
+    end
+    let valueType = container.value.valueType
+    let kind = ir::ownership_plan::containerOfType(valueType)
+    if kind == ir::ownership_plan::ContainerPool
+      return detachedPool(edit builder, container)
+    end
+    let symbol = ir::ownership_plan::containerCowSymbol(kind)
+    requestDeclaration(edit builder, "i64 @" + symbol + "(i64)")
+    let shared = loadValue(edit builder, container.value)
+    let detached = emitInvocation(edit builder, "i64", symbol + "(i64 " + shared + ")")
+    let failed = registerValue(edit builder, "icmp eq i64 " + detached + ", 0")
+    let kept = registerValue(edit builder, "select i1 " + failed + ", i64 " + shared + ", i64 " + detached)
+    storeValue(edit builder, container.address, LlvmValue(valueType, kept))
+    return LlvmValue(valueType, detached)
+  end
+
+  function destructiveMatchBody(scrutinee: MirExpression, body: MirSeq<MirStatement>) returns Option<MirSeq<MirStatement>>
+    effects [alloc]
+  do
+    match scrutinee.valueType
+      case MirTypeChoice(_)
+        match scrutinee.kind
+          case MirExpressionLocal(scrutineeName)
+            match body
+              case MirCons(head, tail)
+                match unbox(head)
+                  case MirAssign(place, value)
+                    match place
+                      case PlaceLocal(targetName, targetType)
+                        match value.kind
+                          case MirExpressionZero
+                            if targetName == scrutineeName and targetType == scrutinee.valueType
+                              return Some(unbox(tail))
+                            end
+                          else
+                        end
+                      else
+                    end
+                  else
+                end
+              case MirNil
+            end
+          else
+        end
+      else
+    end
+    return None
+  end
+
+  function patternBindsField(fieldName: String, bindings: MirSeq<MirBinding>) returns Bool effects [alloc]
+  do
+    var cursor = bindings
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let binding = unbox(head)
+          if binding.field == fieldName and not ir::memory_operations::isGhostBinding(binding.local)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function allFieldsBound(fields: MirSeq<MirField>, bindings: MirSeq<MirBinding>) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return true
+        case MirCons(head, tail)
+          if not patternBindsField(unbox(head).name, bindings)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function movedLocalRest(
+    source: MirExpression,
+    valueType: MirType,
+    statements: MirSeq<MirStatement>
+  ) returns Option<MirSeq<MirStatement>>
+    effects [alloc]
+  do
+    match source.kind
+      case MirExpressionLocal(sourceName)
+        match statements
+          case MirCons(head, tail)
+            match unbox(head)
+              case MirDrop(place)
+                match place
+                  case PlaceLocal(droppedName, droppedType)
+                    if droppedName == sourceName and droppedType == valueType
+                      return Some(unbox(tail))
+                    end
+                  else
+                end
+              else
+            end
+          case MirNil
+        end
+      else
+    end
+    return None
+  end
+
+  record PatternBindTarget
+    address: LlvmValue
+    destructive: Bool
+  end
+
+  function tryMoveLocal(edit builder: LlvmBuilder, targetName: String, source: MirExpression) returns Bool effects [alloc]
+  do
+    match source.kind
+      case MirExpressionLocal(sourceName)
+        if sourceName == targetName or util::text_index::textPosition(builder.borrowed, sourceName) >= 0
+          return false
+        end
+        let sourceAddress = LlvmValue(source.valueType, localAddress(edit builder, sourceName))
+        if not ownsAddress(builder, sourceAddress.operand)
+          return false
+        end
+        let moved = loadValue(edit builder, sourceAddress)
+        let spelling = backends::llvm::abi::llvmTypeForModule(builder.module, source.valueType)
+        let slotAddress = allocateSlot(edit builder, spelling)
+        bindSlot(edit builder, targetName, slotAddress)
+        let slot = LlvmValue(source.valueType, slotAddress)
+        trackSlot(edit builder, slot, true)
+        storeValue(edit builder, slotAddress, LlvmValue(source.valueType, moved))
+        let cleared = clearSlot(builder.module, sourceAddress)
+        instruction(edit builder, cleared)
+        return true
+      else
+        return false
+    end
+    return false
+  end
+end

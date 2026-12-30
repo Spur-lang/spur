@@ -1,0 +1,395 @@
+namespace pkg.toml_manifest
+  use util::text
+
+  -- Section-preserving surgical patching for `spur.toml` and JSON serialization
+  -- of `[dependencies]` metadata for registry publishing.
+  private function isAsciiLineSpace(byte: Int) returns Bool
+  do
+    return byte == 32 or byte == 9 or byte == 13 or byte == 10
+  end
+
+  private function trimAsciiLine(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var startOffset = 0
+    while startOffset < total and isAsciiLineSpace(byteAt(text, startOffset))
+      startOffset = startOffset + 1
+    end
+    var endOffset = total
+    while endOffset > startOffset and isAsciiLineSpace(byteAt(text, endOffset - 1))
+      endOffset = endOffset - 1
+    end
+    return stringSlice(text, startOffset, endOffset)
+  end
+
+  function escapeTomlBasicString(value: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    for index in 0..stringLength(value)
+      let byte = byteAt(value, index)
+      if byte == 92
+        bytesAppend(edit output, bytesFromString("\\\\"))
+      else if byte == 34
+        bytesAppend(edit output, bytesFromString("\\\""))
+      else if byte == 10
+        bytesAppend(edit output, bytesFromString("\\n"))
+      else if byte == 13
+        bytesAppend(edit output, bytesFromString("\\r"))
+      else if byte == 9
+        bytesAppend(edit output, bytesFromString("\\t"))
+      else
+        bytesPush(edit output, byte as UInt8)
+      end
+    end
+    return bytesToString(output)
+  end
+
+  function formatDependencyLine(dependency: ManifestDependency) returns String effects [alloc]
+  do
+    if dependency.gitUrl == "" and dependency.localPath == ""
+      return dependency.name + " = \"" + escapeTomlBasicString(dependency.versionRange) + "\""
+    end
+    var fields: List<String> = listNew()
+    if dependency.versionRange != ""
+      listPush(edit fields, "version = \"" + escapeTomlBasicString(dependency.versionRange) + "\"")
+    end
+    if dependency.gitUrl != ""
+      listPush(edit fields, "git = \"" + escapeTomlBasicString(dependency.gitUrl) + "\"")
+    end
+    if dependency.localPath != ""
+      listPush(edit fields, "path = \"" + escapeTomlBasicString(dependency.localPath) + "\"")
+    end
+    return dependency.name + " = { " + joinText(fields, ", ") + " }"
+  end
+
+  function serializeDependenciesJson(dependencies: List<ManifestDependency>) returns String effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var ranges: List<String> = listNew()
+    for index in 0..listLength(dependencies)
+      let item = listGet(dependencies, index)
+      if not item.isDevelopment and item.versionRange != ""
+        listPush(edit names, item.name)
+        listPush(edit ranges, item.versionRange)
+      end
+    end
+    let order = sortIndicesByText(names)
+    var pairs: List<String> = listNew()
+    for index in 0..listLength(order)
+      let orderedIndex = listGet(order, index)
+      let packageName = listGet(names, orderedIndex)
+      let requirement = listGet(ranges, orderedIndex)
+      listPush(edit pairs, "\"" + escapeTomlBasicString(packageName) + "\":\"" + escapeTomlBasicString(requirement) + "\"")
+    end
+    return "{" + joinText(pairs, ",") + "}"
+  end
+
+  private function splitManifestLines(rawToml: String) returns List<String> effects [alloc]
+  do
+    if rawToml == ""
+      return listNew()
+    end
+    let rawLines = splitText(rawToml, "\n")
+    let count = listLength(rawLines)
+    let limit = if endsWith(rawToml, "\n") and count > 0 and listGet(rawLines, count - 1) == ""
+      count - 1
+    else
+      count
+    end
+    var lines: List<String> = listNew()
+    for index in 0..limit
+      listPush(edit lines, listGet(rawLines, index))
+    end
+    return lines
+  end
+
+  private function countByteRun(line: String, startOffset: Int, targetByte: Int) returns Int
+  do
+    let total = stringLength(line)
+    var offset = startOffset
+    while offset < total and byteAt(line, offset) == targetByte
+      offset = offset + 1
+    end
+    return offset - startOffset
+  end
+
+  private function skipSingleLineString(line: String, startOffset: Int, quoteByte: Int) returns Int
+  do
+    let total = stringLength(line)
+    var offset = startOffset + 1
+    while offset < total
+      let byte = byteAt(line, offset)
+      if quoteByte == 34 and byte == 92
+        offset = offset + 2
+      else if byte == quoteByte
+        return offset + 1
+      else
+        offset = offset + 1
+      end
+    end
+    return offset
+  end
+
+  -- Multiline TOML string state across lines: 0 normal, 1 inside `"""`, 2 inside `'''`.
+  private function advanceMultilineState(line: String, initialState: Int) returns Int
+  do
+    let total = stringLength(line)
+    var state = initialState
+    var offset = 0
+    while offset < total
+      let byte = byteAt(line, offset)
+      if state == 1 and byte == 92
+        offset = offset + 2
+      else if state == 1 and byte == 34 and countByteRun(line, offset, 34) >= 3
+        offset = offset + min(countByteRun(line, offset, 34), 5)
+        state = 0
+      else if state == 2 and byte == 39 and countByteRun(line, offset, 39) >= 3
+        offset = offset + min(countByteRun(line, offset, 39), 5)
+        state = 0
+      else if state == 0 and byte == 35
+        return 0
+      else if state == 0 and (byte == 34 or byte == 39)
+        if countByteRun(line, offset, byte) >= 3
+          if byte == 34
+            state = 1
+          else
+            state = 2
+          end
+          offset = offset + 3
+        else
+          offset = skipSingleLineString(line, offset, byte)
+        end
+      else
+        offset = offset + 1
+      end
+    end
+    return state
+  end
+
+  private function parseSectionHeader(line: String) returns Option<String> effects [alloc]
+  do
+    let trimmed = trimAsciiLine(line)
+    let total = stringLength(trimmed)
+    if total < 2 or byteAt(trimmed, 0) != 91
+      return None
+    end
+    if startsWith(trimmed, "[[")
+      return Some("[[array]]")
+    end
+    var inDoubleQuote = false
+    var inSingleQuote = false
+    for index in 1..total
+      let byte = byteAt(trimmed, index)
+      if byte == 34 and not inSingleQuote
+        inDoubleQuote = not inDoubleQuote
+      else if byte == 39 and not inDoubleQuote
+        inSingleQuote = not inSingleQuote
+      else if not inDoubleQuote and not inSingleQuote
+        if byte == 35
+          return None
+        end
+        if byte == 93
+          return Some(trimAsciiLine(stringSlice(trimmed, 1, index)))
+        end
+      end
+    end
+    return None
+  end
+
+  private function extractAssignmentKey(line: String) returns Option<String> effects [alloc]
+  do
+    let trimmed = trimAsciiLine(line)
+    let total = stringLength(trimmed)
+    if total == 0 or byteAt(trimmed, 0) == 35 or byteAt(trimmed, 0) == 91
+      return None
+    end
+    var inDoubleQuote = false
+    var inSingleQuote = false
+    var escaped = false
+    for index in 0..total
+      let byte = byteAt(trimmed, index)
+      if escaped
+        escaped = false
+      else if inDoubleQuote and byte == 92
+        escaped = true
+      else if byte == 34 and not inSingleQuote
+        inDoubleQuote = not inDoubleQuote
+      else if byte == 39 and not inDoubleQuote
+        inSingleQuote = not inSingleQuote
+      else if not inDoubleQuote and not inSingleQuote
+        if byte == 35
+          return None
+        end
+        if byte == 61
+          let rawKey = trimAsciiLine(stringSlice(trimmed, 0, index))
+          let keyLength = stringLength(rawKey)
+          if keyLength >= 2
+            let firstByte = byteAt(rawKey, 0)
+            let lastByte = byteAt(rawKey, keyLength - 1)
+            if firstByte == 34 and lastByte == 34 or firstByte == 39 and lastByte == 39
+              return Some(stringSlice(rawKey, 1, keyLength - 1))
+            end
+          end
+          return Some(rawKey)
+        end
+      end
+    end
+    return None
+  end
+
+  private record RemovalTarget
+    sectionName: String
+    packageName: String
+    removeDirectKey: Bool
+  end
+
+  private function removeMatchingLines(lines: List<String>, target: RemovalTarget) returns List<String> effects [alloc]
+  do
+    let nestedHeader = target.sectionName + "." + target.packageName
+    var kept: List<String> = listNew()
+    var currentSection = ""
+    var skipNested = false
+    var skipMultilineValue = false
+    var multilineState = 0
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      let nextState = advanceMultilineState(line, multilineState)
+      if multilineState != 0
+        if not skipNested and not skipMultilineValue
+          listPush(edit kept, line)
+        end
+        if nextState == 0
+          skipMultilineValue = false
+        end
+        multilineState = nextState
+        continue
+      end
+      match parseSectionHeader(line)
+        case Some(header)
+          currentSection = header
+          skipMultilineValue = false
+          skipNested = header == nestedHeader
+          if not skipNested
+            listPush(edit kept, line)
+          end
+        case None
+          if skipNested
+          else if target.removeDirectKey and currentSection == target.sectionName and extractAssignmentKey(line) == Some(target.packageName)
+            skipMultilineValue = nextState != 0
+          else
+            listPush(edit kept, line)
+          end
+      end
+      multilineState = nextState
+    end
+    return kept
+  end
+
+  function patchSpurTomlUpsertDependency(rawToml: String, dependency: ManifestDependency) returns String effects [alloc]
+  do
+    let targetSection = if dependency.isDevelopment
+      "dev-dependencies"
+    else
+      "dependencies"
+    end
+    let otherSection = if dependency.isDevelopment
+      "dependencies"
+    else
+      "dev-dependencies"
+    end
+    let withoutOther = removeMatchingLines(splitManifestLines(rawToml), RemovalTarget(otherSection, dependency.name, true))
+    let cleaned = removeMatchingLines(withoutOther, RemovalTarget(targetSection, dependency.name, false))
+    let formattedLine = formatDependencyLine(dependency)
+    var updated: List<String> = listNew()
+    var currentSection = ""
+    var sectionFound = false
+    var replaced = false
+    var insertAfterIndex = -1
+    var multilineState = 0
+    var skipMultilineValue = false
+    for index in 0..listLength(cleaned)
+      let line = listGet(cleaned, index)
+      let nextState = advanceMultilineState(line, multilineState)
+      if multilineState != 0
+        if not skipMultilineValue
+          listPush(edit updated, line)
+          if currentSection == targetSection
+            insertAfterIndex = listLength(updated) - 1
+          end
+        end
+        if nextState == 0
+          skipMultilineValue = false
+        end
+        multilineState = nextState
+        continue
+      end
+      match parseSectionHeader(line)
+        case Some(header)
+          currentSection = header
+          skipMultilineValue = false
+          if header == targetSection
+            sectionFound = true
+            insertAfterIndex = listLength(updated)
+          end
+          listPush(edit updated, line)
+        case None
+          if currentSection == targetSection and not replaced and extractAssignmentKey(line) == Some(dependency.name)
+            listPush(edit updated, formattedLine)
+            replaced = true
+            insertAfterIndex = listLength(updated) - 1
+            skipMultilineValue = nextState != 0
+          else
+            listPush(edit updated, line)
+            if currentSection == targetSection and trimAsciiLine(line) != ""
+              insertAfterIndex = listLength(updated) - 1
+            end
+          end
+      end
+      multilineState = nextState
+    end
+    if sectionFound and not replaced
+      var inserted: List<String> = listNew()
+      for index in 0..listLength(updated)
+        listPush(edit inserted, listGet(updated, index))
+        if index == insertAfterIndex
+          listPush(edit inserted, formattedLine)
+        end
+      end
+      return joinText(inserted, "\n") + "\n"
+    end
+    if not sectionFound
+      if listLength(updated) > 0 and trimAsciiLine(listGet(updated, listLength(updated) - 1)) != ""
+        listPush(edit updated, "")
+      end
+      listPush(edit updated, "[" + targetSection + "]")
+      listPush(edit updated, formattedLine)
+    end
+    return joinText(updated, "\n") + "\n"
+  end
+
+  function patchSpurTomlRemoveDependency(rawToml: String, packageName: String) returns String effects [alloc]
+  do
+    let afterNormal = removeMatchingLines(splitManifestLines(rawToml), RemovalTarget("dependencies", packageName, true))
+    let afterAll = removeMatchingLines(afterNormal, RemovalTarget("dev-dependencies", packageName, true))
+    if listLength(afterAll) == 0
+      return ""
+    end
+    return joinText(afterAll, "\n") + "\n"
+  end
+
+  function validatedPatchUpsertDependency(rawToml: String, dependency: ManifestDependency) returns Result<String, String>
+    effects [alloc]
+  do
+    let patched = patchSpurTomlUpsertDependency(rawToml, dependency)
+    let _ = try parseSpurTomlManifest(patched)
+    return Ok(patched)
+  end
+
+  function validatedPatchRemoveDependency(rawToml: String, packageName: String) returns Result<String, String>
+    effects [alloc]
+  do
+    let patched = patchSpurTomlRemoveDependency(rawToml, packageName)
+    let _ = try parseSpurTomlManifest(patched)
+    return Ok(patched)
+  end
+end

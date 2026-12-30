@@ -1,0 +1,422 @@
+namespace util.text
+  use kernels::utf8
+
+  -- Shared text, UTF-8, and sorted-list utilities (all `<= 3` params, `effects none` or `[alloc]`).
+  record ByteRange
+    startOffset: Int
+    endOffset: Int
+  end
+
+  function byteAt(text: String, index: Int) returns Int
+  do
+    if index < 0 or index >= stringLength(text)
+      return -1
+    end
+    return stringByteAt(text, index)
+  end
+
+  function unsignedText(value: UInt128) returns String effects [alloc]
+  do
+    if value == 0
+      return "0"
+    end
+    var digits = bytesNew()
+    var remaining = value
+    while remaining > 0
+      let digit = (remaining % 10) as Int
+      bytesPush(edit digits, (48 + digit) as UInt8)
+      remaining = remaining / 10
+    end
+    var out = bytesNew()
+    var index = bytesLength(digits) - 1
+    while index >= 0
+      bytesPush(edit out, bytesGet(digits, index))
+      index = index - 1
+    end
+    return bytesToString(out)
+  end
+
+  function integerText(value: Int) returns String effects [alloc]
+  do
+    if value >= 0
+      return unsignedText(value as UInt128)
+    end
+    if value == -9223372036854775807 - 1
+      return "-9223372036854775808"
+    end
+    return "-" + unsignedText((0 - value) as UInt128)
+  end
+
+  function hexDigitChar(nibble: Int) returns String effects [alloc]
+  do
+    let table = "0123456789abcdef"
+    let digit = nibble & 15
+    return stringSlice(table, digit, digit + 1)
+  end
+
+  -- Rust `{:x}` of `value >= 0`: lowercase hex without leading zeros (`"0"` for 0).
+  function hexText(value: Int) returns String effects [alloc]
+  do
+    var out = hexDigitChar(value)
+    var remaining = value / 16
+    while remaining > 0
+      out = hexDigitChar(remaining) + out
+      remaining = remaining / 16
+    end
+    return out
+  end
+
+  function repeatText(text: String, count: Int) returns String effects [alloc]
+  do
+    if count <= 0 or stringLength(text) == 0
+      return ""
+    end
+    if count == 1
+      return text
+    end
+    var out = bytesNew()
+    let fragment = bytesFromString(text)
+    for index in 0..count
+      bytesAppend(edit out, fragment)
+    end
+    return bytesToString(out)
+  end
+
+  function matchAt(text: String, offset: Int, pattern: String) returns Bool
+  do
+    let textLength = stringLength(text)
+    let patternLength = stringLength(pattern)
+    if offset < 0 or offset > textLength - patternLength
+      return false
+    end
+    if patternLength == 0
+      return true
+    end
+    if textLength > 7 and patternLength > 7
+      let textView = asStrSlice(text)
+      let patternView = asStrSlice(pattern)
+      for index in 0..patternLength
+        if strSliceByteAt(textView, offset + index) != strSliceByteAt(patternView, index)
+          return false
+        end
+      end
+      return true
+    end
+    for index in 0..patternLength
+      if stringByteAt(text, offset + index) != stringByteAt(pattern, index)
+        return false
+      end
+    end
+    return true
+  end
+
+  function startsWith(text: String, prefix: String) returns Bool
+  do
+    return matchAt(text, 0, prefix)
+  end
+
+  function endsWith(text: String, suffix: String) returns Bool
+  do
+    let textLength = stringLength(text)
+    let suffixLength = stringLength(suffix)
+    if suffixLength > textLength
+      return false
+    end
+    return matchAt(text, textLength - suffixLength, suffix)
+  end
+
+  function hasByte(text: String, byte: Int) returns Bool
+  do
+    let length = stringLength(text)
+    if length > 7
+      let view = asStrSlice(text)
+      for index in 0..length
+        if strSliceByteAt(view, index) == byte
+          return true
+        end
+      end
+      return false
+    end
+    for index in 0..length
+      if stringByteAt(text, index) == byte
+        return true
+      end
+    end
+    return false
+  end
+
+  function containsText(text: String, needle: String) returns Bool
+  do
+    let textLength = stringLength(text)
+    let needleLength = stringLength(needle)
+    if needleLength == 0
+      return true
+    end
+    if needleLength > textLength
+      return false
+    end
+    let firstByte = stringByteAt(needle, 0)
+    if needleLength == 1
+      return hasByte(text, firstByte)
+    end
+    let limit = textLength - needleLength + 1
+    if textLength > 7
+      let textView = asStrSlice(text)
+      for index in 0..limit
+        if strSliceByteAt(textView, index) == firstByte and matchAt(text, index, needle)
+          return true
+        end
+      end
+      return false
+    end
+    for index in 0..limit
+      if stringByteAt(text, index) == firstByte and matchAt(text, index, needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  function asciiLower(text: String) returns String effects [alloc]
+  do
+    let length = stringLength(text)
+    var out = bytesNew()
+    for index in 0..length
+      let byte = stringByteAt(text, index)
+      if byte >= 65 and byte <= 90
+        bytesPush(edit out, (byte + 32) as UInt8)
+      else
+        bytesPush(edit out, byte as UInt8)
+      end
+    end
+    return bytesToString(out)
+  end
+
+  -- Split ASCII-delimited string safely on byte boundaries (never splits multi-byte UTF-8).
+  function splitText(text: String, separator: String) returns List<String> effects [alloc]
+  do
+    var out: List<String> = listNew()
+    let textLength = stringLength(text)
+    let separatorLength = stringLength(separator)
+    if separatorLength == 0
+      listPush(edit out, text)
+      return out
+    end
+    let firstByte = stringByteAt(separator, 0)
+    var start = 0
+    var index = 0
+    while index <= textLength - separatorLength
+      if stringByteAt(text, index) == firstByte and (separatorLength == 1 or matchAt(text, index, separator))
+        listPush(edit out, stringSlice(text, start, index))
+        index = index + separatorLength
+        start = index
+      else
+        index = index + 1
+      end
+    end
+    listPush(edit out, stringSlice(text, start, textLength))
+    return out
+  end
+
+  function joinText(parts: List<String>, separator: String) returns String effects [alloc]
+  do
+    let count = listLength(parts)
+    if count == 0
+      return ""
+    end
+    if count == 1
+      return listGet(parts, 0)
+    end
+    var out = bytesNew()
+    let divider = bytesFromString(separator)
+    for index in 0..count
+      if index > 0
+        bytesAppend(edit out, divider)
+      end
+      bytesAppend(edit out, bytesFromString(listGet(parts, index)))
+    end
+    return bytesToString(out)
+  end
+
+  -- Space-separated words into a List<String> (compact replacement for missing list literals).
+  function words(text: String) returns List<String> effects [alloc]
+  do
+    var out: List<String> = listNew()
+    let length = stringLength(text)
+    var index = 0
+    while index < length
+      while index < length and stringByteAt(text, index) == 32
+        index = index + 1
+      end
+      let start = index
+      while index < length and stringByteAt(text, index) != 32
+        index = index + 1
+      end
+      if index > start
+        listPush(edit out, stringSlice(text, start, index))
+      end
+    end
+    return out
+  end
+
+  -- First index of `target` in `items` (`0..listLength(items) - 1`), or -1 when absent.
+  function listIndexOf(items: List<String>, target: String) returns Int
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return index
+      end
+    end
+    return -1
+  end
+
+  function listHas(items: List<String>, needle: String) returns Bool
+  do
+    return listIndexOf(items, needle) >= 0
+  end
+
+  function insertSortedUnique(edit items: List<String>, value: String) effects [alloc]
+  do
+    let count = listLength(items)
+    var position = count
+    for index in 0..count
+      let current = listGet(items, index)
+      if current == value
+        return
+      end
+      if value < current
+        position = index
+        break
+      end
+    end
+    listPush(edit items, value)
+    var slot = count
+    while slot > position
+      let updatedValue = listGet(items, slot - 1)
+      listSet(edit items, slot, updatedValue)
+      slot = slot - 1
+    end
+    listSet(edit items, position, value)
+  end
+
+  function sortIndicesByText(keys: List<String>) returns List<Int> effects [alloc]
+  do
+    let count = listLength(keys)
+    var order: List<Int> = listNew()
+    for index in 0..count
+      listPush(edit order, index)
+    end
+    for next in 1..count
+      let candidate = listGet(order, next)
+      let key = listGet(keys, candidate)
+      var slot = next
+      while slot > 0
+        let previousIndex = listGet(order, slot - 1)
+        let previousKey = listGet(keys, previousIndex)
+        if previousKey < key or previousKey == key and previousIndex < candidate
+          break
+        end
+        listSet(edit order, slot, previousIndex)
+        slot = slot - 1
+      end
+      listSet(edit order, slot, candidate)
+    end
+    return order
+  end
+
+  function bomWidth(text: String) returns Int
+  do
+    if stringLength(text) < 3
+      return 0
+    end
+    if stringByteAt(text, 0) == 239 and stringByteAt(text, 1) == 187 and stringByteAt(text, 2) == 191
+      return 3
+    end
+    return 0
+  end
+
+  -- Strict UTF-8 sequence width at byte `index` (returns 0 if out of range or malformed).
+  function utf8Width(text: String, index: Int) returns Int
+  do
+    let length = stringLength(text)
+    if index < 0 or index >= length
+      return 0
+    end
+    let firstByte = stringByteAt(text, index)
+    let width = leadByteLength(firstByte)
+    if width == 1
+      return 1
+    end
+    if width == 2 and length - index >= 2 and validUtf8_2(firstByte, byteAt(text, index + 1))
+      return 2
+    end
+    if width == 3 and length - index >= 3 and validUtf8_3(Utf8Bytes3(firstByte, byteAt(text, index + 1), byteAt(text, index + 2)))
+      return 3
+    end
+    if width == 4 and length - index >= 4 and validUtf8_4(Utf8Bytes4(
+      firstByte: firstByte,
+      secondByte: byteAt(text, index + 1),
+      thirdByte: byteAt(text, index + 2),
+      fourthByte: byteAt(text, index + 3),
+    ))
+      return 4
+    end
+    return 0
+  end
+
+  function utf8Step(text: String, index: Int) returns Int
+  do
+    let width = utf8Width(text, index)
+    if width > 0
+      return width
+    end
+    return 1
+  end
+
+  function codePointAt(text: String, index: Int) returns Int
+  do
+    let width = utf8Width(text, index)
+    if width == 1
+      return byteAt(text, index)
+    end
+    if width == 2
+      return decodeUtf8_2(byteAt(text, index), byteAt(text, index + 1))
+    end
+    if width == 3
+      return decodeUtf8_3(Utf8Bytes3(byteAt(text, index), byteAt(text, index + 1), byteAt(text, index + 2)))
+    end
+    if width == 4
+      return decodeUtf8_4(Utf8Bytes4(
+        firstByte: byteAt(text, index),
+        secondByte: byteAt(text, index + 1),
+        thirdByte: byteAt(text, index + 2),
+        fourthByte: byteAt(text, index + 3),
+      ))
+    end
+    return -1
+  end
+
+  function codePointCountIn(text: String, span: ByteRange) returns Int
+  do
+    let length = stringLength(text)
+    var startOffset = span.startOffset
+    var endOffset = span.endOffset
+    if startOffset < 0
+      startOffset = 0
+    end
+    if endOffset > length
+      endOffset = length
+    end
+    if startOffset >= endOffset
+      return 0
+    end
+    var count = 0
+    for index in startOffset..endOffset
+      let byte = stringByteAt(text, index)
+      if not isContinuation(byte)
+        count = count + 1
+      end
+    end
+    return count
+  end
+end

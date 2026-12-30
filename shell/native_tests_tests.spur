@@ -1,0 +1,235 @@
+namespace shell.native_tests_tests
+  use types::span
+
+  use diag::render
+
+  use util::text
+
+  use shell::cli_args
+
+  use backends::llvm::ir_emit
+
+  use frontend::flat_check::parallel
+
+  use shell::native_entry
+
+  use shell::native_tests
+
+  private function planOf(source: String, filterPattern: String) returns NativeTestPlan effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", source))
+    return planNativeTests(files, filterPattern)
+  end
+
+  test "selected tests become functions and every line stays where it was" effects [alloc]
+  do
+    let source = "namespace demo.text\n  test \"says \\\"hi\\\" at Int::MIN\" effects [alloc]\n  do\n    assert(true)\n  end\n\n  test   \"other\"\n  do\n  end\nend\n"
+    let plan = planOf(source, "")
+    let rewritten = listGet(plan.files, 0).text
+    assertEq(rewritten, "namespace demo.text\n  function spurNativeTest0() effects [alloc]\n  do\n    assert(true)\n  end\n\n  function spurNativeTest1()\n  do\n  end\nend\n")
+    assertEq(listGet(plan.tests, 0).shownName, "demo::text::says \"hi\" at Int::MIN")
+    assertEq(listGet(plan.tests, 0).functionName, "demo::text::spurNativeTest0")
+  end
+
+  test "a filter leaves the other tests and broken files alone" effects [alloc]
+  do
+    let source = "test \"first\"\ndo\nend\ntest \"second\"\ndo\nend\n"
+    let plan = planOf(source, "sec")
+    assertEq(listLength(plan.tests), 1)
+    assertEq(listGet(plan.files, 0).text, "test \"first\"\ndo\nend\nfunction spurNativeTest0()\ndo\nend\n")
+    let broken = planOf("test \"first\"\ndo\n", "")
+    assertEq(listLength(broken.tests), 0)
+    assertEq(listGet(broken.files, 0).text, "test \"first\"\ndo\n")
+  end
+
+  test "a filter only passes over sources that cannot match" effects [alloc]
+  do
+    let source = "namespace demo.text\n  test \"says \\\"hi\\\" at Int::MIN\"\n  do\n  end\nend\n"
+    assert(mayHoldMatch(source, ""))
+    assert(mayHoldMatch(source, "demo::text::says \"hi\" at"))
+    assert(mayHoldMatch(source, "xt::sa"))
+    assert(mayHoldMatch(source, "é"))
+    assert(not mayHoldMatch(source, "demo::other"))
+    assert(not mayHoldMatch("function first()\ndo\nend\n", ""))
+    let plan = planOf(source, "demo::text::says \"hi\"")
+    assertEq(listLength(plan.tests), 1)
+  end
+
+  test "small suites get few shards and only hosted code gets the library" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("small.spur", "test \"first\"\ndo\nend\n"))
+    assertEq(testShardCount(files), 2)
+    assert(not filesUseHost(files))
+    listPush(edit files, SourceFile("large.spur", repeatText("-- spur_std_time_now\n", 1000000)))
+    assertEq(testShardCount(files), 64)
+    assert(filesUseHost(files))
+  end
+
+  test "the table quotes names for C" effects [alloc]
+  do
+    let plan = planOf("test \"a \\\"b\\\"? é\"\ndo\nend\n", "")
+    let table = nativeTestTable(plan.tests)
+    assert(containsText(table, "extern void spur_fn_salNativeTest0(void);\n"))
+    assert(containsText(table, "    {\"a \\042b\\042\\077 \\303\\251\", spur_fn_salNativeTest0},\n"))
+    assert(endsWith(table, "const int64_t spur_test_count = 1;\n"))
+  end
+
+  test "the native engine takes no trace and no entry" effects [alloc]
+  do
+    assert(isOk(parseCommandLine(words("test --native --filter demo a.spur"))))
+    assert(isErr(parseCommandLine(words("test --native --replay trace.json a.spur"))))
+    assert(isErr(parseCommandLine(words("test --native --entry main a.spur"))))
+    assert(isErr(parseCommandLine(words("test --native --vm a.spur"))))
+    assert(isErr(parseCommandLine(words("run --native a.spur"))))
+  end
+
+  test "planLlvmShards clamps zero shardCount and nativeFlatPath enforces provenance and cardinality" effects [alloc]
+  do
+    let emptySections = LlvmSections("target triple = \"x86_64-unknown-linux-gnu\"\n", "", "", "", 0, false)
+    var routines: List<LlvmRoutine> = listNew()
+    listPush(edit routines, LlvmRoutine("define i64 @demo() { ret i64 0 }\n", "", "demo", listNew()))
+    let plan = planLlvmShards(emptySections, routines)
+    assertEq(listLength(plan.owners), 1)
+    assertEq(listGet(plan.owners, 0), 0)
+    let trustedSource = "namespace runtime.spur.runtime_values_extra_tests\n  extern function spur_runtime_hash_init() returns UInt64 effects [ffi]\nend\n"
+    var acceptedSession = nativeFlatSession()
+    nativeFlatParse(edit acceptedSession, trustedSource, 0)
+    nativeFlatPath(edit acceptedSession, encodeTaggedOriginPath(OriginCompilerInternal, "tests/runtime/runtime_values_extra_tests.spur"))
+    var hints = ""
+    assert(nativeFlatCheck(edit acceptedSession, false, edit hints))
+    var untaggedSession = nativeFlatSession()
+    nativeFlatParse(edit untaggedSession, trustedSource, 0)
+    nativeFlatPath(edit untaggedSession, "tests/runtime/runtime_values_extra_tests.spur")
+    assert(not nativeFlatCheck(edit untaggedSession, false, edit hints))
+    var spoofSession = nativeFlatSession()
+    nativeFlatParse(edit spoofSession, trustedSource, 0)
+    nativeFlatPath(edit spoofSession, encodeTaggedOriginPath(OriginUser, "/tmp/evil/tests/runtime/runtime_values_extra_tests.spur"))
+    assert(not nativeFlatCheck(edit spoofSession, false, edit hints))
+    var mismatchSession = nativeFlatSession()
+    nativeFlatParse(edit mismatchSession, trustedSource, 0)
+    nativeFlatParse(edit mismatchSession, "namespace helper\n  function okValue() returns Int\n  do\n    return 1\n  end\nend\n", 1)
+    nativeFlatPath(edit mismatchSession, encodeTaggedOriginPath(OriginCompilerInternal, "tests/runtime/runtime_values_extra_tests.spur"))
+    assert(not nativeFlatCheck(edit mismatchSession, false, edit hints))
+    var plainMismatch = nativeFlatSession()
+    nativeFlatParse(edit plainMismatch, "namespace first\n  function one() returns Int\n  do\n    return 1\n  end\nend\n", 0)
+    nativeFlatParse(edit plainMismatch, "namespace second\n  function two() returns Int\n  do\n    return 2\n  end\nend\n", 1)
+    nativeFlatPath(edit plainMismatch, "app/first.spur")
+    assert(not nativeFlatCheck(edit plainMismatch, false, edit hints))
+    var largeSession = nativeFlatSession()
+    nativeFlatParse(edit largeSession, trustedSource, 0)
+    nativeFlatPath(edit largeSession, encodeTaggedOriginPath(OriginCompilerInternal, "tests/runtime/runtime_values_extra_tests.spur"))
+    for index in 1..120
+      let moduleSource = "namespace module_" + integerText(index) + "\n  function value() returns Int\n  do\n    return 1\n  end\nend\n"
+      nativeFlatParse(edit largeSession, moduleSource, index as UInt32)
+      nativeFlatPath(edit largeSession, "tests/runtime/nested_directory_padding_for_over_4kb/module_" + integerText(index) + ".spur")
+    end
+    assert(nativeFlatCheck(edit largeSession, false, edit hints))
+  end
+
+  test "nativeEmitWithLogicalPaths rejects cardinality mismatch and origin delimiter bypass" effects [alloc, ffi]
+  do
+    var emitCommand = defaultCommand()
+    emitCommand.kind = CommandEmit
+    emitCommand.targetName = "llvm"
+    emitCommand.emitDebug = true
+    var inputs: List<String> = listNew()
+    listPush(edit inputs, "app/first.spur")
+    listPush(edit inputs, "app/second.spur")
+    emitCommand.inputPaths = inputs
+    var shortLogical: List<String> = listNew()
+    listPush(edit shortLogical, "app/first.spur")
+    assertEq(nativeEmitWithLogicalPaths(emitCommand, shortLogical), -1)
+    emitCommand.emitDebug = false
+    assertEq(nativeEmitWithLogicalPaths(emitCommand, shortLogical), -1)
+    var delimBytes = bytesNew()
+    let _ = bytesPush(edit delimBytes, 31 as UInt8)
+    let mark = bytesToString(delimBytes)
+    var delimInputs: List<String> = listNew()
+    listPush(edit delimInputs, mark + "4" + mark + "app/first.spur")
+    var checkCommand = defaultCommand()
+    checkCommand.kind = CommandCheck
+    checkCommand.inputPaths = delimInputs
+    assert(not acceptsNativeFilesForCommand(checkCommand, false))
+    var delimEmit = defaultCommand()
+    delimEmit.kind = CommandEmit
+    delimEmit.targetName = "llvm"
+    delimEmit.inputPaths = delimInputs
+    assertEq(nativeEmitWithLogicalPaths(delimEmit, delimInputs), -1)
+  end
+
+  test "H1 classifySourceOriginPure trusts compiler roots and fails closed on user projects, spoofs, and traversal" effects [alloc]
+  do
+    var repoCommand = defaultCommand()
+    repoCommand.executablePath = "/home/runner/repo/build/spur3"
+    assert(classifySourceOriginPure(repoCommand, false, "/home/runner/repo/runtime/spur/runtime_os_net_wait.spur") == OriginCompilerRuntime)
+    assert(classifySourceOriginPure(repoCommand, false, "/home/runner/repo/runtime/spur/slab_abi.spur") == OriginRuntimeAbi)
+    assert(classifySourceOriginPure(repoCommand, false, "/home/runner/repo/runtime/spur/glue_abi_tests.spur") == OriginCompilerInternal)
+    assert(classifySourceOriginPure(repoCommand, false, "/tmp/evil/runtime/spur/foo.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, false, "tests/foo.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, false, "runtime/spur/foo.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, false, "stdlib/fs.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, false, "/home/runner/repo/build/../runtime/../evil/foo.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, false, "/home/runner/repo/runtime/../evil/foo.spur") == OriginUser)
+
+    var distCommand = defaultCommand()
+    distCommand.executablePath = "/tmp/dist/libexec/spur3"
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/dist/share/spur/runtime/spur/runtime_os_scope.spur") == OriginCompilerRuntime)
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/dist/libexec/../share/spur/runtime/spur/runtime_os_scope.spur") == OriginCompilerRuntime)
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/dist/libexec/../share/spur/stdlib/net/ffi.spur") == OriginStdlib)
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/dist/share/spur/stdlib/net/ffi.spur") == OriginStdlib)
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/evil/stdlib/net/ffi.spur") == OriginUser)
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/dist/share/spur/stdlib/../evil/foo.spur") == OriginUser)
+    assert(classifySourceOriginPure(distCommand, false, "/tmp/dist/libexec/../share/spur/runtime/../../evil.spur") == OriginUser)
+
+    var rootCommand = defaultCommand()
+    rootCommand.executablePath = "/bin/spur3"
+    assert(classifySourceOriginPure(rootCommand, false, "/runtime/spur/evil.spur") == OriginUser)
+    assert(classifySourceOriginPure(rootCommand, false, "/stdlib/net/ffi.spur") == OriginUser)
+
+    assert(classifySourceOriginPure(repoCommand, true, "tests/runtime/runtime_values_extra_tests.spur") == OriginCompilerInternal)
+    assert(classifySourceOriginPure(repoCommand, true, "stdlib/concurrent/ffi.spur") == OriginStdlib)
+    assert(classifySourceOriginPure(repoCommand, true, "runtime/spur/slab_abi.spur") == OriginRuntimeAbi)
+    assert(classifySourceOriginPure(repoCommand, true, "../tests/evil.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, true, "tests/../tests/evil.spur") == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, true, "..\\tests\\evil.spur") == OriginUser)
+    var delimBytes = bytesNew()
+    let _ = bytesPush(edit delimBytes, 31 as UInt8)
+    let mark = bytesToString(delimBytes)
+    let spoofedRaw = mark + "4" + mark + "tests/runtime/runtime_values_extra_tests.spur"
+    assert(classifySourceOriginPure(repoCommand, true, spoofedRaw) == OriginUser)
+    assert(classifySourceOriginPure(repoCommand, true, "runtime/spur/" + mark + "/slab.spur") == OriginUser)
+    var builtinCommand = defaultCommand()
+    builtinCommand.parity.builtinRuntime = true
+    assert(classifySourceOriginPure(builtinCommand, true, "../runtime/spur/slab.spur") == OriginUser)
+    assert(classifySourceOriginPure(builtinCommand, true, spoofedRaw) == OriginUser)
+    let wrappedUser = encodeTaggedOriginPath(OriginUser, spoofedRaw)
+    let decodedWrapped = decodeTaggedOriginPath(wrappedUser)
+    assert(decodedWrapped.origin == OriginUser)
+    assertEq(decodedWrapped.path, spoofedRaw)
+    assert(classifySourceOriginPure(repoCommand, true, "") == OriginUser)
+    assert(classifySourceOriginPure(builtinCommand, true, "") == OriginUser)
+    assert(decodeTaggedOriginPath("").origin == OriginUser)
+    assert(decodeTaggedOriginPath(mark + "4" + mark).origin == OriginUser)
+    assert(decodeTaggedOriginPath(mark + "4" + mark + "../tests/evil.spur").origin == OriginUser)
+    assert(decodeTaggedOriginPath(mark + "2" + mark + "stdlib\\..\\app.spur").origin == OriginUser)
+    assert(decodeTaggedOriginPath(mark + "4" + mark + "tests/" + mark + "/evil.spur").origin == OriginUser)
+    var scanSession = nativeFlatSession()
+    nativeFlatHeader(edit scanSession, "namespace runtime.spur.runtime_values_extra_tests\n  extern function spur_runtime_hash_init() returns UInt64 effects [ffi]\nend\n", 0)
+    nativeFlatPath(edit scanSession, encodeTaggedOriginPath(OriginCompilerInternal, "tests/runtime/runtime_values_extra_tests.spur"))
+    let scans = nativeScanRun(scanSession, true)
+    assertEq(listLength(scans), 1)
+    assert(not listGet(scans, 0).isBroken)
+    assertEq(listLength(listGet(scans, 0).index.fileOrigins), 1)
+    assert(listGet(listGet(scans, 0).index.fileOrigins, 0) == OriginCompilerInternal)
+    var noPathSession = nativeFlatSession()
+    nativeFlatHeader(edit noPathSession, "namespace runtime.spur.runtime_values_extra_tests\n  extern function spur_runtime_hash_init() returns UInt64 effects [ffi]\nend\n", 0)
+    var noPathRun = listGet(noPathSession, 0)
+    addHeaderOrigin(edit noPathRun, OriginCompilerInternal)
+    listSet(edit noPathSession, 0, noPathRun)
+    let noPathScans = nativeScanRun(noPathSession, true)
+    assertEq(listLength(noPathScans), 1)
+    assertEq(listLength(listGet(noPathScans, 0).index.fileOrigins), 0)
+  end
+end

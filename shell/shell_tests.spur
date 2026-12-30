@@ -1,0 +1,405 @@
+namespace shell.shell_tests
+  use shell::cli_args
+
+  use shell::standard_library
+
+  use shell::proc
+
+  use shell::fs_io
+
+  use shell::itf_match
+
+  use shell::itf_replay
+
+  use types::span
+
+  use types::diag
+
+  use types::bc
+
+  use types::mir
+
+  use util::text
+
+  use diag::render
+
+  use backends::vm::vm_tests
+
+  use backends::vm::compile_bc
+
+  use ir::pipeline
+
+  use backends::vm::value
+
+  use shell::run_output
+
+  use pkg::json_tree
+
+  function shellExample(line: String) returns ShellCommand effects [alloc]
+  do
+    match parseCommandLine(words(line))
+      case Ok(command)
+        return command
+      case Err(reason)
+        assertEq(reason, "")
+        return defaultCommand()
+    end
+  end
+
+  function shellFailure(line: String) returns String effects [alloc]
+  do
+    return match parseCommandLine(words(line))
+      case Ok(_)
+        ""
+      case Err(reason)
+        reason
+    end
+  end
+
+  test "shell commands and flags retain paths, values and option boundaries" effects [alloc]
+  do
+    assertEq(shellExample("check demo.spur").cacheDirectory, "")
+    assertEq(shellExample("check --cache-dir cache demo.spur").cacheDirectory, "cache")
+    assertEq(shellExample("emit llvm --cache-dir=cache demo.spur").cacheDirectory, "cache")
+    assertEq(shellExample("build --cache-dir cache demo.spur").cacheDirectory, "cache")
+    assertEq(shellFailure("check --cache-dir one --cache-dir two"), "duplicate option: --cache-dir")
+    assertEq(shellFailure("check --cache-dir"), "missing argument for --cache-dir")
+    assertEq(shellFailure("run --cache-dir cache"), "--cache-dir requires check, build, emit or prove")
+    assert(shellExample("").kind == CommandHelp)
+    assert(shellExample("--help").kind == CommandHelp and shellExample("help").kind == CommandHelp)
+    assert(shellExample("check main.spur").kind == CommandCheck)
+    assert(shellExample("fmt main.spur").kind == CommandFormat and shellExample("run --entry start main.spur").kind == CommandRun)
+    assert(shellExample("prove --json").kind == CommandProve)
+    let emission = shellExample("emit llvm input.spur")
+    assert(emission.kind == CommandEmit)
+    assertEq(emission.targetName, "llvm")
+    let build = shellExample("build first.spur --release --output=app --entry=start --json -- -second.spur")
+    assert(build.kind == CommandBuild)
+    assert(build.outputJson and build.releaseMode)
+    assertEq(build.entryName, "start")
+    assertEq(build.targetName, "native")
+    assertEq(joinText(build.inputPaths, ","), "first.spur,-second.spur")
+    let testing = shellExample("test --filter part=one --diag-format=json")
+    assert(testing.kind == CommandTest and testing.outputJson)
+    assertEq(testing.filterPattern, "part=one")
+    assertEq(shellExample("test --replay trace.itf.json").replayPath, "trace.itf.json")
+  end
+
+  test "shell rejects malformed, duplicate and conflicting options" effects [alloc]
+  do
+    assertEq(shellFailure("checkout"), "unknown command: checkout")
+    assertEq(shellFailure("check --oops"), "unknown flag: --oops")
+    assertEq(shellFailure("test --filter --json"), "missing argument for --filter")
+    assertEq(shellFailure("build --target="), "missing argument for --target")
+    assertEq(shellFailure("run --entry"), "missing argument for --entry")
+    assertEq(shellFailure("test --replay"), "missing argument for --replay")
+    assertEq(shellFailure("build -o one -o two"), "duplicate option: --output")
+    assertEq(shellFailure("test --filter demo --replay trace"), "conflicting flags: --filter and --replay")
+    assertEq(shellFailure("check --diag-format=text --json"), "conflicting diagnostic formats: json and text")
+    assertEq(shellFailure("check --release"), "--release requires build or emit")
+  end
+
+  test "shell process vectors never tokenize path arguments and classify host outcomes" effects [alloc]
+  do
+    assertEq(joinText(planInvocation(ToolClang, "main file.ll", "my app").command, "|"), "clang|-O2|main file.ll|-o|my app")
+    assertEq(joinText(planInvocation(ToolZ3, "proof.smt2", "").command, "|"), "z3|-smt2|proof.smt2")
+    assertEq(joinText(planInvocation(ToolLean, "proof.lean", "").command, "|"), "lean|proof.lean")
+    assertEq(joinText(planInvocation(ToolQuint, "model.qnt", "run.itf.json").command, "|"), "quint|run|--mbt|--out-itf=run.itf.json|model.qnt")
+    let streams = ProcessStreams("answer", "failure")
+    assert(classifyProcess(Some(0), false, streams).status == ProcessSucceeded)
+    let failed = classifyProcess(Some(3), false, streams)
+    assert(failed.status == ProcessFailed)
+    assertEq(failed.standardOutput, "answer")
+    assertEq(failed.standardError, "failure")
+    assert(classifyProcess(Some(137), true, streams).status == ProcessTimedOut)
+    assert(classifyProcess(None, false, streams).status == ProcessToolMissing)
+  end
+
+  test "shell loads dependencies before clients without renumbering diagnostic spans" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo/lib/client.spur", "namespace client\nuse math\nfunction entry() returns Int\ndo\nreturn answer()\nend\nend\n"))
+    listPush(edit files, SourceFile("demo/lib/math.spur", "namespace math\nfunction answer() returns Int\ndo\nreturn 42\nend\nend\n"))
+    let archive = loadSourceArchive(files, words("demo/lib/client.spur demo/lib/math.spur"), false)
+    assertEq(listLength(archiveProblems(archive)), 0)
+    let index = archive.checked.program.index
+    assertEq(index.programFiles, 2)
+    assertEq(listGet(index.files, 0).fileId, 1)
+    assertEq(listGet(archive.checked.sources, 0), listGet(files, 1).text)
+    let failure = makeError(4101, Span(1, 4, 8, 55, 57), "example")
+    let rendered = renderArchiveDiagnostic(files, failure, false)
+    assert(containsText(rendered, "demo/lib/math.spur"))
+    assert(containsText(rendered, "4 | return 42\n    |        ^^"))
+    assert(containsText(renderArchiveDiagnostic(files, failure, true), "\"file\":\"demo/lib/math.spur\""))
+    assertEq(listLength(archiveProblems(loadSourceArchive(files, words("missing.spur"), false))), 1)
+  end
+
+  function counterFunction(name: String, parameters: MirSeq<MirParameter>, value: MirExpression) returns MirFunction
+    effects [alloc]
+  do
+    return MirFunction(name, parameters, value.valueType, effectNone(), vmOne(MirReturn(Some(value))), Some(dummySpan()), mirOriginUser())
+  end
+
+  function counterBytecode(operator: MirBinaryOperator) returns BytecodeModule effects [alloc]
+  do
+    let count = vmNamed("count")
+    let amount = vmNamed("amount")
+    let state = MirParameter("count", count.valueType, MirModeRead)
+    let pick = MirParameter("amount", amount.valueType, MirModeRead)
+    let initial = counterFunction("init", MirNil, vmLiteral(0))
+    let increment = counterFunction("add", vmPrepend(state, vmOne(pick)), vmTestBinary(operator, count, amount))
+    let bounded = counterFunction("bounded", vmOne(state), vmTestBinary(MirOperatorLess, count, vmLiteral(5)))
+    let strict = counterFunction("strict", vmOne(state), vmTestBinary(MirOperatorLess, count, vmLiteral(4)))
+    let functions = vmPrepend(initial, vmPrepend(increment, vmPrepend(bounded, vmOne(strict))))
+    var sites: List<TrapSite> = listNew()
+    listPush(edit sites, TrapSite("add", dummySpan(), DivZero, "counter step"))
+    return compileMirToBytecode(MirModule(MirNil, MirNil, MirNil, functions, sites), "init")
+  end
+
+  -- From quint run --mbt --max-steps=2 --max-samples=1 counter.qnt:
+  -- init count = 0; nondet amount = Set(2).oneOf(); add(amount).
+  -- Omit timestamp and vary two fields to exercise failure paths.
+  function counterTrace(last: String, firstPick: String) returns String effects [alloc]
+  do
+    let header = "{\"#meta\":{\"format\":\"ITF\",\"source\":\"counter.qnt\",\"status\":\"ok\"},\"vars\":[\"count\",\"mbt::actionTaken\",\"mbt::nondetPicks\",\"mbt::actionTaken\",\"mbt::nondetPicks\"],\"states\":["
+    let initial = "{\"#meta\":{\"index\":0},\"count\":{\"#bigint\":\"0\"},\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{\"amount\":{\"tag\":\"None\",\"value\":{\"#tup\":[]}}}},"
+    let suffix = "\"},\"mbt::actionTaken\":\"add\",\"mbt::nondetPicks\":{\"amount\":{\"tag\":\"Some\",\"value\":{\"#bigint\":\""
+    let middle = "{\"#meta\":{\"index\":1},\"count\":{\"#bigint\":\"2" + suffix + firstPick + "\"}}}},"
+    let finalState = "{\"#meta\":{\"index\":2},\"count\":{\"#bigint\":\"" + last + suffix + "2\"}}}}]}"
+    return header + initial + middle + finalState
+  end
+
+  test "shell replays live Quint MBT states against compiled bytecode and identifies the exact failure" effects [alloc]
+  do
+    let module = counterBytecode(MirOperatorAdd)
+    let plan = ReplayPlan(listNew(), listNew(), words("bounded"), RecordSchema(MirNil, MirNil, MirNil))
+    let source = counterTrace("4", "2")
+    let success = replayTrace(module, source, plan)
+    assertEq(success.mismatchDetail, "")
+    assert(success.passed)
+    assertEq(success.stepsExecuted, 3)
+    let mismatch = replayTrace(module, counterTrace("9", "2"), plan)
+    assert(not mismatch.passed)
+    assertEq(mismatch.stepsExecuted, 2)
+    assertEq(mismatch.mismatchDetail, "step 2: state mismatch: count")
+    let strict = replayTrace(module, source, ReplayPlan(words("count"), listNew(), words("strict"), RecordSchema(MirNil, MirNil, MirNil)))
+    assertEq(strict.mismatchDetail, "step 2: invariant failed: strict")
+    let trapped = replayTrace(counterBytecode(MirOperatorDivide), counterTrace("4", "0"), plan)
+    assert(not trapped.passed)
+    assertEq(trapped.stepsExecuted, 1)
+    assertEq(trapped.mismatchDetail, "step 1: add: " + trapShortName(DivZero))
+    match trapped.trappedSite
+      case Some(site)
+        assert(site.code == DivZero)
+        assertEq(site.functionName, "add")
+        assertEq(site.detail, "counter step")
+      case None
+        assert(false)
+    end
+    assert(not replayTrace(module, "{", plan).passed)
+    assert(not replayTrace(module, "{\"vars\":[],\"states\":[]}", plan).passed)
+  end
+
+  test "shell trace values preserve nested tuples, unordered sets, maps, records and signed integers" effects [alloc]
+  do
+    let document = parseJsonDoc("{\"#map\":[[\"key\",{\"pair\":{\"#tup\":[true,-2]},\"items\":{\"#set\":[3,4]}}]]}", 0)
+    let reordered = parseJsonDoc("{\"#map\":[[\"key\",{\"pair\":{\"#tup\":[true,{\"#bigint\":\"-2\"}]},\"items\":{\"#set\":[4,3]}}]]}", 0)
+    match decodeTraceValue(document.nodes, 0)
+      case Ok(expected)
+        match decodeTraceValue(reordered.nodes, 0)
+          case Ok(actual)
+            assert(shell::itf_match::traceValueAgrees(expected, actual))
+            assert(not shell::itf_match::traceValueAgrees(expected, VmBool(false)))
+          case Err(reason)
+            assertEq(reason, "")
+        end
+      case Err(reason)
+        assertEq(reason, "")
+    end
+    match traceInteger("170141183460469231731687303715884105728")
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(startsWith(reason, "integer out of range"))
+    end
+  end
+
+  test "shell binds shared picks by name and state variables by compiled field order" effects [alloc]
+  do
+    let fields = vmPrepend(MirFieldInitializer("row", vmNamed("row")), vmOne(MirFieldInitializer("column", vmNamed("column"))))
+    let point = mirExpressionOf(MirExpressionRecord("Point", fields), MirTypeRecord("Point"))
+    let row = MirParameter("row", vmLiteral(0).valueType, MirModeRead)
+    let column = MirParameter("column", row.valueType, MirModeRead)
+    let initial = counterFunction("init", vmPrepend(row, vmOne(column)), point)
+    let module = compileMirToBytecode(MirModule(MirNil, MirNil, MirNil, vmOne(initial), listNew()), "init")
+    let source = "{\"vars\":[\"column\",\"row\"],\"states\":[{\"row\":2,\"column\":3,\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{\"unused\":7,\"column\":3,\"row\":2}}]}"
+    var actions: List<ActionBinding> = listNew()
+    listPush(edit actions, ActionBinding("init", words("row column")))
+    let ordered = ReplayPlan(words("row column"), actions, listNew(), RecordSchema(MirNil, MirNil, MirNil))
+    assertEq(replayTrace(module, source, ordered).mismatchDetail, "")
+    let swapped = "{\"vars\":[\"column\",\"row\"],\"states\":[{\"row\":3,\"column\":2,\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{\"column\":3,\"row\":2}}]}"
+    assertEq(replayTrace(module, swapped, ordered).mismatchDetail, "step 0: state mismatch: row")
+    let natural = ReplayPlan(listNew(), actions, listNew(), RecordSchema(MirNil, MirNil, MirNil))
+    assertEq(replayTrace(module, source, natural).mismatchDetail, "step 0: state mismatch: column")
+    let duplicate = parseJsonDoc("{\"#map\":[[1,true],[1,false]]}", 0)
+    match decodeTraceValue(duplicate.nodes, 0)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assertEq(reason, "duplicate map key")
+    end
+  end
+
+  test "shell trace decoding orders nested fields and rejects wrong record shapes" effects [alloc]
+  do
+    let integerType = vmLiteral(0).valueType
+    let fields = vmPrepend(MirField("a", integerType, 0), vmOne(MirField("b", integerType, 8)))
+    let pair = MirRecordDeclaration("Pair", fields, 16, 8, false, false, 0)
+    let layer = MirRecordDeclaration("Layer", vmOne(MirField("pair", MirTypeRecord("Pair"), 0)), 16, 8, false, false, 0)
+    let outer = MirRecordDeclaration("Outer", vmOne(MirField("layer", MirTypeRecord("Layer"), 0)), 16, 8, false, false, 0)
+    let schema = RecordSchema(vmPrepend(outer, vmPrepend(layer, vmOne(pair))), MirNil, MirNil)
+    var values = vmCell(VmInteger(1, BytecodeInt64))
+    listPush(edit values, VmInteger(2, BytecodeInt64))
+    let actual = VmRecord("Outer", vmCell(VmRecord("Layer", vmCell(VmRecord("Pair", values)))))
+    for object in ["{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}", "{\"b\":1,\"a\":2}", "{\"c\":1,\"d\":2}"]
+      let document = parseJsonDoc("{\"layer\":{\"pair\":" + object + "}}", 0)
+      match decodeTypedValue(TraceDecoder(document.nodes, schema), 0, MirTypeRecord("Outer"))
+        case Err(reason)
+          assertEq(object, "{\"c\":1,\"d\":2}")
+          assertEq(reason, "missing field: a")
+        case Ok(expected)
+          assertEq(shell::itf_match::traceValueAgrees(expected, actual), object == "{\"a\":1,\"b\":2}" or object == "{\"b\":2,\"a\":1}")
+      end
+    end
+  end
+
+  use shell::main
+
+  use kernels::effect
+
+  test "strict imports are opt-in and check accepts namespace and symbol uses" effects [alloc]
+  do
+    assert(not shellExample("check app.spur").strictImports)
+    assert(shellExample("check --strict-imports app.spur").strictImports)
+    assert(not shellExample("check -- --strict-imports").strictImports)
+    assertEq(shellFailure("check --strict-imports --strict-imports"), "duplicate option: --strict-imports")
+    assertEq(shellFailure("run --strict-imports app.spur"), "--strict-imports requires check")
+    var files: List<SourceFile> = listNew()
+    let body = "function sample() returns Int\ndo\n return math::core::answer()\nend\nend\n"
+    listPush(edit files, SourceFile("app.spur", "namespace app\n" + body))
+    listPush(edit files, SourceFile("math.spur", "namespace math.core\n function answer() returns Int\n do\n  return 42\n end\nend\n"))
+    assertEq(executeShellCommand(words("check app.spur math.spur"), files).exitCode, 0)
+    let arguments = words("check --json --strict-imports app.spur math.spur")
+    let failure = executeShellCommand(arguments, files)
+    assertEq(failure.exitCode, 1)
+    assertEq(listLength(failure.errorLines), 1)
+    let message = listGet(failure.errorLines, 0)
+    assert(containsText(message, "\"code\":3015"))
+    assert(containsText(message, "\"file\":\"app.spur\""))
+    assert(containsText(message, "add 'use math::core'"))
+    listSet(edit files, 0, SourceFile("app.spur", "namespace app\n use math::core\n" + body))
+    assertEq(executeShellCommand(arguments, files).exitCode, 0)
+    listSet(edit files, 0, SourceFile("app.spur", "namespace app\n use math::core::answer\n" + body))
+    assertEq(executeShellCommand(arguments, files).exitCode, 0)
+  end
+
+  test "strict imports resolve namespaces declared later in the same file" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    let library = "namespace math.core\n function answer() returns Int\n do\n  return 42\n end\nend\n"
+    let body = "function sample() returns Int\n do\n  return math::core::answer()\n end\nend\n"
+    let arguments = words("check --strict-imports combined.spur")
+    listPush(edit files, SourceFile("combined.spur", "namespace app\n use math::core\n" + body + library))
+    assertEq(executeShellCommand(arguments, files).exitCode, 0)
+    listSet(edit files, 0, SourceFile("combined.spur", "namespace app\n use math::core::answer\n" + body + library))
+    assertEq(executeShellCommand(arguments, files).exitCode, 0)
+  end
+
+  test "stdlib flag parses across commands and rejects empty paths or format" effects [alloc]
+  do
+    assert(not shellExample("check app.spur").includeStandardLibrary)
+    let bareCheck = shellExample("check --stdlib app.spur")
+    assert(bareCheck.includeStandardLibrary and bareCheck.standardLibraryPath == "")
+    assertEq(listLength(bareCheck.inputPaths), 1)
+    assertEq(listGet(bareCheck.inputPaths, 0), "app.spur")
+    let explicit = shellExample("test --stdlib=custom/std --filter demo app.spur")
+    assert(explicit.includeStandardLibrary and explicit.standardLibraryPath == "custom/std")
+    assertEq(explicit.filterPattern, "demo")
+    let emitted = shellExample("emit llvm --stdlib app.spur")
+    assert(emitted.includeStandardLibrary and emitted.targetName == "llvm")
+    let built = shellExample("build --stdlib app.spur -o out.ll")
+    assert(built.includeStandardLibrary and built.outputPath == "out.ll")
+    let ran = shellExample("run --stdlib app.spur compute 5")
+    assert(ran.includeStandardLibrary and ran.entryName == "compute" and ran.positionalRun)
+    assertEq(listGet(ran.runArguments, 0), "5")
+    let proved = shellExample("prove --stdlib app.spur")
+    assert(proved.includeStandardLibrary)
+    let overridden = shellExample("check --stdlib --stdlib=other/std --stdlib app.spur")
+    assertEq(overridden.standardLibraryPath, "other/std")
+    assertEq(shellFailure("check --stdlib= app.spur"), "--stdlib= requires a directory path")
+    assertEq(shellFailure("fmt --stdlib app.spur"), "--stdlib is not supported with format")
+  end
+
+  test "stdlib path normalization, candidate roots and deduplication keep unique entries" effects [alloc]
+  do
+    assertEq(normalizePath("./stdlib//bytes/./pure.spur"), "stdlib/bytes/pure.spur")
+    assertEq(normalizePath("/repo/build/../stdlib/json/doc.spur"), "/repo/stdlib/json/doc.spur")
+    assertEq(listLength(standardLibraryManifest()), 239)
+    assertEq(listLength(standardLibraryTestManifest()), 84)
+    assertEq(listLength(standardLibraryAllManifest()), 325)
+    let candidates = standardLibraryCandidates("/workspace/build/spur3")
+    assertEq(listGet(candidates, 0), "stdlib")
+    assertEq(listGet(candidates, 1), "/workspace/build/stdlib")
+    assertEq(listGet(candidates, 2), "/workspace/stdlib")
+    assertEq(listGet(candidates, 3), "/workspace/share/spur/stdlib")
+    let explicit = words("./stdlib/bytes/pure.spur app.spur")
+    let extra = words("stdlib/bytes/pure.spur stdlib/json/doc.spur")
+    let merged = mergeUniquePaths(explicit, extra)
+    assertEq(listLength(merged), 3)
+    assertEq(listGet(merged, 0), "./stdlib/bytes/pure.spur")
+    assertEq(listGet(merged, 1), "app.spur")
+    assertEq(listGet(merged, 2), "stdlib/json/doc.spur")
+  end
+
+  test "stdlib executes check, test, emit and deduplicated inputs without double declarations" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    let library = "namespace stdlib.sample\n  function doubleValue(amount: Int) returns Int\n  do\n    return amount * 2\n  end\n  test \"library doubles\"\n  do\n    assertEq(doubleValue(4), 8)\n  end\nend\n"
+    let user = "namespace app\n  function main() returns Int\n  do\n    return stdlib::sample::doubleValue(21)\n  end\n  test \"app calls stdlib\"\n  do\n    assertEq(main(), 42)\n  end\nend\n"
+    listPush(edit files, SourceFile("stdlib/sample/core.spur", library))
+    listPush(edit files, SourceFile("app.spur", user))
+    assertEq(executeShellCommand(words("check app.spur"), files).exitCode, 1)
+    for line in ["check --stdlib app.spur", "check --stdlib"]
+      assertEq(executeShellCommand(words(line), files).exitCode, 0)
+    end
+    assertEq(executeShellCommand(words("check --stdlib ./stdlib/sample/core.spur app.spur"), files).exitCode, 0)
+    let tested = executeShellCommand(words("test --stdlib ./stdlib/sample/core.spur app.spur"), files)
+    assertEq(tested.exitCode, 0)
+    assertEq(listLength(tested.outputLines), 2)
+    let userOnly = executeShellCommand(words("test --stdlib app.spur"), files)
+    assertEq(userOnly.exitCode, 0)
+    assertEq(listLength(userOnly.outputLines), 1)
+    assertEq(listGet(userOnly.outputLines, 0), "PASS app::app calls stdlib")
+    let filtered = executeShellCommand(words("test --stdlib --filter app:: app.spur"), files)
+    assertEq(filtered.exitCode, 0)
+    assertEq(listLength(filtered.outputLines), 1)
+    assertEq(listGet(filtered.outputLines, 0), "PASS app::app calls stdlib")
+    let emitted = executeShellCommand(words("emit llvm --stdlib app.spur"), files)
+    assertEq(emitted.exitCode, 0)
+    assert(containsText(listGet(emitted.outputLines, 0), "define i64 @spur_fn_stdlib_3a_3asample_3a_3adoubleValue("))
+    let missing = executeShellCommand(words("check --stdlib=missing app.spur"), files)
+    assertEq(missing.exitCode, 1)
+    assert(containsText(listGet(missing.errorLines, 0), "--stdlib"))
+  end
+
+  test "shell run_output prints compact record fields in source order" effects [alloc]
+  do
+    let source = "compact record Packed\n  first: UInt8\n  second: Int64\n  third: UInt8\nend\n\nfunction entry() returns Packed\ndo\n  return Packed(1, 200, 3)\nend\n"
+    match runSourceOnVm(source, "entry", listNew())
+      case RunSuccess(value)
+        assertEq(shellValue(value), "Packed(1, 200, 3)")
+      else
+        assert(false)
+    end
+  end
+end

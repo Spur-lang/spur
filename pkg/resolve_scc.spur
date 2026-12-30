@@ -1,0 +1,174 @@
+namespace pkg.resolve
+  -- pkg.resolve (unit order): Stage 0 compiles every input file as ONE unit and expands each
+  -- file's `use` against the combined symbol index (`checker/uses.rs`), so mutual `use`
+  -- imports between two files are legal. The order therefore groups
+  -- modules into strongly connected components and emits the condensation DAG with Kahn,
+  -- always taking the ready component whose smallest canonical position is lowest.
+  -- Compressed adjacency: edges `v -> destination[k]` for `k` in `start[v]..start[v + 1]`.
+  record Adjacency
+    start: List<Int>
+    destination: List<Int>
+  end
+
+  function adjacency(count: Int, edges: List<GraphEdge>) returns Adjacency effects [alloc]
+  do
+    var start: List<Int> = listNew()
+    for index in 0..count + 1
+      listPush(edit start, 0)
+    end
+    for edgeIndex in 0..listLength(edges)
+      let slot = listGet(edges, edgeIndex).fromId + 1
+      let updatedValue = listGet(start, slot) + 1
+      listSet(edit start, slot, updatedValue)
+    end
+    for index in 0..count
+      let updatedValueSecond = listGet(start, index + 1) + listGet(start, index)
+      listSet(edit start, index + 1, updatedValueSecond)
+    end
+    var fill: List<Int> = listNew()
+    var out: List<Int> = listNew()
+    for index in 0..count
+      listPush(edit fill, listGet(start, index))
+    end
+    for edgeIndex in 0..listLength(edges)
+      listPush(edit out, 0)
+    end
+    for edgeIndex in 0..listLength(edges)
+      let edge = listGet(edges, edgeIndex)
+      listSet(edit out, listGet(fill, edge.fromId), edge.toId)
+      let updatedValueThird = listGet(fill, edge.fromId) + 1
+      listSet(edit fill, edge.fromId, updatedValueThird)
+    end
+    return Adjacency(start: start, destination: out)
+  end
+
+  -- Iterative Tarjan. Frames resume the outgoing scan after a child returns.
+  -- Active vertices stay on a separate stack until their whole component closes.
+  function componentRoots(links: Adjacency, edit roots: List<Int>) effects [alloc]
+  do
+    let count = listLength(links.start) - 1
+    var discovered: List<Int> = listNew()
+    var lowLink: List<Int> = listNew()
+    var nextEdge: List<Int> = listNew()
+    var frames: List<Int> = listNew()
+    var active: List<Int> = listNew()
+    for position in 0..count
+      listPush(edit discovered, -1)
+      listPush(edit lowLink, -1)
+      listPush(edit roots, -1)
+      listPush(edit nextEdge, listGet(links.start, position))
+      listPush(edit frames, 0)
+      listPush(edit active, 0)
+    end
+    var serial = 0
+    var size = 0
+    for start in 0..count
+      if listGet(discovered, start) >= 0
+        continue
+      end
+      var depth = 1
+      listSet(edit frames, 0, start)
+      while depth > 0
+        let vertex = listGet(frames, depth - 1)
+        if listGet(discovered, vertex) < 0
+          listSet(edit discovered, vertex, serial)
+          listSet(edit lowLink, vertex, serial)
+          serial = serial + 1
+          listSet(edit active, size, vertex)
+          size = size + 1
+        end
+        let edge = listGet(nextEdge, vertex)
+        if edge < listGet(links.start, vertex + 1)
+          listSet(edit nextEdge, vertex, edge + 1)
+          let target = listGet(links.destination, edge)
+          if listGet(discovered, target) < 0
+            listSet(edit frames, depth, target)
+            depth = depth + 1
+            continue
+          end
+          if listGet(roots, target) < 0
+            let updatedValueFourth = min(listGet(lowLink, vertex), listGet(discovered, target))
+            listSet(edit lowLink, vertex, updatedValueFourth)
+          end
+          continue
+        end
+        depth = depth - 1
+        let earliest = listGet(lowLink, vertex)
+        if earliest == listGet(discovered, vertex)
+          while size > 0
+            size = size - 1
+            let member = listGet(active, size)
+            listSet(edit roots, member, vertex)
+            if member == vertex
+              break
+            end
+          end
+        else if depth > 0
+          let parent = listGet(frames, depth - 1)
+          let updatedValueFifth = min(listGet(lowLink, parent), earliest)
+          listSet(edit lowLink, parent, updatedValueFifth)
+        end
+      end
+    end
+  end
+
+  -- Assign dense component IDs by first canonical member, independent of DFS order.
+  function componentsOf(links: Adjacency) returns List<Int> effects [alloc]
+  do
+    var roots: List<Int> = listNew()
+    componentRoots(links, edit roots)
+    var canonicalIds: List<Int> = listNew()
+    for position in 0..listLength(roots)
+      listPush(edit canonicalIds, -1)
+    end
+    var count = 0
+    for position in 0..listLength(roots)
+      let root = listGet(roots, position)
+      if listGet(canonicalIds, root) < 0
+        listSet(edit canonicalIds, root, count)
+        count = count + 1
+      end
+      listSet(edit roots, position, listGet(canonicalIds, root))
+    end
+    return roots
+  end
+
+  -- Kahn over the condensation DAG. Each cross-component edge contributes exactly one
+  -- increment and decrement, including parallel edges between different member files.
+  function unitOrder(graph: GraphContext, edges: List<GraphEdge>) returns ResolveResult effects [alloc]
+  do
+    let count = listLength(graph.permutation)
+    let outgoing = adjacency(count, edges)
+    let componentIds = componentsOf(outgoing)
+    var order: List<Int> = listNew()
+    var groups: List<Int> = listNew()
+    var incoming = listClone(incomingCounts(componentIds, edges))
+    let componentCount = listLength(incoming)
+    let members = componentMembers(componentIds, componentCount)
+    var ready = ReadyComponents(listNew(), 0)
+    for component in 0..componentCount
+      if listGet(incoming, component) == 0
+        enqueueComponent(edit ready, component)
+      end
+    end
+    for step in 0..componentCount
+      let pick = takeComponent(edit ready)
+      for slot in listGet(members.start, pick)..listGet(members.start, pick + 1)
+        let position = listGet(members.destination, slot)
+        listPush(edit order, listGet(graph.nodes, listGet(graph.permutation, position)).id)
+        listPush(edit groups, step)
+        for edge in listGet(outgoing.start, position)..listGet(outgoing.start, position + 1)
+          let target = listGet(componentIds, listGet(outgoing.destination, edge))
+          if target != pick
+            let remaining = listGet(incoming, target) - 1
+            listSet(edit incoming, target, remaining)
+            if remaining == 0
+              enqueueComponent(edit ready, target)
+            end
+          end
+        end
+      end
+    end
+    return ResolveResult(order: order, groups: groups, diagnostics: listNew())
+  end
+end

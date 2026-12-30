@@ -1,0 +1,181 @@
+namespace runtime.spur.slots_abi_tests
+  use runtime::spur::slots_abi
+
+  private function allocateSlotBuffer(wordCount: Int64) returns Option<Memory<UInt64>> effects [alloc]
+  do
+    match memoryAllocate<UInt64>(wordCount)
+      case None
+        return None
+      case Some(buffer)
+        var buffer = match 0
+          else
+            buffer
+        end
+        var cursor: Int64 = 0 as Int64
+        while cursor < wordCount
+          memoryWrite(edit buffer, cursor, take 0 as UInt64)
+          cursor = cursor + 1 as Int64
+        end
+        return Some(take buffer)
+    end
+  end
+
+  test "slotsRegistryFlagAddress install lookup and setFlag roundtrip" effects [alloc, hw]
+  do
+    match allocateSlotBuffer(32768 as Int64)
+      case None
+        assert(false)
+      case Some(leaves)
+        match allocateSlotBuffer(4096 as Int64)
+          case None
+            memoryFree(take leaves)
+            assert(false)
+          case Some(leafStorage)
+            let leavesAddress = unsafe do
+              -- Safety: `leaves` remains live until `memoryFree` below.
+              memoryAsRawPtr(leaves)
+            end
+            let leafAddress = unsafe do
+              -- Safety: `leafStorage` remains live until `memoryFree` below.
+              memoryAsRawPtr(leafStorage)
+            end
+            let sampleAddress: UInt64 = 524288 as UInt64
+            let sampleInterior: UInt64 = 524352 as UInt64
+            assertEq(slotsRegistryFlagAddress(leavesAddress, sampleAddress), 0 as UInt64)
+            assertEq(slotsRegistryLookupSlab(leavesAddress, sampleInterior), 0 as UInt64)
+            assertEq(slotsRegistryInstallLeaf(leavesAddress, leafAddress), 1 as UInt64)
+            assertEq(slotsRegistryInstallLeaf(leavesAddress, leafAddress), 0 as UInt64)
+            let flagAddress = slotsRegistryFlagAddress(leavesAddress, sampleAddress)
+            assertEq(flagAddress, wrappingAdd(leafAddress, 2 as UInt64))
+            slotsRegistrySetFlag(leavesAddress, sampleAddress, 1 as UInt8)
+            assertEq(slotsRegistryLookupSlab(leavesAddress, sampleInterior), sampleAddress)
+            slotsRegistrySetFlag(leavesAddress, sampleAddress, 0 as UInt8)
+            assertEq(slotsRegistryLookupSlab(leavesAddress, sampleInterior), 0 as UInt64)
+            let outOfRange: UInt64 = 9223372036854775808 as UInt64
+            assertEq(slotsRegistryFlagAddress(leavesAddress, outOfRange), 0 as UInt64)
+            assertEq(slotsRegistryLookupSlab(leavesAddress, outOfRange), 0 as UInt64)
+            memoryFree(take leafStorage)
+            memoryFree(take leaves)
+        end
+    end
+  end
+
+  test "slotsWorkerEligible growth indexing and activation" effects [alloc, hw]
+  do
+    assertEq(slotsWorkerEligible(0 as UInt64, 0 as UInt64), 0 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 0 as UInt64), 1 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 1 as UInt64), 1 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 2 as UInt64), 1 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 3 as UInt64), 0 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 4 as UInt64), 0 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 5 as UInt64), 1 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 6 as UInt64), 1 as UInt64)
+    assertEq(slotsWorkerEligible(1 as UInt64, 7 as UInt64), 0 as UInt64)
+    assertEq(slotsWorkerNextChunkBytes(0 as UInt64), 4096 as UInt64)
+    assertEq(slotsWorkerNextChunkBytes(4096 as UInt64), 8192 as UInt64)
+    assertEq(slotsWorkerNextChunkBytes(131072 as UInt64), 262144 as UInt64)
+    assertEq(slotsWorkerNextChunkBytes(262144 as UInt64), 262144 as UInt64)
+    match allocateSlotBuffer(4096 as Int64)
+      case None
+        assert(false)
+      case Some(buckets)
+        match allocateSlotBuffer(8 as Int64)
+          case None
+            memoryFree(take buckets)
+            assert(false)
+          case Some(slab)
+            var slab = match 0
+              else
+                slab
+            end
+            let slabAddress = unsafe do
+              -- Safety: `slab` remains live until `memoryFree` below.
+              memoryAsRawPtr(slab)
+            end
+            let bucketsAddress = unsafe do
+              -- Safety: `buckets` remains live until `memoryFree` below.
+              memoryAsRawPtr(buckets)
+            end
+            memoryWrite(edit slab, 4 as Int64, take 8192 as UInt64)
+            slotsWorkerIndexChunk(slabAddress, bucketsAddress)
+            slotsWorkerActivateChunk(slabAddress, 7 as UInt64)
+            let remaining = unsafe do
+              -- Safety: `slabAddress + 16` is `Slab.remaining`.
+              atomicLoad<UInt64>(wrappingAdd(slabAddress, 16 as UInt64), Relaxed)
+            end
+            let epoch = unsafe do
+              -- Safety: `slabAddress + 56` is `Slab.epoch`.
+              atomicLoad<UInt64>(wrappingAdd(slabAddress, 56 as UInt64), Relaxed)
+            end
+            assertEq(remaining, 8128 as UInt64)
+            assertEq(epoch, 7 as UInt64)
+            memoryFree(take slab)
+            memoryFree(take buckets)
+        end
+    end
+  end
+
+  test "slotsSlabHeldCount computes exact held cells" effects [alloc, hw]
+  do
+    match allocateSlotBuffer(8 as Int64)
+      case None
+        assert(false)
+      case Some(slab)
+        var slab = match 0
+          else
+            slab
+        end
+        let slabAddress = unsafe do
+          -- Safety: `slab` remains live until `memoryFree` below.
+          memoryAsRawPtr(slab)
+        end
+        memoryWrite(edit slab, 3 as Int64, take 64 as UInt64)
+        memoryWrite(edit slab, 4 as Int64, take 1088 as UInt64)
+        unsafe do
+          -- Safety: `slabAddress + 40` packs `home=1` (low16) and `unused=3` (high16).
+          atomicStore<UInt32>(wrappingAdd(slabAddress, 40 as UInt64), 196609 as UInt32, Relaxed)
+        end
+        -- (1088 - 64 - 256) / 64 = 12 issued; 12 - 3 unused = 9 held.
+        assertEq(slotsSlabHeldCount(slabAddress, 256 as UInt64), 9 as UInt64)
+        -- All issued cells unused => 0 held.
+        assertEq(slotsSlabHeldCount(slabAddress, 832 as UInt64), 0 as UInt64)
+        memoryFree(take slab)
+    end
+  end
+
+  test "slots reclaim bind and storage predicates match runtime semantics" effects [alloc, hw]
+  do
+    assertEq(slotsIsLocalBlock(0 as UInt64, 1 as UInt64), 1 as UInt64)
+    assertEq(slotsIsLocalBlock(8 as UInt64, 1 as UInt64), 0 as UInt64)
+    assertEq(slotsIsLocalBlock(0 as UInt64, 0 as UInt64), 0 as UInt64)
+    assertEq(slotsReclaimPlan(2 as UInt64, 2 as UInt32), 0 as UInt64)
+    assertEq(slotsReclaimPlan(0 as UInt64, 2 as UInt32), 3 as UInt64)
+    assertEq(slotsReclaimPlan(0 as UInt64, 3 as UInt32), 1 as UInt64)
+    assertEq(slotsReclaimPlan(0 as UInt64, 0 as UInt32), 1 as UInt64)
+    assertEq(slotsInBounds(0 as Int64, 3 as UInt64), 1 as UInt64)
+    assertEq(slotsInBounds(2 as Int64, 3 as UInt64), 1 as UInt64)
+    assertEq(slotsInBounds(3 as Int64, 3 as UInt64), 0 as UInt64)
+    assertEq(slotsInBounds(-1 as Int64, 3 as UInt64), 0 as UInt64)
+    assertEq(slotsValidRange(0 as Int64, 3 as Int64, 3 as UInt64), 1 as UInt64)
+    assertEq(slotsValidRange(2 as Int64, 1 as Int64, 3 as UInt64), 0 as UInt64)
+    assertEq(slotsValidRange(-1 as Int64, 2 as Int64, 3 as UInt64), 0 as UInt64)
+    assertEq(slotsValidRange(0 as Int64, 4 as Int64, 3 as UInt64), 0 as UInt64)
+    assertEq(slotsDetachBlocked(1 as UInt8, 1 as UInt32, 1 as UInt32), 1 as UInt64)
+    assertEq(slotsDetachBlocked(1 as UInt8, 0 as UInt32, 1 as UInt32), 0 as UInt64)
+    assertEq(slotsDetachBlocked(0 as UInt8, 4294967295 as UInt32, 2147483648 as UInt32), 1 as UInt64)
+    assertEq(slotsDetachBlocked(0 as UInt8, 0 as UInt32, 2147483648 as UInt32), 0 as UInt64)
+    match allocateSlotBuffer(1 as Int64)
+      case None
+        assert(false)
+      case Some(flagWord)
+        let flagAddress = unsafe do
+          -- Safety: `flagWord` remains live until `memoryFree` below.
+          memoryAsRawPtr(flagWord)
+        end
+        assertEq(slotsMarkRoaming(0 as UInt64), 0 as UInt64)
+        assertEq(slotsMarkRoaming(flagAddress), 1 as UInt64)
+        assertEq(slotsMarkRoaming(flagAddress), 0 as UInt64)
+        memoryFree(take flagWord)
+    end
+  end
+end

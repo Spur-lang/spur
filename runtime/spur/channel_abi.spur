@@ -1,0 +1,357 @@
+namespace runtime.spur.channel_abi
+  -- Pure-SPUR channel ring-buffer, wait-queue, lifecycle, and select ABI (zero traps).
+  -- SpurChannel state offsets from `&channel->senders`:
+  --   ends=-8, senders=0, closed=8(u8), holds_handles=9(u8),
+  --   sending=16(16B), receiving=32(16B), capacity=48, count=56, next=64, ring=72.
+  -- SpurSelectArm (64B): kind=0, channel=8, value=16, status=24, queue=32, waiter=40, earlier=48, later=56.
+  -- SelectWaiter (24B): fiber=0, arms=8, winner=16 (atomic Int64).
+
+  extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_unlock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_destroy(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_channel_free(address: UInt64) effects [ffi]
+
+  extern function spur_channel_wake_fiber(fiberAddress: UInt64) effects [ffi]
+
+  extern function spur_channel_drop_slot(slotAddress: UInt64) effects [ffi]
+
+  private function channelLoadWord(address: UInt64) returns UInt64 effects [hw]
+  do
+    return unsafe do
+      -- Safety: Caller guarantees `address` is an 8-byte aligned live word.
+      ptrRead<UInt64>(address)
+    end
+  end
+
+  private function channelStoreWord(address: UInt64, wordValue: UInt64) effects [hw]
+  do
+    unsafe do
+      -- Safety: Caller guarantees `address` is an 8-byte aligned writable word.
+      ptrWrite(address, wordValue)
+    end
+  end
+
+  function channelRingIsFull(stateAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if stateAddress == 0 as UInt64 or channelLoadWord(wrappingAdd(stateAddress, 56 as UInt64)) >= channelLoadWord(wrappingAdd(stateAddress, 48 as UInt64))
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  function channelIsClosed(stateAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if stateAddress == 0 as UInt64
+      return 1 as UInt64
+    end
+    unsafe do
+      -- Safety: `closed` is a 1-byte bool at offset +8.
+      if ptrRead<UInt8>(wrappingAdd(stateAddress, 8 as UInt64)) != 0 as UInt8
+        return 1 as UInt64
+      end
+    end
+    return 0 as UInt64
+  end
+
+  function channelClose(stateAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if stateAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let closedAddress = wrappingAdd(stateAddress, 8 as UInt64)
+    unsafe do
+      -- Safety: Caller holds `channel->lock`; `closed` is a 1-byte bool at offset +8.
+      if ptrRead<UInt8>(closedAddress) != 0 as UInt8
+        return 0 as UInt64
+      end
+      ptrWrite(closedAddress, 1 as UInt8)
+    end
+    return 1 as UInt64
+  end
+
+  function channelHasSenders(stateAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if stateAddress != 0 as UInt64 and channelLoadWord(stateAddress) != 0 as UInt64
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  function channelRingPush(stateAddress: UInt64, value: UInt64) returns UInt64 effects [hw]
+  do
+    if stateAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let capacity = channelLoadWord(wrappingAdd(stateAddress, 48 as UInt64))
+    let countAddress = wrappingAdd(stateAddress, 56 as UInt64)
+    let count = channelLoadWord(countAddress)
+    if capacity == 0 as UInt64 or count >= capacity
+      return 0 as UInt64
+    end
+    var writeIndex = wrappingAdd(channelLoadWord(wrappingAdd(stateAddress, 64 as UInt64)), count)
+    if writeIndex >= capacity
+      writeIndex = wrappingSub(writeIndex, capacity)
+    end
+    channelStoreWord(wrappingAdd(stateAddress, wrappingAdd(72 as UInt64, wrappingMul(writeIndex, 8 as UInt64))), value)
+    channelStoreWord(countAddress, wrappingAdd(count, 1 as UInt64))
+    return 1 as UInt64
+  end
+
+  function channelRingPop(stateAddress: UInt64, outValueAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if stateAddress == 0 as UInt64 or outValueAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let capacity = channelLoadWord(wrappingAdd(stateAddress, 48 as UInt64))
+    let countAddress = wrappingAdd(stateAddress, 56 as UInt64)
+    let count = channelLoadWord(countAddress)
+    if capacity == 0 as UInt64 or count == 0 as UInt64
+      return 0 as UInt64
+    end
+    let nextAddress = wrappingAdd(stateAddress, 64 as UInt64)
+    let head = channelLoadWord(nextAddress)
+    var updatedHead = wrappingAdd(head, 1 as UInt64)
+    if updatedHead >= capacity
+      updatedHead = 0 as UInt64
+    end
+    channelStoreWord(outValueAddress, channelLoadWord(wrappingAdd(stateAddress, wrappingAdd(72 as UInt64, wrappingMul(head, 8 as UInt64)))))
+    channelStoreWord(nextAddress, updatedHead)
+    channelStoreWord(countAddress, wrappingSub(count, 1 as UInt64))
+    return 1 as UInt64
+  end
+
+  export "spur_channel_claim_waiter" function channelClaimWaiter(waiterAddress: UInt64, winner: Int64) returns UInt64 effects [hw]
+  do
+    let observed = unsafe do
+      -- Safety: `waiter->winner` is an 8-byte aligned `_Atomic int64_t` at offset 16.
+      atomicCompareSwap<Int64>(wrappingAdd(waiterAddress, 16 as UInt64), -1 as Int64, winner, SeqCst)
+    end
+    if observed == -1 as Int64
+      return 1 as UInt64
+    end
+    return 0 as UInt64
+  end
+
+  export "spur_channel_enqueue_arm" function channelEnqueueArm(queueAddress: UInt64, armAddress: UInt64) effects [hw]
+  do
+    let lastAddress = wrappingAdd(queueAddress, 8 as UInt64)
+    let previousLast = channelLoadWord(lastAddress)
+    channelStoreWord(wrappingAdd(armAddress, 32 as UInt64), queueAddress)
+    channelStoreWord(wrappingAdd(armAddress, 56 as UInt64), 0 as UInt64)
+    channelStoreWord(wrappingAdd(armAddress, 48 as UInt64), previousLast)
+    if previousLast != 0 as UInt64
+      channelStoreWord(wrappingAdd(previousLast, 56 as UInt64), armAddress)
+    else
+      channelStoreWord(queueAddress, armAddress)
+    end
+    channelStoreWord(lastAddress, armAddress)
+  end
+
+  private function dequeueArm(armAddress: UInt64) effects [hw]
+  do
+    let queueAddress = channelLoadWord(wrappingAdd(armAddress, 32 as UInt64))
+    if queueAddress == 0 as UInt64
+      return
+    end
+    let earlierArm = channelLoadWord(wrappingAdd(armAddress, 48 as UInt64))
+    let laterArm = channelLoadWord(wrappingAdd(armAddress, 56 as UInt64))
+    if earlierArm != 0 as UInt64
+      channelStoreWord(wrappingAdd(earlierArm, 56 as UInt64), laterArm)
+    else
+      channelStoreWord(queueAddress, laterArm)
+    end
+    if laterArm != 0 as UInt64
+      channelStoreWord(wrappingAdd(laterArm, 48 as UInt64), earlierArm)
+    else
+      channelStoreWord(wrappingAdd(queueAddress, 8 as UInt64), earlierArm)
+    end
+    channelStoreWord(wrappingAdd(armAddress, 32 as UInt64), 0 as UInt64)
+  end
+
+  private function claimArm(queueAddress: UInt64) returns UInt64 effects [hw]
+  do
+    var armAddress = channelLoadWord(queueAddress)
+    while armAddress != 0 as UInt64
+      dequeueArm(armAddress)
+      let waiterAddress = channelLoadWord(wrappingAdd(armAddress, 40 as UInt64))
+      var scanAddress = channelLoadWord(wrappingAdd(waiterAddress, 8 as UInt64))
+      var armIndex: Int64 = 0 as Int64
+      while scanAddress != armAddress
+        scanAddress = wrappingAdd(scanAddress, 64 as UInt64)
+        armIndex = wrappingAdd(armIndex, 1 as Int64)
+      end
+      if channelClaimWaiter(waiterAddress, armIndex) != 0 as UInt64
+        return armAddress
+      end
+      armAddress = channelLoadWord(queueAddress)
+    end
+    return 0 as UInt64
+  end
+
+  export "spur_channel_receive_now" function channelReceiveNow(stateAddress: UInt64, armAddress: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let buffered = channelRingPop(stateAddress, wrappingAdd(armAddress, 16 as UInt64)) != 0 as UInt64
+    let senderArm = claimArm(wrappingAdd(stateAddress, 16 as UInt64))
+    if senderArm != 0 as UInt64
+      let sentValue = channelLoadWord(wrappingAdd(senderArm, 16 as UInt64))
+      if buffered
+        let _ = channelRingPush(stateAddress, sentValue)
+      else
+        channelStoreWord(wrappingAdd(armAddress, 16 as UInt64), sentValue)
+      end
+      channelStoreWord(wrappingAdd(senderArm, 24 as UInt64), 1 as UInt64)
+      unsafe do
+        -- Safety: Wakes matched sender fiber while holding `channel->lock`.
+        spur_channel_wake_fiber(ptrRead<UInt64>(ptrRead<UInt64>(wrappingAdd(senderArm, 40 as UInt64))))
+      end
+    end
+    let completed = buffered or senderArm != 0 as UInt64
+    if not completed and channelHasSenders(stateAddress) != 0 as UInt64
+      return 0 as UInt64
+    end
+    var statusWord: UInt64 = 1 as UInt64
+    if not completed
+      channelStoreWord(wrappingAdd(armAddress, 16 as UInt64), 0 as UInt64)
+      statusWord = 0 as UInt64
+    end
+    channelStoreWord(wrappingAdd(armAddress, 24 as UInt64), statusWord)
+    return 1 as UInt64
+  end
+
+  export "spur_channel_send_now" function channelSendNow(stateAddress: UInt64, armAddress: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if channelIsClosed(stateAddress) != 0 as UInt64
+      channelStoreWord(wrappingAdd(armAddress, 24 as UInt64), 0 as UInt64)
+      return 1 as UInt64
+    end
+    channelStoreWord(wrappingAdd(armAddress, 24 as UInt64), 1 as UInt64)
+    let receiverArm = claimArm(wrappingAdd(stateAddress, 32 as UInt64))
+    if receiverArm != 0 as UInt64
+      channelStoreWord(wrappingAdd(receiverArm, 16 as UInt64), channelLoadWord(wrappingAdd(armAddress, 16 as UInt64)))
+      channelStoreWord(wrappingAdd(receiverArm, 24 as UInt64), 1 as UInt64)
+      unsafe do
+        -- Safety: Wakes matched receiver fiber while holding `channel->lock`.
+        spur_channel_wake_fiber(ptrRead<UInt64>(ptrRead<UInt64>(wrappingAdd(receiverArm, 40 as UInt64))))
+      end
+      return 1 as UInt64
+    end
+    return channelRingPush(stateAddress, channelLoadWord(wrappingAdd(armAddress, 16 as UInt64)))
+  end
+
+  export "spur_channel_clone_sender" function channelCloneSender(channelAddress: UInt64, stateOffset: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    if channelAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let stateAddress = wrappingAdd(channelAddress, stateOffset)
+    unsafe do
+      -- Safety: Acquires `channel->lock`, increments `senders` and `ends`, and unlocks.
+      let _ = pthread_mutex_lock(channelAddress)
+      ptrWrite(stateAddress, wrappingAdd(ptrRead<UInt64>(stateAddress), 1 as UInt64))
+      let _ = atomicFetchAdd<UInt64>(wrappingSub(stateAddress, 8 as UInt64), 1 as UInt64, Relaxed)
+      let _ = pthread_mutex_unlock(channelAddress)
+    end
+    return channelAddress
+  end
+
+  export "spur_channel_close_end" function channelCloseEnd(channelAddress: UInt64, stateOffset: UInt64, isReceiver: UInt64) effects [ffi, hw]
+  do
+    if channelAddress == 0 as UInt64
+      return
+    end
+    let stateAddress = wrappingAdd(channelAddress, stateOffset)
+    unsafe do
+      -- Safety: Closes sender (`isReceiver == 0`) or receiver (`isReceiver != 0`), wakes waiters, drops handles, releases end.
+      let _ = pthread_mutex_lock(channelAddress)
+      var queueOffset: UInt64 = 0 as UInt64
+      if isReceiver == 0 as UInt64
+        let remaining = wrappingSub(ptrRead<UInt64>(stateAddress), 1 as UInt64)
+        ptrWrite(stateAddress, remaining)
+        if remaining == 0 as UInt64
+          queueOffset = 32 as UInt64
+        end
+      else
+        let _ = channelClose(stateAddress)
+        queueOffset = 16 as UInt64
+      end
+      if queueOffset != 0 as UInt64
+        var armAddress = claimArm(wrappingAdd(stateAddress, queueOffset))
+        while armAddress != 0 as UInt64
+          if queueOffset == 32 as UInt64
+            ptrWrite(wrappingAdd(armAddress, 16 as UInt64), 0 as UInt64)
+          end
+          ptrWrite(wrappingAdd(armAddress, 24 as UInt64), 0 as UInt64)
+          spur_channel_wake_fiber(ptrRead<UInt64>(ptrRead<UInt64>(wrappingAdd(armAddress, 40 as UInt64))))
+          armAddress = claimArm(wrappingAdd(stateAddress, queueOffset))
+        end
+      end
+      let _ = pthread_mutex_unlock(channelAddress)
+      if isReceiver != 0 as UInt64 and ptrRead<UInt8>(wrappingAdd(stateAddress, 9 as UInt64)) != 0 as UInt8
+        let capacity = ptrRead<UInt64>(wrappingAdd(stateAddress, 48 as UInt64))
+        var count = ptrRead<UInt64>(wrappingAdd(stateAddress, 56 as UInt64))
+        var head = ptrRead<UInt64>(wrappingAdd(stateAddress, 64 as UInt64))
+        while count > 0 as UInt64
+          spur_channel_drop_slot(wrappingAdd(stateAddress, wrappingAdd(72 as UInt64, wrappingMul(head, 8 as UInt64))))
+          head = wrappingAdd(head, 1 as UInt64)
+          if head >= capacity
+            head = 0 as UInt64
+          end
+          count = wrappingSub(count, 1 as UInt64)
+        end
+        ptrWrite(wrappingAdd(stateAddress, 56 as UInt64), 0 as UInt64)
+        ptrWrite(wrappingAdd(stateAddress, 64 as UInt64), head)
+      end
+      if atomicFetchSub<UInt64>(wrappingSub(stateAddress, 8 as UInt64), 1 as UInt64, AcqRel) == 1 as UInt64
+        let _ = pthread_mutex_destroy(channelAddress)
+        spur_channel_free(channelAddress)
+      end
+    end
+  end
+
+  export "spur_channel_next_channel" function channelNextChannel(armsAddress: UInt64, count: UInt64, afterAddress: UInt64) returns UInt64 effects [hw]
+  do
+    var bestChannel: UInt64 = 0 as UInt64
+    var index: UInt64 = 0 as UInt64
+    while index < count
+      let armAddress = wrappingAdd(armsAddress, wrappingMul(index, 64 as UInt64))
+      let kind = unsafe do
+        -- Safety: `arm->kind` is an 8-byte aligned `int64_t` at offset 0.
+        ptrRead<Int64>(armAddress)
+      end
+      if kind == 0 as Int64 or kind == 1 as Int64
+        let candidate = channelLoadWord(wrappingAdd(armAddress, 8 as UInt64))
+        if candidate > afterAddress and (bestChannel == 0 as UInt64 or candidate < bestChannel)
+          bestChannel = candidate
+        end
+      end
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+    return bestChannel
+  end
+
+  export "spur_channel_select_leave" function channelSelectLeave(armsAddress: UInt64, count: UInt64) effects [ffi, hw]
+  do
+    unsafe do
+      -- Safety: Locks channels in order, dequeues all arms, and unlocks channels.
+      var lockedChannel = channelNextChannel(armsAddress, count, 0 as UInt64)
+      while lockedChannel != 0 as UInt64
+        let _ = pthread_mutex_lock(lockedChannel)
+        lockedChannel = channelNextChannel(armsAddress, count, lockedChannel)
+      end
+      var index: UInt64 = 0 as UInt64
+      while index < count
+        dequeueArm(wrappingAdd(armsAddress, wrappingMul(index, 64 as UInt64)))
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+      var unlockChannel = channelNextChannel(armsAddress, count, 0 as UInt64)
+      while unlockChannel != 0 as UInt64
+        let nextToUnlock = channelNextChannel(armsAddress, count, unlockChannel)
+        let _ = pthread_mutex_unlock(unlockChannel)
+        unlockChannel = nextToUnlock
+      end
+    end
+  end
+end

@@ -1,0 +1,216 @@
+namespace backends.llvm.emit_expr
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::storage
+
+  use backends::llvm::abi
+
+  function borrowedExpression(expression: MirExpression) returns Bool
+  do
+    return match expression.kind
+      case MirExpressionLocal(_)
+        true
+      case MirExpressionField(_, _)
+        true
+      case MirExpressionZero
+        true
+      else
+        false
+    end
+  end
+
+  -- A fresh result transfers to its destination. Locals and projections
+  -- still belong to their original storage and require an independent copy.
+  function ownedExpression(edit builder: LlvmBuilder, expression: MirExpression) returns LlvmValue effects [alloc]
+  do
+    -- The implicit deep clone already requests a private copy. Peel it
+    -- before evaluating the input so we allocate that copy exactly once.
+    match expression.kind
+      case MirExpressionDeepClone(source)
+        if ir::verify_state::secretStorage(expression.valueType) and handleGroup(expression.valueType) == "str" and unbox(source).valueType == expression.valueType
+          return ownedExpression(edit builder, unbox(source))
+        end
+      else
+    end
+    if borrowedExpression(expression)
+      let element = elementValue(edit builder, expression)
+      if element.operand != ""
+        return element
+      end
+    end
+    let value = LlvmValue(expression.valueType, emitOperand(edit builder, expression))
+    if borrowedExpression(expression) and expression.kind != MirExpressionZero and not trivialOperand(builder.borrowed, expression)
+      return storedValue(edit builder, value)
+    end
+
+    -- A computed secret can start as a plain concatenation, slice or call.
+    -- Transfer its bytes to writable storage before publishing the result.
+    match expression.valueType
+      case MirTypeSecret(inner)
+        if unbox(inner) == MirTypeString
+          match expression.kind
+            case MirExpressionString(_)
+              return value
+            case MirExpressionZero
+              return value
+            else
+              let saved = storedValue(edit builder, value)
+              instruction(edit builder, "call i64 @spur_runtime_handle_release(" + typed(value) + ", i64 0)")
+              return saved
+          end
+        end
+      else
+        return value
+    end
+    return value
+  end
+
+  function returnOperand(edit builder: LlvmBuilder, expression: MirExpression) returns LlvmValue effects [alloc]
+  do
+    match expression.valueType
+      case MirTypeSecret(inner)
+        if unbox(inner) == MirTypeString
+          return ownedExpression(edit builder, expression)
+        end
+      else
+    end
+    match expression.kind
+      case MirExpressionLocal(name)
+        let address = LlvmValue(expression.valueType, localAddress(edit builder, name))
+        let value = LlvmValue(expression.valueType, loadValue(edit builder, address))
+        let mode = util::text_index::textPosition(builder.borrowed, name)
+        if mode == 2
+          return value
+        end
+        if mode < 0 and ownsAddress(builder, address.operand)
+          let cleared = clearSlot(builder.module, address)
+          instruction(edit builder, cleared)
+          return value
+        end
+        return storedValue(edit builder, value)
+      else
+        return ownedExpression(edit builder, expression)
+    end
+  end
+
+  -- A variant may be trivial even when another tag in the same choice owns
+  -- handles. Only scalar payloads and immutable literals are known here.
+  function trivialPayload(initializers: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var cursor = initializers
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = unbox(head).value
+          if aggregateParameter(value.valueType) or ir::verify_state::secretStorage(value.valueType)
+            return false
+          end
+          if handleGroup(value.valueType) != ""
+            match value.kind
+              case MirExpressionString(_)
+                if value.valueType != MirTypeString
+                  return false
+                end
+              else
+                return false
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  -- Mode 2 marks an immutable binding whose value needs no ownership hook.
+  function trivialOperand(borrowed: util::text_index::TextIndex, value: MirExpression) returns Bool effects [alloc]
+  do
+    -- secret(text) reuses the operand kind with a Secret result type. Even
+    -- an immortal source binding needs a private writable copy in that case.
+    if ir::verify_state::secretStorage(value.valueType)
+      return false
+    end
+    match value.kind
+      case MirExpressionString(_)
+        return value.valueType == MirTypeString
+      case MirExpressionLocal(name)
+        return util::text_index::textPosition(borrowed, name) == 2
+      case MirExpressionVariant(_, _, fields)
+        return trivialPayload(fields)
+      case MirExpressionDeepClone(inner)
+        return trivialOperand(borrowed, unbox(inner))
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "spur_runtime_str_clone" and value.valueType == MirTypeString
+          match ir::mir_util::fixedOperands(arguments)
+            case ir::mir_util::OneOperand(source)
+              return source.valueType == MirTypeString and trivialOperand(borrowed, source)
+            else
+              return false
+          end
+        end
+      else
+        return false
+    end
+    return false
+  end
+
+  -- The address must be fresh. A borrowed aggregate is copied once, then
+  -- the hook fixes up its handles in place without changing the source.
+  function initializeField(edit builder: LlvmBuilder, address: String, value: MirExpression) effects [alloc]
+  do
+    if aggregateParameter(value.valueType)
+      match value.kind
+        case MirExpressionRecord(_, _)
+          let _ = emitAggregate(edit builder, value, address)
+          return
+        case MirExpressionVariant(_, _, _)
+          let _ = emitAggregate(edit builder, value, address)
+          return
+        else
+      end
+      if borrowedExpression(value) and value.kind != MirExpressionZero
+        let source = expressionValue(edit builder, value)
+        storeValue(edit builder, address, source)
+        if not trivialOperand(builder.borrowed, value)
+          let name = valueHooks(edit builder, value.valueType)
+          if name != ""
+            instruction(edit builder, hookCall(name, "retain", LlvmValue(value.valueType, address)))
+          end
+        end
+        return
+      end
+    end
+    let owned = ownedExpression(edit builder, value)
+    storeValue(edit builder, address, owned)
+  end
+
+  function emitReturn(edit builder: LlvmBuilder, expression: MirExpression) effects [alloc]
+  do
+    if aggregateParameter(expression.valueType)
+      match expression.kind
+        case MirExpressionLocal(name)
+          let address = bindingAddress(edit builder, name)
+          if address == "%result"
+            jumpTo(edit builder, "cleanup")
+            return
+          end
+          if util::text_index::textPosition(builder.borrowed, name) < 0 and ownsAddress(builder, address)
+            let moved = returnOperand(edit builder, expression)
+            exitWith(edit builder, moved.operand)
+            return
+          end
+        else
+      end
+      initializeField(edit builder, "%result", expression)
+      jumpTo(edit builder, "cleanup")
+      return
+    end
+    let value = returnOperand(edit builder, expression)
+    exitWith(edit builder, value.operand)
+  end
+end

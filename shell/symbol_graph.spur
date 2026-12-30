@@ -1,0 +1,184 @@
+namespace shell.symbol_graph
+  use backends::llvm::symbol_digest
+
+  use backends::llvm::symbol_emit
+
+  use shell::symbol_hash
+
+  use shell::symbol_scc
+
+  use util::text
+
+  use util::text_index
+
+  -- What the manifest keeps of a symbol. The key takes in all that its code can depend on, so equal
+  -- keys mean equal code.
+  record SymbolRow
+    name: String
+    signatureHash: Int64
+    bodyHash: Int64
+    objectKey: String
+  end
+
+  --   dirty   = new symbols, and those with another key
+  --   removed = symbols that are gone
+  record DirtySymbols
+    dirty: List<String>
+    removed: List<String>
+  end
+
+  -- Positions of symbols by name, and of the last symbol whose signature reached each of them.
+  record SymbolGraph
+    symbols: List<SymbolFingerprint>
+    positions: TextIndex
+    reached: List<Int>
+  end
+
+  private function signatureTerm(signatureHash: Int64, isOrigin: Bool) returns Int64
+  do
+    var digest = newDigest()
+    absorbWord(edit digest, signatureHash)
+    absorbFlag(edit digest, isOrigin)
+    return digestNumber(digest)
+  end
+
+  private function componentReachableSum(condensed: DirectedGraph, localSums: List<Int64>, startComponent: Int) returns Int64
+    effects [alloc]
+  do
+    let componentCount = condensed.vertexCount
+    var visited: List<Bool> = listNew()
+    for _ in 0..componentCount
+      listPush(edit visited, false)
+    end
+    var pending: List<Int> = listNew()
+    listSet(edit visited, startComponent, true)
+    listPush(edit pending, startComponent)
+    var total: Int64 = 0
+    var cursor = 0
+    while cursor < listLength(pending)
+      let current = listGet(pending, cursor)
+      cursor = cursor + 1
+      total = wrappingAdd(total, listGet(localSums, current))
+      let edgeStart = listGet(condensed.edgeOffsets, current)
+      let edgeEnd = listGet(condensed.edgeOffsets, current + 1)
+      for edge in edgeStart..edgeEnd
+        let target = listGet(condensed.edgeTargets, edge)
+        if not listGet(visited, target)
+          listSet(edit visited, target, true)
+          listPush(edit pending, target)
+        end
+      end
+    end
+    return total
+  end
+
+  -- Computes exact transitive signature interface hashes for all symbols using Tarjan SCC condensation.
+  -- Leaf and linear-chain SCCs resolve in O(1); cyclic groups collapse into single SCC nodes.
+  private function computeInterfaceHashes(symbols: List<SymbolFingerprint>) returns List<Int64> effects [alloc]
+  do
+    let count = listLength(symbols)
+    let signatureGraph = buildSymbolDependencyGraph(symbols, true)
+    let components = computeTarjanScc(signatureGraph)
+    let condensed = condenseComponentGraph(signatureGraph, components)
+    var dependentTerms: List<Int64> = listNew()
+    var originTerms: List<Int64> = listNew()
+    for position in 0..count
+      let hash = listGet(symbols, position).signatureHash
+      listPush(edit dependentTerms, signatureTerm(hash, false))
+      listPush(edit originTerms, signatureTerm(hash, true))
+    end
+    var localSums: List<Int64> = listNew()
+    var componentTotals: List<Int64> = listNew()
+    for component in 0..components.componentCount
+      let memberStart = listGet(components.componentOffsets, component)
+      let memberEnd = listGet(components.componentOffsets, component + 1)
+      var sum: Int64 = 0
+      for slot in memberStart..memberEnd
+        let vertex = listGet(components.componentMembers, slot)
+        sum = wrappingAdd(sum, listGet(dependentTerms, vertex))
+      end
+      listPush(edit localSums, sum)
+      let edgeStart = listGet(condensed.edgeOffsets, component)
+      let edgeEnd = listGet(condensed.edgeOffsets, component + 1)
+      let outDegree = edgeEnd - edgeStart
+      if outDegree == 0
+        listPush(edit componentTotals, sum)
+      else if outDegree == 1
+        let target = listGet(condensed.edgeTargets, edgeStart)
+        let nextItem = wrappingAdd(sum, listGet(componentTotals, target))
+        listPush(edit componentTotals, nextItem)
+      else
+        listPush(edit componentTotals, componentReachableSum(condensed, localSums, component))
+      end
+    end
+    var interfaces: List<Int64> = listNew()
+    for position in 0..count
+      let component = listGet(components.vertexComponent, position)
+      let withoutSelf = wrappingSub(listGet(componentTotals, component), listGet(dependentTerms, position))
+      listPush(edit interfaces, wrappingAdd(withoutSelf, listGet(originTerms, position)))
+    end
+    return interfaces
+  end
+
+  -- The key of a symbol's code: its body, its own interface, and those of its dependencies in the
+  -- order of their names, for one target, level and compiler.
+  function symbolRows(symbols: List<SymbolFingerprint>, target: SymbolTarget) returns List<SymbolRow> effects [alloc]
+  do
+    let count = listLength(symbols)
+    var positions = newTextIndex()
+    for position in 0..count
+      let _ = indexFirstText(edit positions, listGet(symbols, position).name, position)
+    end
+    let interfaces = computeInterfaceHashes(symbols)
+    let seed = targetSeed(target)
+    var rows: List<SymbolRow> = listNew()
+    for position in 0..count
+      let symbol = listGet(symbols, position)
+      var digest = seed
+      absorbText(edit digest, symbol.name)
+      absorbWord(edit digest, symbol.bodyHash)
+      absorbWord(edit digest, listGet(interfaces, position))
+      let order = sortIndicesByText(symbol.dependencies)
+      for item in 0..listLength(order)
+        let name = listGet(symbol.dependencies, listGet(order, item))
+        absorbText(edit digest, name)
+        let dependency = textPosition(positions, name)
+        absorbWord(edit digest, if dependency < 0
+          0
+        else
+          listGet(interfaces, dependency)
+        end)
+      end
+      listPush(edit rows, SymbolRow(symbol.name, symbol.signatureHash, symbol.bodyHash, digestText(digest)))
+    end
+    return rows
+  end
+
+  -- Compares with the rows of the last build. After an edit of a body that is one symbol and none of
+  -- its callers; after one of a signature, the symbol and those that depend on it.
+  function planDirtySymbols(current: List<SymbolRow>, saved: List<SymbolRow>) returns DirtySymbols effects [alloc]
+  do
+    var known = newTextIndex()
+    for position in 0..listLength(saved)
+      let _ = indexFirstText(edit known, listGet(saved, position).name, position)
+    end
+    var present = newTextIndex()
+    var dirty: List<String> = listNew()
+    for position in 0..listLength(current)
+      let row = listGet(current, position)
+      let _ = indexFirstText(edit present, row.name, position)
+      let before = textPosition(known, row.name)
+      if before < 0 or listGet(saved, before).objectKey != row.objectKey
+        listPush(edit dirty, row.name)
+      end
+    end
+    var removed: List<String> = listNew()
+    for position in 0..listLength(saved)
+      let name = listGet(saved, position).name
+      if textPosition(present, name) < 0
+        listPush(edit removed, name)
+      end
+    end
+    return DirtySymbols(dirty, removed)
+  end
+end

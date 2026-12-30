@@ -1,0 +1,425 @@
+namespace backends.vm.expressions
+  use backends::vm::borrows
+
+  use backends::vm::emission
+
+  use backends::vm::scheduler
+
+  use backends::vm::selection
+
+  use types::mir
+
+  use types::bc
+
+  use types::span
+
+  use ir::mir_operations
+
+  use util::text
+
+  -- Who owns the operands of an instruction. A changed receiver is a place, and
+  -- anything else in its position is a copy that the change may use up.
+  choice VmPassing
+    VmPassLent
+    VmPassEdited
+    VmPassStored
+    VmPassKept
+  end
+
+  function vmPassingOf(symbol: String) returns VmPassing effects [alloc]
+  do
+    if symbol == "$memory.shared_new"
+      return VmPassKept
+    end
+    if vmStores(symbol) or symbol == "$raw.store"
+      return VmPassStored
+    end
+    if vmMutates(symbol)
+      return VmPassEdited
+    end
+    return VmPassLent
+  end
+
+  function vmIsKept(passing: VmPassing, position: UInt32, operand: MirExpression) returns Bool effects [alloc]
+  do
+    return match passing
+      case VmPassLent
+        false
+      case VmPassKept
+        true
+      case VmPassEdited
+        position == 0 and not vmIsPlace(operand)
+      case VmPassStored
+        position > 0 or not vmIsPlace(operand)
+    end
+  end
+
+  -- A value that outlives its source: a borrowed container gets its own handle.
+  function vmOwnedValue(edit emitter: VmEmitter, expression: MirExpression) effects [alloc]
+  do
+    vmExpression(edit emitter, expression)
+    if vmHolds(emitter.tables, expression.valueType) and vmBorrows(expression)
+      vmEmit(edit emitter, BytecodeDeepClone)
+    end
+  end
+
+  function vmElements(edit emitter: VmEmitter, elements: MirSeq<MirExpression>, passing: VmPassing) returns UInt32
+    effects [alloc]
+  do
+    var count: UInt32 = 0
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let element = unbox(head)
+          if vmIsKept(passing, count, element)
+            vmOwnedValue(edit emitter, element)
+          else
+            vmExpression(edit emitter, element)
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  function vmArguments(edit emitter: VmEmitter, arguments: MirSeq<MirArgument>, passing: VmPassing) returns UInt32
+    effects [alloc]
+  do
+    var count: UInt32 = 0
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              if vmIsKept(passing, count, value)
+                vmOwnedValue(edit emitter, value)
+              else
+                vmExpression(edit emitter, value)
+              end
+            case MirArgumentPlace(place)
+              vmLoadPlace(edit emitter, place)
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  -- Evaluate in source order before laying out fields in declaration order.
+  function vmInitializers(
+    edit emitter: VmEmitter,
+    fields: MirSeq<MirFieldInitializer>,
+    layout: List<String>
+  ) returns UInt32
+    effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var slots: List<UInt32> = listNew()
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          vmOwnedValue(edit emitter, field.value)
+          let slot = vmAllocate(edit emitter, "")
+          vmEmit(edit emitter, BytecodeStore(slot))
+          listPush(edit slots, slot)
+          listPush(edit names, field.name)
+          cursor = unbox(tail)
+      end
+    end
+    var index = 0
+    while index < listLength(slots)
+      var position = index
+      if index < listLength(layout)
+        position = max(0, vmLookup(names, listGet(layout, index)))
+      end
+      let slot = listGet(slots, position)
+      vmEmit(edit emitter, BytecodeLoad(slot))
+      vmEmit(edit emitter, BytecodeDrop(slot))
+      index = index + 1
+    end
+    return index as UInt32
+  end
+
+  function vmBinary(edit emitter: VmEmitter, operator: MirBinaryOperator, right: MirExpression) effects [alloc]
+  do
+    if operator == MirOperatorAnd or operator == MirOperatorOr or operator == MirOperatorImplies
+      if operator == MirOperatorOr
+        vmEmit(edit emitter, BytecodeNot)
+      end
+      let branch = vmPosition(emitter)
+      vmEmit(edit emitter, BytecodeBranchIfFalse(0))
+      vmExpression(edit emitter, right)
+      let finish = vmPosition(emitter)
+      vmEmit(edit emitter, BytecodeJump(0))
+      vmPatch(edit emitter, branch)
+      vmEmit(edit emitter, BytecodeConstantBool(operator != MirOperatorAnd))
+      vmPatch(edit emitter, finish)
+      return
+    end
+    vmExpression(edit emitter, right)
+    vmChecked(edit emitter, vmBinaryInstruction(operator, right.valueType))
+  end
+
+  function vmRuntimeExpression(edit emitter: VmEmitter, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if symbol == "$memory.reallocate"
+          match arguments
+            case MirCons(firstHead, firstTail)
+              match unbox(firstTail)
+                case MirCons(secondHead, secondTail)
+                  match unbox(secondTail)
+                    case MirNil
+                      let target = unbox(firstHead)
+                      let requested = unbox(secondHead)
+                      vmExpression(edit emitter, target)
+                      vmExpression(edit emitter, requested)
+                      vmEmit(edit emitter, vmRuntimeInstruction(symbol, 2, false))
+                      let saved = vmAllocate(edit emitter, "")
+                      vmEmit(edit emitter, BytecodeStore(saved))
+                      match backends::vm::emission::vmTargetPlace(target)
+                        case Some(place)
+                          vmEmit(edit emitter, BytecodeLoad(saved))
+                          vmEmit(edit emitter, BytecodeGetField(1))
+                          vmStorePlace(edit emitter, place)
+                        case None
+                      end
+                      vmEmit(edit emitter, BytecodeLoad(saved))
+                      vmEmit(edit emitter, BytecodeGetField(0))
+                      vmEmit(edit emitter, BytecodeDrop(saved))
+                      return
+                    else
+                  end
+                else
+              end
+            else
+          end
+        end
+        if symbol == "$memory.swap"
+          match arguments
+            case MirCons(firstHead, firstTail)
+              match unbox(firstTail)
+                case MirCons(secondHead, secondTail)
+                  match unbox(secondTail)
+                    case MirNil
+                      let target = unbox(firstHead)
+                      let replacement = unbox(secondHead)
+                      vmExpression(edit emitter, target)
+                      vmOwnedValue(edit emitter, replacement)
+                      let saved = vmAllocate(edit emitter, "")
+                      vmEmit(edit emitter, BytecodeDuplicate)
+                      vmEmit(edit emitter, BytecodeStore(saved))
+                      vmEmit(edit emitter, vmRuntimeInstruction(symbol, 2, false))
+                      match backends::vm::emission::vmTargetPlace(target)
+                        case Some(place)
+                          vmEmit(edit emitter, BytecodeLoad(saved))
+                          vmStorePlace(edit emitter, place)
+                        case None
+                      end
+                      vmEmit(edit emitter, BytecodeDrop(saved))
+                      return
+                    else
+                  end
+                else
+              end
+            else
+          end
+        end
+        let count = vmElements(edit emitter, arguments, vmPassingOf(symbol))
+        if symbol == "$memory.slice_lend" or symbol == "$hw.ptr_read" or symbol == "$hw.ptr_write"
+          let extra = vmEmitMemoryMeta(edit emitter, expression)
+          let operation = vmRuntimeInstruction(symbol, count + extra, checked)
+          if checked
+            vmChecked(edit emitter, operation)
+          else
+            vmEmit(edit emitter, operation)
+          end
+          return
+        end
+        match arguments
+          case MirCons(head, _)
+            match vmRaw(symbol, unbox(head).valueType, expression.valueType)
+              case Some(operation)
+                vmEmit(edit emitter, operation)
+                return
+              case None
+            end
+          case MirNil
+        end
+        let operation = vmRuntimeInstruction(vmTaggedRuntimeSymbol(symbol, expression.valueType), count, checked)
+        if checked
+          vmChecked(edit emitter, operation)
+        else
+          vmEmit(edit emitter, operation)
+        end
+      else
+        vmEmit(edit emitter, BytecodeTrap(Contract))
+    end
+  end
+
+  function vmAggregate(edit emitter: VmEmitter, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRecord(name, fields)
+        let index = vmTypeIndex(edit emitter.tables, name)
+        let layout = vmLayout(emitter.tables, name, 0)
+        let count = vmInitializers(edit emitter, fields, layout)
+        vmEmit(edit emitter, BytecodeMakeRecord(index, count))
+      case MirExpressionVariant(name, tag, fields)
+        let index = vmTypeIndex(edit emitter.tables, name)
+        let layout = vmLayout(emitter.tables, name, tag)
+        let count = vmInitializers(edit emitter, fields, layout)
+        vmEmit(edit emitter, BytecodeMakeVariant(index, tag, count))
+      case MirExpressionArrayLiteral(elements)
+        let count = vmElements(edit emitter, elements, VmPassKept)
+        vmEmit(edit emitter, BytecodeMakeArray(count))
+      case MirExpressionArrayGet(array, index)
+        vmExpression(edit emitter, unbox(array))
+        vmExpression(edit emitter, unbox(index))
+        vmChecked(edit emitter, BytecodeArrayGet)
+      case MirExpressionView(operator, arguments)
+        let _ = vmElements(edit emitter, arguments, VmPassLent)
+        vmChecked(edit emitter, vmViewInstruction(operator))
+      case MirExpressionCall(callee, arguments)
+        let target = vmSymbolIndex(emitter.tables.functions, callee)
+        let passing = if target < 0
+          let path = splitText(callee, "::")
+          vmPassingOf(listGet(path, listLength(path) - 1))
+        else
+          VmPassLent
+        end
+        let count = vmArguments(edit emitter, arguments, passing)
+        if callee == "$raw.store"
+          vmRawStore(edit emitter, arguments)
+        else if startsWith(callee, fiberPrefix())
+          vmEmit(edit emitter, BytecodeConstantInteger(target as Int128, BytecodeInt64))
+          vmChecked(edit emitter, vmRuntimeInstruction("spur_runtime_fiber_spawn", count + 1, true))
+        else if startsWith(callee, selectPrefix())
+          vmChecked(edit emitter, vmRuntimeInstruction("spur_runtime_select", count, true))
+          vmWriteBack(edit emitter, arguments)
+        else if target < 0
+          let parts = splitText(callee, "::")
+          let symbol = listGet(parts, listLength(parts) - 1)
+          if symbol == "spur_runtime_chan_recv"
+            vmReceive(edit emitter, arguments)
+          else
+            vmChecked(edit emitter, vmRuntimeInstruction(symbol, count, true))
+          end
+        else
+          vmEmit(edit emitter, BytecodeCall(target as UInt32, count))
+          vmWriteBack(edit emitter, arguments)
+        end
+      case MirExpressionRuntime(_, _, _)
+        vmRuntimeExpression(edit emitter, expression)
+      case MirExpressionOwnNew(value)
+        vmOwnedValue(edit emitter, unbox(value))
+        vmEmit(edit emitter, BytecodeOwnNew)
+      case MirExpressionUnbox(boxed, consume)
+        vmExpression(edit emitter, unbox(boxed))
+        vmEmit(edit emitter, BytecodeUnbox(consume))
+        if consume
+          match unbox(boxed).kind
+            case MirExpressionLocal(name)
+              let slot = vmLocalIndex(emitter, name)
+              vmEmit(edit emitter, BytecodeDrop(slot))
+            else
+              return
+          end
+        end
+      case MirExpressionDeepClone(value)
+        vmExpression(edit emitter, unbox(value))
+        vmEmit(edit emitter, BytecodeDeepClone)
+      else
+        vmEmit(edit emitter, BytecodeTrap(Contract))
+    end
+  end
+
+  function vmExpression(edit emitter: VmEmitter, expression: MirExpression) effects [alloc]
+  do
+    let valueType = expression.valueType
+    match expression.kind
+      case MirExpressionInteger(value)
+        vmEmit(edit emitter, BytecodeConstantInteger(value, vmWidth(valueType)))
+      case MirExpressionFloat(value)
+        vmEmit(edit emitter, BytecodeConstantFloat(value, vmPrecision(valueType)))
+      case MirExpressionBool(value)
+        vmEmit(edit emitter, BytecodeConstantBool(value))
+      case MirExpressionString(value)
+        vmEmit(edit emitter, BytecodeConstantString(value))
+      case MirExpressionDecimalLiteral(text)
+        vmEmit(edit emitter, BytecodeConstantDecimal(text))
+      case MirExpressionZero
+        vmZeroExpression(edit emitter, valueType)
+      case MirExpressionLocal(name)
+        let slot = vmLocalIndex(emitter, name)
+        vmEmit(edit emitter, BytecodeLoad(slot))
+      case MirExpressionField(base, field)
+        vmExpression(edit emitter, unbox(base))
+        let index = vmField(emitter.tables, unbox(base).valueType, field)
+        vmEmit(edit emitter, BytecodeGetField(index))
+      case MirExpressionUnary(operator, operand)
+        vmExpression(edit emitter, unbox(operand))
+        vmChecked(edit emitter, vmUnaryInstruction(operator, valueType))
+      case MirExpressionBinary(operator, left, right)
+        vmExpression(edit emitter, unbox(left))
+        if operator == MirOperatorShiftLeft or operator == MirOperatorShiftRight
+          vmExpression(edit emitter, unbox(right))
+          vmChecked(edit emitter, vmBinaryInstruction(operator, unbox(left).valueType))
+        else
+          vmBinary(edit emitter, operator, unbox(right))
+        end
+      case MirExpressionCast(operand)
+        vmExpression(edit emitter, unbox(operand))
+        vmChecked(edit emitter, vmCastInstruction(unbox(operand).valueType, valueType))
+      case MirExpressionRotate(rotateLeft, value, count)
+        vmExpression(edit emitter, unbox(value))
+        vmExpression(edit emitter, unbox(count))
+        if rotateLeft
+          vmChecked(edit emitter, BytecodeRotateLeft(vmWidth(valueType)))
+        else
+          vmChecked(edit emitter, BytecodeRotateRight(vmWidth(valueType)))
+        end
+      case MirExpressionBitCount(kind, operand)
+        vmExpression(edit emitter, unbox(operand))
+        let width = vmWidth(unbox(operand).valueType)
+        match kind
+          case MirBitsOnes
+            vmEmit(edit emitter, BytecodeCountOnes(width))
+          case MirBitsLeading
+            vmEmit(edit emitter, BytecodeLeadingZeros(width))
+          case MirBitsTrailing
+            vmEmit(edit emitter, BytecodeTrailingZeros(width))
+        end
+      case MirExpressionWrapping(operator, left, right)
+        vmExpression(edit emitter, unbox(left))
+        vmExpression(edit emitter, unbox(right))
+        let width = vmWidth(valueType)
+        match operator
+          case MirWrappingAdd
+            vmEmit(edit emitter, BytecodeWrappingAdd(width))
+          case MirWrappingSubtract
+            vmEmit(edit emitter, BytecodeWrappingSubtract(width))
+          case MirWrappingMultiply
+            vmEmit(edit emitter, BytecodeWrappingMultiply(width))
+        end
+      case MirExpressionFloatMath(operator, arguments)
+        let _ = vmElements(edit emitter, arguments, VmPassLent)
+        vmEmit(edit emitter, vmMathInstruction(operator, valueType))
+      else
+        vmAggregate(edit emitter, expression)
+    end
+  end
+end

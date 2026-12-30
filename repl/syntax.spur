@@ -1,0 +1,160 @@
+namespace repl.syntax
+  use util::text
+
+  use frontend::flat::kinds
+
+  use frontend::flat::lexer
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  -- Input classification, tokenized multi-line block depth tracking, and synthetic SPUR program synthesis.
+  private function isSpaceByte(byte: Int) returns Bool
+  do
+    return byte == 32 or byte == 9 or byte == 10 or byte == 13
+  end
+
+  function trimReplText(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var startIndex = 0
+    while startIndex < total and isSpaceByte(byteAt(text, startIndex))
+      startIndex = startIndex + 1
+    end
+    var endIndex = total
+    while endIndex > startIndex and isSpaceByte(byteAt(text, endIndex - 1))
+      endIndex = endIndex - 1
+    end
+    return stringSlice(text, startIndex, endIndex)
+  end
+
+  function firstReplKeyword(line: String) returns String effects [alloc]
+  do
+    let tokens = words(trimReplText(line))
+    if listLength(tokens) == 0
+      return ""
+    end
+    return listGet(tokens, 0)
+  end
+
+  function replBlockDepthDelta(source: String) returns Int effects [alloc]
+  do
+    var lexed = newLexer()
+    lexFile(edit lexed, source, 0)
+    if listLength(lexed.diagnostics) > 0
+      return 0
+    end
+    var depth = 0
+    var previousKind = 0
+    var sawExternOnLine = false
+    var inCaseHeader = false
+    for index in 1..lexed.count
+      let token = listGet(lexed.tape, index)
+      let isLineStart = index == 1 or token & newlineBit() != 0
+      if isLineStart
+        sawExternOnLine = false
+        inCaseHeader = false
+      end
+      let kind = tokenKind(token)
+      if kind == kindEndOfFile()
+        break
+      end
+      if kind == kindExtern()
+        sawExternOnLine = true
+      else if kind == kindCase()
+        inCaseHeader = true
+      else if kind == kindFatArrow()
+        inCaseHeader = false
+      else if kind == kindRecord() or kind == kindChoice() or kind == kindWhile() or kind == kindFor() or kind == kindMatch()
+        depth = depth + 1
+      else if kind == kindFunction()
+        if not sawExternOnLine
+          depth = depth + 1
+        end
+      else if kind == kindIf()
+        if previousKind != kindElse() and not inCaseHeader
+          depth = depth + 1
+        end
+      else if kind == kindIdentifier()
+        let word = tokenPayload(token)
+        let nextKind = if index + 1 < lexed.count
+          tokenKind(listGet(lexed.tape, index + 1))
+        else
+          kindEndOfFile()
+        end
+        if (word == wordNamespace() or word == wordLaw()) and isLineStart and nextKind == kindIdentifier()
+          depth = depth + 1
+        else if word == wordTest() and isLineStart and nextKind == kindString()
+          depth = depth + 1
+        else if word == wordUnsafe() and nextKind == kindDo()
+          depth = depth + 1
+        else if word == wordScope() and nextKind == kindIdentifier()
+          let afterKind = if index + 2 < lexed.count
+            tokenKind(listGet(lexed.tape, index + 2))
+          else
+            kindEndOfFile()
+          end
+          if afterKind == kindDo()
+            depth = depth + 1
+          end
+        else if word == wordSelect() and nextKind != kindEqual() and nextKind != kindLeftParen() and nextKind != kindDot() and previousKind != kindMatch()
+          depth = depth + 1
+        end
+      else if kind == kindEnd()
+        depth = depth - 1
+      end
+      previousKind = kind
+    end
+    return depth
+  end
+
+  function isDeclarationInput(trimmed: String) returns Bool effects [alloc]
+  do
+    let head = firstReplKeyword(trimmed)
+    return head == "record" or head == "choice" or head == "const" or head == "type" or head == "unit" or head == "function" or head == "extern" or head == "ghost" or head == "gpu" or head == "gpu_layout" or head == "must" or head == "private" or head == "public"
+  end
+
+  private function isAssignmentInput(trimmed: String) returns Bool effects [alloc]
+  do
+    var lexed = newLexer()
+    lexFile(edit lexed, trimmed, 0)
+    if listLength(lexed.diagnostics) > 0
+      return false
+    end
+    var bracketDepth = 0
+    for index in 1..lexed.count
+      let kind = tokenKind(listGet(lexed.tape, index))
+      if kind == kindEndOfFile()
+        break
+      end
+      if kind == kindLeftParen() or kind == kindLeftBracket()
+        bracketDepth = bracketDepth + 1
+      else if (kind == kindRightParen() or kind == kindRightBracket()) and bracketDepth > 0
+        bracketDepth = bracketDepth - 1
+      else if kind == kindEqual() and bracketDepth == 0
+        return true
+      end
+    end
+    return false
+  end
+
+  function isStatementInput(trimmed: String) returns Bool effects [alloc]
+  do
+    let head = firstReplKeyword(trimmed)
+    if head == "let" or head == "var"
+      return true
+    end
+    return isAssignmentInput(trimmed) and not startsWith(trimmed, "if ") and not startsWith(trimmed, "match ")
+  end
+
+  function indentReplBlock(block: String) returns String effects [alloc]
+  do
+    let lines = splitText(block, "\n")
+    var indented: List<String> = listNew()
+    for index in 0..listLength(lines)
+      listPush(edit indented, "  " + listGet(lines, index))
+    end
+    return joinText(indented, "\n")
+  end
+end

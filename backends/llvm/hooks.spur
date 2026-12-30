@@ -1,0 +1,357 @@
+namespace backends.llvm.storage
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  function hookSymbol(name: String, action: String) returns String effects [alloc]
+  do
+    if name == "value"
+      return "@spur_runtime_" + action + "_value"
+    end
+    return "@__spur_" + action + "_" + name
+  end
+
+  function callbackSymbol(name: String, action: String) returns String effects [alloc]
+  do
+    return "@__spur_cb_" + action + "_" + name
+  end
+
+  function callbackAdapter(name: String, action: String) returns String effects [alloc]
+  do
+    if name == "value"
+      return "define internal i64 " + callbackSymbol(name, action) + "(i64 %raw) #0 {\nentry:\n  call void @spur_runtime_" + action + "_value(i64 %raw)\n  ret i64 0\n}\n\n"
+    end
+    let target = "@__spur_" + action + "_" + name
+    return "define internal i64 " + callbackSymbol(name, action) + "(i64 %raw) #0 {\nentry:\n  %address = inttoptr i64 %raw to ptr\n  call void " + target + "(ptr %address)\n  ret i64 0\n}\n\n"
+  end
+
+  function hookCall(name: String, action: String, address: LlvmValue) returns String effects [alloc]
+  do
+    if name == "value"
+      return "call void @__spur_" + action + "_value(ptr " + address.operand + ")"
+    end
+    return "call void " + hookSymbol(name, action) + "(ptr " + address.operand + ")"
+  end
+
+  record HookFields
+    parent: StructPointer
+    fields: MirSeq<MirField>
+  end
+
+  function fieldHooks(edit builder: LlvmBuilder, source: HookFields, action: String) returns String effects [alloc]
+  do
+    var fields = source.fields
+    var position = 0
+    var lines = ""
+    while true
+      match fields
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let name = valueHooks(edit builder, field.valueType)
+          if name != ""
+            let index = integerText(position)
+            let address = source.parent.address + "_field" + index
+            lines = lines + "  " + address + " = getelementptr inbounds " + source.parent.spelling + ", ptr " + source.parent.address + ", i32 0, i32 " + index + "\n"
+            lines = lines + "  " + hookCall(name, action, LlvmValue(field.valueType, address)) + "\n"
+          end
+          position = position + 1
+          fields = unbox(tail)
+      end
+    end
+    return lines
+  end
+
+  -- Keep the switch out of the inline guard. Signed comparison also
+  -- excludes the inactive tag (-1) for ordinary nonnegative variants.
+  function choiceHooks(edit builder: LlvmBuilder, item: MirChoiceDeclaration, action: String) returns String
+    effects [alloc]
+  do
+    var variants = item.variants
+    var firstManaged: Int64 = -1
+    var cases = ""
+    var blocks = ""
+    let choiceType = MirTypeChoice(item.name)
+    while true
+      match variants
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let tag = integerText(variant.tag)
+          let payload = llvmPayload(builder.module, choiceType, variant.tag)
+          let address = "%payload" + tag
+          let source = HookFields(StructPointer(payload.spelling, address), variant.fields)
+          let lines = fieldHooks(edit builder, source, action)
+          if lines != ""
+            if cases == "" or variant.tag < firstManaged
+              firstManaged = variant.tag
+            end
+            cases = cases + "    i64 " + tag + ", label %case" + tag + "\n"
+            blocks = blocks + "case" + tag + ":\n  " + address + " = getelementptr inbounds " + llvmType(choiceType) + ", ptr %address, i32 0, i32 " + integerText(payload.position) + "\n"
+            blocks = blocks + lines + "  br label %finish\n"
+          end
+          variants = unbox(tail)
+      end
+    end
+    if cases == ""
+      return ""
+    end
+    let worker = hookSymbol("choice_" + llvmName(item.name), action) + ".managed"
+    let header = "define internal void " + worker + "(ptr %address, i64 %tag) #0 {\nentry:\n"
+    let dispatch = "  switch i64 %tag, label %finish [\n" + cases + "  ]\n" + blocks
+    if not builder.planning
+      appendLlvmText(edit builder.globals, header + dispatch + "finish:\n  ret void\n}\n\n")
+    end
+    let guard = "  %tag = load i64, ptr %address, align 1\n  %active = icmp sge i64 %tag, " + integerText(firstManaged)
+    return guard + "\n  br i1 %active, label %managed, label %finish\nmanaged:\n  call void " + worker + "(ptr %address, i64 %tag)\n  br label %finish\nfinish:\n"
+  end
+
+  function secretHookBody(inner: MirType, action: String) returns String effects [alloc]
+  do
+    let guard = "  %handle = load i64, ptr %address, align 1\n  %live = icmp sgt i64 %handle, 0\n  br i1 %live, label %visit, label %finish\nvisit:\n"
+    let finish = "  br label %finish\nfinish:\n"
+    if action == "retain"
+      if inner == MirTypeBytes
+        return guard + "  %length = call i64 @spur_runtime_bytes_len(i64 %handle)\n  %copied = call i64 @spur_runtime_bytes_slice(i64 %handle, i64 0, i64 %length)\n  store i64 %copied, ptr %address, align 1\n" + finish
+      end
+      if inner == MirTypeString
+        return guard + "  %length = call i64 @spur_runtime_str_len(i64 %handle)\n  %data = call i64 @spur_runtime_str_data(i64 %handle)\n  %copied = call i64 @spur_runtime_str_from_utf8_owned(i64 %data, i64 %length)\n  store i64 %copied, ptr %address, align 1\n" + finish
+      end
+      return guard + "  %raw = ptrtoint ptr %address to i64\n  call void @spur_runtime_retain_value(i64 %raw)\n" + finish
+    end
+    var scrub = "call void @spur_runtime_own_scrub(i64 %handle)\n"
+    if inner == MirTypeBytes
+      scrub = "call void @spur_runtime_secret_scrub_bytes(i64 %handle)\n"
+    else if inner == MirTypeString
+      scrub = "call void @spur_runtime_secret_scrub_str(i64 %handle)\n"
+    end
+    return guard + "  " + scrub + "  call i64 @spur_runtime_handle_release(i64 %handle, i64 0)\n" + finish + "  store volatile i64 0, ptr %address, align 1\n"
+  end
+
+  function hookBody(edit builder: LlvmBuilder, valueType: MirType, action: String) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeSecret(inner)
+        let unwrapped = unbox(inner)
+        if backends::llvm::secret_guards::secretScalarTag(unwrapped) != ""
+          if action == "retain"
+            return ""
+          end
+          return "  " + volatileZeroInstruction(edit builder, LlvmValue(unwrapped, "%address")) + "\n"
+        end
+        return secretHookBody(unwrapped, action)
+      case MirTypeRecord(name)
+        match indexedName(builder.module.records, name)
+          case Some(item)
+            var layouts = LlvmLayouts(builder.module.records, builder.module.choices, MirNameEmpty)
+            let physical = recordPhysicalLayoutForBits(edit layouts, item, builder.module.pointerBits)
+            let spelling = llvmType(valueType)
+            var lines = ""
+            var cursor = physical.fields
+            while true
+              match cursor
+                case MirNil
+                  break
+                case MirCons(head, tail)
+                  let field = unbox(head)
+                  let hookName = valueHooks(edit builder, field.valueType)
+                  if hookName != ""
+                    let index = integerText(field.llvmIndex)
+                    let address = "%address_field" + index
+                    lines = lines + "  " + address + " = getelementptr inbounds " + spelling + ", ptr %address, i32 0, i32 " + index + "\n"
+                    lines = lines + "  " + hookCall(hookName, action, LlvmValue(field.valueType, address)) + "\n"
+                  end
+                  cursor = unbox(tail)
+              end
+            end
+            if action == "drop" and containsSecret(builder.module, valueType)
+              lines = lines + "  " + volatileZeroInstruction(edit builder, LlvmValue(valueType, "%address")) + "\n"
+            end
+            return lines
+          case None
+            return ""
+        end
+      case MirTypeChoice(name)
+        match indexedName(builder.module.choices, name)
+          case Some(item)
+            var lines = choiceHooks(edit builder, item, action)
+            if action == "drop" and containsSecret(builder.module, valueType)
+              lines = lines + "  " + volatileZeroInstruction(edit builder, LlvmValue(valueType, "%address")) + "\n"
+            end
+            return lines
+          case None
+            return ""
+        end
+      case MirTypeArray(element, length)
+        if length == 0
+          return ""
+        end
+        let inner = unbox(element)
+        let name = valueHooks(edit builder, inner)
+        var lines = ""
+        if name != ""
+          let loop = "  br label %loop\nloop:\n  %index = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+          let address = "  %element = getelementptr inbounds " + llvmTypeForModule(builder.module, inner) + ", ptr %address, i64 %index\n"
+          let visit = "  " + hookCall(name, action, LlvmValue(inner, "%element")) + "\n"
+          let advance = "  %next = add i64 %index, 1\n  %more = icmp ult i64 %next, " + integerText(length as Int) + "\n"
+          lines = loop + address + visit + advance + "  br i1 %more, label %loop, label %finish\nfinish:\n"
+        end
+        if action == "drop" and containsSecret(builder.module, valueType)
+          lines = lines + "  " + volatileZeroInstruction(edit builder, LlvmValue(valueType, "%address")) + "\n"
+        end
+        return lines
+      else
+        return ""
+    end
+  end
+
+  -- A handle ends the layout walk, including recursive Own edges. An empty
+  -- result caches a trivial layout. Only MIR encounter order drives output.
+  function valueHooks(edit builder: LlvmBuilder, valueType: MirType) returns String effects [alloc]
+  do
+    var key = ""
+    match valueType
+      case MirTypeRecord(name)
+        if name == "$mark_private_handle"
+          backends::llvm::secret_guards::emitPrivateHandleDefinition(edit builder)
+          return ""
+        end
+        if startsWith(name, "$secret_bytes$")
+          return backends::llvm::secret_guards::emitSecretBytesHook(edit builder, stringSlice(name, 14, stringLength(name)))
+        end
+        if startsWith(name, "$secret_scalar$")
+          let tag = stringSlice(name, 15, stringLength(name))
+          match backends::llvm::secret_guards::secretScalarTypeFromTag(tag)
+            case Some(decoded)
+              return valueHooks(edit builder, decoded)
+            case None
+              return ""
+          end
+        end
+        key = "record_" + llvmName(name)
+      case MirTypeChoice(name)
+        key = "choice_" + llvmName(name)
+      case MirTypeArray(element, length)
+        let inner = valueHooks(edit builder, unbox(element))
+        if inner == "" or length == 0
+          return ""
+        end
+        key = "array_" + integerText(length as Int) + "_" + inner
+      case MirTypeSecret(inner)
+        let unwrapped = unbox(inner)
+        match unwrapped
+          case MirTypeBytes
+            key = "secret_bytes"
+          case MirTypeString
+            key = "secret_str"
+          case MirTypeOwn(_)
+            key = "secret_own"
+          case MirTypeSecret(_)
+            return valueHooks(edit builder, unwrapped)
+          case MirTypeRecord(_)
+            let innerHook = valueHooks(edit builder, unwrapped)
+            if innerHook != ""
+              return innerHook
+            end
+            let widthText = backends::llvm::secret_guards::secretTypeByteWidth(builder.module, unwrapped)
+            return backends::llvm::secret_guards::emitSecretBytesHook(edit builder, widthText)
+          case MirTypeChoice(_)
+            let innerHook = valueHooks(edit builder, unwrapped)
+            if innerHook != ""
+              return innerHook
+            end
+            let widthText = backends::llvm::secret_guards::secretTypeByteWidth(builder.module, unwrapped)
+            return backends::llvm::secret_guards::emitSecretBytesHook(edit builder, widthText)
+          case MirTypeArray(_, _)
+            let innerHook = valueHooks(edit builder, unwrapped)
+            if innerHook != ""
+              return innerHook
+            end
+            let widthText = backends::llvm::secret_guards::secretTypeByteWidth(builder.module, unwrapped)
+            return backends::llvm::secret_guards::emitSecretBytesHook(edit builder, widthText)
+          else
+            if handleGroup(unwrapped) != ""
+              return "value"
+            end
+            let scalarTag = backends::llvm::secret_guards::secretScalarTag(unwrapped)
+            if scalarTag != ""
+              key = "secret_scalar_" + scalarTag
+            else
+              let widthText = backends::llvm::secret_guards::secretTypeByteWidth(builder.module, unwrapped)
+              return backends::llvm::secret_guards::emitSecretBytesHook(edit builder, widthText)
+            end
+        end
+      else
+        if handleGroup(valueType) != ""
+          return "value"
+        end
+        return ""
+    end
+    match indexedName(builder.module.hooks, key)
+      case Some(found)
+        return found
+      case None
+        if builder.planning
+          if startsWith(key, "secret_scalar_")
+            listPush(edit builder.demands, LlvmDemand(-1, "$secret_scalar$" + stringSlice(key, 14, stringLength(key))))
+          else
+            planHook(edit builder.demands, valueType)
+          end
+        end
+        let retain = hookBody(edit builder, valueType, "retain")
+        let needsSecretDrop = containsSecret(builder.module, valueType)
+        let hasHooks = retain != "" or needsSecretDrop
+        var result = ""
+        if hasHooks and builder.planning
+          result = key
+        else if hasHooks
+          let drop = hookBody(edit builder, valueType, "drop")
+          let suffix = "  ret void\n}\n\n"
+          var header = "(ptr %address) #0 {\nentry:\n"
+          if startsWith(key, "choice_") and retain != ""
+            header = "(ptr %address) alwaysinline #0 {\nentry:\n"
+          end
+          let prefix = "define internal void "
+          appendLlvmText(edit builder.globals, prefix + hookSymbol(key, "retain") + header + retain + suffix)
+          appendLlvmText(edit builder.globals, prefix + hookSymbol(key, "drop") + header + drop + suffix)
+          appendLlvmText(edit builder.globals, callbackAdapter(key, "retain"))
+          appendLlvmText(edit builder.globals, callbackAdapter(key, "drop"))
+          result = key
+        end
+        indexName(edit builder.module.hooks, key, own(result))
+        return result
+    end
+  end
+
+  function installHooks(edit builder: LlvmBuilder, handle: String, payload: MirType) effects [alloc]
+  do
+    let name = valueHooks(edit builder, payload)
+    if name != ""
+      instruction(edit builder, "call void @spur_runtime_set_hooks(i64 " + handle + ", ptr " + callbackSymbol(name, "retain") + ", ptr " + callbackSymbol(name, "drop") + ")")
+    end
+    if containsSecret(builder.module, payload)
+      backends::llvm::secret_guards::markPrivateHandle(edit builder, handle)
+    end
+  end
+
+  -- Keep runtime callbacks ABI-compatible. Direct scalar hooks can discard
+  -- empty slots and immortal handles without letting a drop escape the slot.
+  function guardedHooks() returns String effects [alloc]
+  do
+    let header = "(ptr %address) alwaysinline #0 {\nentry:\n  %handle = load i64, ptr %address, align 1\n"
+    let guard = "  %live = icmp sgt i64 %handle, 0\n  br i1 %live, label %visit, label %finish\nvisit:\n"
+    let suffix = "  br label %finish\nfinish:\n  ret void\n}\n\n"
+    let prefix = "define internal void "
+    let retain = prefix + "@__spur_retain_value" + header + guard + "  %raw = ptrtoint ptr %address to i64\n  call void @spur_runtime_retain_value(i64 %raw)\n" + suffix
+    let drop = prefix + "@__spur_drop_value" + header + guard + "  call i64 @spur_runtime_handle_release(i64 %handle, i64 0)\n" + suffix
+    return retain + drop + callbackAdapter("value", "retain") + callbackAdapter("value", "drop")
+  end
+end

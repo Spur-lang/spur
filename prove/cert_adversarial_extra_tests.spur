@@ -1,0 +1,270 @@
+namespace prove.cert_adversarial_extra_tests
+  use prove::terms
+
+  use prove::formula
+
+  use prove::cert_types
+
+  use prove::cert_entail
+
+  use prove::cert_rules
+
+  use prove::cert_check
+
+  test "adversarial M1: boolean parameter substitution accepts valid and rejects sort mismatch" effects [alloc]
+  do
+    var parameters: List<Int> = listNew()
+    listPush(edit parameters, 100)
+    var premises: List<CertFact> = listNew()
+    listPush(edit premises, FactBool(100, true))
+    var laws: List<CertLawMeta> = listNew()
+    listPush(edit laws, CertLawMeta("bool_id", true, parameters, listNew(), listNew(), premises, FactBool(100, true)))
+    var badReusePrem: List<CertFact> = listNew()
+    listPush(edit badReusePrem, FactBool(100, true))
+    listPush(edit laws, CertLawMeta("bool_int_reuse", true, parameters, listNew(), listNew(), badReusePrem, factGe(atomLinear(100), constantLinear(0))))
+
+    var facts: List<CertFact> = listNew()
+    listPush(edit facts, FactBool(7, false))
+    let env = CertEnv(facts, listNew(), listNew(), listNew(), laws)
+
+    var boolSubsts: List<LawSubst> = listNew()
+    listPush(edit boolSubsts, lawSubstBool(100, 7, false))
+    var stepsAccepted: List<CertStep> = listNew()
+    listPush(edit stepsAccepted, CertKnown(0))
+    var premiseIndex: List<Int> = listNew()
+    listPush(edit premiseIndex, 0)
+    listPush(edit stepsAccepted, CertLaw("bool_id", boolSubsts, premiseIndex))
+    let verdictAccepted = checkCertificate(env, ProofCertificate(stepsAccepted, 1), FactBool(7, false))
+    assert(verdictIsAccepted(verdictAccepted))
+    assert(verdictHasAssumption(verdictAccepted, "law:bool_id"))
+
+    var badSubsts: List<LawSubst> = listNew()
+    listPush(edit badSubsts, lawSubstLinear(100, atomLinear(7)))
+    var stepsBad: List<CertStep> = listNew()
+    listPush(edit stepsBad, CertKnown(0))
+    listPush(edit stepsBad, CertLaw("bool_id", badSubsts, premiseIndex))
+    assert(verdictIsRejected(checkCertificate(env, ProofCertificate(stepsBad, 1), FactBool(7, false))))
+
+    var stepsReuse: List<CertStep> = listNew()
+    listPush(edit stepsReuse, CertKnown(0))
+    listPush(edit stepsReuse, CertLaw("bool_int_reuse", boolSubsts, premiseIndex))
+    assert(verdictIsRejected(checkCertificate(env, ProofCertificate(stepsReuse, 1), factGe(atomLinear(7), constantLinear(0)))))
+  end
+
+  test "adversarial M2: unreached block with FactFalse obligation is rejected" effects [alloc]
+  do
+    let block0 = CertBlock(0, listNew(), TermReturn)
+    var firstStep: List<CertStatement> = listNew()
+    listPush(edit firstStep, StatementObligation(0, "dead_false", FactFalse, singleStepCert(CertKnown(0))))
+    let block1 = CertBlock(1, firstStep, TermReturn)
+    var blocks: List<CertBlock> = listNew()
+    listPush(edit blocks, block0)
+    listPush(edit blocks, block1)
+    assert(verdictIsRejected(checkFunction(CertFunction("m2_unreached", listNew(), listNew(), listNew(), blocks))))
+  end
+
+  test "adversarial M3 and M4: depth-25 shared-step DAG checks fast and function reports cited laws" effects [alloc]
+  do
+    var env = envWithFact(newCertEnv(), factLe(atomLinear(0), constantLinear(0)))
+    var steps: List<CertStep> = listNew()
+    listPush(edit steps, CertKnown(0))
+    for cursor in 1..26
+      var terms: List<CombineTerm> = listNew()
+      listPush(edit terms, CombineTerm(1, cursor - 1))
+      listPush(edit terms, CombineTerm(1, cursor - 1))
+      listPush(edit steps, CertCombine(terms))
+    end
+    let coeff: Int128 = 1 << 25
+    let target = factLe(scaledLinear(atomLinear(0), coeff), constantLinear(0))
+    let vDag = checkCertificate(env, ProofCertificate(steps, 25), target)
+    assert(verdictIsAccepted(vDag))
+
+    var parameters: List<Int> = listNew()
+    listPush(edit parameters, 100)
+    var laws: List<CertLawMeta> = listNew()
+    listPush(edit laws, CertLawMeta("pos_axiom", true, parameters, listNew(), listNew(), listNew(), factGe(atomLinear(100), constantLinear(0))))
+    var substs: List<LawSubst> = listNew()
+    listPush(edit substs, lawSubstLinear(100, atomLinear(0)))
+    var statements: List<CertStatement> = listNew()
+    listPush(edit statements, StatementObligation(0, "use_law", factGe(atomLinear(0), constantLinear(0)), singleStepCert(CertLaw("pos_axiom", substs, listNew()))))
+    var blocks: List<CertBlock> = listNew()
+    listPush(edit blocks, CertBlock(0, statements, TermReturn))
+    let verdictFunction = checkFunction(CertFunction("m4_fn", listNew(), listNew(), laws, blocks))
+    assert(verdictIsAccepted(verdictFunction))
+    assert(verdictHasHonestAssumptions(verdictFunction))
+    assert(verdictHasAssumption(verdictFunction, "law:pos_axiom"))
+  end
+
+  test "adversarial Minor: call arg 2^127-1 overflow, arity mismatch, and duplicate func/law names rejected" effects [alloc]
+  do
+    let largestI128: Int128 = (1 << 126) + ((1 << 126) - 1)
+    var funcs: List<CertFunctionMeta> = listNew()
+    listPush(edit funcs, CertFunctionMeta("f", true, true, true, 1))
+
+    var hugeArguments: List<Linear> = listNew()
+    listPush(edit hugeArguments, Linear(listNew(), largestI128, true))
+    var sOverflow: List<CertStatement> = listNew()
+    listPush(edit sOverflow, StatementAssignCall(1, "f", hugeArguments))
+    var bOverflow: List<CertBlock> = listNew()
+    listPush(edit bOverflow, CertBlock(0, sOverflow, TermReturn))
+    assert(verdictIsRejected(checkFunction(CertFunction("call_overflow", listNew(), funcs, listNew(), bOverflow))))
+
+    var callsOverflow: List<CertCallSite> = listNew()
+    listPush(edit callsOverflow, CertCallSite(1, "f", hugeArguments))
+    listPush(edit callsOverflow, CertCallSite(2, "f", hugeArguments))
+    let envOverflow = CertEnv(listNew(), funcs, callsOverflow, listNew(), listNew())
+    var equalityIndex: List<Int> = listNew()
+    listPush(edit equalityIndex, 0)
+    var congSteps: List<CertStep> = listNew()
+    listPush(edit congSteps, CertKnown(0))
+    listPush(edit congSteps, CertCongruence("f", 1, 2, equalityIndex))
+    assert(verdictIsRejected(checkCertificate(envOverflow, ProofCertificate(congSteps, 1), factEq(atomLinear(1), atomLinear(2)))))
+
+    var twoArguments: List<Linear> = listNew()
+    listPush(edit twoArguments, atomLinear(0))
+    listPush(edit twoArguments, atomLinear(0))
+    var sArity: List<CertStatement> = listNew()
+    listPush(edit sArity, StatementAssignCall(1, "f", twoArguments))
+    var bArity: List<CertBlock> = listNew()
+    listPush(edit bArity, CertBlock(0, sArity, TermReturn))
+    assert(verdictIsRejected(checkFunction(CertFunction("call_arity", listNew(), funcs, listNew(), bArity))))
+
+    var dupFuncs: List<CertFunctionMeta> = listNew()
+    listPush(edit dupFuncs, CertFunctionMeta("dup", true, true, true, 1))
+    listPush(edit dupFuncs, CertFunctionMeta("dup", false, false, false, 1))
+    let envDupFunc = CertEnv(listNew(), dupFuncs, listNew(), listNew(), listNew())
+    assert(verdictIsRejected(checkCertificate(envDupFunc, singleStepCert(CertKnown(0)), FactTrue)))
+
+    var dupLaws: List<CertLawMeta> = listNew()
+    listPush(edit dupLaws, CertLawMeta("dup_law", true, listNew(), listNew(), listNew(), listNew(), FactTrue))
+    listPush(edit dupLaws, CertLawMeta("dup_law", false, listNew(), listNew(), listNew(), listNew(), FactFalse))
+    let envDupLaw = CertEnv(listNew(), listNew(), listNew(), listNew(), dupLaws)
+    assert(verdictIsRejected(checkCertificate(envDupLaw, singleStepCert(CertKnown(0)), FactTrue)))
+  end
+
+  private record TripleValues
+    first: Int128
+    second: Int128
+    product: Int128
+  end
+
+  private function evalLinear2(lin: Linear, values: TripleValues) returns Int128
+  do
+    var total = lin.offset
+    for cursor in 0..listLength(lin.monomials)
+      let monomial = listGet(lin.monomials, cursor)
+      if monomial.atom == 0
+        total = total + monomial.coefficient * values.first
+      else if monomial.atom == 1
+        total = total + monomial.coefficient * values.second
+      else
+        total = total + monomial.coefficient * values.product
+      end
+    end
+
+    return total
+  end
+
+  test "exhaustive small-domain checks: floorQuotient, negateFact, and expandProduct" effects [alloc]
+  do
+    -- 1. floorQuotient(v, d) for v in -20..20, d in 1..9
+    var verdict: Int128 = 0 - 20
+    for _ in 0..41
+      var fourthValue: Int128 = 1
+      for _ in 1..10
+        let quotientValue = floorQuotient(verdict, fourthValue)
+        assert(fourthValue * quotientValue <= verdict)
+        assert(verdict < fourthValue * (quotientValue + 1))
+        fourthValue = fourthValue + 1
+      end
+      verdict = verdict + 1
+    end
+
+    -- 2. negateFact involution on all CertFact constructors & relations
+    var rels: List<CertRel> = listNew()
+    listPush(edit rels, RelEq)
+    listPush(edit rels, RelNe)
+    listPush(edit rels, RelLe)
+    listPush(edit rels, RelLt)
+    listPush(edit rels, RelGe)
+    listPush(edit rels, RelGt)
+    for rightIndex in 0..listLength(rels)
+      let rel = listGet(rels, rightIndex)
+      var offset: Int128 = 0 - 2
+      for _ in 0..5
+        let factItem = FactCmp(rel, shiftedLinear(atomLinear(0), offset))
+        match negateFact(factItem)
+          case Some(nf)
+            assert(not factEqual(factItem, nf))
+            match negateFact(nf)
+              case Some(nnf)
+                assert(factEqual(factItem, nnf))
+              case None
+                assert(false)
+            end
+          case None
+            assert(false)
+        end
+        offset = offset + 1
+      end
+    end
+    var boolFacts: List<CertFact> = listNew()
+    listPush(edit boolFacts, FactTrue)
+    listPush(edit boolFacts, FactFalse)
+    listPush(edit boolFacts, FactBool(0, true))
+    listPush(edit boolFacts, FactBool(0, false))
+    for cursor in 0..listLength(boolFacts)
+      let factItem = listGet(boolFacts, cursor)
+      match negateFact(factItem)
+        case Some(nf)
+          match negateFact(nf)
+            case Some(nnf)
+              assert(factEqual(factItem, nnf))
+            case None
+              assert(false)
+          end
+        case None
+          assert(false)
+      end
+    end
+
+    -- 3. expandProduct exactness for (a*x + b) * (c*y + d)
+    var prods: List<AtomProduct> = listNew()
+    listPush(edit prods, AtomProduct(0, 1, 2))
+    let prodEnv = CertEnv(listNew(), listNew(), listNew(), prods, listNew())
+    var firstValue: Int128 = 0 - 2
+    for _ in 0..5
+      var secondValue: Int128 = 0 - 2
+      for _ in 0..5
+        var thirdValue: Int128 = 0 - 2
+        for _ in 0..5
+          var fourthValue: Int128 = 0 - 2
+          for _ in 0..5
+            let lhs = shiftedLinear(scaledLinear(atomLinear(0), firstValue), secondValue)
+            let rhs = shiftedLinear(scaledLinear(atomLinear(1), thirdValue), fourthValue)
+            match expandProduct(prodEnv, lhs, rhs)
+              case Some(expanded)
+                var firstInput: Int128 = 0 - 2
+                for _ in 0..5
+                  var secondInput: Int128 = 0 - 2
+                  for _ in 0..5
+                    let got = evalLinear2(expanded, TripleValues(firstInput, secondInput, firstInput * secondInput))
+                    let want = (firstValue * firstInput + secondValue) * (thirdValue * secondInput + fourthValue)
+                    assert(got == want)
+                    secondInput = secondInput + 1
+                  end
+                  firstInput = firstInput + 1
+                end
+              case None
+                assert(false)
+            end
+            fourthValue = fourthValue + 1
+          end
+          thirdValue = thirdValue + 1
+        end
+        secondValue = secondValue + 1
+      end
+      firstValue = firstValue + 1
+    end
+  end
+end

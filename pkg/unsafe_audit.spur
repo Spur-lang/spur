@@ -1,0 +1,333 @@
+namespace pkg.unsafe_audit
+  use pkg::unsafe_hash
+
+  use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  use util::text
+
+  record NamespaceUnsafeSummary
+    namespaceName: String
+    digest: String
+    filePaths: List<String>
+    itemCount: Int
+    isDependency: Bool
+  end
+
+  record UnsafePolicyViolation
+    namespaceName: String
+    path: String
+    lineNumber: Int
+    message: String
+  end
+
+  record UnsafeAuditReport
+    findings: List<pkg::unsafe_scan::UnsafeAuditFinding>
+    namespaces: List<NamespaceUnsafeSummary>
+    violations: List<UnsafePolicyViolation>
+  end
+
+  private function hashNamespaceUnits(
+    namespaceName: String,
+    units: List<SourceUnit>,
+    unitNamespaces: List<List<String>>
+  ) returns NamespaceUnsafeSummary
+    effects [alloc]
+  do
+    var matchingPaths: List<String> = listNew()
+    var matchingTexts: List<String> = listNew()
+    var anyDependency = false
+    for index in 0..listLength(units)
+      let sourceUnit = listGet(units, index)
+      if listHas(listGet(unitNamespaces, index), namespaceName)
+        listPush(edit matchingPaths, normalizedRelativePath(sourceUnit.path))
+        listPush(edit matchingTexts, normalizeNewlines(sourceUnit.text))
+        if sourceUnit.isDependency
+          anyDependency = true
+        end
+      end
+    end
+    let order = sortIndicesByText(matchingPaths)
+    var sortedPaths: List<String> = listNew()
+    var payloadParts: List<String> = listNew()
+    listPush(edit payloadParts, "namespace:" + namespaceName)
+    for index in 0..listLength(order)
+      let slot = listGet(order, index)
+      let path = listGet(matchingPaths, slot)
+      let body = listGet(matchingTexts, slot)
+      listPush(edit sortedPaths, path)
+      listPush(edit payloadParts, "file:" + path + "\n" + integerText(stringLength(body)) + "\n" + body)
+    end
+    let digest = sha256Digest(joinText(payloadParts, "\n"))
+    return NamespaceUnsafeSummary(namespaceName, digest, sortedPaths, 0, anyDependency)
+  end
+
+  private function sortFindings(
+    findings: List<pkg::unsafe_scan::UnsafeAuditFinding>
+  ) returns List<pkg::unsafe_scan::UnsafeAuditFinding>
+    effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    for index in 0..listLength(findings)
+      let item = listGet(findings, index)
+      let lineDigits = integerText(item.lineNumber)
+      let paddedLine = if stringLength(lineDigits) < 8
+        repeatText("0", 8 - stringLength(lineDigits)) + lineDigits
+      else
+        lineDigits
+      end
+      listPush(edit keys, item.namespaceName + "\t" + item.path + "\t" + paddedLine + "\t" + item.signature)
+    end
+    let order = sortIndicesByText(keys)
+    var sorted: List<UnsafeAuditFinding> = listNew()
+    for index in 0..listLength(order)
+      listPush(edit sorted, listGet(findings, listGet(order, index)))
+    end
+    return sorted
+  end
+
+  private function buildUnsafeNamespaceSummaries(
+    units: List<SourceUnit>,
+    unitNamespaces: List<List<String>>,
+    findings: List<UnsafeAuditFinding>
+  ) returns List<NamespaceUnsafeSummary>
+    effects [alloc]
+  do
+    var names: List<String> = listNew()
+    for index in 0..listLength(findings)
+      let item = listGet(findings, index)
+      if isUnsafeCodeKind(item.kind) and not listHas(names, item.namespaceName)
+        listPush(edit names, item.namespaceName)
+      end
+    end
+    let order = sortIndicesByText(names)
+    var summaries: List<NamespaceUnsafeSummary> = listNew()
+    for index in 0..listLength(order)
+      let name = listGet(names, listGet(order, index))
+      var summary = hashNamespaceUnits(name, units, unitNamespaces)
+      var count = 0
+      for itemIndex in 0..listLength(findings)
+        let item = listGet(findings, itemIndex)
+        if item.namespaceName == name and isUnsafeCodeKind(item.kind)
+          count = count + 1
+        end
+      end
+      summary.itemCount = count
+      listPush(edit summaries, summary)
+    end
+    return summaries
+  end
+
+  function lockEntriesFromAudit(report: UnsafeAuditReport) returns List<NamespaceHashEntry> effects [alloc]
+  do
+    var entries: List<NamespaceHashEntry> = listNew()
+    for index in 0..listLength(report.namespaces)
+      let summary = listGet(report.namespaces, index)
+      listPush(edit entries, NamespaceHashEntry(summary.namespaceName, summary.digest))
+    end
+    return entries
+  end
+
+  -- Returns namespaces already pinned in `spur.lock` that are absent from `units`.
+  -- Prevents `--audit --write-lock` on an incomplete file subset from silently wiping existing pins.
+  function missingPinnedNamespaces(units: List<SourceUnit>, lockfile: UnsafeLockfile) returns List<String> effects [alloc]
+  do
+    var audited: List<String> = listNew()
+    var ignored: List<UnsafeAuditFinding> = listNew()
+    for index in 0..listLength(units)
+      var declared: List<String> = listNew()
+      scanUnitAst(listGet(units, index), edit ignored, edit declared)
+      for nameIndex in 0..listLength(declared)
+        let name = listGet(declared, nameIndex)
+        if not listHas(audited, name)
+          listPush(edit audited, name)
+        end
+      end
+    end
+    var missing: List<String> = listNew()
+    for index in 0..listLength(lockfile.entries)
+      let pinned = listGet(lockfile.entries, index).namespaceName
+      if not listHas(audited, pinned) and not listHas(missing, pinned)
+        listPush(edit missing, pinned)
+      end
+    end
+    return missing
+  end
+
+  -- Returns workspace `.spur` files omitted from `auditedUnits` that declare any namespace
+  -- being audited for unsafe code or already pinned in `spur.lock`.
+  function omittedSameNamespaceFiles(
+    auditedUnits: List<SourceUnit>,
+    workspaceUnits: List<SourceUnit>,
+    lockfile: UnsafeLockfile
+  ) returns List<String>
+    effects [alloc]
+  do
+    var auditedPaths: List<String> = listNew()
+    var relevantNamespaces: List<String> = listNew()
+    var ignored: List<UnsafeAuditFinding> = listNew()
+    for index in 0..listLength(auditedUnits)
+      let sourceUnit = listGet(auditedUnits, index)
+      let normalizedPath = normalizedRelativePath(sourceUnit.path)
+      if not listHas(auditedPaths, normalizedPath)
+        listPush(edit auditedPaths, normalizedPath)
+      end
+      var declared: List<String> = listNew()
+      scanUnitAst(sourceUnit, edit ignored, edit declared)
+      for nameIndex in 0..listLength(declared)
+        let name = listGet(declared, nameIndex)
+        if not listHas(relevantNamespaces, name)
+          listPush(edit relevantNamespaces, name)
+        end
+      end
+    end
+    for index in 0..listLength(lockfile.entries)
+      let pinned = listGet(lockfile.entries, index).namespaceName
+      if not listHas(relevantNamespaces, pinned)
+        listPush(edit relevantNamespaces, pinned)
+      end
+    end
+    var omitted: List<String> = listNew()
+    for index in 0..listLength(workspaceUnits)
+      let candidate = listGet(workspaceUnits, index)
+      let candidatePath = normalizedRelativePath(candidate.path)
+      if listHas(auditedPaths, candidatePath)
+        continue
+      end
+      var declared: List<String> = listNew()
+      scanUnitAst(candidate, edit ignored, edit declared)
+      var overlaps = false
+      for nameIndex in 0..listLength(declared)
+        if listHas(relevantNamespaces, listGet(declared, nameIndex))
+          overlaps = true
+          break
+        end
+      end
+      if overlaps and not listHas(omitted, candidatePath)
+        listPush(edit omitted, candidatePath)
+      end
+    end
+    return omitted
+  end
+
+  function evaluateUnsafePolicy(
+    units: List<SourceUnit>,
+    policy: UnsafePolicy,
+    lockfile: UnsafeLockfile
+  ) returns UnsafeAuditReport
+    effects [alloc]
+  do
+    var rawFindings: List<UnsafeAuditFinding> = listNew()
+    var unitNamespaces: List<List<String>> = listNew()
+    for index in 0..listLength(units)
+      var declared: List<String> = listNew()
+      scanUnitAst(listGet(units, index), edit rawFindings, edit declared)
+      listPush(edit unitNamespaces, declared)
+    end
+    let findings = sortFindings(rawFindings)
+    let summaries = buildUnsafeNamespaceSummaries(units, unitNamespaces, findings)
+    var violations: List<UnsafePolicyViolation> = listNew()
+    for index in 0..listLength(findings)
+      let item = listGet(findings, index)
+      if isUnsafeCodeKind(item.kind) and policy.defaultMode == UnsafeForbid and not listHas(policy.allowedNamespaces, item.namespaceName)
+        let origin = if item.isDependency
+          " (transitive dependency)"
+        else
+          ""
+        end
+        let message = "unsafe forbidden in namespace `" + item.namespaceName + "`" + origin + " at " + item.path + ":" + integerText(item.lineNumber) + "; add \"" + item.namespaceName + "\" to [unsafe].allow in spur.toml and run `spur3 check --audit --write-lock`"
+        listPush(edit violations, UnsafePolicyViolation(item.namespaceName, item.path, item.lineNumber, message))
+      end
+    end
+    for index in 0..listLength(summaries)
+      let summary = listGet(summaries, index)
+      if policy.defaultMode == UnsafeForbid and not listHas(policy.allowedNamespaces, summary.namespaceName)
+        continue
+      end
+      let firstPath = if listLength(summary.filePaths) > 0
+        listGet(summary.filePaths, 0)
+      else
+        "<unknown>"
+      end
+      match lookupLockedHash(lockfile, summary.namespaceName)
+        case None
+          if policy.defaultMode == UnsafeForbid or listLength(policy.allowedNamespaces) > 0 or listLength(lockfile.entries) > 0
+            let message = "allowed unsafe namespace `" + summary.namespaceName + "` is not pinned in spur.lock [unsafe_hashes] (current " + summary.digest + "); run `spur3 check --audit --write-lock` to review and approve"
+            listPush(edit violations, UnsafePolicyViolation(summary.namespaceName, firstPath, 1, message))
+          end
+        case Some(lockedDigest)
+          if lockedDigest != summary.digest
+            let message = "unsafe namespace `" + summary.namespaceName + "` hash mismatch vs spur.lock (locked " + lockedDigest + ", current " + summary.digest + "); source changed — re-approval required via `spur3 check --audit --write-lock`"
+            listPush(edit violations, UnsafePolicyViolation(summary.namespaceName, firstPath, 1, message))
+          end
+      end
+    end
+    return UnsafeAuditReport(findings, summaries, violations)
+  end
+
+  private function findingLabel(kind: pkg::unsafe_scan::UnsafeItemKind) returns String
+  do
+    return match kind
+      case UnsafeBlockItem
+        "unsafe block"
+      case UnsafeFunctionItem
+        "private unsafe function"
+      case PublicUnsafeFunctionItem
+        "PUBLIC UNSAFE FUNCTION"
+      case UnsafeExternItem
+        "unsafe extern"
+      case UnsafeGlobalItem
+        "global var"
+      case UnsafeAssumeItem
+        "unsafeAssume"
+      case BoardManifestItem
+        "board:manifest"
+    end
+  end
+
+  function renderUnsafeAuditReport(report: UnsafeAuditReport) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    if listLength(report.namespaces) > 0
+      listPush(edit lines, "unsafe namespaces:")
+      for index in 0..listLength(report.namespaces)
+        let summary = listGet(report.namespaces, index)
+        let dependencyTag = if summary.isDependency
+          " [dependency]"
+        else
+          ""
+        end
+        listPush(edit lines, "  " + summary.namespaceName + dependencyTag + "  " + summary.digest + "  (" + integerText(summary.itemCount) + " unsafe item(s))")
+      end
+    end
+    var unsafeCount = 0
+    var assumptionCount = 0
+    for index in 0..listLength(report.findings)
+      let item = listGet(report.findings, index)
+      if pkg::unsafe_scan::isUnsafeCodeKind(item.kind)
+        unsafeCount = unsafeCount + 1
+      else
+        assumptionCount = assumptionCount + 1
+      end
+      listPush(edit lines, "[" + findingLabel(item.kind) + "] " + item.namespaceName + "  " + item.path + ":" + integerText(item.lineNumber))
+      listPush(edit lines, "  code: " + item.signature)
+      if item.safetyComment != ""
+        listPush(edit lines, "  safety: " + item.safetyComment)
+      else if item.kind == UnsafeBlockItem
+        listPush(edit lines, "  hint: add a safety comment directly above `unsafe do` explaining why it is sound")
+      end
+      if item.kind == PublicUnsafeFunctionItem
+        listPush(edit lines, "  warning: public unsafe function exposes an unsafe API across namespace boundaries")
+      end
+    end
+    if listLength(report.violations) > 0
+      listPush(edit lines, "policy violations:")
+      for index in 0..listLength(report.violations)
+        listPush(edit lines, "  ERROR: " + listGet(report.violations, index).message)
+      end
+    end
+    listPush(edit lines, "audit: " + integerText(unsafeCount) + " unsafe item(s), " + integerText(assumptionCount) + " assumption(s), " + integerText(listLength(report.namespaces)) + " unsafe namespace(s), " + integerText(listLength(report.violations)) + " policy violation(s)")
+    return joinText(lines, "\n") + "\n"
+  end
+end

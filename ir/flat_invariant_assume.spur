@@ -1,0 +1,129 @@
+namespace ir.flat_invariant_assume
+  use util::text
+
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::safety_driver
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_layouts
+
+  use ir::flat_record_checks
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- Parameter binding whose record invariants are assumed at proof entry.
+  record InvariantParameter
+    name: String
+    valueType: Int
+  end
+
+  -- One runtime-checked non-ghost record invariant clause lowered for proof entry.
+  record AssumedInvariant
+    body: MirSeq<MirStatement>
+    holds: MirExpression
+    span: Span
+  end
+
+  -- Lowers non-ghost, runtime-checked `invariant` clauses of a record parameter for proof entry.
+  function addRecordInvariantAssumptions(
+    edit state: FlatState,
+    parameter: InvariantParameter,
+    edit reverse: MirSeq<AssumedInvariant>
+  )
+    effects [alloc]
+  do
+    let recordType = declaredOf(state.index.types, shapeOf(state.index, parameter.valueType))
+    if recordType.kind != declaredRecord()
+      return
+    end
+    let active = activeRecordInvariants(edit state, parameter.valueType, recordType.declaration)
+    if listLength(active) == 0
+      return
+    end
+    let row = listGet(state.index.declarations, recordType.declaration)
+    let scope = state.scope
+    let block = state.reverse
+    let file = state.file
+    let recordFile = listGet(state.index.importScopes.rows, row.scope).file
+    let slots = recordInvariantSlots(edit state, RecordInvariantTarget(parameter.valueType, recordType.declaration, parameter.name, "invariant"))
+    for position in 0..listLength(active)
+      let clause = listGet(active, position)
+      state.file = recordFile
+      state.scope = FlatScope(MirNil, slots, MirNil, 0, 0, None)
+      state.reverse = MirNil
+      let holds = lowerValue(edit state, clause)
+      let span = flatSpan(edit state, clause)
+      reverse = MirCons(own(AssumedInvariant(orderedMir(state.reverse), holds, span)), own(reverse))
+    end
+    state.scope = scope
+    state.reverse = block
+    state.file = file
+  end
+
+  function appendInvariantPredicates(
+    others: MirSeq<PredicateBody>,
+    checks: MirSeq<AssumedInvariant>
+  ) returns MirSeq<PredicateBody>
+    effects [alloc]
+  do
+    var appended: MirSeq<PredicateBody> = MirNil
+    var cursor = checks
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let check = unbox(head)
+          let answer: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(check.holds))), own(MirNil))
+          let body = reverseOnto(orderedMir(check.body), answer)
+          appended = MirCons(own(PredicateBody(false, body, check.span, "invariant")), own(appended))
+          cursor = unbox(tail)
+      end
+    end
+    return reverseOnto(orderedMir(others), orderedMir(appended))
+  end
+
+  function assumeInvariantChecks(edit state: FlatState, checks: MirSeq<AssumedInvariant>) effects [alloc]
+  do
+    let answer = MirExpression(MirExpressionBool(containsText(state.instance.name, "$ensures")), MirTypeBool)
+    let leave: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(answer))), own(MirNil))
+    var cursor = checks
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let check = unbox(head)
+          appendFlat(edit state, check.body)
+          emitFlat(edit state, MirIf(negativeCondition(check.holds), leave, MirNil))
+          cursor = unbox(tail)
+      end
+    end
+  end
+end

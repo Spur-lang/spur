@@ -1,0 +1,283 @@
+namespace shell.native_law_text
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::kinds
+
+  use frontend::flat::lexer
+
+  use frontend::flat::spans
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use shell::native_law_guard
+
+  use shell::native_law_numbers
+
+  use shell::native_law_program
+
+  use shell::native_law_shapes
+
+  -- One law as SPUR source. `clauses` is what its conditions say, for hints.
+  private record LawText
+    guards: List<String>
+    checks: List<String>
+    clauses: List<String>
+    isSupported: Bool
+  end
+
+  -- Which law to turn into source: its row in the program's declarations and its full name. `number`
+  -- makes the names of its functions unique.
+  record LawSite
+    declaration: Int
+    qualifiedName: String
+    number: Int
+  end
+
+  -- Adds one guard for each part of `condition` that `and` joins, so that the
+  -- search sees how far an input gets.
+  private function addGuards(edit text: LawText, edit program: LawProgram, condition: LawCondition) effects [alloc]
+  do
+    let node = nodeAt(program.index.tree, condition.expression)
+    if nodeTag(node) == tagBinary() and nodeOperator(node) == kindAnd()
+      addGuards(edit text, edit program, LawCondition(condition.scope, leftOf(node)))
+      addGuards(edit text, edit program, LawCondition(condition.scope, rightOf(node)))
+      return
+    end
+    let shown = plainText(edit program, condition.expression)
+    listPush(edit text.clauses, shown)
+    match definedness(edit program, condition.scope, condition.expression)
+      case None
+        text.isSupported = false
+      case Some(isDefined)
+        let test = if isDefined == ""
+          shown
+        else
+          isDefined + " and (" + shown + ")"
+        end
+        let verdict = "-" + integerText(listLength(text.guards) + 1)
+        listPush(edit text.guards, "    if not (" + test + ")\n      return " + verdict + "\n    end\n")
+    end
+  end
+
+  private record LawCondition
+    scope: GuardScope
+    expression: Int
+  end
+
+  private function lawText(edit program: LawProgram, scope: GuardScope, clauses: Int) returns LawText effects [alloc]
+  do
+    var text = LawText(listNew(), listNew(), listNew(), true)
+    var ensured = 0
+    for position in 0..childListLength(program.index.tree, clauses)
+      let id = childAt(program.index.tree, clauses, position)
+      let clause = nodeAt(program.index.tree, id)
+      if nodeTag(clause) == tagRequires()
+        addGuards(edit text, edit program, LawCondition(scope, leftOf(clause)))
+      else if nodeTag(clause) == tagLet()
+        let value = boundValue(program.index.tree, clause)
+        listPush(edit text.clauses, plainText(edit program, value))
+        listPush(edit text.checks, "    " + bindingText(edit program, id) + "\n")
+      else
+        let shown = plainText(edit program, leftOf(clause))
+        ensured = ensured + 1
+        listPush(edit text.clauses, shown)
+        listPush(edit text.checks, "    if not (" + shown + ")\n      return " + integerText(ensured) + "\n    end\n")
+      end
+    end
+    return text
+  end
+
+  -- The first node of a declaration. A parser adds the parts of a declaration before the declaration
+  -- itself.
+  private function firstNodeOf(index: FlatIndex, declaration: Int) returns Int
+  do
+    return listGet(index.declarations, declaration - 1).node + 1
+  end
+
+  -- False when a clause holds what only a contract may hold: a quantifier, or a linear value that
+  -- nothing takes. An ordinary function may still read a field of a linear value it just made. The
+  -- checker already sees to it that laws have no effects and no closures.
+  -- @sace-calls makesLinear
+  private function isRunnable(edit program: LawProgram, declaration: Int) returns Bool effects [alloc]
+  do
+    let last = listGet(program.index.declarations, declaration).node
+    var untaken = 0
+    for id in firstNodeOf(program.index, declaration)..last
+      let node = nodeAt(program.index.tree, id)
+      let tag = nodeTag(node)
+      if tag == tagQuantifier() or tag == tagOld() or tag == tagTry()
+        return false
+      end
+      if tag == tagCall() and makesLinear(edit program, node)
+        untaken = untaken + 1
+      else if tag == tagFieldAccess()
+        let owner = nodeAt(program.index.tree, leftOf(node))
+        if nodeTag(owner) == tagCall() and makesLinear(edit program, owner)
+          untaken = untaken - 1
+        end
+      end
+    end
+    return untaken == 0
+  end
+
+  private function makesLinear(edit program: LawProgram, call: AstNode) returns Bool effects [alloc]
+  do
+    let meaning = calleeMeaning(edit program, leftOf(call))
+    if meaning.kind == meansType()
+      return declarationHas(listGet(program.index.declarations, meaning.row), declarationMust())
+    end
+    if meaning.kind != meansFunction()
+      return false
+    end
+    let result = listGet(program.index.declarations, meaning.row).valueType
+    return hasFact(program.index.types, result, factMust())
+  end
+
+  -- The functions that a law calls, each once, in the order of the source.
+  -- @sace-calls hasNumber
+  private function calledFunctions(edit program: LawProgram, declaration: Int) returns List<Int> effects [alloc]
+  do
+    var callees: List<Int> = listNew()
+    let last = listGet(program.index.declarations, declaration).node
+    for id in firstNodeOf(program.index, declaration)..last
+      let node = nodeAt(program.index.tree, id)
+      if nodeTag(node) != tagCall()
+        continue
+      end
+      var position = listLength(callees)
+      let offset = nodeOffset(nodeAt(program.index.tree, leftOf(node)))
+      listPush(edit callees, leftOf(node))
+      while position > 0 and nodeOffset(nodeAt(program.index.tree, listGet(callees, position - 1))) > offset
+        let updatedValue = listGet(callees, position - 1)
+        listSet(edit callees, position, updatedValue)
+        position = position - 1
+      end
+      listSet(edit callees, position, leftOf(node))
+    end
+    var functions: List<Int> = listNew()
+    for index in 0..listLength(callees)
+      let meaning = calleeMeaning(edit program, listGet(callees, index))
+      if meaning.kind == meansFunction() and not hasNumber(functions, meaning.row)
+        listPush(edit functions, meaning.row)
+      end
+    end
+    return functions
+  end
+
+  private function hasNumber(numbers: List<Int>, wanted: Int) returns Bool
+  do
+    for index in 0..listLength(numbers)
+      if listGet(numbers, index) == wanted
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Number literals of the law and of the functions it calls, each with a space
+  -- after it. Inputs near them tell apart the cases that the code does.
+  -- @sace-calls calledFunctions
+  private function hintText(edit program: LawProgram, clauses: String) returns String effects [alloc]
+  do
+    var sources: List<String> = listNew()
+    listPush(edit sources, clauses)
+    let declaration = program.index.site.declaration
+    let functions = calledFunctions(edit program, declaration)
+    for index in 0..listLength(functions)
+      listPush(edit sources, functionSource(program.index, listGet(functions, index)))
+    end
+    let source = joinText(sources, "\n")
+    lexFile(edit program.lexer, source, 0)
+    var found: List<String> = listNew()
+    for index in 1..program.lexer.count
+      let token = listGet(program.lexer.tape, index)
+      if tokenKind(token) != kindInteger() or listLength(found) >= 32
+        continue
+      end
+      let start = tokenOffset(token)
+      let digits = joinText(splitText(stringSlice(source, start, nameEnd(source, start)), "_"), "")
+      let text = if start > 0 and byteAt(source, start - 1) == 45
+        "-" + digits
+      else
+        digits
+      end
+      if stringLength(digits) <= 21 and byteAt(digits + "0", 1) <= 57 and not listHas(found, text)
+        listPush(edit found, text)
+      end
+    end
+    listPush(edit found, "")
+    return joinText(found, " ")
+  end
+
+  -- `text` as a SPUR string literal.
+  private function quotedText(text: String) returns String effects [alloc]
+  do
+    var escaped = joinText(splitText(text, "\\"), "\\\\")
+    escaped = joinText(splitText(escaped, "\""), "\\\"")
+    escaped = joinText(splitText(escaped, "\n"), "\\n")
+    escaped = joinText(splitText(escaped, "\t"), "\\t")
+    return "\"" + joinText(splitText(escaped, "\r"), "\\r") + "\""
+  end
+
+  -- Two functions, in the namespace of the law: one that judges a single input
+  -- and one without parameters that searches for a counterexample. `None` when
+  -- the law needs the interpreter.
+  -- @sace-calls isRunnable
+  -- @sace-calls quotedText
+  function lawSource(edit program: LawProgram, site: LawSite) returns Option<String> effects [alloc]
+  do
+    let _ = enterSite(edit program, site.declaration)
+    let row = listGet(program.index.declarations, site.declaration)
+    var build = newInputBuild()
+    var inputs: List<String> = listNew()
+    var shapes: List<String> = listNew()
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(program.index.parameters, position)
+      let name = symbolName(program.index, parameter.symbol)
+      let typeNode = rightOf(nodeAt(program.index.tree, parameter.node))
+      let written = writtenType(edit program, typeNode)
+      let input = inputText(edit build, program.index, parameter.valueType)
+      listPush(edit inputs, "    let " + name + ": " + written + " = " + input.value + "\n")
+      listPush(edit shapes, name + " = " + input.shape)
+    end
+    if not build.isSupported or not isRunnable(edit program, site.declaration)
+      return None
+    end
+    let scope = GuardScope(MemberRun(row.firstMember, row.memberCount), typeInteger(), 0)
+    let clauses = partOf(program.index.tree, rightOf(nodeAt(program.index.tree, row.node)), 1)
+    let text = lawText(edit program, scope, clauses)
+    if not text.isSupported
+      return None
+    end
+    let number = integerText(site.number)
+    let judge = "spurNativeLawCase" + number
+    let setup = joinText(build.setup, "") + joinText(inputs, "")
+    let hints = hintText(edit program, joinText(text.clauses, "\n"))
+    let searched = quotedText(site.qualifiedName) + ", " + quotedText(joinText(shapes, ", ")) + ", " + quotedText(hints)
+    var source = "  private function " + judge + "(spurNumbers: List<Int128>) returns Int effects [alloc]\n  do\n"
+    source = source + setup + joinText(text.guards, "") + joinText(text.checks, "") + "    return 0\n  end\n"
+    source = source + "  function spurNativeLaw" + number + "() effects [alloc, io]\n  do\n"
+    source = source + "    var search = salnativelaws::openSearch(" + searched + ")\n"
+    source = source + "    while salnativelaws::nextCase(edit search)\n"
+    source = source + "      let verdict = " + judge + "(search.numbers)\n"
+    source = source + "      salnativelaws::settleCase(edit search, verdict)\n    end\n"
+    source = source + "    let problem = salnativelaws::report(search)\n"
+    return Some(source + "    if problem != \"\"\n      printText(problem)\n    end\n    assert(problem == \"\")\n  end\n")
+  end
+end

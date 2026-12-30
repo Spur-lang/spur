@@ -1,0 +1,389 @@
+namespace backends.llvm.builder
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::abi
+
+  record LlvmEmitResult
+    llvmText: String
+    errors: List<String>
+  end
+
+  record LlvmValue
+    valueType: MirType
+    operand: String
+  end
+
+  -- What a loop knows about a list that it writes to (`list_spans.spur`).
+  --   room, count = for a push: how many elements fit, and where the list keeps its length
+  record ListSpan
+    slot: String
+    data: String
+    length: String
+    room: String
+    count: String
+    isOpen: Bool
+  end
+
+  record LlvmPair
+    left: LlvmValue
+    right: LlvmValue
+  end
+
+  record LlvmBuilder
+    module: LlvmIndex
+    declarations: String
+    resultType: String
+    globals: Bytes
+    sharded: Bool
+    literalBlocks: List<String>
+    slots: Bytes
+    body: Bytes
+    serial: Int
+    planning: Bool
+    demands: List<LlvmDemand>
+    errors: List<String>
+    locals: List<String>
+    addresses: List<String>
+    terminated: Bool
+    owners: List<OwnerSlot>
+    borrowed: util::text_index::TextIndex
+    callees: util::text_index::TextIndex
+    maySuspend: Bool
+    calledBySuspending: Bool
+    callsRuntime: Bool
+    emitNoalias: Bool
+    trapFreeRuntime: Bool
+    spans: List<ListSpan>
+    uniqueFresh: ir::cow_values::UniqueFreshSet
+    debug: backends::llvm::debug_metadata::DebugRoutineState
+  end
+
+  function llvmError(edit builder: LlvmBuilder, reason: String) returns String effects [alloc]
+  do
+    listPush(edit builder.errors, reason)
+    return "zeroinitializer"
+  end
+
+  function freshName(edit builder: LlvmBuilder) returns String effects [alloc]
+  do
+    builder.serial = builder.serial + 1
+    return fastNameForSerial(builder.serial)
+  end
+
+  function instruction(edit builder: LlvmBuilder, line: String) effects [alloc]
+  do
+    let guarded = (builder.maySuspend or builder.calledBySuspending) and guardCall(builder, line)
+    let written = if guarded
+      line + " noinline"
+    else
+      line
+    end
+    let suspendBarrier = guarded and builder.maySuspend and backends::llvm::runtime_thread::callMaySuspend(builder.module.maySuspend, line)
+    if builder.debug.enabled
+      let suffix = backends::llvm::debug_metadata::debugLocationSuffix(builder.debug)
+      appendIndentedLineWithSuffix(edit builder.body, written, suffix)
+      if suspendBarrier
+        appendIndentedLineWithSuffix(edit builder.body, "call void asm sideeffect \"\", \"~{memory}\"()", suffix)
+      end
+    else
+      appendIndentedLine(edit builder.body, written)
+      if suspendBarrier
+        appendIndentedLine(edit builder.body, "call void asm sideeffect \"\", \"~{memory}\"()")
+      end
+    end
+  end
+
+  function guardCall(builder: LlvmBuilder, operation: String) returns Bool effects [alloc]
+  do
+    if not (builder.maySuspend or builder.calledBySuspending)
+      return false
+    end
+    if not startsWith(operation, "call ")
+      return false
+    end
+    return backends::llvm::runtime_thread::callTouchesThread(builder.module.threadTouch, operation)
+  end
+
+  function registerValue(edit builder: LlvmBuilder, operation: String) returns String effects [alloc]
+  do
+    builder.serial = builder.serial + 1
+    let serial = builder.serial
+    let result = fastRegisterForSerial(serial)
+    let prefix = fastAssignPrefixForResult(serial, result)
+    let guarded = (builder.maySuspend or builder.calledBySuspending) and guardCall(builder, operation)
+    let written = if guarded
+      operation + " noinline"
+    else
+      operation
+    end
+    let suspendBarrier = guarded and builder.maySuspend and backends::llvm::runtime_thread::callMaySuspend(builder.module.maySuspend, operation)
+    if builder.debug.enabled
+      let suffix = if startsWith(written, "phi ")
+        ""
+      else
+        backends::llvm::debug_metadata::debugLocationSuffix(builder.debug)
+      end
+      appendAssignedLine(edit builder.body, prefix, written + suffix)
+      if suspendBarrier
+        appendIndentedLineWithSuffix(edit builder.body, "call void asm sideeffect \"\", \"~{memory}\"()", suffix)
+      end
+    else
+      appendAssignedLine(edit builder.body, prefix, written)
+      if suspendBarrier
+        appendIndentedLine(edit builder.body, "call void asm sideeffect \"\", \"~{memory}\"()")
+      end
+    end
+    return result
+  end
+
+  function typed(value: LlvmValue) returns String effects [alloc]
+  do
+    return llvmType(value.valueType) + " " + value.operand
+  end
+
+  function allocateSlot(edit builder: LlvmBuilder, spelling: String) returns String effects [alloc]
+  do
+    var alignment = 0
+    if startsWithPercent(spelling)
+      match ir::mir_util::indexedName(builder.module.recordAligns, spelling)
+        case Some(found)
+          alignment = found
+        case None
+      end
+    end
+    return streamAllocateSlot(edit builder, spelling, alignment)
+  end
+
+  function allocateAlignedSlot(edit builder: LlvmBuilder, spelling: String, alignment: Int) returns String effects [alloc]
+  do
+    return streamAllocateSlot(edit builder, spelling, alignment)
+  end
+
+  function bindSlot(edit builder: LlvmBuilder, name: String, address: String) effects [alloc]
+  do
+    listPush(edit builder.locals, name)
+    listPush(edit builder.addresses, address)
+  end
+
+  function bindDebugSlot(edit builder: LlvmBuilder, name: String, slot: LlvmValue) effects [alloc]
+  do
+    bindSlot(edit builder, name, slot.operand)
+    if builder.debug.enabled
+      let declareLine = backends::llvm::debug_metadata::debugDeclareLine(edit builder.debug, slot.operand, backends::llvm::debug_metadata::DebugVariableRequest(name, slot.valueType, 0))
+      if declareLine != ""
+        instruction(edit builder, declareLine)
+      end
+    end
+  end
+
+  function localAddress(edit builder: LlvmBuilder, name: String) returns String effects [alloc]
+  do
+    let slot = bindingAddress(edit builder, name)
+    if util::text_index::textPosition(builder.borrowed, name) == 1
+      return registerValue(edit builder, "load ptr, ptr " + slot)
+    end
+    return slot
+  end
+
+  function placeAddress(edit builder: LlvmBuilder, place: MirPlace) returns LlvmValue effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, valueType)
+        return LlvmValue(valueType, localAddress(edit builder, name))
+      case PlaceField(base, field, valueType)
+        let parent = placeAddress(edit builder, unbox(base))
+        let index = llvmRecordFieldIndex(builder.module, parent.valueType, field)
+        if index < 0
+          return LlvmValue(valueType, llvmError(edit builder, "missing field " + field))
+        end
+        let parentSpelling = llvmTypeForModule(builder.module, parent.valueType)
+        let address = streamPlaceField(edit builder, StructPointer(parentSpelling, parent.operand), index)
+        return LlvmValue(valueType, address)
+    end
+  end
+
+  function storeValue(edit builder: LlvmBuilder, address: String, value: LlvmValue) effects [alloc]
+  do
+    streamStoreValue(edit builder, address, value)
+  end
+
+  function loadValue(edit builder: LlvmBuilder, address: LlvmValue) returns String effects [alloc]
+  do
+    let spelling = llvmTypeForModule(builder.module, address.valueType)
+    return streamLoadValue(edit builder, spelling, address.operand)
+  end
+
+  -- Unit has no value, so a local of that type has no slot.
+  function localOperand(edit builder: LlvmBuilder, name: String, valueType: MirType) returns String effects [alloc]
+  do
+    if valueType == MirTypeUnit
+      return ""
+    end
+    let address = localAddress(edit builder, name)
+    return loadValue(edit builder, LlvmValue(valueType, address))
+  end
+
+  function spillValue(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let spelling = llvmTypeForModule(builder.module, value.valueType)
+    let address = allocateSlot(edit builder, spelling)
+    storeValue(edit builder, address, value)
+    if backends::llvm::storage::containsSecret(builder.module, value.valueType)
+      backends::llvm::storage::trackSecretCopy(edit builder, LlvmValue(value.valueType, address))
+    end
+    return address
+  end
+
+  function finishBlock(edit builder: LlvmBuilder, ending: String) effects [alloc]
+  do
+    if not builder.terminated
+      instruction(edit builder, ending)
+      builder.terminated = true
+    end
+  end
+
+  function jumpTo(edit builder: LlvmBuilder, label: String) effects [alloc]
+  do
+    streamJumpTo(edit builder, label)
+  end
+
+  function openBlock(edit builder: LlvmBuilder, label: String) effects [alloc]
+  do
+    appendBlockHeader(edit builder.body, label)
+    builder.terminated = false
+  end
+
+  function zeroReturn(edit builder: LlvmBuilder) effects [alloc]
+  do
+    -- A failed choice result has no active payload. Its caller checks the
+    -- sticky trap before using the result, even when variant zero owns handles.
+    if not builder.terminated and startsWith(builder.resultType, "%spur_chc_")
+      instruction(edit builder, "store i64 -1, ptr %result")
+      jumpTo(edit builder, "cleanup")
+      return
+    end
+    exitWith(edit builder, "zeroinitializer")
+  end
+
+  -- Code zero propagates a sticky runtime fault without overwriting it.
+  function trapWhen(edit builder: LlvmBuilder, condition: String, code: Int) effects [alloc]
+  do
+    let fault = freshName(edit builder)
+    let resume = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + condition + ", label %" + fault + ", label %" + resume)
+    openBlock(edit builder, fault)
+    backends::llvm::storage::scrubSecretSlots(edit builder)
+    if builder.debug.enabled
+      let siteCall = backends::llvm::debug_metadata::debugTrapSiteCall(edit builder.debug)
+      if siteCall != ""
+        instruction(edit builder, siteCall)
+      end
+    end
+    if code != 0
+      instruction(edit builder, "call i64 @spur_runtime_set_trap(i64 " + fastIntegerText(code) + ")")
+    end
+    zeroReturn(edit builder)
+    openBlock(edit builder, resume)
+  end
+
+  function checkSticky(edit builder: LlvmBuilder) effects [alloc]
+  do
+    let flag = registerValue(edit builder, "call i64 @spur_runtime_has_arith_error()")
+    let failed = registerValue(edit builder, "icmp ne i64 " + flag + ", 0")
+    trapWhen(edit builder, failed, 0)
+  end
+
+  function emitInvocation(edit builder: LlvmBuilder, resultType: String, invocation: String) returns String
+    effects [alloc]
+  do
+    return streamInvocation(edit builder, resultType, invocation)
+  end
+
+  function bindingAddress(edit builder: LlvmBuilder, name: String) returns String effects [alloc]
+  do
+    let address = boundAddress(builder, name)
+    if address == ""
+      return llvmError(edit builder, "missing local " + name)
+    end
+    return address
+  end
+
+  -- The slot of the innermost local with this name, or "" where none is in scope.
+  function boundAddress(builder: LlvmBuilder, name: String) returns String
+  do
+    var index = listLength(builder.locals)
+    while index > 0
+      index = index - 1
+      if listGet(builder.locals, index) == name
+        return listGet(builder.addresses, index)
+      end
+    end
+    return ""
+  end
+
+  -- Append only the new fragment. Immutable prefixes otherwise remain live
+  -- in the runtime arena until the entire module has been emitted.
+  function appendLlvmText(edit buffer: Bytes, fragment: String) effects [alloc]
+  do
+    appendLlvmFragment(edit buffer, fragment)
+  end
+
+  -- own_data returns zero on failure and sets the sticky trap itself.
+  -- Check its actual result before dereferencing even for an empty payload.
+  function checkedDataAddress(edit builder: LlvmBuilder, data: String) returns String effects [alloc]
+  do
+    let failed = registerValue(edit builder, "icmp eq i64 " + data + ", 0")
+    trapWhen(edit builder, failed, 0)
+    return registerValue(edit builder, "inttoptr i64 " + data + " to ptr")
+  end
+
+  function infallibleRuntime(symbol: String) returns Bool
+  do
+    return symbol == "spur_runtime_hash_init" or symbol == "spur_runtime_hash_mix" or symbol == "spur_runtime_has_arith_error" or symbol == "spur_runtime_live_allocations" or symbol == "spur_runtime_live_strings" or symbol == "spur_runtime_cli_argc"
+  end
+
+  record OwnerSlot
+    address: String
+    release: String
+    clear: String
+  end
+
+  function exitWith(edit builder: LlvmBuilder, operand: String) effects [alloc]
+  do
+    if not builder.terminated
+      if builder.resultType != "void"
+        let line = fastResultStore(builder.resultType, operand)
+        instruction(edit builder, line)
+      end
+      jumpTo(edit builder, "cleanup")
+    end
+  end
+
+  -- Opaque pointers allow the shared word array to be addressed directly
+  -- as the active variant struct, without a cast or an intermediate copy.
+  record StructPointer
+    spelling: String
+    address: String
+  end
+
+  function memberAddress(edit builder: LlvmBuilder, base: StructPointer, index: Int) returns String effects [alloc]
+  do
+    return streamGepField(edit builder, base, index)
+  end
+
+  function payloadPointer(
+    edit builder: LlvmBuilder,
+    choiceSlot: StructPointer,
+    payload: PayloadLayout
+  ) returns StructPointer
+    effects [alloc]
+  do
+    if payload.position <= 0 or payload.spelling == ""
+      return StructPointer("", "")
+    end
+    let address = memberAddress(edit builder, choiceSlot, payload.position)
+    return StructPointer(payload.spelling, address)
+  end
+end

@@ -1,0 +1,399 @@
+namespace diag.hints
+  -- Beginner diagnostic hint catalog for the lexer, parser, and checker.
+  -- Hints only cite valid SPUR syntax and stdlib helpers accepted by `spur3 check`.
+  function secretEqName() returns String
+  do
+    return "`stdlib::crypto::secretEq(a, b)`"
+  end
+
+  -- Lexer hint for a forbidden C/Rust/JS punctuator (`{`, `;`, `->`, `&&`, `===`, `//`, `/*`, ...).
+  function hintForForbiddenPunctuation(punctuation: String) returns Option<String>
+  do
+    if punctuation == "{" or punctuation == "}" or punctuation == "{}"
+      return Some("SPUR uses `do ... end` blocks, never `{}`")
+    end
+    if punctuation == ";"
+      return Some("SPUR has no semicolons — end statements with a newline")
+    end
+    if punctuation == "->"
+      return Some("SPUR uses `returns Type` for function return types and `case Pattern` in `match` — zero `->` arrows")
+    end
+    if punctuation == "&&"
+      return Some("use `and` instead of `&&`")
+    end
+    if punctuation == "||"
+      return Some("use `or` instead of `||`")
+    end
+    if punctuation == "&" or punctuation == "&mut"
+      return Some("SPUR uses `read` / `edit` / `take` modes instead of `&` / `&mut`")
+    end
+    if punctuation == "!"
+      return Some("use `not` instead of `!`")
+    end
+    if punctuation == "==="
+      return Some("SPUR uses `==` for equality, never `===`")
+    end
+    if punctuation == "!=="
+      return Some("SPUR uses `!=` for inequality, never `!==`")
+    end
+    if punctuation == "//" or punctuation == "/*" or punctuation == "*/"
+      return Some("SPUR comments start with `--` and run to the end of the line; there are no `//` or `/* */` comments")
+    end
+    return None
+  end
+
+  -- Full Stage 0 lexer message for a forbidden punctuator (`unexpected ...`), if any; `None` for
+  -- `//` `/*` `*/`, which the Stage 0 lexer accepts as operators.
+  function lexForbiddenMessage(punctuation: String) returns Option<String> effects [alloc]
+  do
+    if punctuation == "//" or punctuation == "/*" or punctuation == "*/"
+      return None
+    end
+    let hint = hintForForbiddenPunctuation(punctuation)
+    match hint
+      case Some(text)
+        if punctuation == "===" or punctuation == "!==" or punctuation == "->"
+          return Some("unexpected `" + punctuation + "` (" + text + ")")
+        end
+        if stringLength(punctuation) == 0
+          return None
+        end
+        let first = stringSlice(punctuation, 0, 1)
+        return Some("unexpected character `" + first + "` (" + text + ")")
+      case None
+        return None
+    end
+  end
+
+  -- Hint for a keyword borrowed from C/Rust/JS/Python/Go; `None` is valid SPUR (`Option::None`).
+  -- Stage 0 parser messages: `fn` `def` `func` `struct` `enum` `import` `mut`; the rest is selfhost-only.
+  function hintForForeignKeyword(word: String) returns Option<String> effects [alloc]
+  do
+    if word == "fn"
+      return Some("SPUR uses `function name(...) returns Type do ... end` — use `function` instead of `fn`")
+    end
+    if word == "def" or word == "func" or word == "fun"
+      return Some("SPUR uses `function name(...) returns Type do ... end` for functions")
+    end
+    if word == "struct" or word == "class"
+      return Some("SPUR uses `record Name ... end` instead of `" + word + "`")
+    end
+    if word == "enum"
+      return Some("SPUR uses `choice Name ... end` instead of `enum`")
+    end
+    if word == "import"
+      return Some("SPUR has no `import` statements — use `use ns::path` or `use ns::path as short` for namespace shorthand")
+    end
+    if word == "trait" or word == "protocol" or word == "interface"
+      return Some("SPUR has no `" + word + "` — use a `record` of functions or a `choice` instead")
+    end
+    if word == "impl"
+      return Some("SPUR has no `impl` blocks — declare top-level `function`s that take the record as a parameter")
+    end
+    if word == "const" or word == "val"
+      return Some("use `let name = value` for an immutable binding (`var` for a mutable one) instead of `" + word + "`")
+    end
+    if word == "mut"
+      return Some(hintForLetMut())
+    end
+    if word == "null" or word == "nil" or word == "nullptr" or word == "undefined" or word == "NULL"
+      return Some("SPUR has no `" + word + "`: use `Option<T>` with `Some(v)` / `None`")
+    end
+    if word == "True" or word == "False"
+      return Some("SPUR booleans are lowercase `true` / `false`")
+    end
+    if word == "switch"
+      return Some("SPUR uses `match value` with `case Pattern` arms instead of `switch`")
+    end
+    return None
+  end
+
+  function hintForLetMut() returns String
+  do
+    return "use `var` instead of `let mut` for mutable bindings"
+  end
+
+  -- Stage 0 `legacy_type_hint` for a bare type name (`I64`, `U32`, ...).
+  function hintForLegacyType(name: String) returns Option<String>
+  do
+    if name == "I64"
+      return Some("use `Int` (or `Int64`) instead of `I64`")
+    end
+    if name == "F64"
+      return Some("use `Float` (or `Float64`) instead of `F64`")
+    end
+    if name == "I32"
+      return Some("use `Int32` (or `Int`) instead of `I32`")
+    end
+    if name == "U64"
+      return Some("use `UInt64` instead of `U64`")
+    end
+    if name == "U32"
+      return Some("use `UInt32` instead of `U32`")
+    end
+    if name == "F32"
+      return Some("use `Float32` instead of `F32`")
+    end
+    return None
+  end
+
+  -- A linear local `name` whose type head is `kind` (`Result`, `Option`, `Token`, ...).
+  record LinearBinding
+    name: String
+    kind: String
+  end
+
+  -- Stage 0 `match_form`: the consuming `match` for a linear `Result` / `Option` local.
+  function matchForm(binding: LinearBinding) returns Option<String> effects [alloc]
+  do
+    var arms = ""
+    if binding.kind == "Result"
+      arms = "`case Ok(v)` ... `case Err(e)` ..."
+    end
+    if binding.kind == "Option"
+      arms = "`case Some(v)` ... `case None` ..."
+    end
+    if stringLength(arms) == 0
+      return None
+    end
+    return Some("`match " + binding.name + "` then " + arms + " `end` (a `match` on a linear local consumes it)")
+  end
+
+  function moveForms(name: String) returns String effects [alloc]
+  do
+    return "pass it to a `take` parameter (`f(take " + name + ")`) or `return " + name + "`"
+  end
+
+  -- Stage 0 `consume_hint` for the linear local `binding`.
+  function consumeHint(binding: LinearBinding) returns String effects [alloc]
+  do
+    if stringLength(binding.name) > 0 and stringByteAt(binding.name, 0) == 36
+      return "bind the linear field to a name instead of `_` and consume that binding"
+    end
+    match matchForm(binding)
+      case Some(form)
+        return "consume `" + binding.name + "` with " + form + ", or " + moveForms(binding.name) + "; to propagate the error apply `try` to the producing call itself (`let v = try f(...)`)"
+      case None
+        return "consume `" + binding.name + "`: " + moveForms(binding.name)
+    end
+  end
+
+  -- Hint for an unconsumed linear value of type head `kind` (bound as `r`).
+  function hintForUnconsumedLinear(kind: String) returns String effects [alloc]
+  do
+    return consumeHint(LinearBinding(name: "r", kind: kind))
+  end
+
+  -- Linear local `name` consumed on only some branches of an `if` / `match` (`keyword`).
+  record BranchLeak
+    name: String
+    keyword: String
+  end
+
+  -- Stage 0 `one_branch_hint`.
+  function oneBranchHint(leak: BranchLeak) returns String effects [alloc]
+  do
+    let name = leak.name
+    let keyword = leak.keyword
+    var branch = "arm"
+    if keyword == "if"
+      branch = "branch"
+    end
+    return "consume `" + name + "` on every " + branch + " of the `" + keyword + "` (`f(take " + name + ")` or `return " + name + "` in each), or consume it once after the `" + keyword + "`"
+  end
+
+  -- Selfhost-only short hint for a call needing effect `effectName`; Stage 0 checkers use `effectsHint`.
+  function hintForMissingEffect(effectName: String) returns String effects [alloc]
+  do
+    return "add `" + effectName + "` to the caller's effects (e.g. `effects [" + effectName + "]`), or extract the effectful call out of the caller so it stays a pure helper"
+  end
+
+  -- Stage 0 `effects_hint` inputs: the `caller` name plus its pre-rendered effect sets
+  -- (`[alloc, io]` / `none`): `declared` today, `all` it needs, and the `missing` ones.
+  record EffectHintInputs
+    caller: String
+    declared: String
+    all: String
+    missing: String
+  end
+
+  function effectsHint(inputs: EffectHintInputs) returns String effects [alloc]
+  do
+    var stays = "an `effects " + inputs.declared + "`"
+    if inputs.declared == "none"
+      stays = "a pure"
+    end
+    return "declare `effects " + inputs.all + "` on `" + inputs.caller + "` (adding `effects " + inputs.missing + "`), or extract the effectful call out of `" + inputs.caller + "` so it stays " + stays + " helper"
+  end
+
+  function secretCompareHint() returns String effects [alloc]
+  do
+    return "comparing secrets with `==` is not constant time and leaks them: compare `Secret<Bytes>` values with " + secretEqName() + " (constant time, returns a public `Bool`)"
+  end
+
+  function secretSinkHint() returns String effects [alloc]
+  do
+    return "SPUR never declassifies implicitly: keep `Secret<T>` values away from functions with `effects [io, log, net, hw, ffi]`, hand them only to sink-free code (e.g. the `stdlib::crypto` primitives), and send a public result instead (e.g. the `Bool` of " + secretEqName() + ")"
+  end
+
+  -- Stage 0 `secret_cond_hint` for a branch condition of rendered type `renderedType` (`Secret<Bool>`).
+  function secretConditionHint(renderedType: String) returns String effects [alloc]
+  do
+    return "branching on `" + renderedType + "` leaks it through control flow and timing, and SPUR never declassifies implicitly: derive a public `Bool` with a constant-time check such as " + secretEqName() + " and branch on that"
+  end
+
+  -- Stage 0 `linear_read_hint` inputs: linear local `name` of rendered type `renderedType` (type head `kind`).
+  record LinearReadHintInputs
+    name: String
+    kind: String
+    renderedType: String
+  end
+
+  -- Stage 0 `linear_read_hint`: the linear local is read in place instead of consumed.
+  function linearReadHint(inputs: LinearReadHintInputs) returns String effects [alloc]
+  do
+    match matchForm(LinearBinding(name: inputs.name, kind: inputs.kind))
+      case Some(form)
+        return "a linear `" + inputs.renderedType + "` cannot be inspected in place (`isOk` / `isErr` / `isSome` / `unwrapOr` and copies only read it): use " + form + " to consume it and bind the payload, or " + moveForms(inputs.name)
+      case None
+        return "move `" + inputs.name + "` instead of copying it: " + moveForms(inputs.name) + "; read scalar fields (`" + inputs.name + ".field`) before the move"
+    end
+  end
+
+  -- Stage 0 `shadow_hint`: a binding would shadow the unconsumed linear local `binding`.
+  function shadowHint(binding: LinearBinding) returns String effects [alloc]
+  do
+    return consumeHint(binding) + " before rebinding, or give the new binding a different name"
+  end
+
+  -- Stage 0 `ignore_field_hint`: a record pattern ignores (`_`) the linear field `field`.
+  function ignoreFieldHint(field: String) returns String effects [alloc]
+  do
+    return "bind the field instead of `_` (`" + field + ": x`) and consume `x` (`f(take x)` or `return x`)"
+  end
+
+  -- The linear field `field` of record type `recordName`.
+  record RecordField
+    recordName: String
+    field: String
+  end
+
+  -- Stage 0 `copy_field_hint`: the linear field `linearField` is copied.
+  function copyFieldHint(linearField: RecordField) returns String effects [alloc]
+  do
+    return "destructure the owner with `take` (`let " + linearField.recordName + "(" + linearField.field + ": x, ...) = take r`) and consume `x`"
+  end
+
+  -- Stage 0 `discard_hint`: a fresh linear rvalue with type head `kind` is discarded.
+  function discardHint(kind: String) returns String effects [alloc]
+  do
+    match matchForm(LinearBinding(name: "r", kind: kind))
+      case Some(form)
+        return "bind it first (`let r = ...`) and consume it with " + form + ", or propagate the error with `let v = try ...`"
+      case None
+        return "bind it first (`let r = ...`) and consume it with `f(take r)` or `return r`, or pass the call directly to a `take` parameter"
+    end
+  end
+
+  -- Rendered `actual` type of a value where `expected` was required.
+  record TypeMismatch
+    actual: String
+    expected: String
+  end
+
+  -- Stage 0 `secret_downgrade_hint` text; the caller checks `mismatch.actual` holds a secret and
+  -- `mismatch.expected` does not.
+  function secretDowngradeHint(mismatch: TypeMismatch) returns String effects [alloc]
+  do
+    return "`" + mismatch.actual + "` never converts implicitly to `" + mismatch.expected + "`: keep it secret by declaring `" + mismatch.actual + "` (wrap public values with `secret(x)`), or produce a public result with a constant-time check such as " + secretEqName()
+  end
+
+  -- Stage 0 `unknown_type_diag` hint (`checker/table.rs`) for an unknown type with a lowercase name.
+  function typeParameterHint() returns String
+  do
+    return "lowercase names are type parameters: declare them, e.g. `function f<a>(...)` or `record Box<a>`"
+  end
+
+  test "diag.hints forbidden punctuators match Stage 0 lexer hints" effects [alloc]
+  do
+    assertEq(hintForForbiddenPunctuation("{"), Some("SPUR uses `do ... end` blocks, never `{}`"))
+    assertEq(hintForForbiddenPunctuation("}"), hintForForbiddenPunctuation("{"))
+    assertEq(hintForForbiddenPunctuation(";"), Some("SPUR has no semicolons — end statements with a newline"))
+    assertEq(hintForForbiddenPunctuation("&&"), Some("use `and` instead of `&&`"))
+    assertEq(hintForForbiddenPunctuation("||"), Some("use `or` instead of `||`"))
+    assertEq(hintForForbiddenPunctuation("!"), Some("use `not` instead of `!`"))
+    assertEq(hintForForbiddenPunctuation("==="), Some("SPUR uses `==` for equality, never `===`"))
+    assertEq(hintForForbiddenPunctuation("!=="), Some("SPUR uses `!=` for inequality, never `!==`"))
+    assert(isSome(hintForForbiddenPunctuation("->")))
+    assert(isSome(hintForForbiddenPunctuation("//")))
+    assertEq(hintForForbiddenPunctuation("/*"), hintForForbiddenPunctuation("//"))
+    assertEq(hintForForbiddenPunctuation("&mut"), hintForForbiddenPunctuation("&"))
+    assert(isNone(hintForForbiddenPunctuation("==")))
+    assert(isNone(hintForForbiddenPunctuation("")))
+    assertEq(lexForbiddenMessage("==="), Some("unexpected `===` (SPUR uses `==` for equality, never `===`)"))
+    assertEq(lexForbiddenMessage("&&"), Some("unexpected character `&` (use `and` instead of `&&`)"))
+    assertEq(lexForbiddenMessage(";"), Some("unexpected character `;` (SPUR has no semicolons — end statements with a newline)"))
+    assert(isNone(lexForbiddenMessage("+")))
+    assert(isNone(lexForbiddenMessage("//")) and isNone(lexForbiddenMessage("/*")) and isNone(lexForbiddenMessage("*/")))
+  end
+
+  test "diag.hints foreign keywords, let mut, and legacy type names" effects [alloc]
+  do
+    assertEq(hintForForeignKeyword("fn"), Some("SPUR uses `function name(...) returns Type do ... end` — use `function` instead of `fn`"))
+    assertEq(hintForForeignKeyword("def"), Some("SPUR uses `function name(...) returns Type do ... end` for functions"))
+    assertEq(hintForForeignKeyword("func"), hintForForeignKeyword("def"))
+    assertEq(hintForForeignKeyword("struct"), Some("SPUR uses `record Name ... end` instead of `struct`"))
+    assertEq(hintForForeignKeyword("enum"), Some("SPUR uses `choice Name ... end` instead of `enum`"))
+    assertEq(hintForForeignKeyword("class"), Some("SPUR uses `record Name ... end` instead of `class`"))
+    assertEq(hintForForeignKeyword("null"), Some("SPUR has no `null`: use `Option<T>` with `Some(v)` / `None`"))
+    assertEq(hintForForeignKeyword("mut"), Some(hintForLetMut()))
+    assert(isSome(hintForForeignKeyword("import")))
+    assert(isSome(hintForForeignKeyword("trait")))
+    assert(isSome(hintForForeignKeyword("interface")))
+    assert(isSome(hintForForeignKeyword("impl")))
+    assert(isSome(hintForForeignKeyword("const")))
+    assert(isSome(hintForForeignKeyword("nil")))
+    assert(isNone(hintForForeignKeyword("None")))
+    assert(isNone(hintForForeignKeyword("Some")))
+    assert(isNone(hintForForeignKeyword("Ok")))
+    assert(isNone(hintForForeignKeyword("Err")))
+    assert(isNone(hintForForeignKeyword("true")))
+    assert(isNone(hintForForeignKeyword("function")))
+    assertEq(hintForLetMut(), "use `var` instead of `let mut` for mutable bindings")
+    assertEq(hintForLegacyType("I64"), Some("use `Int` (or `Int64`) instead of `I64`"))
+    assertEq(hintForLegacyType("U32"), Some("use `UInt32` instead of `U32`"))
+    assert(isNone(hintForLegacyType("Int")))
+  end
+
+  test "diag.hints linear, effect, and secret hints match Stage 0 checker text" effects [alloc]
+  do
+    assertEq(hintForUnconsumedLinear("Result"), "consume `r` with `match r` then `case Ok(v)` ... `case Err(e)` ... `end` (a `match` on a linear local consumes it), or pass it to a `take` parameter (`f(take r)`) or `return r`; to propagate the error apply `try` to the producing call itself (`let v = try f(...)`)")
+    assertEq(consumeHint(LinearBinding(name: "tok", kind: "Token")), "consume `tok`: pass it to a `take` parameter (`f(take tok)`) or `return tok`")
+    assertEq(consumeHint(LinearBinding(name: "$0", kind: "Result")), "bind the linear field to a name instead of `_` and consume that binding")
+    assert(isSome(matchForm(LinearBinding(name: "o", kind: "Option"))))
+    assert(isNone(matchForm(LinearBinding(name: "o", kind: "List"))))
+    assertEq(oneBranchHint(BranchLeak(name: "r", keyword: "if")), "consume `r` on every branch of the `if` (`f(take r)` or `return r` in each), or consume it once after the `if`")
+    assertEq(hintForMissingEffect("io"), "add `io` to the caller's effects (e.g. `effects [io]`), or extract the effectful call out of the caller so it stays a pure helper")
+    assertEq(effectsHint(EffectHintInputs(caller: "main", declared: "none", all: "[io]", missing: "[io]")), "declare `effects [io]` on `main` (adding `effects [io]`), or extract the effectful call out of `main` so it stays a pure helper")
+    assertEq(effectsHint(EffectHintInputs(caller: "f", declared: "[alloc]", all: "[alloc, io]", missing: "[io]")), "declare `effects [alloc, io]` on `f` (adding `effects [io]`), or extract the effectful call out of `f` so it stays an `effects [alloc]` helper")
+    assertEq(secretCompareHint(), "comparing secrets with `==` is not constant time and leaks them: compare `Secret<Bytes>` values with `stdlib::crypto::secretEq(a, b)` (constant time, returns a public `Bool`)")
+    assertEq(secretSinkHint(), "SPUR never declassifies implicitly: keep `Secret<T>` values away from functions with `effects [io, log, net, hw, ffi]`, hand them only to sink-free code (e.g. the `stdlib::crypto` primitives), and send a public result instead (e.g. the `Bool` of `stdlib::crypto::secretEq(a, b)`)")
+    assertEq(secretConditionHint("Secret<Bool>"), "branching on `Secret<Bool>` leaks it through control flow and timing, and SPUR never declassifies implicitly: derive a public `Bool` with a constant-time check such as `stdlib::crypto::secretEq(a, b)` and branch on that")
+  end
+
+  test "diag.hints Batch 2 checker hints match Stage 0 checker/hints.rs byte for byte" effects [alloc]
+  do
+    assertEq(linearReadHint(LinearReadHintInputs(name: "r", kind: "Result", renderedType: "Result<Int>")), "a linear `Result<Int>` cannot be inspected in place (`isOk` / `isErr` / `isSome` / `unwrapOr` and copies only read it): use `match r` then `case Ok(v)` ... `case Err(e)` ... `end` (a `match` on a linear local consumes it) to consume it and bind the payload, or pass it to a `take` parameter (`f(take r)`) or `return r`")
+    assertEq(linearReadHint(LinearReadHintInputs(name: "o", kind: "Option", renderedType: "Option<Token>")), "a linear `Option<Token>` cannot be inspected in place (`isOk` / `isErr` / `isSome` / `unwrapOr` and copies only read it): use `match o` then `case Some(v)` ... `case None` ... `end` (a `match` on a linear local consumes it) to consume it and bind the payload, or pass it to a `take` parameter (`f(take o)`) or `return o`")
+    assertEq(linearReadHint(LinearReadHintInputs(name: "tok", kind: "Token", renderedType: "Token")), "move `tok` instead of copying it: pass it to a `take` parameter (`f(take tok)`) or `return tok`; read scalar fields (`tok.field`) before the move")
+    assertEq(shadowHint(LinearBinding(name: "r", kind: "Result")), "consume `r` with `match r` then `case Ok(v)` ... `case Err(e)` ... `end` (a `match` on a linear local consumes it), or pass it to a `take` parameter (`f(take r)`) or `return r`; to propagate the error apply `try` to the producing call itself (`let v = try f(...)`) before rebinding, or give the new binding a different name")
+    assertEq(shadowHint(LinearBinding(name: "tok", kind: "Token")), "consume `tok`: pass it to a `take` parameter (`f(take tok)`) or `return tok` before rebinding, or give the new binding a different name")
+    assertEq(ignoreFieldHint("handle"), "bind the field instead of `_` (`handle: x`) and consume `x` (`f(take x)` or `return x`)")
+    assertEq(copyFieldHint(RecordField(recordName: "Conn", field: "handle")), "destructure the owner with `take` (`let Conn(handle: x, ...) = take r`) and consume `x`")
+    assertEq(discardHint("Result"), "bind it first (`let r = ...`) and consume it with `match r` then `case Ok(v)` ... `case Err(e)` ... `end` (a `match` on a linear local consumes it), or propagate the error with `let v = try ...`")
+    assertEq(discardHint("Token"), "bind it first (`let r = ...`) and consume it with `f(take r)` or `return r`, or pass the call directly to a `take` parameter")
+    assertEq(secretDowngradeHint(TypeMismatch(actual: "Secret<Bytes>", expected: "Bytes")), "`Secret<Bytes>` never converts implicitly to `Bytes`: keep it secret by declaring `Secret<Bytes>` (wrap public values with `secret(x)`), or produce a public result with a constant-time check such as `stdlib::crypto::secretEq(a, b)`")
+    assertEq(consumeHint(LinearBinding(name: "o", kind: "Option")), "consume `o` with `match o` then `case Some(v)` ... `case None` ... `end` (a `match` on a linear local consumes it), or pass it to a `take` parameter (`f(take o)`) or `return o`; to propagate the error apply `try` to the producing call itself (`let v = try f(...)`)")
+    assertEq(typeParameterHint(), "lowercase names are type parameters: declare them, e.g. `function f<a>(...)` or `record Box<a>`")
+  end
+end

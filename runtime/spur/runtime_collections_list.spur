@@ -1,0 +1,411 @@
+namespace runtime.spur.runtime_collections_list
+  -- Pure-SPUR replacement for `spur_runtime_collections.c` core List operations (`spur_runtime_list_*`).
+
+  use runtime::spur::runtime_collections_helpers
+
+  extern function malloc(bytes: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function spur_collections_require_unique_block(handle: UInt64, expectedKind: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_collections_drop_direct_block(handle: UInt64, expectedKind: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3acontainers_5fabi_3a_3acontainersListLength(handle: UInt64) returns Int64
+    effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3acontainers_5fabi_3a_3acontainersListSlotRaw(
+    handle: UInt64,
+    index: UInt64
+  ) returns UInt64
+    effects [ffi]
+
+  -- Called only on `dropHook != 0` paths; every secret-bearing list installs a non-zero drop hook.
+  private function wipePrivateBytes(blockAddress: UInt64, span: MemorySpan) returns Bool effects [hw]
+  do
+    unsafe do
+      if atomicLoad<UInt8>(wrappingAdd(blockAddress, 46 as UInt64), Relaxed) & 1 as UInt8 == 0 as UInt8
+        return false
+      end
+      var offset: UInt64 = 0 as UInt64
+      while offset < span.count
+        var register = deviceOutputFromAddress<UInt8>(wrappingAdd(span.destination, offset))
+        writeRegister(edit register, 0 as UInt8)
+        releaseOutputRegister(take register)
+        offset = wrappingAdd(offset, 1 as UInt64)
+      end
+      return true
+    end
+  end
+
+  function dropScalarValue(dropHook: UInt64, value: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let scratch = unsafe do
+      malloc(8 as UInt64)
+    end
+    if scratch == 0 as UInt64
+      return 0 as UInt64
+    end
+    writeU64(scratch, value)
+    callHook1(dropHook, scratch)
+    let _ = unsafe do
+      var register = deviceOutputFromAddress<UInt64>(scratch)
+      writeRegister(edit register, 0 as UInt64)
+      releaseOutputRegister(take register)
+      free(scratch)
+    end
+    return 0 as UInt64
+  end
+
+  function scalarListBlock(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let blockAddress = unsafe do
+      requireBlock(handle, 1 as UInt64)
+    end
+    if blockAddress != 0 as UInt64 and readU64(wrappingAdd(blockAddress, 32 as UInt64)) == 8 as UInt64
+      return blockAddress
+    end
+    let _ = unsafe do
+      spur_collections_set_trap(4 as UInt64)
+    end
+    return 0 as UInt64
+  end
+
+  function pushScalarWordDirect(blockAddress: UInt64, value: Int64) returns UInt64 effects [ffi, hw]
+  do
+    let length = readU64(wrappingAdd(blockAddress, 24 as UInt64))
+    let nextLength = wrappingAdd(length, 1 as UInt64)
+    let reserved = unsafe do
+      reserveBlock(blockAddress, nextLength)
+    end
+    if reserved == 0 as UInt64
+      return 0 as UInt64
+    end
+    let dataAddress = readU64(wrappingAdd(blockAddress, 16 as UInt64))
+    writeU64(wrappingAdd(dataAddress, wrappingMul(length, 8 as UInt64)), signedBits(value))
+    writeU64(wrappingAdd(blockAddress, 24 as UInt64), nextLength)
+    return nextLength
+  end
+
+  function pushScalarWord(handle: UInt64, blockAddress: UInt64, value: Int64) returns UInt64 effects [ffi, hw]
+  do
+    let mutable = unsafe do
+      writableBlock(handle, blockAddress)
+    end
+    if mutable == 0 as UInt64
+      return 0 as UInt64
+    end
+    return pushScalarWordDirect(mutable, value)
+  end
+
+  private function writeScalarListSlot(blockAddress: UInt64, index: UInt64, value: Int64) returns UInt64 effects [ffi, hw]
+  do
+    let valueBits = signedBits(value)
+    unsafe do
+      if index >= readU64(wrappingAdd(blockAddress, 24 as UInt64))
+        let dropHook = readU64(wrappingAdd(blockAddress, 8 as UInt64))
+        if dropHook != 0 as UInt64
+          -- @sace-calls dropScalarValue
+          let _ = dropScalarValue(dropHook, valueBits)
+        end
+        return 0 as UInt64
+      end
+      let destination = wrappingAdd(readU64(wrappingAdd(blockAddress, 16 as UInt64)), wrappingMul(index, 8 as UInt64))
+      let dropHook = readU64(wrappingAdd(blockAddress, 8 as UInt64))
+      if dropHook != 0 as UInt64
+        callHook1(dropHook, destination)
+        let _ = wipePrivateBytes(blockAddress, MemorySpan(destination, 0 as UInt64, 8 as UInt64))
+      end
+      writeU64(destination, valueBits)
+      return 1 as UInt64
+    end
+  end
+
+  export "spur_runtime_list_new_words" function collectionsListNewWords(wordCount: UInt64) returns UInt64 effects [ffi]
+  do
+    if not isNonPositiveWord(wordCount) and wordCount <= 1152921504606846975 as UInt64
+      return unsafe do
+        new_block(1 as Int32, wrappingMul(wordCount, 8 as UInt64))
+      end
+    end
+    return unsafe do
+      spur_collections_set_trap(5 as UInt64)
+    end
+  end
+
+  export "spur_runtime_list_new" function collectionsListNew() returns UInt64 effects [ffi]
+  do
+    return unsafe do
+      new_block(1 as Int32, 8 as UInt64)
+    end
+  end
+
+  export "spur_runtime_list_clone" function collectionsListClone(handle: UInt64) returns UInt64 effects [ffi]
+  do
+    return unsafe do
+      clone_block(handle, 1 as Int32)
+    end
+  end
+
+  export "spur_runtime_list_retain" function collectionsListRetain(handle: UInt64) returns UInt64 effects [ffi]
+  do
+    return unsafe do
+      retain_alias(handle, 1 as Int32)
+    end
+  end
+
+  export "spur_runtime_list_drop" function collectionsListDrop(handle: UInt64) returns UInt64 effects [ffi]
+  do
+    return unsafe do
+      drop_block(handle, 1 as Int32)
+    end
+  end
+
+  export "spur_runtime_list_len" function collectionsListLength(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let fast = spur_fn_runtime_3a_3aspur_3a_3acontainers_5fabi_3a_3acontainersListLength(handle)
+    if fast >= 0 as Int64
+      return signedBits(fast)
+    end
+    return unsafe do
+      lengthOfBlock(handle, 1 as UInt64)
+    end
+  end
+
+  export "spur_runtime_list_ref_count" function collectionsListReferenceCount(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      blockReferences(handle, 1 as UInt64)
+    end
+  end
+
+  export "spur_runtime_list_rc" function collectionsListOwnerCount(handle: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      blockReferences(handle, 1 as UInt64)
+    end
+  end
+
+  export "spur_runtime_list_drop_direct" function collectionsListDropDirect(handle: UInt64) returns UInt64 effects [ffi]
+  do
+    return unsafe do
+      spur_collections_drop_direct_block(handle, 1 as UInt64)
+    end
+  end
+
+  export "spur_runtime_list_push_words" function collectionsListPushWords(handle: UInt64, wordsAddress: UInt64, kindsAddress: UInt64) returns UInt64
+    effects [ffi, hw]
+  do
+    let _ = kindsAddress
+    if wordsAddress == 0 as UInt64
+      return unsafe do
+        spur_collections_set_trap(5 as UInt64)
+      end
+    end
+    let blockAddress = unsafe do
+      detach(handle, 1 as Int32)
+    end
+    if blockAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let length = readU64(wrappingAdd(blockAddress, 24 as UInt64))
+    let nextLength = wrappingAdd(length, 1 as UInt64)
+    let reserved = unsafe do
+      reserveBlock(blockAddress, nextLength)
+    end
+    if reserved == 0 as UInt64
+      return 0 as UInt64
+    end
+    let width = readU64(wrappingAdd(blockAddress, 32 as UInt64))
+    let dataAddress = readU64(wrappingAdd(blockAddress, 16 as UInt64))
+    copyMemoryBytes(MemorySpan(wrappingAdd(dataAddress, wrappingMul(length, width)), wordsAddress, width))
+    writeU64(wrappingAdd(blockAddress, 24 as UInt64), nextLength)
+    return nextLength
+  end
+
+  export "spur_runtime_list_get_words" function collectionsListGetWords(handle: UInt64, index: UInt64, outputAddress: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let blockAddress = unsafe do
+      requireBlock(handle, 1 as UInt64)
+    end
+    let inRange = unsafe do
+      if in_bounds(blockAddress, index)
+        1 as UInt64
+      else
+        0 as UInt64
+      end
+    end
+    if outputAddress == 0 as UInt64 or inRange & 255 as UInt64 == 0 as UInt64
+      return unsafe do
+        spur_collections_set_trap(5 as UInt64)
+      end
+    end
+    let width = readU64(wrappingAdd(blockAddress, 32 as UInt64))
+    let dataAddress = readU64(wrappingAdd(blockAddress, 16 as UInt64))
+    copyMemoryBytes(MemorySpan(outputAddress, wrappingAdd(dataAddress, wrappingMul(index, width)), width))
+    return 1 as UInt64
+  end
+
+  export "spur_runtime_list_push" function collectionsListPush(handle: UInt64, value: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      let blockAddress = scalarListBlock(handle)
+      pushScalarWord(handle, blockAddress, unsignedToSigned(value))
+    end
+  end
+
+  export "spur_runtime_list_push_unique" function collectionsListPushUnique(handle: UInt64, value: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      let blockAddress = spur_collections_require_unique_block(handle, 1 as UInt64)
+      if blockAddress == 0 as UInt64
+        return 0 as UInt64
+      end
+      if readU64(wrappingAdd(blockAddress, 32 as UInt64)) != 8 as UInt64
+        return spur_collections_set_trap(4 as UInt64)
+      end
+      return pushScalarWordDirect(blockAddress, unsignedToSigned(value))
+    end
+  end
+
+  export "spur_runtime_list_get" function collectionsListGet(handle: UInt64, index: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      let slot = spur_fn_runtime_3a_3aspur_3a_3acontainers_5fabi_3a_3acontainersListSlotRaw(handle, index)
+      if slot != 0 as UInt64
+        return readU64(slot)
+      end
+      let blockAddress = scalarListBlock(handle)
+      if blockAddress != 0 as UInt64 and in_bounds(blockAddress, index)
+        return readU64(wrappingAdd(readU64(wrappingAdd(blockAddress, 16 as UInt64)), wrappingMul(index, 8 as UInt64)))
+      end
+      return 0 as UInt64
+    end
+  end
+
+  export "spur_runtime_list_set" function collectionsListSet(handle: UInt64, index: UInt64, value: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      let blockAddress = scalarListBlock(handle)
+      if blockAddress == 0 as UInt64
+        return 0 as UInt64
+      end
+      if index >= readU64(wrappingAdd(blockAddress, 24 as UInt64))
+        return writeScalarListSlot(blockAddress, index, unsignedToSigned(value))
+      end
+      let mutable = writableBlock(handle, blockAddress)
+      if mutable == 0 as UInt64
+        return 0 as UInt64
+      end
+      return writeScalarListSlot(mutable, index, unsignedToSigned(value))
+    end
+  end
+
+  export "spur_runtime_list_set_unique" function collectionsListSetUnique(handle: UInt64, index: UInt64, value: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      let blockAddress = spur_collections_require_unique_block(handle, 1 as UInt64)
+      if blockAddress == 0 as UInt64
+        return 0 as UInt64
+      end
+      if readU64(wrappingAdd(blockAddress, 32 as UInt64)) != 8 as UInt64
+        return spur_collections_set_trap(4 as UInt64)
+      end
+      return writeScalarListSlot(blockAddress, index, unsignedToSigned(value))
+    end
+  end
+
+  private function popSlotAddress(span: MemorySpan) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      let required = requireBlock(span.source, 1 as UInt64)
+      if required == 0 as UInt64
+        return 0 as UInt64
+      end
+      let length = readU64(wrappingAdd(required, 24 as UInt64))
+      if length == 0 as UInt64
+        return 0 as UInt64
+      end
+      if span.destination == 0 as UInt64 or readU64(wrappingAdd(required, 32 as UInt64)) != span.count
+        return spur_collections_set_trap(4 as UInt64)
+      end
+      let mutable = writableBlock(span.source, required)
+      if mutable == 0 as UInt64
+        return 0 as UInt64
+      end
+      let lastIndex = wrappingSub(length, 1 as UInt64)
+      let slotAddress = wrappingAdd(readU64(wrappingAdd(mutable, 16 as UInt64)), wrappingMul(lastIndex, span.count))
+      copyMemoryBytes(MemorySpan(span.destination, slotAddress, span.count))
+      writeU64(wrappingAdd(mutable, 24 as UInt64), lastIndex)
+      return slotAddress
+    end
+  end
+
+  export "spur_runtime_list_pop_slot" function collectionsListPopSlot(handle: UInt64, outputAddress: UInt64, width: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let slotAddress = popSlotAddress(MemorySpan(outputAddress, handle, width))
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    var byteIndex: UInt64 = 0 as UInt64
+    while byteIndex < width
+      writeU8FromU64(wrappingAdd(slotAddress, byteIndex), 0 as UInt64)
+      byteIndex = wrappingAdd(byteIndex, 1 as UInt64)
+    end
+    return 1 as UInt64
+  end
+
+  export "spur_runtime_list_pop_slot_private" function collectionsListPopSlotPrivate(handle: UInt64, outputAddress: UInt64, width: UInt64) returns UInt64
+    effects [ffi, hw]
+  do
+    let slotAddress = popSlotAddress(MemorySpan(outputAddress, handle, width))
+    if slotAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    unsafe do
+      var byteIndex: UInt64 = 0 as UInt64
+      while byteIndex < width
+        var register = deviceOutputFromAddress<UInt8>(wrappingAdd(slotAddress, byteIndex))
+        writeRegister(edit register, 0 as UInt8)
+        releaseOutputRegister(take register)
+        byteIndex = wrappingAdd(byteIndex, 1 as UInt64)
+      end
+    end
+    return 1 as UInt64
+  end
+
+  export "spur_runtime_list_truncate" function collectionsListTruncate(handle: UInt64, targetLength: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      if isNegativeWord(targetLength)
+        return spur_collections_set_trap(5 as UInt64)
+      end
+      let required = requireBlock(handle, 1 as UInt64)
+      if required == 0 as UInt64
+        return 0 as UInt64
+      end
+      let currentLength = readU64(wrappingAdd(required, 24 as UInt64))
+      if targetLength >= currentLength
+        return 1 as UInt64
+      end
+      let mutable = writableBlock(handle, required)
+      if mutable == 0 as UInt64
+        return 0 as UInt64
+      end
+      let dataAddress = readU64(wrappingAdd(mutable, 16 as UInt64))
+      let width = readU64(wrappingAdd(mutable, 32 as UInt64))
+      let dropHook = readU64(wrappingAdd(mutable, 8 as UInt64))
+      writeU64(wrappingAdd(mutable, 24 as UInt64), targetLength)
+      if dropHook != 0 as UInt64
+        var index = targetLength
+        while index < currentLength
+          callHook1(dropHook, wrappingAdd(dataAddress, wrappingMul(index, width)))
+          index = wrappingAdd(index, 1 as UInt64)
+        end
+        let vacatedStart = wrappingAdd(dataAddress, wrappingMul(targetLength, width))
+        let _ = wipePrivateBytes(mutable, MemorySpan(vacatedStart, 0 as UInt64, wrappingMul(wrappingSub(currentLength, targetLength), width)))
+      end
+      return 1 as UInt64
+    end
+  end
+end

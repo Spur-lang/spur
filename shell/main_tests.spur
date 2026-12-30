@@ -1,0 +1,419 @@
+namespace shell.main_tests
+  use shell::cli_args
+
+  use shell::main
+
+  use shell::outcome
+
+  use diag::render
+
+  use util::text
+
+  use pkg::json_tree
+
+  private function sampleCommand(line: String, source: String) returns ShellOutcome effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", source))
+    return executeShellCommand(words(line), files)
+  end
+
+  test "check renders clean and failing archives as text or JSON" effects [alloc]
+  do
+    let clean = "function answer() returns Int do\n return 42\nend\n"
+    assertEq(sampleCommand("check demo.spur", clean).exitCode, 0)
+    let success = sampleCommand("check --json demo.spur", clean)
+    assertEq(success.exitCode, 0)
+    assertEq(listGet(success.outputLines, 0), "[]")
+    let invalid = "function answer() returns Int do\n return false\nend\n"
+    let failure = sampleCommand("check demo.spur", invalid)
+    assert(failure.exitCode != 0)
+    assert(containsText(listGet(failure.errorLines, 0), "demo.spur"))
+    let structured = sampleCommand("check --json demo.spur", invalid)
+    assert(structured.exitCode != 0)
+    assert(containsText(listGet(structured.errorLines, 0), "\"file\":\"demo.spur\""))
+  end
+
+  test "run selects a VM entry and reports division and assertion traps with available sites" effects [alloc]
+  do
+    let source = "function divide(amount: Int) returns Int do\n return 84 / amount\nend\nfunction answer() returns Int do\n return divide(2)\nend\nfunction main() returns Int do\n return divide(0)\nend\n"
+    let success = sampleCommand("run --entry answer demo.spur", source)
+    assertEq(success.exitCode, 0)
+    assertEq(listGet(success.outputLines, 0), "42")
+    let failure = sampleCommand("run demo.spur", source)
+    assert(failure.exitCode != 0)
+    assertEq(listGet(failure.errorLines, 0), "main: trap 2: division by zero")
+    let checked = sampleCommand("run demo.spur", "function main() do\n assert(false)\nend\n")
+    assert(checked.exitCode != 0)
+    assert(containsText(listGet(checked.errorLines, 0), "trap 6: assertion failed at main 0:2:"))
+  end
+
+  test "positional run binds signed arguments, reports traps and preserves entry output" effects [alloc]
+  do
+    let source = "function addChecked(left: Int, right: Int) returns Int do\n return left + right\nend\nfunction safeScale(amount: Int, factor: Int) returns Int do\n return amount * factor\nend\nfunction answer() returns Int do\n return 42\nend\n"
+    let added = sampleCommand("run demo.spur addChecked 20 22", source)
+    assertEq(added.exitCode, 0)
+    assertEq(listGet(added.outputLines, 0), "addChecked([20, 22]) = 42")
+    let scaled = sampleCommand("run demo.spur safeScale -1 10", source)
+    assertEq(scaled.exitCode, 0)
+    assertEq(listGet(scaled.outputLines, 0), "safeScale([-1, 10]) = -10")
+    let trapped = sampleCommand("run demo.spur addChecked 9223372036854775807 1", source)
+    assertEq(trapped.exitCode, 1)
+    assert(containsText(listGet(trapped.errorLines, 0), "addChecked: trap 1: overflow"))
+    assertEq(listGet(sampleCommand("run demo.spur answer", source).outputLines, 0), "answer([]) = 42")
+    assertEq(listGet(sampleCommand("run demo.spur --entry answer", source).outputLines, 0), "42")
+  end
+
+  test "run says that the VM cannot print" effects [alloc]
+  do
+    for call in ["printInt(42)", "printText(\"hello\")"]
+      let source = "function main() returns Int effects [io] do\n " + call + "\n return 0\nend\n"
+      let refused = sampleCommand("run demo.spur", source)
+      assertEq(refused.exitCode, 1)
+      let expected = "main: trap 4: the VM cannot print: use `spur build -o PROGRAM` and run the program"
+      assert(startsWith(joinText(refused.errorLines, "|"), expected))
+    end
+  end
+
+  test "emit llvm leaves list reads to the runtime when asked" effects [alloc]
+  do
+    let source = "function pick(items: List<Int>) returns Int do\n return listGet(items, 0) + listLength(items)\nend\n"
+    for shards in ["", "--shards 2 "]
+      let plain = joinText(sampleCommand("emit llvm " + shards + "demo.spur", source).outputLines, "\n")
+      assert(containsText(plain, "call i64 @__spur_list_length("))
+      let calling = joinText(sampleCommand("emit llvm --runtime-calls " + shards + "demo.spur", source).outputLines, "\n")
+      assert(containsText(calling, "call i64 @spur_runtime_list_len(") and not containsText(calling, "@__spur_list_"))
+    end
+    for command in ["emit c", "build -o demo.ll", "check"]
+      let refused = sampleCommand(command + " --runtime-calls demo.spur", source)
+      assertEq(refused.exitCode, 2)
+      assert(startsWith(joinText(refused.errorLines, "|"), "--runtime-calls requires emit"))
+    end
+  end
+
+  test "run checks scalar types, widths and arity before execution" effects [alloc]
+  do
+    let source = "function small(amount: Int8) returns Int8 do\n return amount\nend\nfunction echo(text: String) returns String do\n return text\nend\nfunction invert(flag: Bool) returns Bool do\n return not flag\nend\nfunction real(amount: Float32) returns Float32 do\n return amount\nend\n"
+    assertEq(sampleCommand("run demo.spur small 128", source).exitCode, 2)
+    assertEq(sampleCommand("run demo.spur small", source).exitCode, 2)
+    assertEq(sampleCommand("run demo.spur small 1 2", source).exitCode, 2)
+    assertEq(listGet(sampleCommand("run demo.spur small -128", source).outputLines, 0), "small([-128]) = -128")
+    assertEq(listGet(sampleCommand("run demo.spur echo --help", source).outputLines, 0), "echo([--help]) = --help")
+    assertEq(listGet(sampleCommand("run demo.spur invert true", source).outputLines, 0), "invert([true]) = false")
+    assertEq(listGet(sampleCommand("run demo.spur real -1.2e1", source).outputLines, 0), "real([-1.2e1]) = -12.0")
+  end
+
+  test "emit refuses the vm and unknown targets" effects [alloc]
+  do
+    let source = "function main() returns Int do\n return 42\nend\n"
+    let expected = "the vm target runs in process and emits nothing"
+    let refused = sampleCommand("emit vm demo.spur", source)
+    assertEq(refused.exitCode, 1)
+    assertEq(listLength(refused.outputLines), 0)
+    assertEq(joinText(refused.errorLines, "|"), "error: " + expected)
+    let structured = sampleCommand("emit vm --json demo.spur", source)
+    assertEq(structured.exitCode, 1)
+    let rendered = joinText(structured.errorLines, "|")
+    assert(isNone(parseJsonDoc(rendered, 0).error))
+    assert(containsText(rendered, "\"message\":\"" + expected + "\""))
+    let unknown = sampleCommand("emit unknown demo.spur", source)
+    assertEq(unknown.exitCode, 1)
+    assertEq(joinText(unknown.errorLines, "|"), "unknown target: unknown")
+    for target in ["llvm", "native"]
+      assertEq(sampleCommand("emit " + target + " demo.spur", source).exitCode, 0)
+    end
+  end
+
+  test "test runs filtered SPUR test bodies on the VM" effects [alloc]
+  do
+    let source = "namespace demo\ntest \"passing case\" do\n assert(true)\nend\ntest \"failing case\" do\n assert(false)\nend\nend\n"
+    let passed = sampleCommand("test --filter passing demo.spur", source)
+    assertEq(passed.exitCode, 0)
+    assertEq(listLength(passed.outputLines), 1)
+    assertEq(listGet(passed.outputLines, 0), "PASS demo::passing case")
+    let failed = sampleCommand("test demo.spur", source)
+    assert(failed.exitCode != 0)
+    assert(containsText(listGet(failed.errorLines, 0), "trap 6: assertion failed"))
+  end
+
+  test "named symbols run alone, and laws among them" effects [alloc]
+  do
+    let source = "namespace demo\nfunction half(value: Int) returns Int do\n return value / 2\nend\nlaw shrinks(value: Int)\n requires value > 0\n ensures half(value) < value\nend\ntest \"first, of two\" do\n assertEq(half(4), 2)\nend\ntest \"second\" do\n assert(true)\nend\ntest \"broken\" do\n assert(false)\nend\nend\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", source))
+    let named = executeShellCommand(splitText("test|--symbols|demo::second,demo::first, of two|demo.spur", "|"), files)
+    assertEq(named.exitCode, 0)
+    assertEq(joinText(named.outputLines, "|"), "PASS demo::second|PASS demo::first, of two")
+    let changed = executeShellCommand(splitText("test|--changed|demo::half|demo.spur", "|"), files)
+    assertEq(changed.exitCode, 0)
+    assertEq(listLength(changed.outputLines), 2)
+    assertEq(listGet(changed.outputLines, 0), "PASS demo::first, of two")
+    assert(startsWith(listGet(changed.outputLines, 1), "PASS law demo::shrinks"))
+    assertEq(sampleCommand("test --symbols demo::broken demo.spur", source).exitCode, 1)
+    let unknown = sampleCommand("test --symbols demo::third demo.spur", source)
+    assertEq(unknown.exitCode, 1)
+    assertEq(joinText(unknown.errorLines, "|"), "no such symbol: demo::third")
+  end
+
+  test "a filter by namespace reaches test names that contain a path" effects [alloc]
+  do
+    let source = "namespace demo.text\ntest \"accepts Int::MAX\" do\n assert(true)\nend\ntest \"fails at Int::MIN\" do\n assert(false)\nend\nend\n"
+    for pattern in ["demo::text::accepts", "Int::MAX", "text::accepts Int::MAX"]
+      var command: List<String> = listNew()
+      listPush(edit command, "test")
+      listPush(edit command, "--filter=" + pattern)
+      listPush(edit command, "demo.spur")
+      var files: List<SourceFile> = listNew()
+      listPush(edit files, SourceFile("demo.spur", source))
+      let passed = executeShellCommand(command, files)
+      assertEq(passed.exitCode, 0)
+      assertEq(joinText(passed.outputLines, "|"), "PASS demo::text::accepts Int::MAX")
+    end
+    let failed = sampleCommand("test --filter demo::text::fails demo.spur", source)
+    assertEq(failed.exitCode, 1)
+    assert(startsWith(listGet(failed.errorLines, 0), "demo::text::fails at Int::MIN: trap 6: assertion failed at demo::text::fails"))
+  end
+
+  test "test replay validates actual VM state across Quint actions" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    let source = "function initial() returns Int do\n return 1\nend\nfunction increment(count: Int) returns Int do\n return count + 1\nend\n"
+    let prefix = "{\"vars\":[\"count\"],\"states\":[{\"mbt::actionTaken\":\"initial\",\"mbt::nondetPicks\":{},\"count\":1},{\"mbt::actionTaken\":\"increment\",\"mbt::nondetPicks\":{},\"count\":"
+    listPush(edit files, SourceFile("demo.spur", source))
+    listPush(edit files, SourceFile("good.itf.json", prefix + "2}]}"))
+    listPush(edit files, SourceFile("bad.itf.json", prefix + "3}]}"))
+    let passed = executeShellCommand(words("test --replay good.itf.json demo.spur"), files)
+    assertEq(passed.exitCode, 0)
+    assertEq(listGet(passed.outputLines, 0), "replayed 2 steps")
+    let failed = executeShellCommand(words("test --replay bad.itf.json demo.spur"), files)
+    assert(failed.exitCode != 0)
+    assert(containsText(listGet(failed.errorLines, 0), "step 1: state mismatch: count"))
+  end
+
+  private function replayPair(source: String, state: String) returns ShellOutcome effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    let trace = "{\"vars\":[\"b\",\"a\"],\"states\":[{\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":" + state + "}]}"
+    listPush(edit files, SourceFile("demo.spur", "record Pair\n a: Int\n b: Int\nend\n" + source))
+    listPush(edit files, SourceFile("pair.itf.json", trace))
+    return executeShellCommand(words("test --replay pair.itf.json demo.spur"), files)
+  end
+
+  test "replay uses declared record slots and checks trapped invariants" effects [alloc]
+  do
+    let source = "function init() returns Pair do\n return Pair(1, 2)\nend\n"
+    let correct = "{},\"a\":1,\"b\":2"
+    assertEq(replayPair(source, correct).exitCode, 0)
+    let swapped = replayPair(source, "{},\"a\":2,\"b\":1")
+    assert(swapped.exitCode != 0)
+    assert(containsText(listGet(swapped.errorLines, 0), "state mismatch: a"))
+    let invariant = "function invBroken(state: Pair) returns Bool do\n assert(false)\n return state.a == 1\nend\n"
+    let trapped = replayPair(source + invariant, correct)
+    assert(trapped.exitCode != 0)
+    assert(containsText(listGet(trapped.errorLines, 0), "step 0: invBroken:"))
+  end
+
+  test "replay binds reversed tagged picks by declared parameter name" effects [alloc]
+  do
+    let source = "function init(x: Int, y: Int) returns Pair do\n return Pair(x, y)\nend\n"
+    let picks = "{\"y\":{\"tag\":\"Some\",\"value\":2},\"x\":{\"tag\":\"Some\",\"value\":1}}"
+    assertEq(replayPair(source, picks + ",\"a\":1,\"b\":2").exitCode, 0)
+  end
+
+  test "help and invalid flags do not load input" effects [alloc]
+  do
+    let usage = executeShellCommand(words("help"), listNew())
+    assertEq(usage.exitCode, 0)
+    assert(containsText(listGet(usage.outputLines, 0), "usage:"))
+    assertEq(sampleCommand("test --entry name --filter name demo.spur", "").exitCode, 2)
+    assertEq(executeShellCommand(words("check missing.spur"), listNew()).exitCode, 1)
+    let invalid = executeShellCommand(words("run --wrong"), listNew())
+    assertEq(invalid.exitCode, 2)
+    assertEq(listGet(invalid.errorLines, 0), "unknown flag: --wrong")
+  end
+
+  test "version prints one line under each of its names and needs no files" effects [alloc]
+  do
+    for name in ["version", "--version", "-V"]
+      let outcome = executeShellCommand(words(name), listNew())
+      assertEq(outcome.exitCode, 0)
+      assertEq(joinText(outcome.outputLines, "|"), "spur 0.1.0")
+      assertEq(listLength(outcome.errorLines), 0)
+      let helped = executeShellCommand(words(name + " --help"), listNew())
+      assert(helped.exitCode == 0 and containsText(joinText(helped.outputLines, "|"), "usage:"))
+      let extra = executeShellCommand(words(name + " extra"), listNew())
+      assertEq(extra.exitCode, 2)
+      assertEq(joinText(extra.errorLines, "|"), "version takes no arguments")
+    end
+    assert(containsText(joinText(executeShellCommand(words("help"), listNew()).outputLines, "|"), "usage:"))
+    assertEq(executeShellCommand(words("versions"), listNew()).exitCode, 2)
+  end
+
+  test "timings are for commands that check, format, test, build or prove, and change no output" effects [alloc]
+  do
+    let source = "function answer() returns Int\ndo\n  return 42\nend\n"
+    let commands = words("check fmt test build prove")
+    for index in 0..listLength(commands)
+      match parseCommandLine(words(listGet(commands, index) + " --timings demo.spur"))
+        case Ok(command)
+          assert(command.showsTimings)
+          assertEq(listLength(command.inputPaths), 1)
+        case Err(_)
+          assert(false)
+      end
+      assert(not unwrapOr(parseCommandLine(words(listGet(commands, index) + " demo.spur")), defaultCommand()).showsTimings)
+    end
+    let plain = sampleCommand("check demo.spur", source)
+    let timed = sampleCommand("check --timings demo.spur", source)
+    assertEq(timed.exitCode, 0)
+    assertEq(joinText(timed.outputLines, "|"), joinText(plain.outputLines, "|"))
+    assertEq(listLength(timed.errorLines), 0)
+    assertEq(sampleCommand("fmt --check --timings demo.spur", source).exitCode, 0)
+    let refused = words("run emit help")
+    for index in 0..listLength(refused)
+      let outcome = sampleCommand(listGet(refused, index) + " --timings demo.spur", source)
+      assertEq(outcome.exitCode, 2)
+      assertEq(listGet(outcome.errorLines, 0), "--timings requires check, fmt, test, build or prove")
+    end
+  end
+
+  private function replayNested(source: String, value: String) returns ShellOutcome effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    let trace = "{\"vars\":[\"point\"],\"states\":[{\"mbt::actionTaken\":\"init\",\"mbt::nondetPicks\":{},\"point\":" + value + "}]}"
+    listPush(edit files, SourceFile("demo.spur", "record Pair\n a: Int\n b: Int\nend\n" + source))
+    listPush(edit files, SourceFile("nested.itf.json", trace))
+    return executeShellCommand(words("test --replay nested.itf.json demo.spur"), files)
+  end
+
+  test "replay matches nested records by compiled field names" effects [alloc]
+  do
+    let source = "record State\n point: Pair\nend\nfunction init() returns State do\n return State(Pair(1, 2))\nend\n"
+    assertEq(replayNested(source, "{\"a\":1,\"b\":2}").exitCode, 0)
+    assertEq(replayNested(source, "{\"b\":2,\"a\":1}").exitCode, 0)
+    for invalid in ["{\"b\":1,\"a\":2}", "{\"c\":1,\"d\":2}", "{\"a\":1}", "{\"a\":1,\"b\":2,\"extra\":3}"]
+      assert(replayNested(source, invalid).exitCode != 0)
+    end
+    let deep = "record Layer\n pair: Pair\n flag: Bool\nend\nrecord State\n point: Layer\nend\nfunction init() returns State do\n return State(Layer(Pair(1, 2), true))\nend\n"
+    assertEq(replayNested(deep, "{\"flag\":true,\"pair\":{\"b\":2,\"a\":1}}").exitCode, 0)
+    assert(replayNested(deep, "{\"flag\":true,\"pair\":{\"c\":1,\"d\":2}}").exitCode != 0)
+  end
+
+  test "LLVM emit and native build return the same module and entry" effects [alloc]
+  do
+    let source = "function answer() returns Int do\n return 42\nend\n"
+    let emitted = sampleCommand("emit llvm --entry answer --triple x86_64-unknown-linux-gnu -o answer.ll demo.spur", source)
+    assertEq(emitted.exitCode, 0)
+    let module = listGet(emitted.outputLines, 0)
+    assert(containsText(module, "target triple = \"x86_64-unknown-linux-gnu\""))
+    assert(containsText(module, "define i32 @main()"))
+    let built = sampleCommand("build --target native --entry answer --triple=x86_64-unknown-linux-gnu --output answer.ll demo.spur", source)
+    assertEq(built.exitCode, 0)
+    assertEq(listGet(built.outputLines, 0), module)
+    assertEq(sampleCommand("emit llvm -o first --output second demo.spur", source).exitCode, 2)
+    assertEq(sampleCommand("emit llvm --entry missing demo.spur", source).exitCode, 1)
+  end
+
+  test "check keeps dependency order and original file IDs in diagnostics" effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("app.spur", "namespace app\n  use library\n  function caller() returns Bool\n  do\n    return answer()\n  end\nend\n"))
+    listPush(edit files, SourceFile("lib.spur", "namespace library\n  public function answer() returns Int\n  do\n    return false\n  end\nend\n"))
+    let outcome = executeShellCommand(words("check --json app.spur lib.spur"), files)
+    assertEq(outcome.exitCode, 1)
+    assertEq(listLength(outcome.errorLines), 2)
+    assert(containsText(listGet(outcome.errorLines, 0), "\"file\":\"lib.spur\""))
+    assert(containsText(listGet(outcome.errorLines, 1), "\"file\":\"app.spur\""))
+  end
+
+  test "CLI --noalias / --no-noalias defaults off, toggles emit llvm and build, and wires noalias into emitted IR" effects [alloc]
+  do
+    let cases = ["build app.spur", "build --noalias app.spur", "build --noalias --no-noalias app.spur", "emit llvm --noalias app.spur"]
+    let expected = [false, true, false, true]
+    for index in 0..4
+      match parseCommandLine(words(arrayGet(cases, index)))
+        case Ok(command)
+          assertEq(command.emitNoalias, arrayGet(expected, index))
+        case Err(_)
+          assert(false)
+      end
+    end
+    for rejected in ["emit c --noalias app.spur", "check --noalias app.spur"]
+      match parseCommandLine(words(rejected))
+        case Ok(_)
+          assert(false)
+        case Err(reason)
+          assert(containsText(reason, "--noalias"))
+      end
+    end
+    let source = "function bump(edit value: Int) returns Int do\n  value = value + 1\n  return value\nend\n"
+    let plain = sampleCommand("emit llvm demo.spur", source)
+    assertEq(plain.exitCode, 0)
+    assert(not containsText(listGet(plain.outputLines, 0), "noalias"))
+    let aliased = sampleCommand("emit llvm --noalias demo.spur", source)
+    assertEq(aliased.exitCode, 0)
+    assert(containsText(listGet(aliased.outputLines, 0), "define i64 @spur_fn_bump(ptr noalias "))
+    let help = sampleCommand("--help", source)
+    assertEq(help.exitCode, 0)
+    assert(containsText(listGet(help.outputLines, 0), "--noalias"))
+  end
+
+  test "CLI --elide-proved defaults on for --release, off for dev, and elides only proved traps" effects [alloc]
+  do
+    let cases = ["build app.spur", "build --elide-proved app.spur", "build --release -o app app.spur", "build --release --elide-proved -o app app.spur", "build --release --no-elide-proved -o app app.spur", "build --no-elide-proved --release -o app app.spur", "emit llvm --elide-proved app.spur"]
+    let expected = [false, true, true, true, false, false, true]
+    for index in 0..7
+      match parseCommandLine(words(arrayGet(cases, index)))
+        case Ok(parsed)
+          assertEq(parsed.elideProved, arrayGet(expected, index))
+        case Err(_)
+          assert(false)
+      end
+    end
+    match parseCommandLine(words("emit smt --elide-proved app.spur"))
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "--elide-proved"))
+    end
+    let provedSource = "function safeRead(memory: Memory<Int64>, index: Int64) returns Int64\ndo\n  if index >= 0 and index < memory.capacity\n    return memoryRead(memory, index)\n  end\n  return 0 as Int64\nend\n"
+    let kept = sampleCommand("emit llvm --no-elide-proved demo.spur", provedSource)
+    assertEq(kept.exitCode, 0)
+    assert(containsText(listGet(kept.outputLines, 0), "call i64 @spur_runtime_set_trap(i64 5)"))
+    let elided = sampleCommand("emit llvm --elide-proved demo.spur", provedSource)
+    assertEq(elided.exitCode, 0)
+    assert(not containsText(listGet(elided.outputLines, 0), "call i64 @spur_runtime_set_trap(i64 5)"))
+    let unprovedSource = "function unsafeRead(memory: Memory<Int64>, index: Int64) returns Int64\ndo\n  return memoryRead(memory, index)\nend\n"
+    let stillTraps = sampleCommand("emit llvm --elide-proved demo.spur", unprovedSource)
+    assertEq(stillTraps.exitCode, 0)
+    assert(containsText(listGet(stillTraps.outputLines, 0), "call i64 @spur_runtime_set_trap(i64 5)"))
+  end
+
+  test "CLI bindgen parses options and appears in help" effects [alloc]
+  do
+    match parseCommandLine(words("bindgen api.h --namespace c.demo --out demo.spur --all-headers --include /usr/include --include=./inc"))
+      case Ok(parsed)
+        assert(parsed.kind == CommandBindgen and parsed.bindgenNamespace == "c.demo" and parsed.outputPath == "demo.spur" and parsed.bindgenAllHeaders and listGet(parsed.inputPaths, 0) == "api.h" and listLength(parsed.bindgenIncludes) == 2 and listGet(parsed.bindgenIncludes, 1) == "./inc")
+      case Err(_)
+        assert(false)
+    end
+    let helpText = listGet(sampleCommand("--help", "").outputLines, 0)
+    assert(containsText(helpText, "spur bindgen HEADER.h") and containsText(helpText, "--no-runtime"))
+    match parseCommandLine(words("build --no-runtime --release --target thumbv7em-none-eabihf -o bump.o app.spur"))
+      case Ok(parsed)
+        assert(parsed.noRuntime and parsed.releaseMode and parsed.elideProved and parsed.targetName == "native" and parsed.targetTriple == "thumbv7em-none-eabihf")
+      case Err(_)
+        assert(false)
+    end
+    for rejected in ["run --no-runtime app.spur", "test --no-runtime app.spur", "check --no-runtime app.spur", "emit c --no-runtime app.spur"]
+      match parseCommandLine(words(rejected))
+        case Ok(_)
+          assert(false)
+        case Err(reason)
+          assert(containsText(reason, "--no-runtime"))
+      end
+    end
+    let bareIr = sampleCommand("build --no-runtime --release -o out.ll demo.spur", "function addWrap(left: UInt64, right: UInt64) returns UInt64\ndo\n  return wrappingAdd(left, right)\nend\n")
+    assert(bareIr.exitCode == 0 and not containsText(listGet(bareIr.outputLines, 0), "call i64 @spur_runtime_set_trap") and not containsText(listGet(bareIr.outputLines, 0), "call i64 @spur_runtime_has_arith_error"))
+  end
+end

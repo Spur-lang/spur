@@ -1,0 +1,346 @@
+namespace prove.ledger_fuzz_repro
+  use backends::vm::containers
+
+  use backends::vm::value
+
+  use ir::mir_util
+
+  use prove::layouts
+
+  use types::bc
+
+  use types::fir
+
+  use types::mir
+
+  use util::text
+
+  record ReproRequest
+    symbol: String
+    parameters: FirSeq<FirParameter>
+    modes: List<MirParameterMode>
+    values: List<VmValue>
+    needsAllocation: Bool
+    mirModule: MirModule
+  end
+
+  private record ListBindingInput
+    bindingName: String
+    elementType: FirType
+    value: VmValue
+  end
+
+  function matchesFuzzSymbol(candidate: String, target: String) returns Bool effects [alloc]
+  do
+    if candidate == target
+      return true
+    end
+    if containsText(target, "::")
+      return false
+    end
+    return endsWith(candidate, "::" + target)
+  end
+
+  function findFuzzFirFunction(module: FirModule, symbol: String) returns Option<FirFunction> effects [alloc]
+  do
+    var exactCursor = module.functions
+    while true
+      match exactCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.name == symbol
+            return Some(declaration)
+          end
+          exactCursor = unbox(tail)
+      end
+    end
+    if containsText(symbol, "::")
+      return None
+    end
+    let suffix = "::" + symbol
+    var matchCount = 0
+    var matched: Option<FirFunction> = None
+    var suffixCursor = module.functions
+    while true
+      match suffixCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let declaration = unbox(head)
+          if endsWith(declaration.name, suffix)
+            matchCount = matchCount + 1
+            matched = Some(declaration)
+          end
+          suffixCursor = unbox(tail)
+      end
+    end
+    if matchCount == 1
+      return matched
+    end
+    return None
+  end
+
+  function findFuzzMirFunction(module: MirModule, symbol: String) returns Option<MirFunction> effects [alloc]
+  do
+    var exactCursor = module.functions
+    while true
+      match exactCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.name == symbol
+            return Some(declaration)
+          end
+          exactCursor = unbox(tail)
+      end
+    end
+    if containsText(symbol, "::")
+      return None
+    end
+    let suffix = "::" + symbol
+    var matchCount = 0
+    var matched: Option<MirFunction> = None
+    var suffixCursor = module.functions
+    while true
+      match suffixCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let declaration = unbox(head)
+          if endsWith(declaration.name, suffix)
+            matchCount = matchCount + 1
+            matched = Some(declaration)
+          end
+          suffixCursor = unbox(tail)
+      end
+    end
+    if matchCount == 1
+      return matched
+    end
+    return None
+  end
+
+  function collectMirParameterModes(parameters: MirSeq<MirParameter>) returns List<MirParameterMode> effects [alloc]
+  do
+    var modes: List<MirParameterMode> = listNew()
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit modes, unbox(head).mode)
+          cursor = unbox(tail)
+      end
+    end
+    return modes
+  end
+
+  function findFuzzBytecodeIndex(module: BytecodeModule, symbol: String) returns Int effects [alloc]
+  do
+    for index in 0..listLength(module.functions)
+      if listGet(module.functions, index).name == symbol
+        return index
+      end
+    end
+    if containsText(symbol, "::")
+      return -1
+    end
+    let suffix = "::" + symbol
+    var matchCount = 0
+    var matchedIndex = -1
+    for index in 0..listLength(module.functions)
+      if endsWith(listGet(module.functions, index).name, suffix)
+        matchCount = matchCount + 1
+        matchedIndex = index
+      end
+    end
+    if matchCount == 1
+      return matchedIndex
+    end
+    return -1
+  end
+
+  private function integerTypeName(width: FirIntegerWidth) returns String
+  do
+    return match width
+      case FirInt8
+        "Int8"
+      case FirInt16
+        "Int16"
+      case FirInt32
+        "Int32"
+      case FirInt64
+        "Int"
+      case FirUInt8
+        "UInt8"
+      case FirUInt16
+        "UInt16"
+      case FirUInt32
+        "UInt32"
+      case FirUInt64
+        "UInt64"
+      case FirInt128
+        "Int128"
+      case FirUInt128
+        "UInt128"
+    end
+  end
+
+  function spurTypeName(valueType: FirType) returns String effects [alloc]
+  do
+    return match valueType
+      case FirTypeUnit
+        "Unit"
+      case FirTypeBool
+        "Bool"
+      case FirTypeInteger(width)
+        integerTypeName(width)
+      case FirTypeDecimal
+        "Decimal"
+      case FirTypeRecord(name)
+        name
+      case FirTypeChoice(name)
+        name
+      case FirTypeArray(element, length)
+        "Array<" + spurTypeName(unbox(element)) + ", " + integerText(length as Int) + ">"
+      case FirTypeSlice(element)
+        "Slice<" + spurTypeName(unbox(element)) + ">"
+      case FirTypeList(element)
+        "List<" + spurTypeName(unbox(element)) + ">"
+      case FirTypeBytes
+        "Bytes"
+      case FirTypeString
+        "String"
+      case FirTypeTuple(_)
+        "Unit"
+    end
+  end
+
+  private function parameterModeAt(modes: List<MirParameterMode>, parameter: FirParameter, index: Int) returns MirParameterMode
+  do
+    if index < listLength(modes)
+      return listGet(modes, index)
+    end
+    if parameter.isEdit
+      return MirModeEdit
+    end
+    return MirModeRead
+  end
+
+  private function appendListBinding(
+    edit lines: List<String>,
+    context: prove::ledger_fuzz_types::ReproRenderContext,
+    binding: ListBindingInput
+  )
+    effects [alloc]
+  do
+    let typeText = "List<" + spurTypeName(binding.elementType) + ">"
+    listPush(edit lines, "  var " + binding.bindingName + ": " + typeText + " = listNew()")
+    for position in 0..vmLength(binding.value)
+      match vmAt(binding.value, position)
+        case VmSuccess(item)
+          listPush(edit lines, "  listPush(edit " + binding.bindingName + ", " + prove::ledger_fuzz_types::reproValueDisplay(context, item) + ")")
+        case VmTrapped(_)
+      end
+    end
+  end
+
+  private function appendBytesBinding(edit lines: List<String>, bindingName: String, value: VmValue) effects [alloc]
+  do
+    listPush(edit lines, "  var " + bindingName + " = bytesNew()")
+    for position in 0..vmLength(value)
+      match vmAt(value, position)
+        case VmSuccess(item)
+          listPush(edit lines, "  bytesPush(edit " + bindingName + ", " + integerDisplay(item) + ")")
+        case VmTrapped(_)
+      end
+    end
+  end
+
+  function formatFuzzArguments(layouts: MirNameIndex<Layout>, values: List<VmValue>) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(values)
+      listPush(edit parts, valueDisplay(layouts, listGet(values, index)))
+    end
+    return joinText(parts, ", ")
+  end
+
+  private function callArgumentExpression(mode: MirParameterMode, bindingName: String) returns String effects [alloc]
+  do
+    return match mode
+      case MirModeRead
+        bindingName
+      case MirModeEdit
+        "edit " + bindingName
+      case MirModeTake
+        "take " + bindingName
+    end
+  end
+
+  function renderPlainSpurReproducer(layouts: MirNameIndex<Layout>, request: ReproRequest) returns String effects [alloc]
+  do
+    let renderContext = prove::ledger_fuzz_types::ReproRenderContext(layouts, request.mirModule)
+    var setupLines: List<String> = listNew()
+    var callArguments: List<String> = listNew()
+    var usesAllocation = request.needsAllocation
+    var cursor = request.parameters
+    var index = 0
+    while index < listLength(request.values)
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let parameter = unbox(head)
+          let value = listGet(request.values, index)
+          let mode = parameterModeAt(request.modes, parameter, index)
+          let bindingName = "input" + integerText(index)
+          match parameter.binding.valueType
+            case FirTypeList(element)
+              usesAllocation = true
+              appendListBinding(edit setupLines, renderContext, ListBindingInput(bindingName, unbox(element), value))
+              listPush(edit callArguments, callArgumentExpression(mode, bindingName))
+            case FirTypeBytes
+              usesAllocation = true
+              appendBytesBinding(edit setupLines, bindingName, value)
+              listPush(edit callArguments, callArgumentExpression(mode, bindingName))
+            else
+              let displayed = prove::ledger_fuzz_types::reproValueDisplay(renderContext, value)
+              if containsText(displayed, "own(")
+                usesAllocation = true
+              end
+              match mode
+                case MirModeRead
+                  listPush(edit callArguments, displayed)
+                case MirModeEdit
+                  listPush(edit setupLines, "  var " + bindingName + " = " + displayed)
+                  listPush(edit callArguments, "edit " + bindingName)
+                case MirModeTake
+                  listPush(edit setupLines, "  let " + bindingName + " = " + displayed)
+                  listPush(edit callArguments, "take " + bindingName)
+              end
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    let effectSuffix = if usesAllocation
+      " effects [alloc]"
+    else
+      ""
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, "test \"repro " + request.symbol + "\"" + effectSuffix)
+    listPush(edit lines, "do")
+    for lineIndex in 0..listLength(setupLines)
+      listPush(edit lines, listGet(setupLines, lineIndex))
+    end
+    listPush(edit lines, "  let _ = " + request.symbol + "(" + joinText(callArguments, ", ") + ")")
+    listPush(edit lines, "end")
+    return joinText(lines, "\n")
+  end
+end

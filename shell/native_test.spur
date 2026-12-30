@@ -1,0 +1,404 @@
+namespace shell.native_entry
+  use types::span
+
+  use util::text
+
+  use diag::render
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::main
+
+  use shell::native_tests
+
+  use shell::outcome
+
+  use shell::law_tests
+
+  use shell::native_laws
+
+  use shell::proc
+
+  use shell::standard_library
+
+  extern function nativeJobs() returns Int effects [ffi]
+
+  -- What Clang targets here, or zero when only Clang can tell.
+  extern function nativeHostTriple() returns Int effects [ffi]
+
+  -- Copies this process. In the copy, where this is zero, `nativeEmit` writes its
+  -- shards to `folder`.
+  extern function nativeEmitFork(folder: StrSlice) returns Int effects [ffi]
+
+  -- Ends the copy.
+  extern function nativeEmitExit(status: Int) effects [ffi]
+
+  extern function nativeEmitWait(child: Int) returns Int effects [ffi]
+
+  -- All that tests depend on but their sources.
+  private function testSetup(session: SymbolSession) returns String effects [alloc, ffi]
+  do
+    let executablePath = session.build.executablePath
+    let folder = runtimeSpurFolder(executablePath)
+    let runtime = integerText(nativeSourceHash(asStrSlice(folder)))
+    let library = stampOf(hostedLibrary(executablePath))
+    return session.target.triple + " " + session.target.compiler + " " + runtime + " " + library + " " + verifyModeText(symbolVerifyMode(session.build))
+  end
+
+  -- What the build steps share. `failure` says why a step stopped the build. It
+  -- stays empty when the compiler itself refused the sources.
+  record TestBuild
+    folder: String
+    executablePath: String
+    triple: String
+    usesHost: Bool
+    failure: String
+    verifyMode: ir::verify_state::VerifyMode
+    verifyExplicit: Bool
+    noCache: Bool
+    fileOrigins: List<SourceOrigin>
+  end
+
+  -- Runs commands side by side. The first that fails ends the build.
+  private function runBuildStep(edit build: TestBuild, commands: List<HostCommand>) returns Bool effects [alloc, ffi]
+  do
+    let results = runHostCommands(commands, 256)
+    for index in 0..listLength(results)
+      let result = listGet(results, index)
+      if result.exitCode != Some(0) or result.timedOut
+        let program = listGet(listGet(commands, index).words, 0)
+        build.failure = if isNone(result.exitCode)
+          "cannot run " + program
+        else if result.output.standardError == ""
+          program + " failed"
+        else
+          result.output.standardError
+        end
+        return false
+      end
+    end
+    return true
+  end
+
+  private function oneCommand(commandWords: List<String>) returns List<HostCommand> effects [alloc]
+  do
+    var commands: List<HostCommand> = listNew()
+    listPush(edit commands, HostCommand(commandWords, "", "", 1200))
+    return commands
+  end
+
+  -- Compiles the sources to one IR file per shard, using all cores. Only files
+  -- with selected tests differ from what is on disk, so only they are written.
+  -- Returns the number of shards, or zero.
+  private function emitTestShards(edit build: TestBuild, plan: NativeTestPlan, files: List<SourceFile>) returns Int
+    effects [alloc, ffi]
+  do
+    var paths: List<String> = listNew()
+    var logicalPaths: List<String> = listNew()
+    for index in 0..listLength(plan.files)
+      let file = listGet(plan.files, index)
+      listPush(edit logicalPaths, file.name)
+      if index < listLength(files) and file.text == listGet(files, index).text
+        listPush(edit paths, file.name)
+        continue
+      end
+      let path = joinPath(build.folder, "source_" + integerText(index) + ".spur")
+      if nativeWriteFile(asStrSlice(path), asStrSlice(file.text)) == 0
+        build.failure = "cannot write " + path
+        return 0
+      end
+      listPush(edit paths, path)
+    end
+    var command = defaultCommand()
+    command.kind = CommandEmit
+    command.targetName = "llvm"
+    command.targetTriple = build.triple
+    command.shardCount = testShardCount(files)
+    command.inputPaths = paths
+    command.verifyMode = build.verifyMode
+    command.verifyExplicit = build.verifyExplicit
+    command.executablePath = build.executablePath
+    command.inputOrigins = listClone(build.fileOrigins)
+    let shardFolder = joinPath(build.folder, "shards")
+    let child = nativeEmitFork(asStrSlice(shardFolder))
+    if child == 0
+      nativeEmitExit(nativeEmitWithLogicalPaths(command, logicalPaths))
+    end
+    let status = nativeEmitWait(child)
+    if status == 4
+      build.failure = "the compiler crashed on the tests"
+    else if status != 0 and status != 3
+      build.failure = "cannot write " + shardFolder
+    end
+    if status != 0
+      return 0
+    end
+    return command.shardCount
+  end
+
+  private record CompileTask
+    flags: String
+    source: String
+    object: String
+  end
+
+  private function compileStep(task: CompileTask) returns HostCommand effects [alloc]
+  do
+    var command = words("clang " + task.flags + " -c")
+    listPush(edit command, task.source)
+    listPush(edit command, "-o")
+    listPush(edit command, task.object)
+    return HostCommand(command, "", "", 1200)
+  end
+
+  -- Compiles the shards without optimization, and the runtime with it.
+  -- Returns the object files, or none when a step failed.
+  -- @sace-calls planRuntime
+  -- @sace-calls keepRuntime
+  private function compileTestObjects(edit build: TestBuild, edit cache: ObjectCacheSession, shards: Int) returns List<String>
+    effects [alloc, ffi]
+  do
+    return compileCachedTestShards(edit build, edit cache, shards)
+  end
+
+  -- Sections that no test reaches are dropped, along with whatever they call.
+  private function linkTests(edit build: TestBuild, objects: List<String>) returns String effects [alloc, ffi]
+  do
+    let isDarwin = containsText(build.triple, "darwin") or containsText(build.triple, "macos")
+    let library = if build.usesHost
+      hostedLibrary(build.executablePath)
+    else
+      ""
+    end
+    var command = if isDarwin
+      words("clang -pthread -Wl,-dead_strip")
+    else
+      words("clang -pthread -fuse-ld=lld -Wl,--gc-sections")
+    end
+    for index in 0..listLength(objects)
+      listPush(edit command, listGet(objects, index))
+    end
+    if library != ""
+      listPush(edit command, library)
+    end
+    let program = joinPath(build.folder, "run_tests")
+    listPush(edit command, "-lm")
+    listPush(edit command, "-ldl")
+    if library != ""
+      let frameworks = hostedFrameworks(build.triple)
+      for index in 0..listLength(frameworks)
+        listPush(edit command, listGet(frameworks, index))
+      end
+    end
+    let firstShardPath = joinPath(build.folder, "shards/shard_0000.ll")
+    let firstShard = nativeReadFile(asStrSlice(firstShardPath))
+    if firstShard != 0
+      let graphicsFlags = llvmHeaderGraphicsFlags(build.triple, nativeText(firstShard))
+      for index in 0..listLength(graphicsFlags)
+        listPush(edit command, listGet(graphicsFlags, index))
+      end
+    end
+    listPush(edit command, "-o")
+    listPush(edit command, program)
+    if not runBuildStep(edit build, oneCommand(command))
+      if build.usesHost and library == ""
+        build.failure = build.failure + "\n" + missingHostedLibrary()
+      end
+      return ""
+    end
+    return program
+  end
+
+  -- The path of the finished test program, or an empty text.
+  private function buildTests(edit build: TestBuild, plan: NativeTestPlan, files: List<SourceFile>) returns String
+    effects [alloc, ffi]
+  do
+    let shards = emitTestShards(edit build, plan, files)
+    if shards == 0
+      return ""
+    end
+    let tablePath = joinPath(build.folder, "tests.c")
+    let table = nativeTestTable(plan.tests)
+    if nativeWriteFile(asStrSlice(tablePath), asStrSlice(table)) == 0
+      build.failure = "cannot write " + tablePath
+      return ""
+    end
+    var cache = openTestObjectCache(build)
+    let objects = compileTestObjects(edit build, edit cache, shards)
+    if listLength(objects) == 0
+      return ""
+    end
+    let linked = linkTests(edit build, objects)
+    if linked != "" or not cache.usedCache or cache.bypass
+      return linked
+    end
+    build.failure = ""
+    cache.bypass = true
+    let rebuilt = compileTestObjects(edit build, edit cache, shards)
+    if listLength(rebuilt) == 0
+      return ""
+    end
+    return linkTests(edit build, rebuilt)
+  end
+
+  private function textLines(text: String) returns List<String> effects [alloc]
+  do
+    if text == ""
+      return listNew()
+    end
+    let trimmed = if endsWith(text, "\n")
+      stringSlice(text, 0, stringLength(text) - 1)
+    else
+      text
+    end
+    return splitText(trimmed, "\n")
+  end
+
+  private function runTestProgramInMode(program: String, inProcess: Bool) returns ShellOutcome effects [alloc, ffi]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, program)
+    listPush(edit command, integerText(nativeJobs()))
+    if inProcess
+      listPush(edit command, "--in-process")
+    end
+    let result = listGet(runHostCommands(oneCommand(command), 0), 0)
+    if result.timedOut
+      return shellLine("the tests took more than 20 minutes", 1)
+    end
+    let status = match result.exitCode
+      case Some(code)
+        code
+      case None
+        1
+    end
+    let lines = textLines(result.output.standardOutput)
+    let messages = textLines(result.output.standardError)
+    return ShellOutcome(status, lines, messages)
+  end
+
+  -- What `emit` calls this machine. Asking Clang takes a process of its own.
+  private function hostTriple() returns String effects [alloc, ffi]
+  do
+    let known = nativeHostTriple()
+    if known != 0
+      return nativeText(known)
+    end
+    let result = listGet(runHostCommands(oneCommand(words("clang -print-target-triple")), 0), 0)
+    return joinText(textLines(result.output.standardOutput), "")
+  end
+
+  -- `None` when a build step failed.
+  private function buildAndRunTests(
+    edit build: TestBuild,
+    plan: NativeTestPlan,
+    files: List<SourceFile>
+  ) returns Option<ShellOutcome>
+    effects [alloc, ffi]
+  do
+    if build.triple == ""
+      build.failure = "cannot run clang"
+      return None
+    end
+    if filesUseHost(files)
+      build.usesHost = true
+    end
+    let program = buildTests(edit build, plan, files)
+    if program == ""
+      return None
+    end
+    var inProcess = false
+    if isDarwinTriple(build.triple)
+      let firstShardPath = joinPath(build.folder, "shards/shard_0000.ll")
+      let firstShard = nativeReadFile(asStrSlice(firstShardPath))
+      if firstShard != 0
+        inProcess = listLength(llvmHeaderGraphicsFlags(build.triple, nativeText(firstShard))) > 0
+      end
+    end
+    return Some(runTestProgramInMode(program, inProcess))
+  end
+
+  -- Why the compiler refused sources in which the checker finds nothing wrong.
+  private function emitRefusal(command: ShellCommand, plan: NativeTestPlan, triple: String) returns ShellOutcome effects [alloc]
+  do
+    var request = defaultCommand()
+    request.kind = CommandEmit
+    request.targetName = "llvm"
+    request.targetTriple = triple
+    request.shardCount = 1
+    request.inputPaths = listClone(command.inputPaths)
+    request.inputOrigins = listClone(command.inputOrigins)
+    request.verifyMode = command.verifyMode
+    request.verifyExplicit = command.verifyExplicit
+    let refused = executeParsedCommand(take request, plan.files)
+    if refused.exitCode == 0
+      return shellLine("cannot compile the tests", 1)
+    end
+    return refused
+  end
+
+  -- `test --native`: compiles the selected tests to one program and runs them
+  -- in parallel processes. Laws always forward `PropertyTestOptions` and the
+  -- `.spur-cache/regressions/` disk cache (both default and custom `--prop-*` flags).
+  function nativeTest(command: ShellCommand, files: List<SourceFile>, executablePath: String) returns ShellOutcome
+    effects [alloc, ffi]
+  do
+    if listLength(command.inputPaths) == 0
+      return shellLine("missing source path", 2)
+    end
+    if command.targetName != "" or command.targetTriple != ""
+      return shellLine("--native takes no --target or --triple", 2)
+    end
+    let propertyOptions = match buildPropertyOptionsForCommand(command)
+      case Err(reason)
+        return shellLine(reason, 2)
+      case Ok(validated)
+        validated
+    end
+    let targetCount = command.testTargetCount
+    let rawLawPlan = planNativeLawsInFiles(files, command.filterPattern, targetCount)
+    let lawPlan = NativeLawPlan(files, listNew(), listNew(), rawLawPlan.lawNames)
+    let plan = planTestsAndLawsInFiles(lawPlan, command.filterPattern, targetCount)
+    let maybeLaws = listLength(rawLawPlan.lawNames) > 0 or listLength(rawLawPlan.remainingNames) > 0
+    if listLength(plan.tests) == 0
+      let archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, false))
+      if listLength(archiveProblems(archive)) > 0
+        return shellDiagnostics(files, archiveProblems(archive), command.outputJson)
+      end
+      if maybeLaws and hasMatchingLawsInFiles(archive.checked, command.filterPattern, targetCount)
+        let skipped = skipNonTargetLaws(archive.checked.program.index, listNew(), targetCount)
+        return runRemainingModuleLawsWithOptions(archive.checked, LawSelection(command.filterPattern, skipped), propertyOptions)
+      end
+      return shellLine("no matching tests", 1)
+    end
+    let scratch = nativeScratchOpen()
+    if scratch == 0
+      return shellLine("cannot make a scratch folder", 1)
+    end
+    var build = TestBuild(nativeText(scratch), executablePath, hostTriple(), false, "", command.verifyMode, command.verifyExplicit, command.skipProofCache, listClone(command.inputOrigins))
+    let outcome = buildAndRunTests(edit build, plan, files)
+    let _ = nativeScratchClose()
+    match outcome
+      case Some(finished)
+        if finished.exitCode == 0 and maybeLaws
+          let archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, false))
+          if listLength(archiveProblems(archive)) == 0 and hasMatchingLawsInFiles(archive.checked, command.filterPattern, targetCount)
+            let skipped = skipNonTargetLaws(archive.checked.program.index, listNew(), targetCount)
+            return combineShellOutcomes(finished, runRemainingModuleLawsWithOptions(archive.checked, LawSelection(command.filterPattern, skipped), propertyOptions))
+          end
+        end
+        return finished
+      case None
+        let diagnostics = archiveProblems(loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, false)))
+        if listLength(diagnostics) > 0
+          return shellDiagnostics(files, diagnostics, command.outputJson)
+        end
+        if build.failure == ""
+          return emitRefusal(command, plan, build.triple)
+        end
+        return shellLine(build.failure, 1)
+    end
+  end
+end

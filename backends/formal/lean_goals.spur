@@ -1,0 +1,303 @@
+namespace backends.formal.lean
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  use backends::formal::order
+
+  use backends::formal::output
+
+  record LeanDocument
+    state: LeanState
+    definitions: String
+    obligations: List<FormalObligation>
+    theorems: List<FormalTheorem>
+    skipped: List<SkippedDeclaration>
+    known: LeanKnowledge
+    loops: List<LeanLoop>
+  end
+
+  function leanParameters(edit state: LeanState, parameters: FirSeq<FirBinding>) returns String effects [alloc]
+  do
+    var text = ""
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          text = text + " (" + leanVariable(unbox(head)) + " : " + leanType(edit state, unbox(head).valueType) + ")"
+          cursor = unbox(tail)
+      end
+    end
+    return text
+  end
+
+  record LeanDefinition
+    name: String
+    parameters: FirSeq<FirBinding>
+    resultType: FirType
+    body: FirExpression
+  end
+
+  function leanDefine(edit state: LeanState, definition: LeanDefinition) returns String effects [alloc]
+  do
+    state.bindings = scopeWith(FirNil, definition.parameters)
+    let parameters = leanParameters(edit state, definition.parameters)
+    let result = leanType(edit state, definition.resultType)
+    let header = "def " + definition.name + parameters + " : Except SpurRuntime.Fault " + result
+    return header + " :=\n  " + leanRun(edit state, definition.body) + "\n\n"
+  end
+
+  -- One `Bool` definition per clause, named `<owner>.<index>»`.
+  function leanDefineClauses(edit state: LeanState, owner: String, clauses: FirSeq<FirClause>) returns String
+    effects [alloc]
+  do
+    var text = ""
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          let name = owner + "." + integerText(clause.index as Int) + "»"
+          text = text + leanDefine(edit state, LeanDefinition(name, clause.parameters, FirTypeBool, clause.body))
+          cursor = unbox(tail)
+      end
+    end
+    return text
+  end
+
+  -- What a theorem is about. `binders` holds the parameters and what is known of them,
+  -- `hypotheses` names the second part, `enumerated` the parameters a proof may split on.
+  record LeanGoal
+    binders: String
+    arguments: List<String>
+    hypotheses: List<String>
+    enumerated: List<String>
+    induct: String
+  end
+
+  -- Facts every value of a type has but its Lean type does not express.
+  function leanDomain(binding: FirBinding) returns String effects [alloc]
+  do
+    let name = leanVariable(binding)
+    let bounded = "(" + name + ".length : Int) ≤ 9223372036854775807"
+    return match binding.valueType
+      case FirTypeDecimal
+        "SpurRuntime.decimalFits " + name + " = true"
+      case FirTypeArray(_, length)
+        name + ".length = " + integerText(length as Int)
+      case FirTypeSlice(_)
+        bounded
+      case FirTypeList(_)
+        bounded
+      case FirTypeBytes
+        bounded
+      case FirTypeString
+        bounded
+      else
+        ""
+    end
+  end
+
+  -- How many constructors a record (1) or fieldless choice has, else 0.
+  function enumerationSize(moduleValue: FirModule, valueType: FirType) returns Int effects [alloc]
+  do
+    match valueType
+      case FirTypeRecord(recordName)
+        if isSome(findRecord(moduleValue, recordName))
+          return 1
+        end
+        return 0
+      case FirTypeChoice(choiceName)
+        var count = 0
+        match findChoice(moduleValue, choiceName)
+          case Some(declaration)
+            var cursor = declaration.variants
+            while true
+              match cursor
+                case FirNil
+                  break
+                case FirCons(head, tail)
+                  if sequenceLength(unbox(head).fields) > 0
+                    return 0
+                  end
+                  count = count + 1
+                  cursor = unbox(tail)
+              end
+            end
+          case None
+        end
+        return count
+      else
+        return 0
+    end
+  end
+
+  -- Parameters that range over a choice without fields, up to 40 combinations in all.
+  function leanEnumerated(moduleValue: FirModule, parameters: FirSeq<FirBinding>) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var combinations = 1
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let size = enumerationSize(moduleValue, unbox(head).valueType)
+          if size > 0 and size <= 40 and combinations * size <= 40
+            combinations = combinations * size
+            listPush(edit names, leanVariable(unbox(head)))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  function newLeanGoal(edit state: LeanState, parameters: FirSeq<FirBinding>) returns LeanGoal effects [alloc]
+  do
+    var binders = leanParameters(edit state, parameters)
+    var arguments: List<String> = listNew()
+    var hypotheses: List<String> = listNew()
+    var induct = ""
+    var cursor = parameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          let fact = leanDomain(binding)
+          if fact != ""
+            let hypothesis = leanQuoted("domain." + integerText(listLength(arguments)))
+            binders = binders + "\n    (" + hypothesis + " : " + fact + ")"
+            listPush(edit hypotheses, hypothesis)
+          end
+          if induct == ""
+            match binding.valueType
+              case FirTypeChoice(choiceName)
+                if isSelfRecursiveChoice(state.module, choiceName)
+                  induct = leanVariable(binding)
+                end
+              else
+            end
+          end
+          listPush(edit arguments, leanVariable(binding))
+          cursor = unbox(tail)
+      end
+    end
+    return LeanGoal(binders, arguments, hypotheses, leanEnumerated(state.module, parameters), induct)
+  end
+
+  -- Assume every clause of `clauses`, whose definitions are named after `owner`.
+  function leanAssume(edit goal: LeanGoal, owner: String, clauses: FirSeq<FirClause>) effects [alloc]
+  do
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let index = integerText(unbox(head).index as Int)
+          let name = owner + "." + index + "»"
+          let fact = leanApply(name, goal.arguments) + " = .ok true"
+          let hypothesis = leanQuoted("requires." + index)
+          goal.binders = goal.binders + "\n    (" + hypothesis + " : " + fact + ")"
+          listPush(edit goal.hypotheses, hypothesis)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- A search of `scope` with its lemmas at hand, by the tactic named `search`.
+  function leanCompose(search: String, scope: LeanScope) returns String effects [alloc]
+  do
+    var lemmas: List<String> = listNew()
+    for index in 0..listLength(scope.lemmas)
+      listPush(edit lemmas, leanQuoted(listGet(scope.lemmas, index) + ".returns"))
+    end
+    let text = search + " [" + joinText(lemmas, ", ") + "] [" + joinText(scope.opened, ", ") + "]"
+    if listLength(scope.delayed) == 0
+      return text
+    end
+    return text + " [" + joinText(scope.delayed, ", ") + "]"
+  end
+
+  -- The proof of a goal, as attempts in order: everything opened, calls closed with their
+  -- lemmas at hand, only contracts closed, each value of the enumerated parameters on its own,
+  -- and a search without any preparation. Where there are lemmas, a short form of the first two
+  -- comes before the full ones. A goal that none of them proves stays an error in Lean: nothing
+  -- is ever assumed in its place.
+  function leanProof(edit used: List<String>, known: LeanKnowledge, roots: LeanRoots) returns String effects [alloc]
+  do
+    let eager = leanClosedScope(known, LeanReach(roots, listNew(), true))
+    let whole = leanWholeScope(known, roots)
+    if namesLoop(known, eager.lemmas) or namesLoop(known, whole.lemmas)
+      return leanLoopProof(edit used, known, roots)
+    end
+    let isWhole = listLength(whole.lemmas) == 0
+    appendNames(edit used, whole.used)
+    let search = "spur_prove [" + joinText(whole.opened, ", ") + "]"
+    var attempts: List<String> = listNew()
+    let modular = leanModularScope(known, roots)
+    let isModular = listLength(modular.lemmas) > 0
+    if isModular
+      appendNames(edit used, modular.used)
+      if isWhole
+        listPush(edit attempts, "spur_quick 40000 [" + joinText(whole.opened, ", ") + "]")
+      end
+      listPush(edit attempts, leanCompose("spur_brief", modular))
+    end
+    if isWhole
+      listPush(edit attempts, search)
+    end
+    if isModular
+      listPush(edit attempts, leanCompose("spur_compose", modular))
+    end
+    let composed = leanCompose("spur_compose", eager)
+    if listLength(eager.lemmas) > 0 and not listHas(attempts, composed)
+      appendNames(edit used, eager.used)
+      listPush(edit attempts, composed)
+    end
+    if not isWhole
+      return "  first\n    | " + joinText(attempts, "\n    | ") + "\n\n"
+    end
+    if roots.induct != ""
+      let hasExtra = listLength(roots.generalized) > 0
+      let extra = "[" + joinText(roots.generalized, ", ") + "]"
+      if isModular
+        var lemmas: List<String> = listNew()
+        for index in 0..listLength(modular.lemmas)
+          listPush(edit lemmas, leanQuoted(listGet(modular.lemmas, index) + ".returns"))
+        end
+        if hasExtra
+          listPush(edit attempts, "spur_induct_compose_gen " + roots.induct + " " + extra + " [" + joinText(lemmas, ", ") + "] [" + joinText(whole.opened, ", ") + "]")
+        else
+          listPush(edit attempts, "spur_induct_compose " + roots.induct + " [" + joinText(lemmas, ", ") + "] [" + joinText(whole.opened, ", ") + "]")
+        end
+      end
+      if hasExtra
+        listPush(edit attempts, "spur_induct_gen " + roots.induct + " " + extra + " [" + joinText(whole.opened, ", ") + "]")
+      else
+        listPush(edit attempts, "spur_induct " + roots.induct + " [" + joinText(whole.opened, ", ") + "]")
+      end
+    end
+    if listLength(roots.enumerated) > 0
+      listPush(edit attempts, "(cases " + joinText(roots.enumerated, " <;> cases ") + " <;> " + search + ")")
+    end
+    listPush(edit attempts, "spur_direct [" + joinText(whole.opened, ", ") + "]")
+    return "  first\n    | " + joinText(attempts, "\n    | ") + "\n\n"
+  end
+end

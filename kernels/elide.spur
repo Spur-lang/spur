@@ -1,0 +1,415 @@
+namespace kernels.elide
+  -- ROLE: Wired decision API (ir/elide_apply.spur, prove/{elision,gpu_elision,invariant_elision,release_elision}.spur).
+  -- Wave 1 flagship microkernel: fail-closed check-elision gate for body sites, contracts, and
+  -- proved clones (`FactCertified` = Tier 0 certificate or Lean 4 kernel trust).
+  choice FactTrust
+    FactCertified
+    FactSmtChecked
+    FactUnproved
+  end
+
+  choice ElideTarget
+    ElideBodySite
+    ElideEnsuresClause
+    ElideRequiresClause
+    ElideProvedCloneCall
+    ElideVariantThin
+  end
+
+  choice ElideReason
+    ReasonAllowed
+    ReasonBadSignature
+    ReasonStaleFirHash
+    ReasonGenericFunction
+    ReasonUnprovedFact
+    ReasonSmtDisallowed
+    ReasonCertifiedOnly
+    ReasonUnprovedOwnClause
+    ReasonExportedRequires
+    ReasonModuleNotCurrent
+    ReasonUnprovedCallers
+    ReasonEntriesUnresolved
+    ReasonNoKeptRequires
+    ReasonUnprovedCallSite
+    ReasonEnsuresOld
+    ReasonBodyMisaligned
+    ReasonSiteNotElidable
+    ReasonNotVariantClause
+    ReasonImpure
+    ReasonHasRequires
+    ReasonIsClone
+    ReasonNonPlainScalar
+    ReasonNonTerminating
+    ReasonUncertifiedSite
+    ReasonCalleeNotTotal
+  end
+
+  -- `trust`: weakest fact the decision uses; `ownClauseProved`: every own site (clause WD + truth,
+  -- body site, clone's kept-clause WD) has one. `isExported`: not internal under a resolved
+  -- `--entry`; `allModuleCurrent`: whole-module proof snapshot; `allCallersProved`: every caller's
+  -- `requires i of f` site; `keptEnsuresOld`: a runtime `ensures` still captures `old`.
+  record ElideQuery
+    trust: FactTrust
+    target: ElideTarget
+    allowSmt: Bool
+    signatureValid: Bool
+    firHashMatch: Bool
+    isGeneric: Bool
+    ownClauseProved: Bool
+    isExported: Bool
+    allModuleCurrent: Bool
+    allCallersProved: Bool
+    entriesResolved: Bool
+    hasKeptRequires: Bool
+    callSiteProved: Bool
+    keptEnsuresOld: Bool
+    bodyAligned: Bool
+    siteElidable: Bool
+    variantClause: Bool
+  end
+
+  record ElideDecision
+    allow: Bool
+    reason: ElideReason
+  end
+
+  -- Only contract clauses honor `--elide=smt`; body sites always require `FactCertified`.
+  function trustPermitted(trust: FactTrust, target: ElideTarget, allowSmt: Bool) returns Bool
+    ensures result implies trust != FactUnproved
+    ensures result and target == ElideVariantThin implies trust == FactCertified
+  do
+    match trust
+      case FactCertified
+        return true
+      case FactSmtChecked
+        return allowSmt and (target == ElideEnsuresClause or target == ElideRequiresClause)
+      case FactUnproved
+        return false
+    end
+  end
+
+  -- Target-independent gates, in fail-closed order: signature, FIR hash, generics, trust, sites.
+  function factsDecision(query: ElideQuery) returns ElideDecision
+    ensures result.allow == (result.reason == ReasonAllowed)
+  do
+    if not query.signatureValid
+      return ElideDecision(allow: false, reason: ReasonBadSignature)
+    end
+    if not query.firHashMatch
+      return ElideDecision(allow: false, reason: ReasonStaleFirHash)
+    end
+    if query.isGeneric
+      return ElideDecision(allow: false, reason: ReasonGenericFunction)
+    end
+    if query.trust == FactUnproved
+      return ElideDecision(allow: false, reason: ReasonUnprovedFact)
+    end
+    if not trustPermitted(query.trust, query.target, query.allowSmt)
+      if query.target == ElideEnsuresClause or query.target == ElideRequiresClause
+        return ElideDecision(allow: false, reason: ReasonSmtDisallowed)
+      end
+      return ElideDecision(allow: false, reason: ReasonCertifiedOnly)
+    end
+    if not query.ownClauseProved
+      return ElideDecision(allow: false, reason: ReasonUnprovedOwnClause)
+    end
+    return ElideDecision(allow: true, reason: ReasonAllowed)
+  end
+
+  -- Body elision requires no `old` in kept `ensures` and exact site alignment.
+  function bodyDecision(query: ElideQuery) returns ElideDecision
+    ensures result.allow == (result.reason == ReasonAllowed)
+  do
+    if query.keptEnsuresOld
+      return ElideDecision(allow: false, reason: ReasonEnsuresOld)
+    end
+    if not query.bodyAligned
+      return ElideDecision(allow: false, reason: ReasonBodyMisaligned)
+    end
+    return ElideDecision(allow: true, reason: ReasonAllowed)
+  end
+
+  function targetDecision(query: ElideQuery) returns ElideDecision
+    ensures result.allow == (result.reason == ReasonAllowed)
+  do
+    match query.target
+      case ElideBodySite
+        if not query.siteElidable
+          return ElideDecision(allow: false, reason: ReasonSiteNotElidable)
+        end
+        return bodyDecision(query)
+      case ElideEnsuresClause
+        return ElideDecision(allow: true, reason: ReasonAllowed)
+      case ElideRequiresClause
+        if query.isExported
+          return ElideDecision(allow: false, reason: ReasonExportedRequires)
+        end
+        if not query.allModuleCurrent
+          return ElideDecision(allow: false, reason: ReasonModuleNotCurrent)
+        end
+        if not query.allCallersProved
+          return ElideDecision(allow: false, reason: ReasonUnprovedCallers)
+        end
+        return ElideDecision(allow: true, reason: ReasonAllowed)
+      case ElideProvedCloneCall
+        if not query.entriesResolved
+          return ElideDecision(allow: false, reason: ReasonEntriesUnresolved)
+        end
+        if not query.hasKeptRequires
+          return ElideDecision(allow: false, reason: ReasonNoKeptRequires)
+        end
+        if not query.callSiteProved
+          return ElideDecision(allow: false, reason: ReasonUnprovedCallSite)
+        end
+        return bodyDecision(query)
+      case ElideVariantThin
+        if not query.variantClause
+          return ElideDecision(allow: false, reason: ReasonNotVariantClause)
+        end
+        return ElideDecision(allow: true, reason: ReasonAllowed)
+    end
+  end
+
+  function decideElide(query: ElideQuery) returns ElideDecision
+    ensures result.allow == (result.reason == ReasonAllowed)
+  do
+    let facts = factsDecision(query)
+    if facts.allow
+      return targetDecision(query)
+    end
+    return facts
+  end
+
+  -- Total-function elision: `plainScalar` = by-value scalar signature, plain-data body (no Decimal, scrub, runtime
+  -- or float builtin); `terminates` = no `while`/`for`-var write; `allCalleesTotal` = least fixpoint.
+  record TotalQuery
+    isPure: Bool
+    factsCurrent: Bool
+    hasRequires: Bool
+    isClone: Bool
+    plainScalar: Bool
+    terminates: Bool
+    allSitesCertified: Bool
+    allCalleesTotal: Bool
+  end
+
+  function decideTotal(query: TotalQuery) returns ElideDecision
+    ensures result.allow == (result.reason == ReasonAllowed)
+  do
+    if not query.isPure
+      return ElideDecision(allow: false, reason: ReasonImpure)
+    end
+    if not query.factsCurrent
+      return ElideDecision(allow: false, reason: ReasonStaleFirHash)
+    end
+    if query.hasRequires
+      return ElideDecision(allow: false, reason: ReasonHasRequires)
+    end
+    if query.isClone
+      return ElideDecision(allow: false, reason: ReasonIsClone)
+    end
+    if not query.plainScalar
+      return ElideDecision(allow: false, reason: ReasonNonPlainScalar)
+    end
+    if not query.terminates
+      return ElideDecision(allow: false, reason: ReasonNonTerminating)
+    end
+    if not query.allSitesCertified
+      return ElideDecision(allow: false, reason: ReasonUncertifiedSite)
+    end
+    if not query.allCalleesTotal
+      return ElideDecision(allow: false, reason: ReasonCalleeNotTotal)
+    end
+    return ElideDecision(allow: true, reason: ReasonAllowed)
+  end
+
+  function elideAllowed(query: ElideQuery) returns Bool
+  do
+    let decision = decideElide(query)
+    return decision.allow and decision.reason == ReasonAllowed
+  end
+
+  -- Fail-closed soundness: any failing gate denies (`not allow`, reason != `ReasonAllowed`).
+  law factsGatesDeny(query: ElideQuery)
+    requires not query.signatureValid or not query.firHashMatch or query.isGeneric or query.trust == FactUnproved
+    ensures not decideElide(query).allow
+    ensures decideElide(query).reason != ReasonAllowed
+  end
+
+  law trustOrOwnSitesDeny(query: ElideQuery)
+    requires query.trust == FactSmtChecked and not query.allowSmt or not query.ownClauseProved
+    ensures not decideElide(query).allow
+    ensures decideElide(query).reason != ReasonAllowed
+  end
+
+  law requiresClauseGatesDeny(query: ElideQuery)
+    requires query.target == ElideRequiresClause
+    requires query.isExported or not query.allModuleCurrent or not query.allCallersProved
+    ensures not decideElide(query).allow
+    ensures decideElide(query).reason != ReasonAllowed
+  end
+
+  -- Body sites, `f$proved` redirects and variant thinning never accept SMT-only facts.
+  law bodySiteGatesDeny(query: ElideQuery)
+    requires query.target == ElideBodySite
+    requires query.trust == FactSmtChecked or not query.siteElidable or query.keptEnsuresOld or not query.bodyAligned
+    ensures not decideElide(query).allow
+    ensures decideElide(query).reason != ReasonAllowed
+  end
+
+  law cloneCallGatesDeny(query: ElideQuery)
+    requires query.target == ElideProvedCloneCall
+    requires query.trust == FactSmtChecked or not query.entriesResolved or not query.hasKeptRequires or not query.callSiteProved or query.keptEnsuresOld or not query.bodyAligned
+    ensures not decideElide(query).allow
+    ensures decideElide(query).reason != ReasonAllowed
+  end
+
+  law variantThinGatesDeny(query: ElideQuery)
+    requires query.target == ElideVariantThin
+    requires query.trust == FactSmtChecked or not query.variantClause
+    ensures not decideElide(query).allow
+    ensures decideElide(query).reason != ReasonAllowed
+  end
+
+  law totalGatesDeny(query: TotalQuery)
+    requires not query.isPure or not query.factsCurrent or query.hasRequires or query.isClone or not query.plainScalar or not query.terminates or not query.allSitesCertified or not query.allCalleesTotal
+    ensures not decideTotal(query).allow
+    ensures decideTotal(query).reason != ReasonAllowed
+  end
+
+  -- Completeness: every gate of the target passing (other fields free) allows.
+  law ensuresClauseComplete(query: ElideQuery)
+    requires query.target == ElideEnsuresClause
+    ensures query.signatureValid and query.firHashMatch and not query.isGeneric and query.ownClauseProved and (query.trust == FactCertified or query.allowSmt and query.trust == FactSmtChecked) implies elideAllowed(query)
+  end
+
+  law requiresClauseComplete(query: ElideQuery)
+    requires query.target == ElideRequiresClause
+    requires query.ownClauseProved
+    ensures query.signatureValid and query.firHashMatch and not query.isGeneric and (query.trust == FactCertified or query.allowSmt and query.trust == FactSmtChecked) and not query.isExported and query.allModuleCurrent and query.allCallersProved implies elideAllowed(query)
+  end
+
+  law bodySiteComplete(query: ElideQuery)
+    requires query.target == ElideBodySite
+    ensures query.signatureValid and query.firHashMatch and not query.isGeneric and query.ownClauseProved and query.trust == FactCertified and not query.keptEnsuresOld and query.bodyAligned and query.siteElidable implies elideAllowed(query)
+  end
+
+  law cloneCallComplete(query: ElideQuery)
+    requires query.target == ElideProvedCloneCall
+    ensures query.signatureValid and query.firHashMatch and not query.isGeneric and query.ownClauseProved and query.trust == FactCertified and query.entriesResolved and query.hasKeptRequires and query.callSiteProved and not query.keptEnsuresOld and query.bodyAligned implies elideAllowed(query)
+  end
+
+  law variantThinComplete(query: ElideQuery)
+    requires query.target == ElideVariantThin
+    ensures query.signatureValid and query.firHashMatch and not query.isGeneric and query.ownClauseProved and query.trust == FactCertified and query.variantClause implies elideAllowed(query)
+  end
+
+  law totalComplete(query: TotalQuery)
+    requires query.isPure
+    requires query.factsCurrent
+    ensures not query.hasRequires and not query.isClone and query.plainScalar and query.terminates and query.allSitesCertified and query.allCalleesTotal implies decideTotal(query).allow and decideTotal(query).reason == ReasonAllowed
+  end
+
+  test "one query walks every target, trust level and elide reason in gate order" effects none
+  do
+    var query = ElideQuery(
+      trust: FactCertified,
+      target: ElideBodySite,
+      allowSmt: true,
+      signatureValid: true,
+      firHashMatch: true,
+      isGeneric: false,
+      ownClauseProved: true,
+      isExported: false,
+      allModuleCurrent: true,
+      allCallersProved: true,
+      entriesResolved: true,
+      hasKeptRequires: true,
+      callSiteProved: true,
+      keptEnsuresOld: false,
+      bodyAligned: true,
+      siteElidable: true,
+      variantClause: true,
+    )
+    assert(elideAllowed(query))
+    query.trust = FactSmtChecked
+    assert(decideElide(query).reason == ReasonCertifiedOnly and not decideElide(query).allow)
+    query.trust = FactCertified
+    query.siteElidable = false
+    assert(decideElide(query).reason == ReasonSiteNotElidable and not decideElide(query).allow)
+    query.target = ElideVariantThin
+    assert(elideAllowed(query))
+    query.trust = FactSmtChecked
+    assert(decideElide(query).reason == ReasonCertifiedOnly and not decideElide(query).allow)
+    query.trust = FactCertified
+    query.variantClause = false
+    assert(decideElide(query).reason == ReasonNotVariantClause)
+    query.target = ElideProvedCloneCall
+    assert(elideAllowed(query))
+    query.bodyAligned = false
+    assert(decideElide(query).reason == ReasonBodyMisaligned)
+    query.keptEnsuresOld = true
+    assert(decideElide(query).reason == ReasonEnsuresOld)
+    query.callSiteProved = false
+    assert(decideElide(query).reason == ReasonUnprovedCallSite)
+    query.hasKeptRequires = false
+    assert(decideElide(query).reason == ReasonNoKeptRequires)
+    query.entriesResolved = false
+    assert(decideElide(query).reason == ReasonEntriesUnresolved)
+    query.trust = FactSmtChecked
+    assert(decideElide(query).reason == ReasonCertifiedOnly)
+    query.target = ElideEnsuresClause
+    assert(elideAllowed(query))
+    query.target = ElideRequiresClause
+    assert(elideAllowed(query))
+    query.allCallersProved = false
+    assert(decideElide(query).reason == ReasonUnprovedCallers)
+    query.allModuleCurrent = false
+    assert(decideElide(query).reason == ReasonModuleNotCurrent)
+    query.isExported = true
+    assert(decideElide(query).reason == ReasonExportedRequires)
+    query.ownClauseProved = false
+    assert(decideElide(query).reason == ReasonUnprovedOwnClause)
+    query.allowSmt = false
+    assert(decideElide(query).reason == ReasonSmtDisallowed)
+    query.trust = FactUnproved
+    assert(decideElide(query).reason == ReasonUnprovedFact)
+    query.isGeneric = true
+    assert(decideElide(query).reason == ReasonGenericFunction)
+    query.firHashMatch = false
+    assert(decideElide(query).reason == ReasonStaleFirHash)
+    query.signatureValid = false
+    assert(decideElide(query).reason == ReasonBadSignature and not decideElide(query).allow)
+  end
+
+  test "decideTotal admits only the all-pass function and names each failing gate" effects none
+  do
+    var query = TotalQuery(
+      isPure: true,
+      factsCurrent: true,
+      hasRequires: false,
+      isClone: false,
+      plainScalar: true,
+      terminates: true,
+      allSitesCertified: true,
+      allCalleesTotal: true,
+    )
+    assert(decideTotal(query).allow and decideTotal(query).reason == ReasonAllowed)
+    query.allCalleesTotal = false
+    assert(decideTotal(query).reason == ReasonCalleeNotTotal)
+    query.allSitesCertified = false
+    assert(decideTotal(query).reason == ReasonUncertifiedSite)
+    query.terminates = false
+    assert(decideTotal(query).reason == ReasonNonTerminating)
+    query.plainScalar = false
+    assert(decideTotal(query).reason == ReasonNonPlainScalar)
+    query.isClone = true
+    assert(decideTotal(query).reason == ReasonIsClone)
+    query.hasRequires = true
+    assert(decideTotal(query).reason == ReasonHasRequires)
+    query.factsCurrent = false
+    assert(decideTotal(query).reason == ReasonStaleFirHash)
+    query.isPure = false
+    assert(decideTotal(query).reason == ReasonImpure and not decideTotal(query).allow)
+  end
+end

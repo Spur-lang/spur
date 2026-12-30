@@ -1,0 +1,294 @@
+namespace backends.llvm.storage
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::builder
+
+  use backends::llvm::abi
+
+  function clearSlot(module: LlvmIndex, address: LlvmValue) returns String effects [alloc]
+  do
+    -- No variant owns the inactive tag, even when variant zero owns handles.
+    match address.valueType
+      case MirTypeChoice(_)
+        return "store i64 -1, ptr " + address.operand
+      else
+    end
+    let spelling = llvmTypeForModule(module, address.valueType)
+    var zero = "zeroinitializer"
+    if spelling == "i64"
+      zero = "0"
+    end
+    return "store " + spelling + " " + zero + ", ptr " + address.operand
+  end
+
+  -- Entry initialization makes every cleanup edge safe, including a trap
+  -- before the first assignment or a branch that never reached this slot.
+  function trackSlot(edit builder: LlvmBuilder, address: LlvmValue, needsInitialization: Bool) effects [alloc]
+  do
+    let name = valueHooks(edit builder, address.valueType)
+    let isSecret = containsSecret(builder.module, address.valueType)
+    let isChoice = backends::llvm::secret_guards::isChoiceType(address.valueType)
+    if isSecret
+      let zeroLine = volatileZeroInstruction(edit builder, address)
+      backends::llvm::secret_guards::markOwnerSlot(edit builder, address.operand, backends::llvm::secret_guards::OwnerSlotFlags(true, isChoice))
+      if name != ""
+        let clear = clearSlot(builder.module, address)
+        if needsInitialization
+          appendLlvmText(edit builder.slots, "  " + clear + "\n")
+        end
+        listPush(edit builder.owners, OwnerSlot(address.operand, hookCall(name, "drop", address), zeroLine))
+      else
+        listPush(edit builder.owners, OwnerSlot(address.operand, zeroLine, zeroLine))
+      end
+      return
+    end
+    if name != ""
+      let clear = clearSlot(builder.module, address)
+      if needsInitialization
+        appendLlvmText(edit builder.slots, "  " + clear + "\n")
+      end
+      if isChoice
+        backends::llvm::secret_guards::markOwnerSlot(edit builder, address.operand, backends::llvm::secret_guards::OwnerSlotFlags(false, true))
+      end
+      listPush(edit builder.owners, OwnerSlot(address.operand, hookCall(name, "drop", address), clear))
+    end
+  end
+
+  function ownsAddress(builder: LlvmBuilder, address: String) returns Bool effects [alloc]
+  do
+    var index = listLength(builder.owners)
+    while index > 0
+      index = index - 1
+      if listGet(builder.owners, index).address == address
+        return true
+      end
+    end
+    return false
+  end
+
+  function releaseSince(edit builder: LlvmBuilder, floorIndex: Int, clear: Bool) effects [alloc]
+  do
+    if builder.terminated
+      return
+    end
+    var index = listLength(builder.owners)
+    while index > floorIndex
+      index = index - 1
+      let slot = listGet(builder.owners, index)
+      instruction(edit builder, slot.release)
+      let mustScrub = backends::llvm::secret_guards::isSecretOwnerSlot(builder, slot)
+      if (clear or mustScrub) and slot.clear != "" and slot.clear != slot.release
+        instruction(edit builder, slot.clear)
+        if clear and mustScrub and backends::llvm::secret_guards::isChoiceOwnerSlot(builder, slot)
+          instruction(edit builder, "store i64 -1, ptr " + slot.address)
+        end
+      end
+    end
+  end
+
+  function replaceValue(edit builder: LlvmBuilder, address: LlvmValue, value: LlvmValue) effects [alloc]
+  do
+    let name = valueHooks(edit builder, address.valueType)
+    if name != ""
+      instruction(edit builder, hookCall(name, "drop", address))
+    end
+    if containsSecret(builder.module, address.valueType)
+      let zeroLine = volatileZeroInstruction(edit builder, address)
+      instruction(edit builder, zeroLine)
+    end
+    storeValue(edit builder, address.operand, value)
+  end
+
+  function retainedCopy(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let name = valueHooks(edit builder, value.valueType)
+    if name == ""
+      return value.operand
+    end
+    let address = LlvmValue(value.valueType, spillValue(edit builder, value))
+    instruction(edit builder, hookCall(name, "retain", address))
+    return loadValue(edit builder, address)
+  end
+
+  function collectionHooks(edit builder: LlvmBuilder, handle: String, target: MirType) effects [alloc]
+  do
+    match ir::ownership_plan::collectionHookPayload(target)
+      case Some(element)
+        let secretElement = containsSecret(builder.module, element)
+        if ir::ownership_plan::containerOfType(target) == ir::ownership_plan::ContainerList and backends::llvm::emit_expr::inlineElement(edit builder, element)
+          if secretElement
+            installHooks(edit builder, handle, element)
+          end
+          return
+        end
+        if boxedListElement(element)
+          installHooks(edit builder, handle, MirTypeOwn(own(element)))
+        else
+          installHooks(edit builder, handle, element)
+        end
+      case None
+    end
+  end
+
+  function containsSecret(module: LlvmIndex, valueType: MirType) returns Bool effects [alloc]
+  do
+    return match valueType
+      case MirTypeSecret(_)
+        true
+      case MirTypeOwn(inner)
+        containsSecret(module, unbox(inner))
+      case MirTypeArray(element, _)
+        containsSecret(module, unbox(element))
+      case MirTypeSlice(element)
+        containsSecret(module, unbox(element))
+      case MirTypeContainer(_, arguments)
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              return false
+            case MirCons(head, tail)
+              if containsSecret(module, unbox(head))
+                return true
+              end
+              cursor = unbox(tail)
+          end
+        end
+        false
+      case MirTypeRecord(name)
+        module.hasSecretAggregates and isSome(ir::mir_util::indexedName(module.secretAggregates, name))
+      case MirTypeChoice(name)
+        module.hasSecretAggregates and isSome(ir::mir_util::indexedName(module.secretAggregates, name))
+      else
+        false
+    end
+  end
+
+  function volatileZeroInstruction(edit builder: LlvmBuilder, address: LlvmValue) returns String effects [alloc]
+  do
+    let spelling = llvmTypeForModule(builder.module, address.valueType)
+    if builder.module.pointerBits == 32
+      requestDeclaration(edit builder, "void @llvm.memset.p0.i32(ptr, i8, i32, i1)")
+      let size32 = "ptrtoint (ptr getelementptr (" + spelling + ", ptr null, i32 1) to i32)"
+      return "call void @llvm.memset.p0.i32(ptr " + address.operand + ", i8 0, i32 " + size32 + ", i1 true)"
+    end
+    requestDeclaration(edit builder, "void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+    let size64 = "ptrtoint (ptr getelementptr (" + spelling + ", ptr null, i64 1) to i64)"
+    return "call void @llvm.memset.p0.i64(ptr " + address.operand + ", i8 0, i64 " + size64 + ", i1 true)"
+  end
+
+  function trackSecretCopy(edit builder: LlvmBuilder, address: LlvmValue) effects [alloc]
+  do
+    let zeroLine = volatileZeroInstruction(edit builder, address)
+    let isChoice = backends::llvm::secret_guards::isChoiceType(address.valueType)
+    backends::llvm::secret_guards::markOwnerSlot(edit builder, address.operand, backends::llvm::secret_guards::OwnerSlotFlags(true, isChoice))
+    listPush(edit builder.owners, OwnerSlot(address.operand, zeroLine, zeroLine))
+  end
+
+  function scrubSecretSlots(edit builder: LlvmBuilder) effects [alloc]
+  do
+    if builder.terminated
+      return
+    end
+    var index = listLength(builder.owners)
+    while index > 0
+      index = index - 1
+      let slot = listGet(builder.owners, index)
+      if backends::llvm::secret_guards::isSecretOwnerSlot(builder, slot)
+        if slot.release != slot.clear
+          instruction(edit builder, slot.release)
+        end
+        instruction(edit builder, slot.clear)
+        if backends::llvm::secret_guards::isChoiceOwnerSlot(builder, slot)
+          instruction(edit builder, "store i64 -1, ptr " + slot.address)
+        end
+      end
+    end
+  end
+
+  private function stripBorrowedArms(arms: MirSeq<MirArm>, borrowed: util::text_index::TextIndex) returns MirSeq<MirArm>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirArm> = MirNil
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let cleaned = MirArm(arm.pattern, stripBorrowedLoans(arm.body, borrowed))
+          reverse = MirCons(own(cleaned), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return ir::mir_util::orderedMir(reverse)
+  end
+
+  private function stripBorrowedLoans(
+    body: MirSeq<MirStatement>,
+    borrowed: util::text_index::TextIndex
+  ) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          cursor = unbox(tail)
+          match statement
+            case MirLet(name, _, value)
+              if util::text_index::textPosition(borrowed, name) == 2
+                match backends::llvm::emit_stmt::snapshotSource(value).kind
+                  case MirExpressionLocal(_)
+                    continue
+                  else
+                end
+              end
+              match backends::llvm::emit_expr::copiedLocal(value)
+                case Some(_)
+                  match backends::llvm::emit_stmt::withoutReadDrop(name, cursor)
+                    case Some(rest)
+                      cursor = rest
+                      continue
+                    case None
+                  end
+                case None
+              end
+              reverse = MirCons(own(statement), own(reverse))
+            case MirIf(condition, positive, negative)
+              let cleaned = MirIf(condition, stripBorrowedLoans(positive, borrowed), stripBorrowedLoans(negative, borrowed))
+              reverse = MirCons(own(cleaned), own(reverse))
+            case MirWhile(condition, nested)
+              let cleaned = MirWhile(condition, stripBorrowedLoans(nested, borrowed))
+              reverse = MirCons(own(cleaned), own(reverse))
+            case MirForRange(loopName, loopType, lower, upper, nested)
+              let cleaned = MirForRange(loopName, loopType, lower, upper, stripBorrowedLoans(nested, borrowed))
+              reverse = MirCons(own(cleaned), own(reverse))
+            case MirMatch(scrutinee, arms)
+              let cleaned = MirMatch(scrutinee, stripBorrowedArms(arms, borrowed))
+              reverse = MirCons(own(cleaned), own(reverse))
+            else
+              reverse = MirCons(own(statement), own(reverse))
+          end
+      end
+    end
+    return ir::mir_util::orderedMir(reverse)
+  end
+
+  function collectLlvmUniqueFresh(
+    routine: MirFunction,
+    borrowed: util::text_index::TextIndex
+  ) returns ir::cow_values::UniqueFreshSet
+    effects [alloc]
+  do
+    let cleaned = MirFunction(routine.name, routine.parameters, routine.returnType, routine.effectMask, stripBorrowedLoans(routine.body, borrowed), routine.span, routine.origin)
+    return ir::cow_lower::collectUniqueFreshLocals(cleaned)
+  end
+end

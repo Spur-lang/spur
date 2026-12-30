@@ -1,0 +1,374 @@
+namespace backends.formal.quint
+  use types::fir
+
+  use util::text
+
+  use ir::fir_types
+
+  use backends::formal::terms
+
+  use backends::formal::normal
+
+  use backends::formal::order
+
+  use backends::formal::output
+
+  -- Discovered stateful SPUR machine referenced by symbol names (`init`/`initialState`,
+  -- transition functions `(state: S, ...args) returns S`, and invariants `(state: S) returns Bool`).
+  record QuintMbtMachine
+    prefix: String
+    moduleName: String
+    initialName: String
+    transitionNames: List<String>
+    invariantNames: List<String>
+  end
+
+  private record MbtStepPicks
+    names: List<String>
+    lines: String
+    samples: QuintSamples
+  end
+
+  private record MbtRewrite
+    expression: String
+    toSpur: Bool
+  end
+
+  function collectMbtMachines(state: QuintState, explicitName: String) returns List<QuintMbtMachine> effects [alloc]
+  do
+    var machines: List<QuintMbtMachine> = listNew()
+    var seenPrefixes: List<String> = listNew()
+    for index in 0..listLength(state.defined)
+      match definedFunction(state, listGet(state.defined, index))
+        case None
+        case Some(initial)
+          let shortName = symbolShortName(initial.name)
+          let prefix = stringSlice(initial.name, 0, stringLength(initial.name) - stringLength(shortName))
+          if sequenceLength(initial.parameters) != 0 or shortName != "init" and shortName != "initialState" or listHas(seenPrefixes, prefix)
+            continue
+          end
+          let stateType = formalResultType(initial)
+          var transitions: List<String> = listNew()
+          var invariants: List<String> = listNew()
+          for otherIndex in 0..listLength(state.defined)
+            let candidateName = listGet(state.defined, otherIndex)
+            let candidateShort = symbolShortName(candidateName)
+            if stringSlice(candidateName, 0, stringLength(candidateName) - stringLength(candidateShort)) != prefix
+              continue
+            end
+            match definedFunction(state, candidateName)
+              case Some(candidate)
+                let bindings = parameterBindings(candidate)
+                let firstMatches = match bindings
+                  case FirCons(head, _)
+                    unbox(head).valueType == stateType
+                  case FirNil
+                    false
+                end
+                let resultType = formalResultType(candidate)
+                if firstMatches and resultType == stateType and candidateShort != "init" and candidateShort != "initialState" and not isHelperSetterName(candidateShort)
+                  listPush(edit transitions, candidateName)
+                else if firstMatches and sequenceLength(bindings) == 1 and resultType == FirTypeBool and (candidateShort == "inv" or startsWith(candidateShort, "inv"))
+                  listPush(edit invariants, candidateName)
+                end
+              case None
+            end
+          end
+          if listLength(transitions) > 0
+            listPush(edit seenPrefixes, prefix)
+            var moduleName = "state_machine_mbt"
+            if prefix != ""
+              moduleName = quintIdentifier(prefix) + "mbt"
+            end
+            if explicitName != "" and listLength(machines) == 0
+              moduleName = explicitName
+            end
+            listPush(edit machines, QuintMbtMachine(prefix, moduleName, initial.name, transitions, invariants))
+          end
+      end
+    end
+    return machines
+  end
+
+  private function mbtItfType(edit state: QuintState, valueType: FirType) returns String effects [alloc]
+  do
+    var cursor = recordFieldsOf(state, valueType)
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let field = unbox(head)
+          listPush(edit parts, field.name + ": " + mbtItfType(edit state, field.valueType))
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) > 0
+      return "{ " + joinText(parts, ", ") + " }"
+    end
+    return match valueType
+      case FirTypeArray(element, _)
+        "List[" + mbtItfType(edit state, unbox(element)) + "]"
+      case FirTypeSlice(element)
+        "List[" + mbtItfType(edit state, unbox(element)) + "]"
+      case FirTypeList(element)
+        "List[" + mbtItfType(edit state, unbox(element)) + "]"
+      else
+        quintType(edit state, valueType)
+    end
+  end
+
+  private function mbtRewriteValue(state: QuintState, valueType: FirType, request: MbtRewrite) returns String effects [alloc]
+  do
+    var cursor = recordFieldsOf(state, valueType)
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let field = unbox(head)
+          var label = field.name
+          var child = request.expression + ".f_" + field.name
+          if request.toSpur
+            label = "f_" + field.name
+            child = request.expression + "." + field.name
+          end
+          listPush(edit parts, label + ": " + mbtRewriteValue(state, field.valueType, MbtRewrite(child, request.toSpur)))
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) == 0
+      return request.expression
+    end
+    return "{ " + joinText(parts, ", ") + " }"
+  end
+
+  private function emitMbtStateHeader(edit state: QuintState, stateType: FirType) returns String effects [alloc]
+  do
+    let spurType = quintType(edit state, stateType)
+    var cursor = recordFieldsOf(state, stateType)
+    var variablesText = ""
+    var assembled: List<String> = listNew()
+    var updated: List<String> = listNew()
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let field = unbox(head)
+          variablesText = variablesText + "  var " + field.name + ": " + mbtItfType(edit state, field.valueType) + "\n"
+          listPush(edit assembled, "f_" + field.name + ": " + mbtRewriteValue(state, field.valueType, MbtRewrite(field.name, true)))
+          listPush(edit updated, field.name + "' = " + mbtRewriteValue(state, field.valueType, MbtRewrite("nextState.f_" + field.name, false)))
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(assembled) == 0
+      return "  var state: " + spurType + "\n  action applyState(nextState: " + spurType + "): bool = all { state' = nextState }\n"
+    end
+    return variablesText + "  val state: " + spurType + " = { " + joinText(assembled, ", ") + " }\n  action applyState(nextState: " + spurType + "): bool = all { " + joinText(updated, ", ") + " }\n"
+  end
+
+  private function emitMbtTransitionAction(edit state: QuintState, transition: FirFunction) returns String effects [alloc]
+  do
+    let shortName = quintIdentifier(symbolShortName(transition.name))
+    var formals: List<String> = listNew()
+    var callArguments: List<String> = listNew()
+    listPush(edit callArguments, "state")
+    var extras = trailingParameters(transition)
+    while true
+      match extras
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          let parameterName = parameterRawName(binding)
+          listPush(edit formals, parameterName + ": " + mbtItfType(edit state, binding.valueType))
+          listPush(edit callArguments, mbtRewriteValue(state, binding.valueType, MbtRewrite(parameterName, true)))
+          extras = unbox(tail)
+      end
+    end
+    var signature = shortName
+    if listLength(formals) > 0
+      signature = shortName + "(" + joinText(formals, ", ") + ")"
+    end
+    var guards = clauseTests(state, requiresGroup(transition), callArguments)
+    let call = quintApply(quintFunction(transition.name), callArguments)
+    var applyBody = "applyState(" + call + ")"
+    if listHas(state.faulting, transition.name)
+      applyBody = "match (" + call + ") {\n      | SpurOk(nextState) => applyState(nextState)\n      | SpurFault(_) => all { false, applyState(state) }\n    }"
+    end
+    listPush(edit guards, applyBody)
+    return "  action " + signature + ": bool = all {\n    " + joinText(guards, ",\n    ") + "\n  }\n"
+  end
+
+  private function mbtSampleExpression(edit state: QuintState, edit samples: QuintSamples, valueType: FirType) returns String
+    effects [alloc]
+  do
+    var cursor = recordFieldsOf(state, valueType)
+    var parts: List<String> = listNew()
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let field = unbox(head)
+          listPush(edit parts, field.name + ": " + mbtSampleExpression(edit state, edit samples, field.valueType))
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(parts) > 0
+      return "{ " + joinText(parts, ", ") + " }"
+    end
+    match valueType
+      case FirTypeInteger(width)
+        var domain = "0.to(8)"
+        if isSignedWidth(width)
+          domain = "(-4).to(4)"
+        end
+        return samplePick(edit samples, domain)
+      else
+        return sampleValue(edit state, edit samples, valueType)
+    end
+  end
+
+  private function emitMbtStepCall(edit state: QuintState, transition: FirFunction, edit picks: MbtStepPicks) returns String
+    effects [alloc]
+  do
+    let shortName = quintIdentifier(symbolShortName(transition.name))
+    var pickedArguments: List<String> = listNew()
+    var extras = trailingParameters(transition)
+    while true
+      match extras
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          let pickName = parameterRawName(binding)
+          if not listHas(picks.names, pickName)
+            listPush(edit picks.names, pickName)
+            var domain = "Set(false, true)"
+            match binding.valueType
+              case FirTypeBool
+              case FirTypeInteger(width)
+                domain = "0.to(8)"
+                if isSignedWidth(width)
+                  domain = "(-4).to(4)"
+                end
+              else
+                domain = "Set(" + mbtSampleExpression(edit state, edit picks.samples, binding.valueType) + ")"
+            end
+            picks.lines = picks.lines + picks.samples.lines + "    nondet " + pickName + " = " + domain + ".oneOf()\n"
+            picks.samples.lines = ""
+          end
+          listPush(edit pickedArguments, pickName)
+          extras = unbox(tail)
+      end
+    end
+    if listLength(pickedArguments) > 0
+      return shortName + "(" + joinText(pickedArguments, ", ") + ")"
+    end
+    return shortName
+  end
+
+  function emitMbtMachineModule(edit document: QuintDocument, machine: QuintMbtMachine) effects [alloc]
+  do
+    let initial = match definedFunction(document.state, machine.initialName)
+      case Some(found)
+        found
+      case None
+        return
+    end
+    let headerText = emitMbtStateHeader(edit document.state, formalResultType(initial))
+    let moduleName = claimName(edit document.state, machine.moduleName)
+    let label = machine.prefix + "mbt"
+    if not isAccepted(edit document.state.errors, edit document.skipped, label)
+      return
+    end
+    var picks = MbtStepPicks(listNew(), "", QuintSamples("", 0))
+    var actionsText = ""
+    var stepCalls: List<String> = listNew()
+    for index in 0..listLength(machine.transitionNames)
+      match definedFunction(document.state, listGet(machine.transitionNames, index))
+        case Some(transition)
+          actionsText = actionsText + emitMbtTransitionAction(edit document.state, transition)
+          listPush(edit stepCalls, emitMbtStepCall(edit document.state, transition, edit picks))
+        case None
+      end
+    end
+    var invariantsText = ""
+    var invariantLabels: List<String> = listNew()
+    for index in 0..listLength(machine.invariantNames)
+      match definedFunction(document.state, listGet(machine.invariantNames, index))
+        case Some(invariant)
+          let invariantName = "inv_" + quintIdentifier(symbolShortName(invariant.name))
+          var expression = quintFunction(invariant.name) + "(state)"
+          if listHas(document.state.faulting, invariant.name)
+            expression = "spurHolds(" + expression + ")"
+          end
+          invariantsText = invariantsText + "  val " + invariantName + " = " + expression + "\n"
+          listPush(edit invariantLabels, invariantName)
+        case None
+      end
+    end
+    if not isAccepted(edit document.state.errors, edit document.skipped, label)
+      return
+    end
+    var allExpression = "true"
+    if listLength(invariantLabels) > 0
+      allExpression = joinText(invariantLabels, " and ")
+    end
+    var initialAction = quintIdentifier(symbolShortName(initial.name))
+    if initialAction == "init"
+      initialAction = "initialState"
+    end
+    let initialCall = quintFunction(initial.name)
+    var initialBody = "applyState(" + initialCall + ")"
+    if listHas(document.state.faulting, initial.name)
+      initialBody = "match (" + initialCall + ") { | SpurOk(initialValue) => applyState(initialValue) | SpurFault(_) => all { false, applyState(state) } }"
+    end
+    let bodyText = "\nmodule " + moduleName + " {\n  import " + document.state.options.moduleName + ".*\n" + headerText + "  action " + initialAction + " = " + initialBody + "\n  action init = any { " + initialAction + " }\n" + actionsText + "  action step = {\n" + picks.lines + "    any {\n      " + joinText(stepCalls, ",\n      ") + "\n    }\n  }\n" + invariantsText + "  val invariantAll = " + allExpression + "\n}\n"
+    listPush(edit document.obligations, FormalObligation(label, machine.initialName, PartBody, None, bodyText))
+  end
+
+  -- Emits runnable Quint `--mbt` state-machine specs (`module spur` + `module *_mbt`)
+  -- directly from stateful SPUR modules, with flattened ITF state fields, per-transition
+  -- `action`s, parameter-named `nondet` picks, and combined `invariantAll`.
+  function emitQuintStateMachineNamed(moduleValue: FirModule, moduleName: String) returns FormalOutput effects [alloc]
+  do
+    let normal = normalizeModule(moduleValue)
+    let order = orderFunctions(normal.module)
+    let state = QuintState(normal.module, FirNil, listNew(), listNew(), listNew(), listNew(), "", FirNil, listNew(), defaultQuintEmitOptions())
+    var document = QuintDocument(state, "", listNew(), listNew())
+    appendSkipped(edit document.skipped, normal.skipped)
+    appendSkipped(edit document.skipped, order.skipped)
+    let types = quintTypeDeclarations(edit document.state)
+    document.state.errors = listNew()
+    var functions = order.functions
+    while true
+      match functions
+        case FirNil
+          break
+        case FirCons(head, tail)
+          defineQuintFunction(edit document, unbox(head))
+          functions = unbox(tail)
+      end
+    end
+    let machines = collectMbtMachines(document.state, moduleName)
+    for index in 0..listLength(machines)
+      emitMbtMachineModule(edit document, listGet(machines, index))
+    end
+    let preamble = "// Generated by `spur emit quint --mbt`. Do not edit.\nmodule spur {\n" + quintPrelude() + "\n" + types + "\n" + document.definitions + "}\n"
+    var text = preamble
+    for index in 0..listLength(document.obligations)
+      text = text + listGet(document.obligations, index).text
+    end
+    return FormalOutput(text, preamble, document.obligations, document.skipped, listNew())
+  end
+
+  function emitQuintStateMachine(moduleValue: FirModule) returns FormalOutput effects [alloc]
+  do
+    return emitQuintStateMachineNamed(moduleValue, "")
+  end
+end

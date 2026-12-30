@@ -1,0 +1,199 @@
+namespace frontend.fmt.place
+  use kernels::scan
+
+  use util::text
+
+  use frontend::fmt::comments
+
+  -- Puts comments back into canonical code (Stage 0 `fmt_cmd/comments.rs`): a trailing comment at
+  -- the end of its anchor's row, a full-line comment on its own row just before its anchor.
+  -- Canonical code whose row `index` is `starts[index]..starts[index + 1]`, line break included.
+  record CodeRows
+    text: String
+    starts: List<Int>
+    count: Int
+  end
+
+  -- `slot` is `2 * row` before 0-based row `row`, or `2 * row + 1` at its end.
+  record PlacedComment
+    slot: Int
+    text: String
+    blankBefore: Bool
+    blankAfter: Bool
+  end
+
+  -- `nextRow` is the first row that is not written yet. `lastBlank` holds at the top too: no blank
+  -- row is ever added there. `pendingBlank` is a full-line comment's request for a blank row.
+  record RowWriter
+    octets: Bytes
+    output: Bytes
+    nextRow: Int
+    lastBlank: Bool
+    pendingBlank: Bool
+  end
+
+  function codeRows(code: String) returns CodeRows effects [alloc]
+  do
+    var starts: List<Int> = listNew()
+    listPush(edit starts, 0)
+    for offset in 0..stringLength(code)
+      if stringByteAt(code, offset) == 10
+        listPush(edit starts, offset + 1)
+      end
+    end
+    return CodeRows(code, starts, listLength(starts) - 1)
+  end
+
+  -- Offset of the first byte of a row that is no space: its line break when the row is blank.
+  function rowText(rows: CodeRows, row: Int) returns Int
+  do
+    var offset = listGet(rows.starts, row)
+    while stringByteAt(rows.text, offset) == 32
+      offset = offset + 1
+    end
+    return offset
+  end
+
+  function isBlankRow(rows: CodeRows, row: Int) returns Bool
+  do
+    return stringByteAt(rows.text, rowText(rows, row)) == 10
+  end
+
+  -- A comment just before an `end` indents like the block body.
+  function commentIndent(rows: CodeRows, row: Int) returns Int
+  do
+    if row >= rows.count
+      return 0
+    end
+    let start = rowText(rows, row)
+    let pad = start - listGet(rows.starts, row)
+    if matchAt(rows.text, start, "end") and not isIdentifierContinueAscii(byteAt(rows.text, start + 3))
+      return pad + 2
+    end
+    return pad
+  end
+
+  -- End of the row that holds the nearest printed token before the comment.
+  function trailingSlot(partners: List<Int>, tokensBefore: Int) returns Int
+  do
+    var known = tokensBefore
+    while known > 0
+      known = known - 1
+      if listGet(partners, known) >= 0
+        return 2 * listGet(partners, known) + 1
+      end
+    end
+    return 0
+  end
+
+  -- Slot of the next printed token, or `fallback` (after the last row) when there is none.
+  function ownRowSlot(partners: List<Int>, tokensBefore: Int, fallback: Int) returns Int
+  do
+    for next in tokensBefore..listLength(partners)
+      if listGet(partners, next) >= 0
+        return 2 * listGet(partners, next)
+      end
+    end
+    return fallback
+  end
+
+  -- Keeps comment order: a comment that wants a slot before the previous comment's joins that
+  -- comment's own-row group, or starts one before the next row that is not blank.
+  function orderedComment(rows: CodeRows, lastSlot: Int, wanted: PlacedComment) returns PlacedComment
+  do
+    let afterTrailing = lastSlot % 2 == 1
+    if wanted.slot > lastSlot or wanted.slot == lastSlot and not afterTrailing
+      return wanted
+    end
+    if not afterTrailing
+      return PlacedComment(lastSlot, wanted.text, false, false)
+    end
+    var row = lastSlot / 2 + 1
+    while row < rows.count and isBlankRow(rows, row)
+      row = row + 1
+    end
+    return PlacedComment(2 * row, wanted.text, false, false)
+  end
+
+  -- Copies the rows before `limit` that are not written yet.
+  function copyRows(edit writer: RowWriter, rows: CodeRows, limit: Int) effects [alloc]
+  do
+    if writer.nextRow >= limit
+      return
+    end
+    if writer.pendingBlank and not writer.lastBlank and not isBlankRow(rows, writer.nextRow)
+      bytesPush(edit writer.output, 10)
+    end
+    let start = listGet(rows.starts, writer.nextRow)
+    bytesAppend(edit writer.output, bytesSlice(writer.octets, start, listGet(rows.starts, limit)))
+    writer.pendingBlank = false
+    writer.lastBlank = isBlankRow(rows, limit - 1)
+    writer.nextRow = limit
+  end
+
+  -- The row of the code before `row`, when it is an empty one that the comment replaces.
+  function isReplacedRow(rows: CodeRows, row: Int) returns Bool
+  do
+    return row > 0 and listGet(rows.starts, row) - listGet(rows.starts, row - 1) == 1
+  end
+
+  function writeOwnRow(edit writer: RowWriter, rows: CodeRows, comment: PlacedComment) effects [alloc]
+  do
+    let row = comment.slot / 2
+    if not comment.blankBefore and writer.nextRow < row and isReplacedRow(rows, row)
+      copyRows(edit writer, rows, row - 1)
+      writer.nextRow = row
+    else
+      copyRows(edit writer, rows, row)
+    end
+    if (comment.blankBefore or writer.pendingBlank) and not writer.lastBlank
+      bytesPush(edit writer.output, 10)
+    end
+    let pad = repeatText(" ", commentIndent(rows, row))
+    bytesAppend(edit writer.output, bytesFromString(pad + comment.text + "\n"))
+    writer.lastBlank = false
+    writer.pendingBlank = comment.blankAfter
+  end
+
+  -- The row's line break moves behind the comment.
+  function writeTrailing(edit writer: RowWriter, rows: CodeRows, comment: PlacedComment) effects [alloc]
+  do
+    let row = comment.slot / 2
+    copyRows(edit writer, rows, row)
+    if writer.pendingBlank and not writer.lastBlank
+      bytesPush(edit writer.output, 10)
+    end
+    let start = listGet(rows.starts, row)
+    bytesAppend(edit writer.output, bytesSlice(writer.octets, start, listGet(rows.starts, row + 1) - 1))
+    bytesAppend(edit writer.output, bytesFromString(" " + comment.text + "\n"))
+    writer.lastBlank = false
+    writer.pendingBlank = false
+    writer.nextRow = row + 1
+  end
+
+  -- `rows` with the comments of the source. `partners` gives the row of every source token.
+  function mergeComments(rows: CodeRows, comments: List<SourceComment>, partners: List<Int>) returns String
+    effects [alloc]
+  do
+    var writer = RowWriter(bytesFromString(rows.text), bytesNew(), 0, true, false)
+    var lastSlot = -2
+    for index in 0..listLength(comments)
+      let comment = listGet(comments, index)
+      let slot = if comment.isTrailing
+        trailingSlot(partners, comment.tokensBefore)
+      else
+        ownRowSlot(partners, comment.tokensBefore, 2 * rows.count)
+      end
+      let wanted = PlacedComment(slot, comment.text, comment.blankBefore, comment.blankAfter)
+      let placed = orderedComment(rows, lastSlot, wanted)
+      lastSlot = placed.slot
+      if lastSlot % 2 == 1
+        writeTrailing(edit writer, rows, placed)
+      else
+        writeOwnRow(edit writer, rows, placed)
+      end
+    end
+    copyRows(edit writer, rows, rows.count)
+    return bytesToString(writer.output)
+  end
+end

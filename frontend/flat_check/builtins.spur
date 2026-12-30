@@ -1,0 +1,304 @@
+namespace frontend.flat_check.builtins
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::lexer
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::builtin_signatures
+
+  use frontend::flat_check::builtin_table
+
+  use frontend::flat_check::type_kinds
+
+  -- What the checker knows about builtin functions besides their signatures, by `BuiltinId`.
+  --   traits = one bit per property
+  --   families = container type kind (`kindListType()` etc.) or 0
+  --   methods = the builtin behind `receiver.name(...)`, at `method * 16 + receiver`
+  -- `firstDeclaration` is the declaration row of builtin 1, whose signature is resolved like that of
+  -- any function; the others follow it.
+  record BuiltinCatalog
+    traits: List<Int>
+    families: List<Int>
+    runtimeSymbols: List<String>
+    methods: List<Int>
+    firstDeclaration: Int
+  end
+
+  function emptyBuiltinCatalog() returns BuiltinCatalog effects [alloc]
+  do
+    return BuiltinCatalog(listNew(), listNew(), listNew(), listNew(), 0)
+  end
+
+  record BuiltinTrait
+    names: String
+    bit: Int
+  end
+
+  -- Receivers are numbered by the kind of their type; scalars use the kinds that have no methods.
+  function receiverString() returns Int
+  do
+    return kindScalarType()
+  end
+
+  function receiverBytes() returns Int
+  do
+    return kindOwnType()
+  end
+
+  function receiverStringSlice() returns Int
+  do
+    return kindSecretType()
+  end
+
+  -- Pairs of a method name and its builtin, for one kind of receiver.
+  function addMethods(edit lexer: Lexer, edit methods: List<Int>, added: BuiltinTrait) effects [alloc]
+  do
+    lexFile(edit lexer, added.names, 0)
+    var position = 1
+    while position < lexer.count - 1
+      let method = tokenPayload(listGet(lexer.tape, position)) - builtinBase()
+      let builtin = tokenPayload(listGet(lexer.tape, position + 1)) - builtinBase()
+      listSet(edit methods, method * 16 + added.bit, builtin)
+      position = position + 2
+    end
+  end
+
+  function builtinMethods(edit lexer: Lexer) returns List<Int> effects [alloc]
+  do
+    var methods = zeroSlots((builtinCount() + methodCount() + 1) * 16)
+    addMethods(edit lexer, edit methods, BuiltinTrait("length listLength push listPush get listGet set listSet slice asSlice asSlice asSlice clone listClone drop listDrop", kindListType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length mapLength get mapGet set mapSet remove mapRemove contains mapHas keyAt mapKeyAt valueAt mapValAt clone mapClone drop mapDrop", kindMapType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length setLength insert setInsert remove setRemove contains setContains getAt setGetAt clone setClone drop setDrop", kindSetType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length queueLength push queuePush pop queuePop peek queuePeek clone queueClone drop queueDrop", kindQueueType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length poolLength capacity poolCapacity allocate poolAlloc get poolGet set poolSet free poolFree isLive poolIsLive drop poolDrop", kindPoolType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length sliceLength get sliceGet set sliceSet slice subSlice subSlice subSlice", kindSliceType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("isSome isSome isNone isNone unwrapOr unwrapOr okOr okOr", kindOptionType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("isOk isOk isErr isErr unwrapOr unwrapOrResult withContext withContext", kindResultType()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length bytesLength push bytesPush get bytesGet set bytesSet slice bytesSlice append bytesAppend toString bytesToString drop bytesDrop", receiverBytes()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length stringLength byteAt stringByteAt equals stringEquals slice stringSlice concat stringConcat toBytes bytesFromString asStrSlice asStrSlice", receiverString()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length strSliceLength byteAt strSliceByteAt equals strSliceEquals slice strSubSlice subSlice strSubSlice", receiverStringSlice()))
+    addMethods(edit lexer, edit methods, BuiltinTrait("length arrayLength get arrayGet set arraySet slice asSlice asSlice asSlice", kindArrayType()))
+    return methods
+  end
+
+  -- Derives `traitMutatesHandle()` canonically from `builtin_signatures.spur` first-parameter modes.
+  private function deriveMutatingTraits(tree: SyntaxTree, items: Int, edit traits: List<Int>) effects [alloc]
+  do
+    for position in 0..childListLength(tree, items)
+      let declarationId = childAt(tree, items, position)
+      let declarationNode = nodeAt(tree, declarationId)
+      if nodeTag(declarationNode) != tagFunction()
+        continue
+      end
+      let builtin = leftOf(declarationNode) - builtinBase()
+      if builtin <= 0 or builtin > builtinCount()
+        continue
+      end
+      let parameters = partOf(tree, rightOf(declarationNode), 2)
+      if childListLength(tree, parameters) == 0
+        continue
+      end
+      let firstParameter = nodeAt(tree, childAt(tree, parameters, 0))
+      let mutatesFirst = hasFlag(firstParameter, flagEdit()) or hasFlag(firstParameter, flagTake())
+      if mutatesFirst and listGet(traits, builtin) & traitEditsReceiver() == 0
+        let updatedValue = listGet(traits, builtin) | traitMutatesHandle()
+        listSet(edit traits, builtin, updatedValue)
+      end
+    end
+  end
+
+  -- Cached Phase-1 builtin declaration offsets live in the unused header of `methods` (slots 1..15).
+  function phaseOneIgnoreResult() returns Int
+  do
+    return 1
+  end
+
+  function phaseOneMemoryFromAddress() returns Int
+  do
+    return 2
+  end
+
+  function phaseOneMemorySwap() returns Int
+  do
+    return 3
+  end
+
+  function phaseOneMemoryFree() returns Int
+  do
+    return 4
+  end
+
+  function phaseOneMemoryReallocate() returns Int
+  do
+    return 5
+  end
+
+  function phaseOneSharedNew() returns Int
+  do
+    return 6
+  end
+
+  function phaseOneMemoryRead() returns Int
+  do
+    return 7
+  end
+
+  function phaseOneMemoryAsRawPointer() returns Int
+  do
+    return 8
+  end
+
+  function phaseOneMemoryCopy() returns Int
+  do
+    return 9
+  end
+
+  -- Maps a Phase-1 builtin name to its cached declaration offset slot, or 0.
+  private function phaseOneSlot(name: String) returns Int
+  do
+    if name == "ignoreResult"
+      return phaseOneIgnoreResult()
+    end
+    if name == "memoryFromAddress"
+      return phaseOneMemoryFromAddress()
+    end
+    if name == "memorySwap"
+      return phaseOneMemorySwap()
+    end
+    if name == "memoryFree"
+      return phaseOneMemoryFree()
+    end
+    if name == "memoryReallocate"
+      return phaseOneMemoryReallocate()
+    end
+    if name == "sharedNew"
+      return phaseOneSharedNew()
+    end
+    if name == "memoryRead"
+      return phaseOneMemoryRead()
+    end
+    if name == "memoryAsRawPtr"
+      return phaseOneMemoryAsRawPointer()
+    end
+    if name == "memoryCopy"
+      return phaseOneMemoryCopy()
+    end
+    return 0
+  end
+
+  private record PhaseOneScan
+    tree: SyntaxTree
+    names: PairTable
+    items: Int
+  end
+
+  -- Records declaration offsets of Phase-1 builtins relative to `firstDeclaration`.
+  private function recordPhaseOneOffsets(scan: PhaseOneScan, edit methods: List<Int>) effects [alloc]
+  do
+    var declarationOffset = 0
+    for position in 0..childListLength(scan.tree, scan.items)
+      let declarationNode = nodeAt(scan.tree, childAt(scan.tree, scan.items, position))
+      let tag = nodeTag(declarationNode)
+      if tag == tagNamespace() or tag == tagUse() or tag == tagTest()
+        continue
+      end
+      if tag == tagFunction() and declarationOffset >= builtinCount()
+        let slot = phaseOneSlot(symbolText(scan.names, leftOf(declarationNode)))
+        if slot != 0
+          listSet(edit methods, slot, declarationOffset)
+        end
+      end
+      declarationOffset = declarationOffset + 1
+    end
+  end
+
+  -- Declaration row of a cached Phase-1 builtin, or 0 when absent.
+  function phaseOneDeclaration(catalog: BuiltinCatalog, slot: Int) returns Int
+  do
+    if catalog.firstDeclaration == 0 or listLength(catalog.methods) < 16
+      return 0
+    end
+    let offset = listGet(catalog.methods, slot)
+    if offset == 0
+      return 0
+    end
+    return catalog.firstDeclaration + offset
+  end
+
+  -- Parses the signatures as one more file, behind those of the program.
+  function readCatalog(edit parser: FlatParser) returns BuiltinCatalog effects [alloc]
+  do
+    let descriptors = builtinDescriptors()
+    var traits = zeroSlots(builtinCount() + 1)
+    var families = zeroSlots(builtinCount() + 1)
+    var runtimeSymbols: List<String> = listNew()
+    listPush(edit runtimeSymbols, "")
+    for index in 0..listLength(descriptors)
+      let descriptor = listGet(descriptors, index)
+      listSet(edit traits, index + 1, descriptor.traitMask)
+      listSet(edit families, index + 1, descriptor.containerKind)
+      listPush(edit runtimeSymbols, descriptor.runtimeSymbol)
+    end
+    var methods = builtinMethods(edit parser.lexer)
+    let syntax = parseFile(edit parser, builtinSource() + "\n" + frontend::flat_check::gpu_types::gpuBuiltinSource(), 0)
+    deriveMutatingTraits(parser.tree, syntax.items, edit traits)
+    recordPhaseOneOffsets(PhaseOneScan(parser.tree, parser.lexer.names, syntax.items), edit methods)
+    return BuiltinCatalog(traits, families, runtimeSymbols, methods, 0)
+  end
+
+  function builtinHas(catalog: BuiltinCatalog, builtin: Int, trait: Int) returns Bool
+  do
+    if builtin <= 0 or builtin >= listLength(catalog.traits)
+      return false
+    end
+    return listGet(catalog.traits, builtin) & trait != 0
+  end
+
+  -- Fails closed (`true`) for out-of-range builtin IDs so fallibility never silently defaults to infallible.
+  function builtinIsCheckedRuntime(catalog: BuiltinCatalog, builtin: Int) returns Bool
+  do
+    if builtin <= 0 or builtin >= listLength(catalog.traits)
+      return true
+    end
+    return listGet(catalog.traits, builtin) & traitCheckedRuntime() != 0
+  end
+
+  -- Explicit `spur_runtime_*` runtime symbol from the single descriptor table, or `""` for non-runtime builtins.
+  function builtinRuntimeSymbol(catalog: BuiltinCatalog, builtin: Int) returns String
+  do
+    if builtin <= 0 or builtin >= listLength(catalog.runtimeSymbols)
+      return ""
+    end
+    return listGet(catalog.runtimeSymbols, builtin)
+  end
+
+  -- The container type kind that a builtin works on (`kindListType()` etc.), or 0.
+  function builtinContainerKind(catalog: BuiltinCatalog, builtin: Int) returns Int
+  do
+    if builtin <= 0 or builtin >= listLength(catalog.families)
+      return 0
+    end
+    return listGet(catalog.families, builtin)
+  end
+
+  -- The builtin that `receiver.symbol(...)` calls, or 0.
+  function methodOf(catalog: BuiltinCatalog, receiver: Int, symbol: Int) returns Int
+  do
+    let method = symbol - builtinBase()
+    if method <= 0 or method > builtinCount() + methodCount()
+      return 0
+    end
+    return listGet(catalog.methods, method * 16 + receiver)
+  end
+end

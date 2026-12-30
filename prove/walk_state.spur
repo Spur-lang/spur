@@ -1,0 +1,366 @@
+namespace prove.walk_state
+  use types::fir
+
+  use util::text
+
+  use pkg::proofs
+
+  use ir::mir_util
+
+  use prove::terms
+
+  use prove::atoms
+
+  use prove::formula
+
+  use prove::entail
+
+  use prove::symbolic
+
+  record ScopeNode
+    parent: Int
+    variable: Int
+    value: SymbolicValue
+  end
+
+  -- A site is proved only if some path reached it and every visit held.
+  choice SiteState
+    SiteUnvisited
+    SiteHeld
+    SiteOpen
+  end
+
+  record Walker
+    table: TermTable
+    functions: MirNameIndex<FirFunction>
+    scopes: List<ScopeNode>
+    sites: List<SiteState>
+    witnesses: List<List<String>>
+    exactHits: List<Bool>
+    hintHits: List<Bool>
+    savedProofs: ProofsFile
+    proofDependenciesHash: String
+    owner: String
+    active: List<String>
+    isRecording: Bool
+    inlineDepth: Int
+    remaining: Int
+    problem: String
+  end
+
+  -- Position on one path: visible bindings and what is known there.
+  record Frame
+    scope: Int
+    facts: PathFacts
+  end
+
+  record WalkSubject
+    owner: String
+    siteCount: Int
+  end
+
+  function newWalker(functions: MirNameIndex<FirFunction>, subject: WalkSubject, inlineDepth: Int) returns Walker
+    effects [alloc]
+  do
+    var sites: List<SiteState> = listNew()
+    var witnesses: List<List<String>> = listNew()
+    var exactHits: List<Bool> = listNew()
+    var hintHits: List<Bool> = listNew()
+    for index in 0..subject.siteCount
+      listPush(edit sites, SiteUnvisited)
+      let emptySteps: List<String> = listNew()
+      listPush(edit witnesses, emptySteps)
+      listPush(edit exactHits, false)
+      listPush(edit hintHits, false)
+    end
+    return Walker(newTermTable(), functions, listNew(), sites, witnesses, exactHits, hintHits, emptyProofsFile(), "", subject.owner, listNew(), true, inlineDepth, 60000, "")
+  end
+
+  function attachSavedProofs(edit walker: Walker, savedProofs: ProofsFile, dependenciesHash: String)
+  do
+    walker.savedProofs = savedProofs
+    walker.proofDependenciesHash = dependenciesHash
+  end
+
+  -- One problem voids the whole walk: a skipped path could hide a failure.
+  function giveUp(edit walker: Walker, reason: String)
+  do
+    if walker.problem == ""
+      walker.problem = reason
+    end
+    walker.remaining = 0
+  end
+
+  function isStopped(walker: Walker) returns Bool
+  do
+    return walker.remaining <= 0
+  end
+
+  function spend(edit walker: Walker)
+  do
+    walker.remaining = walker.remaining - 1
+    if walker.remaining <= 0
+      giveUp(edit walker, "path budget exhausted")
+    end
+  end
+
+  function bindVariable(edit walker: Walker, scope: Int, binding: BoundValue) returns Int effects [alloc]
+  do
+    let value = typedValue(edit walker.table, binding.value, binding.target.valueType)
+    listPush(edit walker.scopes, ScopeNode(scope, binding.target.variableId as Int, value))
+    return listLength(walker.scopes) - 1
+  end
+
+  record BoundValue
+    target: FirBinding
+    value: SymbolicValue
+  end
+
+  function readScope(edit walker: Walker, scope: Int, variable: Int) returns SymbolicValue effects [alloc]
+  do
+    var cursor = scope
+    while cursor >= 0
+      let node = listGet(walker.scopes, cursor)
+      if node.variable == variable
+        return node.value
+      end
+      cursor = node.parent
+    end
+    giveUp(edit walker, "unbound variable")
+    return SymbolicUnit
+  end
+
+  private function markSite(edit walker: Walker, site: UInt32, holds: Bool) effects [alloc]
+  do
+    let index = site as Int
+    if not walker.isRecording or index >= listLength(walker.sites)
+      return
+    end
+    if not holds
+      listSet(edit walker.sites, index, SiteOpen)
+    else if listGet(walker.sites, index) == SiteUnvisited
+      listSet(edit walker.sites, index, SiteHeld)
+    end
+  end
+
+  private function recordWitnessSteps(edit walker: Walker, siteIndex: Int, steps: List<String>) effects [alloc]
+  do
+    if walker.isRecording and siteIndex < listLength(walker.witnesses) and listLength(steps) > 0
+      if listLength(listGet(walker.witnesses, siteIndex)) == 0
+        listSet(edit walker.witnesses, siteIndex, listClone(steps))
+      end
+    end
+  end
+
+  private function tryReplaySavedSteps(edit walker: Walker, site: UInt32, outcome: Outcome) returns Bool effects [alloc]
+  do
+    let siteIndex = site as Int
+    if not walker.isRecording or walker.owner == "" or siteIndex >= listLength(walker.sites)
+      return false
+    end
+    let obligationId = walker.owner + "#s" + integerText(siteIndex)
+    match lookupProofEntry(walker.savedProofs, obligationId)
+      case None
+        return false
+      case Some(saved)
+        if listLength(saved.steps) == 0
+          return false
+        end
+        let formula = asFormula(edit walker.table, outcome.value)
+        let isFresh = saved.version >= walker.savedProofs.minimumAcceptedVersion and saved.dependenciesHash == walker.proofDependenciesHash
+        if verifyFormulaSteps(FormulaCheck(walker.table, outcome.facts, formula), saved.steps)
+          markSite(edit walker, site, true)
+          recordWitnessSteps(edit walker, siteIndex, saved.steps)
+          if isFresh
+            listSet(edit walker.exactHits, siteIndex, true)
+          else
+            listSet(edit walker.hintHits, siteIndex, true)
+          end
+          return true
+        end
+        return false
+    end
+  end
+
+  -- Outcomes of a checked condition: note the site, then go on as if it held.
+  -- A trap ends the path otherwise, so the assumption is sound even at an open
+  -- site. A condition known to be false leaves no path.
+  function checkOutcomes(edit walker: Walker, site: UInt32, conditions: List<Outcome>) returns List<PathFacts>
+    effects [alloc]
+  do
+    var survivors: List<PathFacts> = listNew()
+    for index in 0..listLength(conditions)
+      let outcome = listGet(conditions, index)
+      let formula = asFormula(edit walker.table, outcome.value)
+      if tryReplaySavedSteps(edit walker, site, outcome)
+        listPush(edit survivors, assume(edit walker.table, outcome.facts, formula))
+        continue
+      end
+      let result = decideWithWitness(edit walker.table, outcome.facts, formula)
+      markSite(edit walker, site, result.decision == DecisionHolds)
+      if result.decision == DecisionHolds
+        recordWitnessSteps(edit walker, site as Int, result.witnessSteps)
+      end
+      if result.decision != DecisionFails
+        listPush(edit survivors, assume(edit walker.table, outcome.facts, formula))
+      end
+    end
+    return survivors
+  end
+
+  -- Preserve path facts without assuming a callee contract check held.
+  function unassumedPaths(conditions: List<Outcome>) returns List<PathFacts> effects [alloc]
+  do
+    var survivors: List<PathFacts> = listNew()
+    for index in 0..listLength(conditions)
+      listPush(edit survivors, listGet(conditions, index).facts)
+    end
+    return survivors
+  end
+
+  -- Paths on which `conditions` is true. Nothing is recorded.
+  function assumedPaths(edit walker: Walker, conditions: List<Outcome>) returns List<PathFacts> effects [alloc]
+  do
+    var survivors: List<PathFacts> = listNew()
+    for index in 0..listLength(conditions)
+      let outcome = listGet(conditions, index)
+      let formula = asFormula(edit walker.table, outcome.value)
+      if decide(edit walker.table, outcome.facts, formula) != DecisionFails
+        listPush(edit survivors, assume(edit walker.table, outcome.facts, formula))
+      end
+    end
+    return survivors
+  end
+
+  function appendOutcomes(edit target: List<Outcome>, incoming: List<Outcome>) effects [alloc]
+  do
+    for index in 0..listLength(incoming)
+      listPush(edit target, listGet(incoming, index))
+    end
+  end
+
+  -- Smallest range holding `terms` on every path, on a fresh atom.
+  private function hullValue(edit table: TermTable, group: List<Outcome>, base: PathFacts) returns Outcome effects [alloc]
+  do
+    let terms = atomLinear(freshAtom(edit table))
+    var facts = base
+    var lower = noBound()
+    var upper = noBound()
+    for index in 0..listLength(group)
+      let outcome = listGet(group, index)
+      let current = asInteger(edit table, outcome.value, FirInt128)
+      let smallest = intervalLower(table, outcome.facts, current)
+      let largest = intervalUpper(table, outcome.facts, current)
+      if index == 0
+        lower = smallest
+        upper = largest
+      else
+        lower = Bound(lower.isKnown and smallest.isKnown, min(lower.value, smallest.value))
+        upper = Bound(upper.isKnown and largest.isKnown, max(upper.value, largest.value))
+      end
+    end
+    if lower.isKnown
+      facts = assume(edit table, facts, atMost(constantLinear(lower.value), terms))
+    end
+    if upper.isKnown
+      facts = assume(edit table, facts, atMost(terms, constantLinear(upper.value)))
+    end
+    return valueOutcome(SymbolicInteger(terms), facts)
+  end
+
+  private function allSame(group: List<Outcome>) returns Bool effects [alloc]
+  do
+    let first = listGet(group, 0).value
+    if not hasExactText(first)
+      return false
+    end
+    let text = valueText(first)
+    for index in 1..listLength(group)
+      let value = listGet(group, index).value
+      if not hasExactText(value) or valueText(value) != text
+        return false
+      end
+    end
+    return true
+  end
+
+  private function tupleWidth(group: List<Outcome>) returns Int
+  do
+    var width = -1
+    for index in 0..listLength(group)
+      match listGet(group, index).value
+        case SymbolicTuple(elements)
+          if index > 0 and listLength(elements) != width
+            return -1
+          end
+          width = listLength(elements)
+        else
+          return -1
+      end
+    end
+    return width
+  end
+
+  private function allIntegers(group: List<Outcome>) returns Bool
+  do
+    for index in 0..listLength(group)
+      match listGet(group, index).value
+        case SymbolicInteger(_)
+        else
+          return false
+      end
+    end
+    return true
+  end
+
+  -- One outcome that covers the group. Facts learned inside a branch are gone.
+  function mergedOutcome(edit table: TermTable, group: List<Outcome>, base: PathFacts) returns Outcome effects [alloc]
+  do
+    if allSame(group)
+      return valueOutcome(listGet(group, 0).value, base)
+    end
+    if allIntegers(group)
+      return hullValue(edit table, group, base)
+    end
+    let width = tupleWidth(group)
+    if width < 0
+      return valueOutcome(freshValue(edit table), base)
+    end
+    var facts = base
+    var elements: List<SymbolicValue> = listNew()
+    for slot in 0..width
+      var column: List<Outcome> = listNew()
+      for index in 0..listLength(group)
+        let outcome = listGet(group, index)
+        listPush(edit column, valueOutcome(listGet(tupleParts(edit table, outcome.value, width), slot), outcome.facts))
+      end
+      let merged = mergedOutcome(edit table, column, facts)
+      facts = merged.facts
+      listPush(edit elements, merged.value)
+    end
+    return valueOutcome(SymbolicTuple(elements), facts)
+  end
+
+  -- Joins the fall-through paths once there are too many. Exits stay apart.
+  function limitedOutcomes(edit walker: Walker, outcomes: List<Outcome>, base: PathFacts) returns List<Outcome>
+    effects [alloc]
+  do
+    if listLength(outcomes) <= 40
+      return outcomes
+    end
+    var group: List<Outcome> = listNew()
+    var result: List<Outcome> = listNew()
+    for index in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, index)
+      if outcome.signal == FlowValue
+        listPush(edit group, outcome)
+      else
+        listPush(edit result, outcome)
+      end
+    end
+    if listLength(group) > 0
+      listPush(edit result, mergedOutcome(edit walker.table, group, base))
+    end
+    return result
+  end
+end

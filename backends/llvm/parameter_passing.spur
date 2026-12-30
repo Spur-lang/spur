@@ -1,0 +1,252 @@
+namespace backends.llvm.builder
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  -- Small `Result` choices (<= 16 bytes on 64-bit: 8-byte tag-only or 16-byte tag+word)
+  -- pass and return directly in scalar/register-pair form rather than nested `[1 x i64]` arrays.
+  function smallResultPassedType(choiceKind: MirChoiceKind, storage: String) returns String
+  do
+    if choiceKind != MirChoiceResult
+      return storage
+    end
+    if storage == "{ i64 }"
+      return "i64"
+    end
+    if storage == "{ i64, [1 x i64] }"
+      return "{ i64, i64 }"
+    end
+    return storage
+  end
+
+  -- The type that a parameter or result has in definitions, prototypes and calls: the layout of
+  -- `llvmType` without its names. The linker merges named types of one layout when it brings objects
+  -- together, and LLVM never inlines a call whose type differs from that of the function.
+  -- @sace-calls passedRecord, smallResultPassedType
+  function passedType(module: LlvmIndex, valueType: MirType) returns String effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(name)
+        return match indexedName(module.records, name)
+          case Some(item)
+            passedRecord(module, item)
+          case None
+            llvmType(valueType)
+        end
+      case MirTypeChoice(name)
+        return match indexedName(module.choiceStorage, name)
+          case Some(storage)
+            let kind = match indexedName(module.choices, name)
+              case Some(declaration)
+                declaration.choiceKind
+              case None
+                MirChoiceUser
+            end
+            smallResultPassedType(kind, storage)
+          case None
+            llvmType(valueType)
+        end
+      case MirTypeArray(element, length)
+        return "[" + integerText(length as Int) + " x " + passedType(module, unbox(element)) + "]"
+      case MirTypeSecret(inner)
+        return passedType(module, unbox(inner))
+      else
+        return llvmTypeForModule(module, valueType)
+    end
+  end
+
+  private function passedRecord(module: LlvmIndex, item: MirRecordDeclaration) returns String effects [alloc]
+  do
+    var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
+    let physical = recordPhysicalLayoutForBits(edit layouts, item, module.pointerBits)
+    var parts: List<String> = listNew()
+    var cursor = physical.fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if field.padBefore > 0
+            listPush(edit parts, "[" + integerText(field.padBefore) + " x i8]")
+          end
+          listPush(edit parts, passedType(module, field.valueType))
+          cursor = unbox(tail)
+      end
+    end
+    if physical.tailPad > 0
+      listPush(edit parts, "[" + integerText(physical.tailPad) + " x i8]")
+    end
+    return "{ " + joinText(parts, ", ") + " }"
+  end
+
+  record TypeChange
+    before: String
+    after: String
+  end
+
+  -- Pure SSA conversion between a small-Result register representation (`i64` or `{ i64, i64 }`)
+  -- and its named choice type (`%spur_chc_*`), avoiding any stack `alloca` spill at the call site.
+  private function respelledSmallChoice(edit builder: LlvmBuilder, operand: String, change: TypeChange) returns String
+    effects [alloc]
+  do
+    if change.before == "{ i64, i64 }" and startsWith(change.after, "%spur_chc_")
+      let tag = registerValue(edit builder, "extractvalue { i64, i64 } " + operand + ", 0")
+      let payload = registerValue(edit builder, "extractvalue { i64, i64 } " + operand + ", 1")
+      let withTag = registerValue(edit builder, "insertvalue " + change.after + " undef, i64 " + tag + ", 0")
+      return registerValue(edit builder, "insertvalue " + change.after + " " + withTag + ", i64 " + payload + ", 1, 0")
+    end
+    if startsWith(change.before, "%spur_chc_") and change.after == "{ i64, i64 }"
+      let tag = registerValue(edit builder, "extractvalue " + change.before + " " + operand + ", 0")
+      let payload = registerValue(edit builder, "extractvalue " + change.before + " " + operand + ", 1, 0")
+      let withTag = registerValue(edit builder, "insertvalue { i64, i64 } undef, i64 " + tag + ", 0")
+      return registerValue(edit builder, "insertvalue { i64, i64 } " + withTag + ", i64 " + payload + ", 1")
+    end
+    if change.before == "i64" and startsWith(change.after, "%spur_chc_")
+      return registerValue(edit builder, "insertvalue " + change.after + " undef, i64 " + operand + ", 0")
+    end
+    if startsWith(change.before, "%spur_chc_") and change.after == "i64"
+      return registerValue(edit builder, "extractvalue " + change.before + " " + operand + ", 0")
+    end
+    return ""
+  end
+
+  -- LLVM has no cast between two spellings of one layout. The optimizer removes the slot.
+  -- @sace-calls respelledSmallChoice
+  private function respelled(edit builder: LlvmBuilder, operand: String, change: TypeChange) returns String effects [alloc]
+  do
+    if change.before == change.after
+      return operand
+    end
+    let direct = respelledSmallChoice(edit builder, operand, change)
+    if direct != ""
+      return direct
+    end
+    let slot = allocateSlot(edit builder, change.before)
+    instruction(edit builder, "store " + change.before + " " + operand + ", ptr " + slot)
+    return registerValue(edit builder, "load " + change.after + ", ptr " + slot)
+  end
+
+  -- An argument with its type, as the callee takes it.
+  -- @sace-calls respelled
+  function passedValue(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let passed = passedType(builder.module, value.valueType)
+    let spelling = llvmTypeForModule(builder.module, value.valueType)
+    return passed + " " + respelled(edit builder, value.operand, TypeChange(spelling, passed))
+  end
+
+  -- Calls a function and gives its result the type that values have within a function.
+  -- @sace-calls respelled
+  function passingCall(edit builder: LlvmBuilder, resultType: MirType, invocation: String) returns String effects [alloc]
+  do
+    let passed = passedType(builder.module, resultType)
+    let result = emitInvocation(edit builder, passed, invocation)
+    let spelling = llvmTypeForModule(builder.module, resultType)
+    return respelled(edit builder, result, TypeChange(passed, spelling))
+  end
+
+  -- Flat, transferable requests in first-use order. Zero denotes a literal,
+  -- -4 denotes a call, -6 a runtime declaration, -7 a helper for fibers, -8 one
+  -- for reads, and -1 through -3 describe
+  -- ownership hooks.
+  -- A positive dimension wraps the preceding element. All managed scalar
+  -- handles use the same i64 spelling and value hook.
+  record LlvmDemand
+    dimension: Int
+    text: String
+  end
+
+  function planHook(edit demands: List<LlvmDemand>, valueType: MirType) effects [alloc]
+  do
+    match valueType
+      case MirTypeRecord(name)
+        listPush(edit demands, LlvmDemand(-1, name))
+      case MirTypeChoice(name)
+        listPush(edit demands, LlvmDemand(-2, name))
+      case MirTypeArray(element, length)
+        planHook(edit demands, unbox(element))
+        listPush(edit demands, LlvmDemand(length as Int, ""))
+      case MirTypeSecret(inner)
+        let unwrapped = unbox(inner)
+        if unwrapped == MirTypeBytes
+          listPush(edit demands, LlvmDemand(-5, "bytes"))
+        else if unwrapped == MirTypeString
+          listPush(edit demands, LlvmDemand(-5, "str"))
+        else
+          match unwrapped
+            case MirTypeOwn(_)
+              listPush(edit demands, LlvmDemand(-5, "own"))
+            else
+              planHook(edit demands, unwrapped)
+          end
+        end
+      else
+        listPush(edit demands, LlvmDemand(-3, ""))
+    end
+  end
+
+  function indexedBuilder(lookup: LlvmIndex, declarations: String) returns LlvmBuilder effects [alloc]
+  do
+    return LlvmBuilder(lookup, declarations, "void", bytesNew(), false, listNew(), bytesNew(), bytesNew(), 0, false, listNew(), listNew(), listNew(), listNew(), false, listNew(), util::text_index::newTextIndex(), util::text_index::newTextIndex(), false, false, false, false, false, listNew(), ir::cow_values::emptyUniqueFreshSet(), backends::llvm::debug_metadata::emptyDebugState())
+  end
+
+  -- Stage 0's fixed manifest omits this helper. Only a module that calls it
+  -- declares it, so every other module keeps the same text.
+  function requestDeclaration(edit builder: LlvmBuilder, signature: String) effects [alloc]
+  do
+    if builder.planning
+      listPush(edit builder.demands, LlvmDemand(-6, signature))
+    else if util::text_index::indexFirstText(edit builder.callees, signature, 0) < 0
+      appendLlvmText(edit builder.globals, "declare " + signature + "\n")
+    end
+  end
+
+  function replayDemands(edit builder: LlvmBuilder, demands: List<LlvmDemand>) effects [alloc]
+  do
+    var element = MirTypeString
+    for index in 0..listLength(demands)
+      let demand = listGet(demands, index)
+      if demand.dimension == -4
+        let _ = util::text_index::indexFirstText(edit builder.callees, demand.text, 0)
+        continue
+      else if demand.dimension == -6
+        requestDeclaration(edit builder, demand.text)
+        continue
+      else if demand.dimension == -7
+        backends::llvm::runtime_scopes::requestFiberHelper(edit builder, demand.text)
+        continue
+      else if demand.dimension == -8
+        backends::llvm::element_reads::requestReadHelper(edit builder, demand.text)
+        continue
+      else if demand.dimension == -9
+        backends::llvm::raw_ptr_lowering::requestContextSwitchHelper(edit builder)
+        continue
+      else if demand.dimension == 0
+        let _ = backends::llvm::storage::literalGlobal(edit builder, demand.text, false)
+        continue
+      else if demand.dimension == -1
+        element = MirTypeRecord(demand.text)
+      else if demand.dimension == -2
+        element = MirTypeChoice(demand.text)
+      else if demand.dimension == -3
+        element = MirTypeString
+      else if demand.dimension == -5
+        if demand.text == "bytes"
+          element = MirTypeSecret(own(MirTypeBytes))
+        else if demand.text == "str"
+          element = MirTypeSecret(own(MirTypeString))
+        else
+          element = MirTypeSecret(own(MirTypeOwn(own(MirTypeInteger(MirInt64)))))
+        end
+      else
+        element = MirTypeArray(own(element), demand.dimension as UInt32)
+      end
+      let _ = backends::llvm::storage::valueHooks(edit builder, element)
+    end
+  end
+end

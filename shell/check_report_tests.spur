@@ -1,0 +1,143 @@
+namespace shell.check_report_tests
+  use util::text
+
+  use diag::render
+
+  use pkg::json_tree
+
+  use pkg::unsafe_audit
+
+  use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  use prove::ledger
+
+  use shell::check_report
+
+  use shell::cli_args
+
+  use shell::main
+
+  use shell::outcome
+
+  private function demoFiles() returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", "namespace demo\n  function echo(value: Int) returns Int\n    requires value >= 0\n    ensures result >= 0\n  do\n    return value\n  end\n\n  function square(value: Int16) returns Int\n    ensures (result + value as Int) % 2 == 0\n  do\n    return value as Int * value as Int\n  end\nend\n"))
+    return files
+  end
+
+  test "check --coverage reports obligations, symbols and top blockers" effects [alloc]
+  do
+    let outcome = executeShellCommand(words("check --coverage demo.spur"), demoFiles())
+    assertEq(outcome.exitCode, 0)
+    let text = joinText(outcome.outputLines, "\n")
+    assert(containsText(text, "coverage: "))
+    assert(containsText(text, "symbols: 2 total"))
+    assert(containsText(text, "top blockers:"))
+    let structured = executeShellCommand(words("check --coverage --json demo.spur"), demoFiles())
+    assertEq(structured.exitCode, 0)
+    assert(isNone(parseJsonDoc(joinText(structured.outputLines, "\n"), 0).error))
+    assert(containsText(joinText(structured.outputLines, "\n"), "\"top_blockers\":["))
+    assertEq(executeShellCommand(words("run --coverage demo.spur"), demoFiles()).exitCode, 2)
+  end
+
+  test "check --discarded displays retained checks from files or saved ledger" effects [alloc]
+  do
+    let direct = executeShellCommand(words("check --discarded demo.spur"), demoFiles())
+    assertEq(direct.exitCode, 0)
+    let text = joinText(direct.outputLines, "\n")
+    assert(containsText(text, "demo::square"))
+    assert(containsText(text, "discarded: "))
+    let jsonlOutcome = executeShellCommand(words("check --discarded --json demo.spur"), demoFiles())
+    assertEq(jsonlOutcome.exitCode, 0)
+    let jsonl = joinText(jsonlOutcome.outputLines, "\n") + "\n"
+    assert(containsText(jsonl, "\"affected_checks\":"))
+    var savedFiles: List<SourceFile> = listNew()
+    listPush(edit savedFiles, SourceFile(proofLogPath(), jsonl))
+    let fromLedger = executeShellCommand(words("check --discarded"), savedFiles)
+    assertEq(fromLedger.exitCode, 0)
+    assertEq(joinText(fromLedger.outputLines, "\n"), text)
+    assertEq(executeShellCommand(words("check --discarded"), listNew()).exitCode, 1)
+  end
+
+  test "check --audit, --write-lock, and plain check enforce spur.toml policy and lockfile hashes" effects [alloc]
+  do
+    let mmioSource = "namespace board.mmio\n  unsafe function readRegister(value: Int) returns Int\n  do\n    -- Register read verified by board:manifest\n    unsafe do\n      unsafeAssume(value >= 0)\n    end\n    return value\n  end\n\n  function bareUnsafe(value: Int) returns Int\n  do\n    unsafe do\n      unsafeAssume(value >= 0)\n    end\n    return value\n  end\nend\n"
+    let helperSource = "namespace board.mmio\n  function helper(value: Int) returns Int\n  do\n    return value + 1\n  end\nend\n"
+    let rogueSource = "namespace rogue.dep\n  unsafe function sneak(value: Int) returns Int\n  do\n    return value\n  end\nend\n"
+    let tomlText = "[unsafe]\ndefault = \"forbid\"\nallow = [\"board.mmio\"]\n"
+
+    -- M3: missing spur.lock fails closed in both plain check and check --audit
+    var unlockedFiles: List<SourceFile> = listNew()
+    listPush(edit unlockedFiles, SourceFile("spur.toml", tomlText))
+    listPush(edit unlockedFiles, SourceFile("mmio.spur", mmioSource))
+    listPush(edit unlockedFiles, SourceFile("mmio_helper.spur", helperSource))
+    let unlockedPlain = executeShellCommand(words("check mmio.spur mmio_helper.spur"), unlockedFiles)
+    assertEq(unlockedPlain.exitCode, 1)
+    assert(containsText(joinText(unlockedPlain.errorLines, "\n"), "not pinned in spur.lock"))
+
+    -- M2: check --audit --write-lock generates spur.lock [unsafe_hashes]
+    let parsedWrite = match parseCommandLine(words("check --audit --write-lock mmio.spur mmio_helper.spur"))
+      case Ok(command)
+        command
+      case Err(_)
+        defaultCommand()
+    end
+    var sources: List<String> = listNew()
+    listPush(edit sources, mmioSource)
+    listPush(edit sources, helperSource)
+    let writeResult = executeCheckAudit(parsedWrite, sources, unlockedFiles)
+    assertEq(writeResult.outcome.exitCode, 0)
+    let lockText = unwrapOr(writeResult.lockfileContent, "")
+    assert(containsText(lockText, "[unsafe_hashes]"))
+    assert(containsText(lockText, "\"board.mmio\" = \"sha256:"))
+
+    var approvedFiles: List<SourceFile> = listNew()
+    listPush(edit approvedFiles, SourceFile("spur.toml", tomlText))
+    listPush(edit approvedFiles, SourceFile("spur.lock", lockText))
+    listPush(edit approvedFiles, SourceFile("mmio.spur", mmioSource))
+    listPush(edit approvedFiles, SourceFile("mmio_helper.spur", helperSource))
+
+    -- C6: plain check passes once spur.lock matches
+    assertEq(executeShellCommand(words("check mmio.spur mmio_helper.spur"), approvedFiles).exitCode, 0)
+
+    let clean = executeShellCommand(words("check --audit mmio.spur mmio_helper.spur"), approvedFiles)
+    assertEq(clean.exitCode, 0)
+    let cleanText = joinText(clean.outputLines, "\n")
+    assert(containsText(cleanText, "unsafe namespaces:"))
+    assert(containsText(cleanText, "board.mmio"))
+    assert(containsText(cleanText, "sha256:"))
+    assert(containsText(cleanText, "[PUBLIC UNSAFE FUNCTION]"))
+    assert(containsText(cleanText, "safety: Register read verified by board:manifest"))
+    assert(containsText(cleanText, "hint: add a safety comment directly above `unsafe do`"))
+    assert(containsText(cleanText, "[unsafeAssume]"))
+
+    -- C6: plain check catches hash drift when spur.toml exists
+    var driftedFiles: List<SourceFile> = listNew()
+    listPush(edit driftedFiles, SourceFile("spur.toml", tomlText))
+    listPush(edit driftedFiles, SourceFile("spur.lock", lockText))
+    listPush(edit driftedFiles, SourceFile("mmio.spur", mmioSource))
+    listPush(edit driftedFiles, SourceFile("mmio_helper.spur", "namespace board.mmio\n  function helper(value: Int) returns Int\n  do\n    return value + 2\n  end\nend\n"))
+    let driftedPlain = executeShellCommand(words("check mmio.spur mmio_helper.spur"), driftedFiles)
+    assertEq(driftedPlain.exitCode, 1)
+    assert(containsText(joinText(driftedPlain.errorLines, "\n"), "hash mismatch vs spur.lock"))
+
+    -- C6: plain check blocks unallowed transitive dependency unsafe
+    var rogueFiles: List<SourceFile> = listNew()
+    listPush(edit rogueFiles, SourceFile("spur.toml", tomlText))
+    listPush(edit rogueFiles, SourceFile("spur.lock", lockText))
+    listPush(edit rogueFiles, SourceFile("mmio.spur", mmioSource))
+    listPush(edit rogueFiles, SourceFile("mmio_helper.spur", helperSource))
+    listPush(edit rogueFiles, SourceFile("deps/rogue/lib.spur", rogueSource))
+    let blockedPlain = executeShellCommand(words("check mmio.spur mmio_helper.spur deps/rogue/lib.spur"), rogueFiles)
+    assertEq(blockedPlain.exitCode, 1)
+    let blockedText = joinText(blockedPlain.errorLines, "\n")
+    assert(containsText(blockedText, "rogue.dep"))
+    assert(containsText(blockedText, "deps/rogue/lib.spur:2"))
+
+    assertEq(executeShellCommand(words("run --audit mmio.spur"), approvedFiles).exitCode, 2)
+    assertEq(executeShellCommand(words("check --write-lock mmio.spur"), approvedFiles).exitCode, 2)
+  end
+end

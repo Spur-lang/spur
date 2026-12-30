@@ -1,0 +1,169 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use util::text
+
+  use backends::llvm::ir_emit
+
+  use backends::llvm::builder
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::emit_stmt
+
+  use kernels::effect
+
+  function readProbe(operation: MirExpression, barrier: Bool) returns String effects [alloc]
+  do
+    let source = MirExpression(MirExpressionLocal("source"), MirTypeString)
+    let copy = MirExpression(MirExpressionRuntime("spur_runtime_str_clone", llvmOne(source), false), MirTypeString)
+    let returned = MirReturn(Some(MirExpression(MirExpressionLocal("result"), operation.valueType)))
+    let cleanup = llvmPrepend(MirDrop(PlaceLocal("saved", MirTypeString)), llvmOne(returned))
+    var statements = llvmPrepend(MirLet("result", operation.valueType, operation), cleanup)
+    if barrier
+      let call = MirExpression(MirExpressionCall("mutate", MirNil), MirTypeUnit)
+      statements = llvmPrepend(MirExpressionStatement(call), statements)
+    end
+    let body = llvmPrepend(MirLet("saved", MirTypeString, copy), statements)
+    let parameters = llvmOne(MirParameter("source", MirTypeString, MirModeRead))
+    var module = probeLayouts()
+    module.externs = llvmOne(MirExtern("mutate", MirNil, MirTypeUnit, false))
+    module.functions = llvmOne(MirFunction("inspect", parameters, operation.valueType, effectSingle(EffectAllocate), body, None, mirOriginUser()))
+    let result = emitMirModuleToLlvm(module)
+    assertEq(listLength(result.errors), 0)
+    return listGet(splitText(result.llvmText, "@spur_fn_inspect("), 1)
+  end
+
+  test "LLVM borrows only an isolated snapshot with matching cleanup" effects [alloc]
+  do
+    let saved = MirExpression(MirExpressionLocal("saved"), MirTypeString)
+    let length = MirExpression(MirExpressionRuntime("spur_runtime_str_len", llvmOne(saved), false), llvmLiteral(0).valueType)
+    let direct = readProbe(length, false)
+    assert(containsText(direct, "call i64 @spur_runtime_str_len"))
+    assert(not containsText(direct, "call i64 @spur_runtime_str_clone"))
+    assert(not containsText(direct, "call i64 @spur_runtime_handle_release"))
+    let guarded = readProbe(length, true)
+    assert(containsText(guarded, "call i64 @spur_runtime_str_clone"))
+    assert(containsText(guarded, "call i64 @spur_runtime_handle_release"))
+    assert(containsText(guarded, "call i64 @spur_runtime_has_arith_error"))
+  end
+
+  test "LLVM compares literal bytes and interns immutable globals" effects [alloc]
+  do
+    let saved = MirExpression(MirExpressionLocal("saved"), MirTypeString)
+    let text = MirExpression(MirExpressionString("Int"), MirTypeString)
+    let different = MirExpression(MirExpressionBinary(MirOperatorNotEqual, own(saved), own(text)), MirTypeBool)
+    let emitted = readProbe(different, false)
+    assert(containsText(emitted, "call i64 @spur_runtime_str_eq"))
+    assert(not containsText(emitted, "@.spur_str_3_496e74"))
+    assert(containsText(emitted, "xor i1"))
+    assert(not containsText(emitted, "call i64 @spur_runtime_str_from_utf8"))
+    assert(not containsText(emitted, "call i64 @spur_runtime_str_clone"))
+    var builder = freshBuilder()
+    let first = emitOperand(edit builder, text)
+    assertEq(emitOperand(edit builder, text), first)
+    assertEq(first, "-4395513236305973687")
+    assertEq(backends::llvm::storage::literalGlobal(edit builder, "", true), "-4611686018427387904")
+    assertEq(backends::llvm::storage::literalGlobal(edit builder, "1234567", true), "-4091742134305869263")
+    assertEq(backends::llvm::storage::literalGlobal(edit builder, "é", true), "-4467570830351488573")
+    assertEq(listLength(builder.literalBlocks), 0)
+    let large = backends::llvm::storage::literalGlobal(edit builder, "12345678", true)
+    assert(containsText(large, "@.spur_blk_8_3132333435363738"))
+    assertEq(listLength(builder.literalBlocks), 1)
+    var literals = bytesNew()
+    appendLiteralTable(edit literals, builder, false)
+    assertEq(listLength(splitText(bytesToString(literals), "linkonce_odr dso_local unnamed_addr constant")), 3)
+    assertEq(bytesToString(builder.body), "")
+    let secretText = MirExpression(text.kind, MirTypeSecret(own(MirTypeString)))
+    let _ = emitOperand(edit builder, secretText)
+    assert(containsText(bytesToString(builder.body), "call i64 @spur_runtime_str_from_utf8"))
+    let source = MirExpression(MirExpressionLocal("saved"), secretText.valueType)
+    bindSlot(edit builder, "saved", "%saved")
+    let _ = util::text_index::indexFirstText(edit builder.borrowed, "saved", 2)
+    assert(trivialOperand(builder.borrowed, saved))
+    assert(not trivialOperand(builder.borrowed, source))
+    let _ = ownedExpression(edit builder, source)
+    assertEq(listLength(splitText(bytesToString(builder.body), "call i64 @spur_runtime_str_from_utf8_owned")), 3)
+
+    let protected = MirExpression(MirExpressionDeepClone(own(source)), source.valueType)
+    let cleanup = llvmOne(MirDrop(PlaceLocal("hidden", source.valueType)))
+    let bind = llvmPrepend(MirLet("hidden", source.valueType, protected), cleanup)
+    let body = llvmPrepend(MirLet("saved", MirTypeString, text), bind)
+    var staged = freshBuilder()
+    let routine = MirFunction("redacted", MirNil, MirTypeUnit, effectSingle(EffectAllocate), body, None, mirOriginUser())
+    let definition = llvmDefinition(edit staged, routine)
+    assert(not containsText(definition, first))
+    assertEq(listLength(splitText(definition, "call i64 @spur_runtime_str_from_utf8_owned")), 3)
+    assert(containsText(definition, "call void @spur_runtime_secret_scrub_str"))
+  end
+
+  test "LLVM keeps checked index faults and consuming unbox ownership" effects [alloc]
+  do
+    let saved = MirExpression(MirExpressionLocal("saved"), MirTypeString)
+    let arguments = llvmPrepend(saved, llvmOne(llvmLiteral(99)))
+    let access = MirExpression(MirExpressionRuntime("spur_runtime_str_byte_at", arguments, true), llvmLiteral(0).valueType)
+    let emitted = readProbe(access, false)
+    assert(containsText(emitted, "call i64 @spur_runtime_has_arith_error"))
+    assert(not containsText(emitted, "call i64 @spur_runtime_str_clone"))
+    let word = llvmLiteral(0).valueType
+    let boxed = MirExpression(MirExpressionLocal("box"), MirTypeOwn(own(word)))
+    let taking = MirExpression(MirExpressionUnbox(own(boxed), true), word)
+    assert(not temporaryRead(taking, "box"))
+    assert(temporaryRead(MirExpression(MirExpressionUnbox(own(boxed), false), word), "box"))
+  end
+
+  test "LLVM keeps immortal bindings out of cleanup until a write requires ownership" effects [alloc]
+  do
+    let text = MirExpression(MirExpressionString("Int"), MirTypeString)
+    let local = MirExpression(MirExpressionLocal("saved"), MirTypeString)
+    let copy = MirExpression(MirExpressionRuntime("spur_runtime_str_clone", llvmOne(local), false), MirTypeString)
+    let returned = llvmOne(MirReturn(Some(copy)))
+    let place = PlaceLocal("saved", MirTypeString)
+    let binding = MirLet("saved", MirTypeString, text)
+    let body = llvmPrepend(binding, returned)
+    var builder = freshBuilder()
+    let routine = MirFunction("immutable", MirNil, MirTypeString, effectSingle(EffectAllocate), body, None, mirOriginUser())
+    let emitted = llvmDefinition(edit builder, routine)
+    assertEq(listLength(builder.owners), 0)
+    assert(not containsText(emitted, "call i64 @spur_runtime_str_clone"))
+    assert(not containsText(emitted, "call void @__spur_drop_value"))
+    let update = MirAssign(place, text)
+    let mutableBody = llvmPrepend(binding, llvmPrepend(update, returned))
+    let mutableRoutine = MirFunction("assigned", MirNil, MirTypeString, effectSingle(EffectAllocate), mutableBody, None, mirOriginUser())
+    let changed = llvmDefinition(edit builder, mutableRoutine)
+    assertEq(listLength(builder.owners), 1)
+    assert(containsText(changed, "call i64 @spur_runtime_str_clone"))
+    assert(containsText(changed, "call void @__spur_drop_value"))
+  end
+
+  test "LLVM builds a returned variant in its result and retains a borrowed field in place" effects [alloc]
+  do
+    var module = probeLayouts()
+    let fields = llvmOne(MirField("text", MirTypeString, 0))
+    module.records = llvmOne(MirRecordDeclaration("Row", fields, 8, 8, false, false, 0))
+    let row = MirTypeRecord("Row")
+    let payload = llvmOne(MirField("row", row, 0))
+    let empty = llvmOne(MirVariantDeclaration("Empty", 0, MirNil))
+    let variants = llvmPrepend(MirVariantDeclaration("Full", 9, payload), empty)
+    module.choices = llvmOne(MirChoiceDeclaration("Item", variants, 16, 8, 1, MirChoiceUser))
+    let item = MirTypeChoice("Item")
+    let source = MirExpression(MirExpressionLocal("input"), row)
+    let initializer = llvmOne(MirFieldInitializer("row", source))
+    let full = MirExpression(MirExpressionVariant("Full", 9, initializer), item)
+    let saved = MirExpression(MirExpressionLocal("saved"), item)
+    let body = llvmPrepend(MirLet("saved", item, full), llvmOne(MirReturn(Some(saved))))
+    let parameters = llvmOne(MirParameter("input", row, MirModeRead))
+    var builder = freshBuilder()
+    let _ = setLayouts(edit builder, module)
+    let routine = MirFunction("wrap", parameters, item, effectSingle(EffectAllocate), body, None, mirOriginUser())
+    let emitted = llvmDefinition(edit builder, routine)
+    assert(containsText(emitted, "store i64 9, ptr %result"))
+    assertEq(listLength(splitText(emitted, "alloca %spur_chc_Item")), 2)
+    assert(not containsText(emitted, "alloca %spur_rec_Row"))
+    assertEq(listLength(splitText(emitted, "call void @__spur_retain_record_Row")), 2)
+    assertEq(listLength(builder.owners), 0)
+    let vacant = MirExpression(MirExpressionVariant("Empty", 0, MirNil), item)
+    let _ = expressionAddress(edit builder, vacant)
+    assertEq(listLength(builder.owners), 0)
+  end
+end

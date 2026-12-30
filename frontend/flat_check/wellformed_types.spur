@@ -1,0 +1,305 @@
+namespace frontend.flat_check.wellformed_types
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::container_slots
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_graph
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  -- Whether a written type makes sense: views stay at the top, containers hold what they can, and
+  -- the fields of generic instances are fine as well. Each type is checked once per program.
+  -- `index.memory.typeMarks` remembers types without a violation:
+  --   1 = fine inside another type; 2 = fine by itself, with all generic instances in it.
+  function isMarked(index: FlatIndex, id: Int, mark: Int) returns Bool
+  do
+    return id < listLength(index.memory.typeMarks) and listGet(index.memory.typeMarks, id) & mark != 0
+  end
+
+  function markType(edit index: FlatIndex, id: Int, mark: Int) effects [alloc]
+  do
+    while listLength(index.memory.typeMarks) <= id
+      listPush(edit index.memory.typeMarks, 0)
+    end
+    let updatedValue = listGet(index.memory.typeMarks, id) | mark
+    listSet(edit index.memory.typeMarks, id, updatedValue)
+  end
+
+  -- Why the type cannot be written in a signature, a field or a `let`, or "".
+  function typeViolation(edit index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    if isLeaf(index, id) or isMarked(index, id, 2)
+      return ""
+    end
+    let direct = nestedViolation(edit index, id, true)
+    if stringLength(direct) > 0
+      return direct
+    end
+    let reason = instanceViolation(edit index, id)
+    if stringLength(reason) == 0
+      markType(edit index, id, 2)
+    end
+    return reason
+  end
+
+  -- Types without parts: scalars, type parameters and names without type arguments.
+  function isLeaf(index: FlatIndex, id: Int) returns Bool
+  do
+    let row = typeAt(index.types, id)
+    let kind = rowKind(row)
+    return kind == kindScalarType() or kind == kindParameterType() or kind == kindNamedType() and row.second == 0
+  end
+
+  -- `atTop` allows a view.
+  function nestedViolation(edit index: FlatIndex, id: Int, atTop: Bool) returns String effects [alloc]
+  do
+    if isMarked(index, id, 1)
+      return ""
+    end
+    let holdsView = hasFact(index.types, id, factContainsBorrow())
+    if holdsView and not atTop
+      return "borrowed view `" + formatType(index.types, id) + "` cannot be nested inside another type"
+    end
+    if isLeaf(index, id)
+      return ""
+    end
+    let channelReason = channelViolation(index, id)
+    if stringLength(channelReason) > 0
+      return channelReason
+    end
+    let sharedReason = sharedGpuViolation(edit index, id)
+    if stringLength(sharedReason) > 0
+      return sharedReason
+    end
+    let mmioReason = mmioElementViolation(index, id)
+    if stringLength(mmioReason) > 0
+      return mmioReason
+    end
+    let row = typeAt(index.types, id)
+    let reason = partsViolation(edit index, row)
+    if stringLength(reason) == 0 and not holdsView
+      markType(edit index, id, 1)
+    end
+    return reason
+  end
+
+  -- `Shared<T>` allocates on the CPU heap, so it cannot store GPU resources directly or transitively.
+  function sharedGpuViolation(edit index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    let row = typeAt(index.types, id)
+    if rowKind(row) != kindNamedType() or row.second == 0 or listRest(index.types, row.second) != 0
+      return ""
+    end
+    let declared = declaredOf(index.types, id)
+    if declared.kind != frontend::flat_check::declared_kinds::declaredRecord() or pathParent(index, declared.path) != 0
+      return ""
+    end
+    let name = frontend::flat_check::notes::symbolName(index, pathSymbol(index, declared.path))
+    if name != "Shared"
+      return ""
+    end
+    let element = listItem(index.types, row.second)
+    if containsGpuResourceType(edit index, element)
+      return "`Shared` cannot store GPU resource type `" + formatType(index.types, element) + "` on the CPU heap"
+    end
+    return ""
+  end
+
+  -- Exact unpeeled check: ONLY the 8 fixed-width integer register primitives (`Int8..Int64`, `UInt8..UInt64`).
+  -- Rejects platform `Int`, nominal `unit` wrappers, `Char`, `flags`, floats, bools, and 128-bit/managed types.
+  function isConcreteMmioScalarType(id: Int) returns Bool
+  do
+    return id >= typeInt8() and id <= typeUInt64()
+  end
+
+  -- `Mmio<T>` requires a fixed-width integer hardware scalar type (`UInt8..UInt64` or `Int8..Int64`).
+  function isMmioScalarType(id: Int) returns Bool
+  do
+    if id == typeUnknown()
+      return true
+    end
+    return isConcreteMmioScalarType(id)
+  end
+
+  function mmioElementViolation(index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    let row = typeAt(index.types, id)
+    if rowKind(row) != kindNamedType() or row.second == 0 or listRest(index.types, row.second) != 0
+      return ""
+    end
+    let declared = declaredOf(index.types, id)
+    if declared.kind != frontend::flat_check::declared_kinds::declaredRecord() or pathParent(index, declared.path) != 0
+      return ""
+    end
+    let name = frontend::flat_check::notes::symbolName(index, pathSymbol(index, declared.path))
+    if name != "Mmio"
+      return ""
+    end
+    let element = listItem(index.types, row.second)
+    if not isMmioScalarType(element)
+      return "`Mmio` requires a fixed-width integer register type (Int8..Int64 or UInt8..UInt64), got `" + formatType(index.types, element) + "`"
+    end
+    return ""
+  end
+
+  -- Buffered channels drop queued values on receiver close, so v1 rejects `must` payloads.
+  function channelViolation(index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    let row = typeAt(index.types, id)
+    if rowKind(row) != kindNamedType() or row.second == 0 or listRest(index.types, row.second) != 0
+      return ""
+    end
+    let declared = declaredOf(index.types, id)
+    if declared.kind != frontend::flat_check::declared_kinds::declaredRecord()
+      return ""
+    end
+    let name = frontend::flat_check::notes::symbolName(index, pathSymbol(index, declared.path))
+    let fields = frontend::flat_check::program::storedFields(index, listGet(index.declarations, declared.declaration))
+    let isEndpoint = (name == "ChannelSender" or name == "ChannelReceiver") and fields.count == 1 and listGet(index.fields, fields.first).valueType == typeInteger()
+    let isPair = name == "ChannelPair" and fields.count == 2
+    if not isEndpoint and not isPair
+      return ""
+    end
+    let element = listItem(index.types, row.second)
+    if hasFact(index.types, element, factMust())
+      return "buffered channel `" + name + "` cannot hold linear `must` payload `" + formatType(index.types, element) + "` in v1"
+    end
+    return ""
+  end
+
+  function partsViolation(edit index: FlatIndex, row: TypeRow) returns String effects [alloc]
+  do
+    let kind = rowKind(row)
+    if kind == kindNamedType()
+      return listViolation(edit index, row.second)
+    end
+    if kind == kindFunctionType()
+      return signatureViolation(edit index, row)
+    end
+    if kind == kindMapType()
+      let key = slotViolation(edit index, SlotUse(kind, row.first, true))
+      if stringLength(key) > 0
+        return key
+      end
+      let stored = slotViolation(edit index, SlotUse(kind, row.second, false))
+      if stringLength(stored) > 0
+        return stored
+      end
+    end
+    if kind == kindOwnType() and containsGpuResourceType(edit index, row.first)
+      return "`Own` cannot box GPU resource type `" + formatType(index.types, row.first) + "` on the CPU heap"
+    end
+    if kind == kindSliceType() or kind >= kindListType() and kind <= kindIdType()
+      let element = slotViolation(edit index, SlotUse(kind, row.first, kind == kindSetType()))
+      if stringLength(element) > 0
+        return element
+      end
+    end
+    let first = nestedViolation(edit index, row.first, false)
+    if stringLength(first) > 0 or kind != kindMapType() and kind != kindResultType()
+      return first
+    end
+    return nestedViolation(edit index, row.second, false)
+  end
+
+  function listViolation(edit index: FlatIndex, list: Int) returns String effects [alloc]
+  do
+    var rest = list
+    while rest != 0
+      let item = listItem(index.types, rest)
+      let reason = nestedViolation(edit index, item, false)
+      if stringLength(reason) > 0
+        return reason
+      end
+      rest = listRest(index.types, rest)
+    end
+    return ""
+  end
+
+  function signatureViolation(edit index: FlatIndex, row: TypeRow) returns String effects [alloc]
+  do
+    var rest = row.first
+    while rest != 0
+      let item = listItem(index.types, rest)
+      let valueType = item >> 2
+      if item == typeScope() << 2 | 1
+        rest = listRest(index.types, rest)
+        continue
+      end
+      if item & 3 != 0 and hasFact(index.types, valueType, factContainsBorrow())
+        return "borrowed view `" + formatType(index.types, valueType) + "` can only be a `read` parameter"
+      end
+      let reason = nestedViolation(edit index, valueType, true)
+      if stringLength(reason) > 0
+        return reason
+      end
+      rest = listRest(index.types, rest)
+    end
+    return nestedViolation(edit index, row.second, false)
+  end
+
+  -- Looks for a violation in the fields of every generic instance that `id` mentions.
+  function instanceViolation(edit index: FlatIndex, id: Int) returns String effects [alloc]
+  do
+    var walk = walkFrom(index.types, id)
+    while walk.steps < 1024
+      let current = nextType(edit walk)
+      if current < 0
+        break
+      end
+      if isLeaf(index, current) or isMarked(index, current, 2)
+        continue
+      end
+      let row = typeAt(index.types, current)
+      if rowKind(row) == kindFunctionType()
+        pushType(edit walk.stack, row.second)
+        pushListed(index, TypeItems(row.first, 2), edit walk.stack)
+      else if rowKind(row) != kindNamedType()
+        pushContained(edit index, current, edit walk.stack)
+      else if typeDepth(index.types, current) <= walk.depthLimit and listLength(walk.visited) < 128 and not isVisited(walk, current)
+        listPush(edit walk.visited, current)
+        pushListed(index, TypeItems(row.second, 0), edit walk.stack)
+        let reason = pushCheckedFields(edit index, current, edit walk.stack)
+        if stringLength(reason) > 0
+          return "`" + formatType(index.types, current) + "` instantiates an invalid field: " + reason
+        end
+      end
+    end
+    return ""
+  end
+
+  function pushListed(index: FlatIndex, items: TypeItems, edit stack: TypeStack) effects [alloc]
+  do
+    var rest = items.list
+    while rest != 0
+      pushType(edit stack, listItem(index.types, rest) >> (items.shift & 63))
+      rest = listRest(index.types, rest)
+    end
+  end
+
+  -- The last field is looked at first.
+  function pushCheckedFields(edit index: FlatIndex, instance: Int, edit stack: TypeStack) returns String effects [alloc]
+  do
+    var fields = TypeStack(listNew(), 0)
+    pushInline(edit index, instance, edit fields)
+    var position = fields.count - 1
+    while position >= 0
+      let field = listGet(fields.items, position)
+      let reason = nestedViolation(edit index, field, false)
+      if stringLength(reason) > 0
+        return reason
+      end
+      pushType(edit stack, field)
+      position = position - 1
+    end
+    return ""
+  end
+end

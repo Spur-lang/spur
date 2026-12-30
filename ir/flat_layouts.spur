@@ -1,0 +1,318 @@
+namespace ir.flat_layouts
+  use ir::mono_layout
+
+  use ir::mono_gpu_layout
+
+  use util::text
+
+  use types::mir
+
+  use kernels::layout
+
+  use frontend::flat::ast
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  -- Declarations of records and choices in MIR, with offsets and sizes. A type that stands in another
+  -- one by value needs its layout first. One behind a box or a handle waits, since it may hold the
+  -- type around it.
+  function makeLayouts(edit state: FlatState) effects [alloc]
+  do
+    state.layouts.isBusy = true
+    var position = 0
+    while position < listLength(state.layouts.waiting)
+      let id = listGet(state.layouts.waiting, position)
+      settleLayout(edit state, id)
+      position = position + 1
+    end
+    state.layouts.waiting = listNew()
+    state.layouts.isBusy = false
+  end
+
+  private function settleLayout(edit state: FlatState, valueType: Int) effects [alloc]
+  do
+    let id = canonicalOf(state.index.types, shapeOf(state.index, valueType))
+    let row = typeAt(state.index.types, id)
+    let kind = rowKind(row)
+    if kind == kindArrayType() or kind == kindSecretType()
+      settleLayout(edit state, row.first)
+      return
+    end
+    let declared = declaredOf(state.index.types, id).kind
+    let isPayload = kind == kindOptionType() or kind == kindResultType()
+    if not isPayload and declared != declaredRecord() and declared != declaredChoice()
+      return
+    end
+    if not isPayload and isPhaseOneBuiltinNonRecord(state, id)
+      return
+    end
+    growNumbers(edit state.layouts.made, id)
+    if listGet(state.layouts.made, id) == 0
+      listSet(edit state.layouts.made, id, 1)
+      let name = layoutName(edit state, id)
+      makeLayout(edit state, id, name)
+    end
+  end
+
+  private function growNumbers(edit numbers: List<Int>, last: Int) effects [alloc]
+  do
+    for _ in listLength(numbers)..last + 1
+      listPush(edit numbers, 0)
+    end
+  end
+
+  record FlatMember
+    name: String
+    valueType: Int
+  end
+
+  record FlatVariant
+    name: String
+    members: List<FlatMember>
+  end
+
+  record PlacedMembers
+    fields: MirSeq<MirField>
+    layout: Layout
+  end
+
+  private function placeMembers(edit state: FlatState, members: List<FlatMember>) returns PlacedMembers effects [alloc]
+  do
+    var reverse: MirSeq<MirField> = MirNil
+    var prefix = Layout(0, 1)
+    for position in 0..listLength(members)
+      let member = listGet(members, position)
+      let stored = mirType(edit state, member.valueType)
+      settleLayout(edit state, member.valueType)
+      let step = recordFieldStep(prefix, mirLayout(state.layouts.known, stored))
+      reverse = MirCons(own(MirField(member.name, stored, step.offset as UInt32)), own(reverse))
+      prefix = Layout(step.nextSize, step.nextAlign)
+    end
+    return PlacedMembers(orderedMir(reverse), recordFinalize(prefix.size, prefix.align))
+  end
+
+  -- The name of a variant in MIR: with that of its choice, unless the choice is one that the program
+  -- declares without type parameters.
+  function variantLabel(owner: String, name: String) returns String effects [alloc]
+  do
+    if startsWith(owner, "__spur_")
+      return owner + "__" + encodedName(name)
+    end
+    return name
+  end
+
+  private function registerRecord(edit state: FlatState, item: MirRecordDeclaration) effects [alloc]
+  do
+    let handle = own(item)
+    indexName(edit state.layouts.known.records, item.name, handle)
+    state.layouts.records = MirCons(handle, own(state.layouts.records))
+  end
+
+  record RecordLayoutPlan
+    name: String
+    compact: Bool
+    cLayout: Bool
+    explicitAlign: Int
+  end
+
+  private function makeRecordWithPlan(edit state: FlatState, plan: RecordLayoutPlan, members: List<FlatMember>) effects [alloc]
+  do
+    let placed = placeMembers(edit state, members)
+    let requested = plan.explicitAlign as UInt64
+    let finalAlign = if requested > placed.layout.align
+      requested
+    else
+      placed.layout.align
+    end
+    let finalSize = ir::global_operations::alignUpPowerOfTwo(placed.layout.size, finalAlign)
+    let item = MirRecordDeclaration(plan.name, placed.fields, finalSize as UInt32, finalAlign as UInt32, plan.compact, plan.cLayout, plan.explicitAlign as UInt32)
+    registerRecord(edit state, item)
+  end
+
+  -- Lays out a `gpu_layout` record using portable std140/std430 field alignment rules and sets
+  -- `cLayout = true` so backends preserve source field order and explicit padding bytes.
+  private function makeGpuRecord(edit state: FlatState, plan: RecordLayoutPlan, members: List<FlatMember>) effects [alloc]
+  do
+    var reverse: MirSeq<MirField> = MirNil
+    var currentOffset = 0
+    var naturalAlign = 1
+    for position in 0..listLength(members)
+      let member = listGet(members, position)
+      let stored = mirType(edit state, member.valueType)
+      settleLayout(edit state, member.valueType)
+      let metrics = gpuTypeMetrics(state.layouts.known, stored)
+      if metrics.isValid
+        let fieldAlign = if metrics.std140Align > metrics.std430Align
+          metrics.std140Align
+        else
+          metrics.std430Align
+        end
+        let offset = gpuAlignUp(currentOffset, fieldAlign)
+        reverse = MirCons(own(MirField(member.name, stored, offset as UInt32)), own(reverse))
+        currentOffset = offset + metrics.std430Size
+        if fieldAlign > naturalAlign
+          naturalAlign = fieldAlign
+        end
+      else
+        let fallback = mirLayout(state.layouts.known, stored)
+        let fieldAlign = fallback.align as Int
+        let offset = gpuAlignUp(currentOffset, fieldAlign)
+        reverse = MirCons(own(MirField(member.name, stored, offset as UInt32)), own(reverse))
+        currentOffset = offset + fallback.size as Int
+        if fieldAlign > naturalAlign
+          naturalAlign = fieldAlign
+        end
+      end
+    end
+    let finalAlign = if plan.explicitAlign > naturalAlign
+      plan.explicitAlign
+    else
+      naturalAlign
+    end
+    let finalSize = gpuAlignUp(currentOffset, finalAlign)
+    let item = MirRecordDeclaration(plan.name, orderedMir(reverse), finalSize as UInt32, finalAlign as UInt32, false, true, plan.explicitAlign as UInt32)
+    registerRecord(edit state, item)
+  end
+
+  function makeRecord(edit state: FlatState, name: String, members: List<FlatMember>) effects [alloc]
+  do
+    makeRecordWithPlan(edit state, RecordLayoutPlan(name, false, false, 0), members)
+  end
+
+  record ChoiceLayoutPlan
+    owner: String
+    choiceKind: MirChoiceKind
+  end
+
+  function makeChoiceWithKind(edit state: FlatState, plan: ChoiceLayoutPlan, variants: List<FlatVariant>) effects [alloc]
+  do
+    var reverse: MirSeq<MirVariantDeclaration> = MirNil
+    var largest = Layout(0, 1)
+    for tag in 0..listLength(variants)
+      let variant = listGet(variants, tag)
+      let payload = placeMembers(edit state, variant.members)
+      largest.size = max(largest.size, payload.layout.size)
+      largest.align = maximumAlign(largest.align, payload.layout.align)
+      let member = MirVariantDeclaration(variantLabel(plan.owner, variant.name), tag, payload.fields)
+      reverse = MirCons(own(member), own(reverse))
+    end
+    let tagShape = tagLayout(choiceTagWidth(listLength(variants)))
+    let layout = choiceLayout(tagShape, largest)
+    let handle = own(MirChoiceDeclaration(plan.owner, orderedMir(reverse), layout.size as UInt32, layout.align as UInt32, tagShape.size as UInt32, plan.choiceKind))
+    indexName(edit state.layouts.known.choices, plan.owner, handle)
+    state.layouts.choices = MirCons(handle, own(state.layouts.choices))
+  end
+
+  function makeChoice(edit state: FlatState, owner: String, variants: List<FlatVariant>) effects [alloc]
+  do
+    makeChoiceWithKind(edit state, ChoiceLayoutPlan(owner, MirChoiceUser), variants)
+  end
+
+  -- A variant of an option or a result; without a payload if it has none or holds `Unit`.
+  private function payloadMembers(field: String, valueType: Int) returns List<FlatMember> effects [alloc]
+  do
+    var members: List<FlatMember> = listNew()
+    if valueType != 0
+      listPush(edit members, FlatMember(field, valueType))
+    end
+    return members
+  end
+
+  private function declaredMembers(edit state: FlatState, owner: Int, fields: MemberRun) returns List<FlatMember> effects [alloc]
+  do
+    var members: List<FlatMember> = listNew()
+    let isRuntime = state.request.mode == ExecutableMir
+    for field in fields.first..fields.first + fields.count
+      let fieldRow = listGet(state.index.fields, field)
+      if isRuntime and fieldRow.node != 0 and hasFlag(flatNode(state, fieldRow.node), flagGhost())
+        continue
+      end
+      let name = flatSymbol(edit state, fieldRow.symbol)
+      let valueType = memberType(edit state, owner, field)
+      listPush(edit members, FlatMember(name, valueType))
+    end
+    return members
+  end
+
+  private function makeLayout(edit state: FlatState, id: Int, name: String) effects [alloc]
+  do
+    let row = typeAt(state.index.types, id)
+    let kind = rowKind(row)
+    var variants: List<FlatVariant> = listNew()
+    if kind == kindOptionType()
+      listPush(edit variants, FlatVariant("None", listNew()))
+      listPush(edit variants, FlatVariant("Some", payloadMembers("value", row.first)))
+      makeChoiceWithKind(edit state, ChoiceLayoutPlan(name, MirChoiceOption), variants)
+      return
+    end
+    if kind == kindResultType()
+      let success = if row.first == typeUnit()
+        0
+      else
+        row.first
+      end
+      listPush(edit variants, FlatVariant("Ok", payloadMembers("value", success)))
+      listPush(edit variants, FlatVariant("Err", payloadMembers("error", row.second)))
+      makeChoiceWithKind(edit state, ChoiceLayoutPlan(name, MirChoiceResult), variants)
+      return
+    end
+    let declaration = listGet(state.index.declarations, declaredOf(state.index.types, id).declaration)
+    if declarationKind(declaration) == declaredRecord()
+      let members = declaredMembers(edit state, id, MemberRun(declaration.firstMember, declaration.memberCount))
+      let isCompact = declarationHas(declaration, declarationCompact())
+      let isCLayout = declarationHas(declaration, declarationCLayout())
+      let isGpuLayout = declaration.node != 0 and hasFlag(flatNode(state, declaration.node), flagGpuLayout())
+      let explicitAlign = explicitAlignFromHead(declaration.head)
+      if isGpuLayout
+        makeGpuRecord(edit state, RecordLayoutPlan(name, false, true, explicitAlign), members)
+      else
+        makeRecordWithPlan(edit state, RecordLayoutPlan(name, isCompact, isCLayout, explicitAlign), members)
+      end
+      return
+    end
+    for position in declaration.firstMember..declaration.firstMember + declaration.memberCount
+      let variant = listGet(state.index.variants, position)
+      let variantName = flatSymbol(edit state, variant.symbol)
+      let members = declaredMembers(edit state, id, variantFields(variant))
+      listPush(edit variants, FlatVariant(variantName, members))
+    end
+    makeChoice(edit state, name, variants)
+  end
+
+  -- Whether `fieldSymbol` is a `ghost` field of the record type `ownerType`.
+  function isGhostField(state: FlatState, ownerType: Int, fieldSymbol: Int) returns Bool
+  do
+    let declared = declaredOf(state.index.types, shapeOf(state.index, ownerType))
+    if declared.kind != declaredRecord()
+      return false
+    end
+    let row = listGet(state.index.declarations, declared.declaration)
+    for field in row.firstMember..row.firstMember + row.memberCount
+      let fieldRow = listGet(state.index.fields, field)
+      if fieldRow.symbol == fieldSymbol
+        return fieldRow.node != 0 and hasFlag(flatNode(state, fieldRow.node), flagGhost())
+      end
+    end
+    return false
+  end
+end

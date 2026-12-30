@@ -1,0 +1,419 @@
+namespace backends.llvm.llvm_tests
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::extern_functions
+
+  use ir::flat_pipeline
+
+  use ir::elide_apply
+
+  use ir::pipeline
+
+  use backends::llvm::ir_emit
+
+  use runtime::abi
+
+  function emitSourceToLlvm(source: String, shards: Int) returns String effects [alloc]
+  do
+    return emitSourceFor(source, LlvmOutput("", shards, false, false))
+  end
+
+  function emitSourceFor(source: String, output: LlvmOutput) returns String effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    let request = PipelineRequest(listNew(), capabilitiesFor(TargetLlvm), noProvedFacts())
+    match lowerFlatMir(edit program, take request)
+      case MirReady(module)
+        let emitted = emitLlvmShards(module, "", output)
+        assertEq(listLength(emitted.errors), 0)
+        return emitted.llvmText
+      else
+        assert(false)
+        return ""
+    end
+  end
+
+  test "LLVM emits C status-out-param and StrSlice ABIs for stdlib externs" effects [alloc]
+  do
+    let cryptoSource = "namespace stdlib.crypto\n" + "  extern function spur_std_crypto_random_bytes(size: Int) returns Result<Bytes, Int32> effects [alloc]\n" + "  extern function spur_std_crypto_kem_keygen(algorithm: Int) returns Result<Secret<Bytes>, Int32> effects [alloc]\n" + "  extern function c_probe_option(seed: Int) returns Option<Int> effects [ffi]\n" + "  function runCrypto() returns Int effects [alloc, ffi]\n" + "  do\n" + "    let first = spur_std_crypto_random_bytes(8)\n" + "    let second = spur_std_crypto_kem_keygen(32)\n" + "    let third = c_probe_option(5)\n" + "    let count = match first\n      case Ok(data)\n        bytesLength(data)\n      case Err(code)\n        code as Int\n    end\n" + "    let _ = match second\n      case Ok(_)\n        1\n      case Err(code)\n        code as Int\n    end\n" + "    return count + match third\n      case Some(number)\n        number\n      case None\n        0\n    end\n" + "  end\nend\n"
+    let single = emitShardedWithOrigin(cryptoSource, OriginStdlib, 1)
+    assert(containsText(single, "declare i32 @spur_std_crypto_random_bytes(i64, ptr)"))
+    assert(containsText(single, "declare i32 @spur_std_crypto_kem_keygen(i64, ptr)"))
+    assert(containsText(single, "declare i32 @c_probe_option(i64, ptr)"))
+    assert(containsText(single, "call i32 @spur_std_crypto_random_bytes(i64 %"))
+    assert(containsText(single, "call i32 @spur_std_crypto_kem_keygen(i64 %"))
+    assert(containsText(single, "call i32 @c_probe_option(i64 %"))
+    assert(containsText(single, "icmp eq i32 %"))
+    assert(containsText(single, "define internal void @__spur_drop_secret_bytes(ptr %address)"))
+    assert(containsText(single, "call void @spur_runtime_secret_scrub_bytes(i64 %handle)"))
+    assert(containsText(single, "define internal void @__spur_retain_secret_bytes(ptr %address)"))
+    let sharded = emitShardedWithOrigin(cryptoSource, OriginStdlib, 4)
+    assert(containsText(sharded, "define internal void @__spur_drop_secret_bytes(ptr %address)"))
+    assert(containsText(sharded, "declare i32 @spur_std_crypto_kem_keygen(i64, ptr)"))
+    let sqliteSource = "namespace stdlib.sqlite\n" + "  extern function spur_std_sqlite_cell_float(resultHandle: Int64, row: Int64, column: Int64) returns Result<Float64, Int32> effects [io]\n" + "  function readCell() returns Int effects [io]\n" + "  do\n" + "    return match spur_std_sqlite_cell_float(1, 0, 0)\n      case Ok(_)\n        1\n      case Err(code)\n        code as Int\n    end\n" + "  end\nend\n"
+    let sqliteIr = emitShardedWithOrigin(sqliteSource, OriginStdlib, 1)
+    assert(containsText(sqliteIr, "declare i32 @spur_std_sqlite_cell_float(i64, i64, i64, ptr)"))
+    assert(containsText(sqliteIr, "call i32 @spur_std_sqlite_cell_float(i64 %"))
+    let logSource = "namespace stdlib.log\n" + "  extern function spur_std_log_write(level: Int, line: StrSlice) returns Int effects [log]\n" + "  function writeLine(text: String) returns Int effects [log]\n" + "  do\n" + "    return spur_std_log_write(2, asStrSlice(text))\n" + "  end\nend\n"
+    let logIr = emitShardedWithOrigin(logSource, OriginStdlib, 1)
+    assert(containsText(logIr, "declare i64 @spur_std_log_write(i64, ptr, i64)"))
+    assert(containsText(logIr, "call i64 @spur_std_log_write(i64 %"))
+  end
+
+  -- Which calls of the function `name` have to stay out of line: `all`, `some` or `none` of them.
+  -- Read helpers, LLVM intrinsics and compiler barriers don't count.
+  function keptCalls(llvmText: String, name: String) returns String effects [alloc]
+  do
+    let start = splitText(llvmText, " @spur_fn_" + name + "(")
+    var made = 0
+    var kept = 0
+    for index in 1..listLength(start)
+      let part = listGet(start, index)
+      let lines = splitText(listGet(splitText(part, "\n}\n"), 0), "\n")
+      if not containsText(listGet(lines, 0), " #0 {")
+        continue
+      end
+      for position in 1..listLength(lines)
+        let line = listGet(lines, position)
+        let ignored = containsText(line, "@__spur_list_") or containsText(line, "@__spur_own_data(") or containsText(line, "@llvm.") or containsText(line, "call void asm sideeffect")
+        if containsText(line, " call ") and not ignored
+          made = made + 1
+          if endsWith(line, ") noinline")
+            kept = kept + 1
+          end
+        end
+      end
+    end
+    assert(made > 0)
+    return if kept == made
+      "all"
+    else if kept == 0
+      "none"
+    else
+      "some"
+    end
+  end
+
+  test "LLVM keeps every call of a function that may wait out of line and no other" effects [alloc]
+  do
+    let body = "do\n  var items: List<Int> = listNew()\n  listPush(edit items, number)\n  return listLength(items) + plain(number)\nend\n"
+    let leaf = "function leaf(number: Int) returns Int\ndo\n  return number ^ 1\nend\n"
+    let leafChain = "function leafChain(number: Int) returns Int\ndo\n  return leaf(number) ^ 1\nend\n"
+    let plain = "function plain(number: Int) returns Int\ndo\n  return number + 1\nend\n"
+    let chain = "function chain(number: Int) returns Int\ndo\n  return plain(number) + 1\nend\n"
+    let pure = "function pure(number: Int) returns Int\ndo\n  return plain(number) + plain(number)\nend\n"
+    let foreign = "extern function c_tls_probe(value: Int) returns Int effects [ffi]\nfunction wrap(value: Int) returns Int effects [ffi]\ndo\n  return c_tls_probe(value)\nend\n"
+    let caller = "function waiter(value: Int) returns Int effects [concurrent, ffi]\ndo\n  return plain(value) + chain(value) + wrap(value)\nend\n"
+    let fastCaller = "function fastWaiter(value: Int) returns Int effects [concurrent]\ndo\n  return leaf(value) ^ leafChain(value)\nend\n"
+    var source = leaf + leafChain + plain + chain + pure + foreign + caller + fastCaller
+    let names = words("alloc log hw ffi concurrent io net")
+    for index in 0..7
+      let name = listGet(names, index)
+      source = source + "function with_" + name + "(number: Int) returns Int effects [alloc, " + name + "]\n" + body
+    end
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      assertEq(keptCalls(text, "pure"), "none")
+      assertEq(keptCalls(text, "fastWaiter"), "none")
+      for index in 0..7
+        let name = listGet(names, index)
+        let expected = if index < 4
+          "none"
+        else
+          "some"
+        end
+        assertEq(keptCalls(text, "with_5f" + name), expected)
+      end
+      let fastBody = listGet(splitText(listGet(splitText(text, " @spur_fn_fastWaiter("), 1), "\n}\n"), 0)
+      assert(not containsText(fastBody, "spur_runtime_has_arith_error"))
+      assert(not containsText(fastBody, "~{memory}"))
+      let waiterBody = listGet(splitText(listGet(splitText(text, " @spur_fn_waiter("), 1), "\n}\n"), 0)
+      assert(containsText(waiterBody, "call i64 @spur_fn_plain(i64 %"))
+      assert(not containsText(waiterBody, "@spur_fn_plain(i64 %spur2) noinline"))
+      assert(containsText(waiterBody, "@spur_fn_chain(i64 %"))
+      assert(containsText(waiterBody, "@spur_fn_wrap(i64 %"))
+      assert(containsText(waiterBody, ") noinline\n  call void asm sideeffect \"\", \"~{memory}\"()\n"))
+      assert(not containsText(waiterBody, "call i64 @spur_runtime_has_arith_error() noinline\n  call void asm sideeffect \"\", \"~{memory}\"()\n"))
+      var suspending: List<String> = listNew()
+      listPush(edit suspending, "spur_fn_waiter")
+      listPush(edit suspending, "spur_fn_fastWaiter")
+      assertEq(listLength(backends::llvm::runtime_thread::verifyIrThreadLocals(text, suspending)), 0)
+    end
+    assert(backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call i64 %unknown(i64 1)"))
+    assert(backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call i64 @spur_fn_missing(i64 1)"))
+    assert(backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call ptr @llvm.threadlocal.address(ptr @tls)"))
+    assert(not backends::llvm::runtime_thread::callTouchesThread(ir::mir_util::MirNameEmpty, "call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 1, i64 2)"))
+    assert(not backends::llvm::runtime_thread::callMaySuspend(ir::mir_util::MirNameEmpty, "call i64 @spur_runtime_has_arith_error()"))
+    assert(backends::llvm::runtime_thread::callMaySuspend(ir::mir_util::MirNameEmpty, "call void @spur_runtime_fiber_yield()"))
+    let planted = "@planted_tls = thread_local global i64 0, align 8\ndefine i64 @spur_fn_bad() {\n  %a = load i64, ptr @planted_tls, align 8\n  %b = call ptr @llvm.threadlocal.address(ptr @planted_tls)\n  ret i64 %a\n}\n"
+    var watched: List<String> = listNew()
+    listPush(edit watched, "spur_fn_bad")
+    let found = backends::llvm::runtime_thread::verifyIrThreadLocals(planted, watched)
+    assert(listLength(found) >= 2)
+  end
+
+  -- The types in the last line for `name` among the declarations that the checker allows: those of the
+  -- parameters, then the result.
+  function runtimeTypes(name: String) returns List<String> effects [alloc]
+  do
+    let parts = splitText(fiberExterns() + reactorExterns(), "\n" + name + "(")
+    let line = listGet(splitText(listGet(parts, listLength(parts) - 1), "\n"), 0)
+    let halves = splitText(line, ") returns ")
+    var types: List<String> = listNew()
+    if listGet(halves, 0) != ""
+      let parameters = splitText(listGet(halves, 0), ", ")
+      for index in 0..listLength(parameters)
+        listPush(edit types, listGet(splitText(listGet(parameters, index), "read "), 1))
+      end
+    end
+    listPush(edit types, listGet(halves, 1))
+    return types
+  end
+
+  -- The answer to an extern that `entry` declares and calls with small numbers and empty values.
+  function runtimeProbe(entry: RuntimeFunction) returns String effects [alloc]
+  do
+    let types = runtimeTypes(entry.name)
+    assertEq(listLength(types), entry.argumentCount as Int + 1)
+    var parameters: List<String> = listNew()
+    var arguments: List<String> = listNew()
+    for index in 0..entry.argumentCount as Int
+      let valueType = listGet(types, index)
+      listPush(edit parameters, "argument" + integerText(index) + ": " + valueType)
+      listPush(edit arguments, if valueType == "String"
+        "\"\""
+      else if valueType == "Bytes"
+        "bytesNew()"
+      else
+        integerText(index)
+      end)
+    end
+    let result = listGet(types, entry.argumentCount as Int)
+    let call = entry.name + "(" + joinText(arguments, ", ") + ")"
+    let body = if result == "Unit"
+      "  " + call + "\n  return 0\n"
+    else if result == "Bytes"
+      "  return bytesLength(" + call + ")\n"
+    else
+      "  return " + call + "\n"
+    end
+    let needed = " effects [alloc, concurrent, net]\n"
+    let declared = "extern function " + entry.name + "(" + joinText(parameters, ", ") + ") returns " + result + needed
+    return emitShardedWithOrigin(declared + "function run() returns Int" + needed + "do\n" + body + "end\n", OriginCompilerInternal, 1)
+  end
+
+  test "LLVM declares and calls every fiber runtime function as its row in the ABI says" effects [alloc]
+  do
+    let entries = runtimeBootstrapSymbols()
+    var seen = 0
+    for index in 0..listLength(entries)
+      let entry = listGet(entries, index)
+      if entry.group == RuntimeConcurrency
+        seen = seen + 1
+        let spelling = match entry.returnType
+          case RuntimePointer
+            "ptr"
+          case RuntimeVoid
+            "void"
+          else
+            "i64"
+        end
+        let text = runtimeProbe(entry)
+        assert(containsText(text, "\ndeclare " + spelling + " @" + entry.name + "("))
+        assert(containsText(text, "call " + spelling + " @" + entry.name + "("))
+        assertEq(containsText(listGet(splitText(listGet(splitText(text, " @spur_fn_run("), 1), "\n}\n"), 0), "ptrtoint ptr %"), entry.returnType == RuntimePointer)
+        assertEq(keptCalls(text, "run"), "all")
+      end
+    end
+    assertEq(seen, 37)
+    let plain = emitSourceToLlvm("function run() returns Int effects [concurrent]\ndo\n  return 1\nend\n", 1)
+    assert(not containsText(plain, "@spur_runtime_scope_enter"))
+  end
+
+  test "LLVM hands the pointers of a channel to the runtime" effects [alloc]
+  do
+    let externs = "extern function spur_runtime_chan_new(capacity: Int) returns Int effects [concurrent]\nextern function spur_runtime_chan_recv(channel: Int, output: Int) returns Int effects [concurrent]\nextern function spur_runtime_chan_drop(channel: Int) effects [concurrent]\n"
+    let source = externs + "function run(output: Int) returns Int effects [concurrent]\ndo\n  let channel = spur_runtime_chan_new(8)\n  let answer = spur_runtime_chan_recv(channel, output)\n  spur_runtime_chan_drop(channel)\n  return answer\nend\n"
+    for shards in 1..3
+      let text = emitShardedWithOrigin(source, OriginCompilerInternal, shards)
+      assert(containsText(text, "declare i64 @spur_runtime_chan_recv(ptr, ptr)\n"))
+      assert(containsText(text, "call ptr @spur_runtime_chan_new(i64 "))
+      assert(containsText(text, "call i64 @spur_runtime_chan_recv(ptr %"))
+      assert(containsText(text, "call void @spur_runtime_chan_drop(ptr %"))
+      assert(containsText(text, "inttoptr i64 %"))
+    end
+  end
+
+  test "LLVM hands text and bytes to the network by their handles and owns what it receives" effects [alloc]
+  do
+    let externs = "extern function spur_runtime_tcp_connect(host: String, port: Int, timeout: Int) returns Int effects [concurrent, net]\nextern function spur_runtime_tcp_write(stream: Int, data: Bytes, timeout: Int) returns Int effects [concurrent, net]\nextern function spur_runtime_tcp_read(stream: Int, most: Int, timeout: Int) returns Bytes effects [alloc, concurrent, net]\n"
+    let source = externs + "function run(host: String, data: Bytes) returns Int effects [alloc, concurrent, net]\ndo\n  let stream = spur_runtime_tcp_connect(host, 80, 5)\n  let sent = spur_runtime_tcp_write(stream, data, 5)\n  let answer = spur_runtime_tcp_read(stream, 10, 5)\n  return sent + bytesLength(answer)\nend\n"
+    for shards in 1..3
+      let text = emitShardedWithOrigin(source, OriginCompilerInternal, shards)
+      assert(containsText(text, "declare i64 @spur_runtime_tcp_connect(i64, i64, i64)\n"))
+      assert(containsText(text, "call i64 @spur_runtime_tcp_write(i64 %"))
+      assert(containsText(text, "call i64 @spur_runtime_tcp_read(i64 %"))
+      let body = listGet(splitText(listGet(splitText(text, " @spur_fn_run("), 1), "\n}\n"), 0)
+      assert(listLength(splitText(body, "call i64 @spur_runtime_handle_release(i64 %")) >= 2)
+      assertEq(keptCalls(text, "run"), "all")
+    end
+  end
+
+  -- A program in which one fiber sends a list and the parent waits for it, sleeps or sees the end.
+  private function fiberProgram() returns String effects [alloc]
+  do
+    let ends = "must record ChannelSender<t>\n handle: Int\nend\nmust record ChannelReceiver<t>\n handle: Int\nend\nfunction dropSender<t>(take tx: ChannelSender<t>) do\n let ChannelSender(handle: _) = take tx\nend\n"
+    let work = "function gather(edit rx: ChannelReceiver<List<Int>>, take tx: ChannelSender<List<Int>>, items: List<Int>) returns Int effects [alloc, concurrent] do\n var total = 0\n scope s do\n  spawn(edit s, take tx) do\n   var tx = take tx\n   select\n    case send(edit tx, items)\n   end\n   dropSender(take tx)\n  end\n  select\n   case recv(edit rx) => part\n    total = listLength(part)\n   case after(50)\n    return 0 - 1\n   case closed\n    total = 1\n  end\n end\n return total\nend\n"
+    return ends + work + "function plain(number: Int) returns Int do\n return number + 1\nend\n"
+  end
+
+  test "LLVM starts each fiber through one pointer and leaves a scope on every way out" effects [alloc]
+  do
+    let source = fiberProgram()
+    for shards in 1..4
+      let text = emitSourceToLlvm(source, shards)
+      assert(containsText(text, "call ptr @spur_runtime_scope_enter() noinline"))
+      assert(containsText(text, "define internal void @spur_leave_scope(ptr %slot) #0 {"))
+      assert(containsText(text, "%trap = call i64 @spur_runtime_scope_exit(ptr %scope) noinline"))
+      let starts = splitText(text, "define internal void @spur_start_")
+      assertEq(listLength(starts), 2)
+      let start = listGet(splitText(listGet(starts, 1), "\n}\n"), 0)
+      assert(containsText(start, "(ptr %environment) #0 {\n  %word = ptrtoint ptr %environment to i64\n  call void @spur_fn_"))
+      assert(endsWith(start, "(i64 0, i64 %word) noinline\n  ret void"))
+      assert(containsText(text, "call i64 @spur_runtime_fiber_spawn(ptr %"))
+      assert(containsText(text, ", ptr @spur_start_"))
+      assert(containsText(text, "call i64 @spur_runtime_share_promote(i64 %"))
+      assertEq(keptCalls(text, "gather"), "all")
+      assertEq(keptCalls(text, "_5f_5fsal_5ffiber_5fgather_240"), "some")
+    end
+  end
+
+  test "LLVM lets a select wait on a table of its own frame" effects [alloc]
+  do
+    let text = emitSourceToLlvm(fiberProgram(), 1)
+    let gather = listGet(splitText(listGet(splitText(text, "@spur_fn_gather("), 1), "\n}\n"), 0)
+    assert(containsText(gather, " = alloca [16 x i64]"))
+    assert(containsText(gather, "call i64 @spur_runtime_select(ptr %"))
+    assert(containsText(gather, ", i64 2) noinline"))
+    assert(not containsText(text, "spur_runtime_select$"))
+  end
+
+  test "LLVM calls a captured closure without a result inside of a fiber" effects [alloc]
+  do
+    let source = "function run(base: Int) effects [alloc, concurrent] do\n let work = function() returns Unit effects [alloc] do\n  assertEq(base, 4)\n end\n scope s do\n  spawn(edit s) do\n   work()\n  end\n end\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      let apply = listGet(splitText(text, "_5fapply(i64 %spur1) #0 {"), 1)
+      assert(containsText(listGet(splitText(apply, "\n}\n"), 0), "call void @spur_fn__5f_5fsal_5fclosure_5frun_240("))
+      assertEq(keptCalls(text, "_5f_5fsal_5ffiber_5frun_241"), "all")
+    end
+  end
+
+  test "LLVM releases the message of a send arm when a later arm traps" effects [alloc]
+  do
+    let source = "must record ChannelSender<t>\n handle: Int\nend\n" + "function offer(edit tx: ChannelSender<List<Int>>, items: List<Int>) returns Int effects [alloc, concurrent] do\n select\n  case send(edit tx, items)\n   return 1\n  case after(listGet(items, 9))\n   return 2\n  case closed\n   return 3\n end\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      let offer = listGet(splitText(listGet(splitText(text, " @spur_fn_offer("), 1), "\n}\n"), 0)
+      let owned = listGet(splitText(listGet(splitText(offer, " = call i64 @spur_runtime_list_clone(i64 %"), 1), "ptr %"), 1)
+      let slot = "ptr %" + listGet(splitText(owned, "\n"), 0)
+      let cleanup = listGet(splitText(offer, "\ncleanup:\n"), 1)
+      assert(containsText(cleanup, "call void @__spur_drop_value(" + slot + ") noinline\n"))
+      assertEq(listLength(splitText(offer, "\n  store i64 0, " + slot + "\n")), 4)
+    end
+  end
+
+  test "LLVM reads one clock for the timeout of a select" effects [alloc]
+  do
+    let source = "must record ChannelReceiver<t>\n handle: Int\nend\nfunction wait(edit receiver: ChannelReceiver<Int>) returns Int effects [concurrent] do\n select\n  case recv(edit receiver) => value\n   return value\n  case after(50)\n   return 0\n end\nend\n"
+    for shards in 1..3
+      let text = emitSourceToLlvm(source, shards)
+      assertEq(listLength(splitText(text, "call i64 @spur_start__24select_2eclock() noinline\n")), 3)
+      assertEq(listLength(splitText(text, "declare i32 @clock_gettime(i32, ptr)\n")), 2)
+    end
+  end
+
+  test "LLVM lets a plain receive write to an edit word" effects [alloc]
+  do
+    let text = emitShardedWithOrigin("extern function spur_runtime_chan_recv(channel: Int, edit output: Int) returns Int effects [concurrent]\nfunction run(channel: Int) returns Int effects [concurrent] do\n var word = 7\n let status = spur_runtime_chan_recv(channel, edit word)\n return status + word\nend\n", OriginCompilerInternal, 1)
+    assert(containsText(text, "declare i64 @spur_runtime_chan_recv(ptr, ptr)\n"))
+    let body = listGet(splitText(listGet(splitText(text, " @spur_fn_run("), 1), "\n}\n"), 0)
+    let address = listGet(splitText(listGet(splitText(body, "  store i64 7, ptr %"), 1), "\n"), 0)
+    assert(containsText(body, ", ptr %" + address + ") noinline"))
+  end
+
+  test "LLVM emits secret scrub hooks for record fields and handles must records" effects [alloc]
+  do
+    let source = "record KeyPair\n  publicKey: Bytes\n  secretKey: Secret<Bytes>\nend\n" + "must record Nonce\n  handle: Int64\nend\n" + "function discardNonce(take nonce: Nonce) returns Int64 do\n  let Nonce(handle: token) = take nonce\n  return token\nend\n" + "function entry() returns Int effects [alloc] do\n" + "  let pair = KeyPair(publicKey: bytesNew(), secretKey: secret(bytesNew()))\n" + "  let nonce = Nonce(handle: 9)\n" + "  let token = discardNonce(take nonce)\n" + "  return bytesLength(pair.publicKey) + token as Int\n" + "end\n"
+    let single = emitSourceToLlvm(source, 1)
+    assert(containsText(single, "call void @__spur_drop_secret_bytes(ptr %address_field1)"))
+    assert(containsText(single, "call void @__spur_retain_secret_bytes(ptr %address_field1)"))
+    assert(containsText(single, "call void @spur_runtime_secret_scrub_bytes(i64 %handle)"))
+    let sharded = emitSourceToLlvm(source, 4)
+    assert(containsText(sharded, "define internal void @__spur_drop_secret_bytes(ptr %address)"))
+  end
+
+  test "LLVM skips runtime declare for exported spur_rt symbols" effects [alloc]
+  do
+    let source = "export \"spur_runtime_dec_add\" function decAdd(left: UInt64, right: UInt64) returns UInt64 do\n  return left + right\nend\n\nfunction callerAlpha(left: UInt64, right: UInt64) returns UInt64 do\n  return decAdd(left, right)\nend\n\nfunction callerBeta(left: UInt64, right: UInt64) returns UInt64 do\n  return decAdd(left, right)\nend\n"
+    let single = emitSourceToLlvm(source, 1)
+    assert(containsText(single, "define i64 @spur_runtime_dec_add("))
+    assert(not containsText(single, "declare i64 @spur_runtime_dec_add("))
+    assert(containsText(single, "declare i64 @spur_runtime_dec_sub("))
+    let sharded = emitSourceToLlvm(source, 2)
+    let pieces = splitText(sharded, "; === SPUR_LLVM_SHARD 1/2 ===\n")
+    assert(listLength(pieces) == 2)
+    let shardZero = listGet(pieces, 0)
+    let shardOne = listGet(pieces, 1)
+    let zeroDefines = containsText(shardZero, "define i64 @spur_runtime_dec_add(")
+    let oneDefines = containsText(shardOne, "define i64 @spur_runtime_dec_add(")
+    assert(zeroDefines != oneDefines)
+    let definingShard = if zeroDefines
+      shardZero
+    else
+      shardOne
+    end
+    let otherShard = if zeroDefines
+      shardOne
+    else
+      shardZero
+    end
+    assert(not containsText(definingShard, "declare i64 @spur_runtime_dec_add("))
+    assert(containsText(otherShard, "declare i64 @spur_runtime_dec_add("))
+    assert(containsText(definingShard, "declare i64 @spur_runtime_dec_sub("))
+    assert(containsText(otherShard, "declare i64 @spur_runtime_dec_sub("))
+  end
+
+  test "LLVM omits sticky trap checks only for verified OriginCompilerRuntime, never user namespace spoofing" effects [alloc]
+  do
+    let runtimeSource = "namespace runtime.spur.runtime_core_io\n  extern function c_direct_helper(value: Int64) returns Int64 effects [ffi]\n  function internalStep(value: Int64) returns Int64 effects [ffi]\n  do\n    return c_direct_helper(value)\n  end\n  export \"nativeWidget\" function entry(value: Int64) returns Int64 effects [ffi]\n  do\n    return internalStep(value)\n  end\n  export \"user_api\" function api(value: Int64) returns Int64\n  do\n    return value\n  end\nend\n"
+    let spoofText = emitWithOrigin(runtimeSource, OriginUser, false)
+    assert(containsText(spoofText, "@llvm.used = appending global [2 x ptr] [") and containsText(spoofText, "ptr @nativeWidget") and containsText(spoofText, "ptr @user_api"))
+    let spoofInternal = listGet(splitText(listGet(splitText(spoofText, "define i64 @spur_fn_runtime_3a_3aspur_3a_3aruntime_5fcore_5fio_3a_3ainternalStep("), 1), "\n}\n"), 0)
+    assert(containsText(spoofInternal, "@spur_runtime_has_arith_error"))
+    let runtimeText = emitWithOrigin(runtimeSource, OriginCompilerRuntime, true)
+    assert(not containsText(runtimeText, "@llvm.used"))
+    let internalBody = listGet(splitText(listGet(splitText(runtimeText, "@spur_fn_runtime_3a_3aspur_3a_3aruntime_5fcore_5fio_3a_3ainternalStep("), 1), "\n}\n"), 0)
+    let entryBody = listGet(splitText(listGet(splitText(runtimeText, "define i64 @nativeWidget("), 1), "\n}\n"), 0)
+    assert(not containsText(internalBody, "@spur_runtime_has_arith_error") and not containsText(entryBody, "@spur_runtime_has_arith_error"))
+  end
+
+  test "LLVM classifies foreign c_layout aggregates across AAPCS64, SysV x86_64, and Win64" effects [alloc]
+  do
+    let source = "c_layout record Pair\n  first: Int32\n  second: Int32\nend\nc_layout record Three\n  first: UInt8\n  second: UInt8\n  third: UInt8\nend\nc_layout record Twelve\n  first: Int64\n  second: Int32\nend\nc_layout record TwentyFour\n  first: Int64\n  second: Int64\n  third: Int64\nend\nc_layout record HfaPair\n  first: Float32\n  second: Float32\nend\nc_layout record MixedPair\n  first: Int64\n  second: Float64\nend\nextern function c_pair(input: Pair) returns Pair effects [ffi]\nextern function c_three(input: Three) returns Three effects [ffi]\nextern function c_twelve(input: Twelve) returns Twelve effects [ffi]\nextern function c_big(input: TwentyFour) returns TwentyFour effects [ffi]\nextern function c_hfa(input: HfaPair) returns HfaPair effects [ffi]\nextern function c_mixed(input: MixedPair) returns MixedPair effects [ffi]\nfunction exercise() returns Int32 effects [ffi]\ndo\n  let pair = c_pair(Pair(first: 1 as Int32, second: 2 as Int32))\n  let _ = c_three(Three(first: 1 as UInt8, second: 2 as UInt8, third: 3 as UInt8))\n  let _ = c_twelve(Twelve(first: 4 as Int64, second: 5 as Int32))\n  let _ = c_big(TwentyFour(first: 1 as Int64, second: 2 as Int64, third: 3 as Int64))\n  let _ = c_hfa(HfaPair(first: 1.5 as Float32, second: 2.5 as Float32))\n  let _ = c_mixed(MixedPair(first: 7 as Int64, second: 3.5))\n  return pair.second\nend\n"
+    let armIr = emitSourceFor(source, LlvmOutput("arm64-apple-darwin", 1, false, false))
+    let sysvIr = emitSourceFor(source, LlvmOutput("x86_64-unknown-linux-gnu", 1, false, false))
+    let winIr = emitSourceFor(source, LlvmOutput("x86_64-pc-windows-msvc", 1, false, false))
+    assert(containsText(armIr, "declare i64 @c_pair(i64)") and containsText(armIr, "declare i24 @c_three(i64)") and containsText(armIr, "declare [2 x i64] @c_twelve([2 x i64])") and containsText(armIr, "declare void @c_big(ptr sret({ i64, i64, i64 }) align 8, ptr)") and containsText(armIr, "declare [2 x float] @c_hfa([2 x float])") and containsText(armIr, "declare [2 x i64] @c_mixed([2 x i64])") and containsText(emitSourceFor(source, LlvmOutput("aarch64-unknown-linux-gnu", 1, false, false)), "declare [2 x float] @c_hfa([2 x float])"))
+    assert(containsText(sysvIr, "declare i64 @c_pair(i64)") and containsText(sysvIr, "declare i24 @c_three(i24)") and containsText(sysvIr, "declare { i64, i32 } @c_twelve(i64, i32)") and containsText(sysvIr, "declare void @c_big(ptr sret({ i64, i64, i64 }) align 8, ptr byval({ i64, i64, i64 }) align 8)") and containsText(sysvIr, "declare <2 x float> @c_hfa(<2 x float>)") and containsText(sysvIr, "declare { i64, double } @c_mixed(i64, double)"))
+    assert(containsText(winIr, "declare i64 @c_pair(i64)") and containsText(winIr, "declare void @c_three(ptr sret({ i8, i8, i8 }) align 1, ptr)") and containsText(winIr, "declare void @c_twelve(ptr sret({ i64, i32, [4 x i8] }) align 8, ptr)") and containsText(winIr, "declare void @c_big(ptr sret({ i64, i64, i64 }) align 8, ptr)") and containsText(winIr, "declare i64 @c_hfa(i64)") and containsText(winIr, "declare void @c_mixed(ptr sret({ i64, double }) align 8, ptr)"))
+  end
+end
