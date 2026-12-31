@@ -1,0 +1,83 @@
+namespace shell.wasm_exports_tests
+  use diag::render
+
+  use util::text
+
+  use backends::wasm::encode
+
+  use shell::cli_args
+
+  use shell::main
+
+  use shell::proc
+
+  private function parsedLine(line: String) returns ShellCommand effects [alloc]
+  do
+    return match parseCommandLine(words(line))
+      case Ok(command)
+        command
+      case Err(reason)
+        assertEq(reason, "")
+        defaultCommand()
+    end
+  end
+
+  test "WASM --entry restricts Section 7 exports, .wasm.mjs, and .d.mts for leaf and qualified roots" effects [alloc]
+  do
+    let source = "namespace demo\n  function helperWork(value: Int) returns Int\n  do\n    return value * 2\n  end\n  function alpha(value: Int) returns Int\n  do\n    return helperWork(value) + 1\n  end\n  function beta(value: Int) returns Int\n  do\n    return helperWork(value) + 2\n  end\n  function unusedPublic(value: Int) returns Int\n  do\n    return value + 9\n  end\nend\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", source))
+    let allBuilt = executeShellCommand(words("build --target wasm --dts demo.spur"), files)
+    assertEq(allBuilt.exitCode, 0)
+    assert(containsText(listGet(allBuilt.outputLines, 1), "helperWork") and containsText(listGet(allBuilt.outputLines, 1), "unusedPublic"))
+    assert(containsText(listGet(allBuilt.outputLines, 2), "helperWork") and containsText(listGet(allBuilt.outputLines, 2), "unusedPublic"))
+
+    let leafBuilt = executeShellCommand(words("build --target wasm --dts --entry alpha,beta demo.spur"), files)
+    assertEq(leafBuilt.exitCode, 0)
+    let leafHex = listGet(leafBuilt.outputLines, 0)
+    let leafLoader = listGet(leafBuilt.outputLines, 1)
+    let leafDts = listGet(leafBuilt.outputLines, 2)
+    let alphaHex = bytesHex(bytesFromString("demo::alpha"))
+    let betaHex = bytesHex(bytesFromString("demo::beta"))
+    let helperHex = bytesHex(bytesFromString("demo::helperWork"))
+    assert(containsText(leafHex, alphaHex) and containsText(leafHex, betaHex) and not containsText(leafHex, helperHex))
+    assert(containsText(leafLoader, "\"demo::alpha\":") and containsText(leafLoader, "\"demo::beta\":"))
+    assert(not containsText(leafLoader, "helperWork") and not containsText(leafLoader, "unusedPublic"))
+    assert(containsText(leafDts, "readonly \"demo::alpha\":") and containsText(leafDts, "readonly \"demo::beta\":"))
+    assert(not containsText(leafDts, "helperWork") and not containsText(leafDts, "unusedPublic"))
+
+    let qualifiedBuilt = executeShellCommand(words("build --target wasm --dts --entry demo::alpha --entry demo::beta demo.spur"), files)
+    assertEq(qualifiedBuilt.exitCode, 0)
+    assertEq(listGet(qualifiedBuilt.outputLines, 0), leafHex)
+    assertEq(listGet(qualifiedBuilt.outputLines, 1), leafLoader)
+    assertEq(listGet(qualifiedBuilt.outputLines, 2), leafDts)
+
+    let ambiguousSource = "namespace first\n  function shared() returns Int do return 1 end\nend\nnamespace second\n  function shared() returns Int do return 2 end\nend\n"
+    var ambiguousFiles: List<SourceFile> = listNew()
+    listPush(edit ambiguousFiles, SourceFile("ambiguous.spur", ambiguousSource))
+    let ambiguousOutcome = executeShellCommand(words("build --target wasm --entry shared ambiguous.spur"), ambiguousFiles)
+    assertEq(ambiguousOutcome.exitCode, 1)
+    assert(containsText(joinText(ambiguousOutcome.errorLines, "|"), "ambiguous entry shared"))
+    assert(isErr(parseCommandLine(words("build --target wasm --entry alpha, demo.spur"))))
+  end
+
+  test "CLI --wasm-opt, --no-wasm-opt, and wasi --release validate and plan Binaryen invocations" effects [alloc]
+  do
+    assert(parsedLine("build --target wasm --wasm-opt -o out.wasm demo.spur").parity.wasmOptimize == WasmOptimizeForce)
+    assert(parsedLine("build --target wasm --release --no-wasm-opt -o out.wasm demo.spur").parity.wasmOptimize == WasmOptimizeSkip)
+    assert(parsedLine("build --target wasi --release -o out.wasm demo.spur").releaseMode)
+    assert(parsedLine("emit wasi --release --wasm-opt -o out.wasm demo.spur").parity.wasmOptimize == WasmOptimizeForce)
+    assert(parsedLine("build --target web --wasm-opt -o dist demo.spur").parity.wasmOptimize == WasmOptimizeForce)
+    for badLine in ["build --target wasm --wasm-opt --no-wasm-opt -o out.wasm demo.spur", "check --wasm-opt demo.spur", "emit llvm --wasm-opt demo.spur", "build --target native --no-wasm-opt -o app demo.spur"]
+      assert(isErr(parseCommandLine(words(badLine))))
+    end
+    assert(resolveWasmOptimizePass("wasm", false, WasmOptimizeAuto) == WasmOptimizePassSkip)
+    assert(resolveWasmOptimizePass("wasm", true, WasmOptimizeAuto) == WasmOptimizePassBestEffort)
+    assert(resolveWasmOptimizePass("wasi", true, WasmOptimizeAuto) == WasmOptimizePassBestEffort)
+    assert(resolveWasmOptimizePass("wasm", true, WasmOptimizeSkip) == WasmOptimizePassSkip)
+    assert(resolveWasmOptimizePass("wasm", false, WasmOptimizeForce) == WasmOptimizePassRequired)
+    assert(resolveWasmOptimizePass("native", true, WasmOptimizeAuto) == WasmOptimizePassSkip)
+    let invocation = planInvocation(ToolWasmOpt, "app.wasm", "app.wasm.stage")
+    assertEq(joinText(invocation.command, "|"), "wasm-opt|-Oz|--enable-bulk-memory|--enable-sign-ext|--enable-nontrapping-float-to-int|--enable-mutable-globals|app.wasm|-o|app.wasm.stage")
+  end
+end

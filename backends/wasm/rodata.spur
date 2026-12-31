@@ -88,6 +88,114 @@ namespace backends.wasm.rodata
     return adjusted as UInt64 + 9223372036854775808 as UInt64
   end
 
+  private function canPackStaticArray(emitter: Emitter, elements: MirSeq<MirExpression>, valueType: MirType) returns Bool
+    effects [alloc]
+  do
+    if emitter.secretDepth > 0 or typeHasSecret(emitter, valueType)
+      return false
+    end
+    let expectedCount = match storedType(valueType)
+      case MirTypeArray(_, length)
+        length as Int
+      else
+        return false
+    end
+    if expectedCount == 0
+      return true
+    end
+    var actualCount = 0
+    var cursor = elements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if not isStaticConstant(emitter, unbox(head))
+            return false
+          end
+          actualCount = actualCount + 1
+          cursor = unbox(tail)
+      end
+    end
+    return actualCount == expectedCount
+  end
+
+  private function canPackStaticRecord(emitter: Emitter, recordName: String, fields: MirSeq<MirFieldInitializer>) returns Bool
+    effects [alloc]
+  do
+    if emitter.secretDepth > 0 or typeHasSecret(emitter, MirTypeRecord(recordName))
+      return false
+    end
+    let layout = match indexedName(emitter.layouts, layoutKey(recordName, 0))
+      case Some(found)
+        found
+      case None
+        return false
+    end
+    if layout.size == 0
+      return true
+    end
+    let wordCount = layout.size / 8
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          if typeHasSecret(emitter, field.value.valueType)
+            return false
+          end
+          match fieldSlot(layout, field.name)
+            case Some(slot)
+              if valueKind(field.value.valueType) != KindNone
+                let wordIndex = (slot.offset - 16) / 8
+                if wordIndex < 0 or wordIndex >= wordCount or not isStaticConstant(emitter, field.value)
+                  return false
+                end
+              end
+            case None
+              return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function isStaticConstant(emitter: Emitter, expression: MirExpression) returns Bool effects [alloc]
+  do
+    if emitter.secretDepth > 0 or typeHasSecret(emitter, expression.valueType)
+      return false
+    end
+    let kind = valueKind(expression.valueType)
+    if kind == KindNone or kind == KindUnsupported
+      return false
+    end
+    return match expression.kind
+      case MirExpressionInteger(_)
+        true
+      case MirExpressionBool(_)
+        true
+      case MirExpressionFloat(_)
+        true
+      case MirExpressionString(_)
+        true
+      case MirExpressionDecimalLiteral(text)
+        decimalText(text).valid
+      case MirExpressionZero
+        true
+      case MirExpressionOwnNew(inner)
+        isStaticConstant(emitter, unbox(inner))
+      case MirExpressionArrayLiteral(elements)
+        canPackStaticArray(emitter, elements, expression.valueType)
+      case MirExpressionRecord(name, fields)
+        canPackStaticRecord(emitter, name, fields)
+      else
+        false
+    end
+  end
+
   private function staticConstantWord(edit emitter: Emitter, expression: MirExpression) returns Option<UInt64> effects [alloc]
   do
     if emitter.secretDepth > 0 or typeHasSecret(emitter, expression.valueType)
@@ -156,7 +264,7 @@ namespace backends.wasm.rodata
   ) returns Option<Int>
     effects [alloc]
   do
-    if emitter.secretDepth > 0 or typeHasSecret(emitter, valueType)
+    if not canPackStaticArray(emitter, elements, valueType)
       return None
     end
     let arrayShape = match storedType(valueType)
@@ -211,7 +319,7 @@ namespace backends.wasm.rodata
   ) returns Option<Int>
     effects [alloc]
   do
-    if emitter.secretDepth > 0 or typeHasSecret(emitter, MirTypeRecord(recordName))
+    if not canPackStaticRecord(emitter, recordName, fields)
       return None
     end
     let layout = match indexedName(emitter.layouts, layoutKey(recordName, 0))
@@ -262,8 +370,13 @@ namespace backends.wasm.rodata
     for index in 0..wordCount
       appendLittleEndian(edit payload, listGet(words, index), 8)
     end
+    let blockManaged = if layout.managedWords < 0
+      0
+    else
+      layout.managedWords
+    end
     let key = "rodata record " + recordName + " " + bytesHex(payload)
-    let address = placeBlock(edit emitter.data, key, StaticBlock(layout.managedWords, 0, payload))
+    let address = placeBlock(edit emitter.data, key, StaticBlock(blockManaged, 0, payload))
     return Some(address)
   end
 

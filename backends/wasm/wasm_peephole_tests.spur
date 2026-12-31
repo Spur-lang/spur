@@ -1,0 +1,239 @@
+namespace backends.wasm.wasm_peephole_tests
+  use util::text
+
+  use ir::pipeline
+
+  use backends::vm::integer
+
+  use backends::wasm::encode
+
+  use backends::wasm::wasm_emit
+
+  use backends::wasm::wasm_peephole
+
+  use backends::wasm::wasm_tests
+
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private function runNodeWasmMain(binary: Bytes) returns String effects [alloc, ffi, hw]
+  do
+    let hexPayload = bytesHex(binary)
+    let command = "node -e 'const data=Buffer.from(process.argv[1],\"hex\");if(!WebAssembly.validate(data))process.exit(2);const instance=new WebAssembly.Instance(new WebAssembly.Module(data),{env:{}});process.stdout.write(String(instance.exports.main()));' " + hexPayload
+    let commandLength = stringLength(command)
+    let modeText = "r"
+    let allocationSize = (commandLength + 3) as UInt64
+    let rawMemory = malloc(allocationSize)
+    assert(rawMemory != 0 as UInt64)
+    for position in 0..commandLength
+      -- Safety: `position < commandLength < allocationSize`.
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(rawMemory, position as UInt64), stringByteAt(command, position) as UInt8, Relaxed)
+      end
+    end
+    let modeOffset = (commandLength + 1) as UInt64
+    -- Safety: NUL-terminate `command` and write `"r\0"` inside `allocationSize`.
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(rawMemory, commandLength as UInt64), 0 as UInt8, Relaxed)
+      atomicStore<UInt8>(wrappingAdd(rawMemory, modeOffset), stringByteAt(modeText, 0) as UInt8, Relaxed)
+      atomicStore<UInt8>(wrappingAdd(rawMemory, wrappingAdd(modeOffset, 1 as UInt64)), 0 as UInt8, Relaxed)
+    end
+    let pipe = popen(rawMemory, wrappingAdd(rawMemory, modeOffset))
+    free(rawMemory)
+    assert(pipe != 0 as UInt64)
+    var captured = bytesNew()
+    while true
+      let character = fgetc(pipe)
+      if character < 0 as Int32
+        break
+      end
+      bytesPush(edit captured, character as UInt8)
+    end
+    assertEq(pclose(pipe), 0 as Int32)
+    return bytesToString(captured)
+  end
+
+  private function readSectionPayloadLength(binary: Bytes, wantedSection: Int) returns Int
+  do
+    var cursor = 8
+    let limit = bytesLength(binary)
+    while cursor < limit
+      let sectionId = bytesGet(binary, cursor) as Int
+      cursor = cursor + 1
+      let size = readUnsigned(binary, edit cursor)
+      if sectionId == wantedSection
+        return size
+      end
+      cursor = cursor + size
+    end
+    return -1
+  end
+
+  private function verifyWasmMatchesVm(source: String) returns Bytes effects [alloc, ffi, hw]
+  do
+    let binary = checkedOutput(source, wasmTarget())
+    let wasmAnswer = runNodeWasmMain(binary)
+    match runSourceOnVm(source, "main", listNew())
+      case RunSuccess(value)
+        assertEq(wasmAnswer, integerText(vmSignedWord(value)))
+      else
+        assert(false)
+    end
+    return binary
+  end
+
+  private function samplePeepholeProgram() returns String
+  do
+    return "choice Shape\n  Dot\n  Line(length: Int)\n  Named(label: String, size: Int8)\nend\n\nfunction measure(shape: Shape) returns Int effects [alloc]\ndo\n  return match shape\n    case Dot\n      1\n    case Line(length)\n      length\n    case Named(label, size)\n      if size > 1\n        stringLength(label)\n      else\n        0\n      end\n  end\nend\n\nfunction sumLoops(limit: Int) returns Int\ndo\n  var total = 0\n  for index in 0..limit\n    let squared = index * index\n    if squared == 0\n      total = total + 0\n    else\n      total = total + squared\n    end\n  end\n  return total\nend\n\nfunction main() returns Int effects [alloc]\ndo\n  return sumLoops(10) + measure(Line(length: 5)) + measure(Dot) + measure(Named(label: \"hello\", size: 3))\nend\n"
+  end
+
+  private function nanSoundnessProgram() returns String
+  do
+    return "function main() returns Int\ndo\n  let zero = 0.0\n  let nanValue = zero / zero\n  var score = 0\n  if not (nanValue < 1.0)\n    score = score + 10\n  end\n  if not (nanValue > 1.0)\n    score = score + 20\n  end\n  if not (nanValue == nanValue)\n    score = score + 40\n  end\n  if nanValue != nanValue\n    score = score + 80\n  end\n  return score\nend\n"
+  end
+
+  private function loopResetSoundnessProgram() returns String
+  do
+    return "function main() returns Int\ndo\n  var bucket = 0\n  var total = 0\n  for step in 0..6\n    if step % 2 == 0\n      bucket = 0\n    else\n      bucket = bucket + step\n    end\n    total = total + bucket\n  end\n  return total\nend\n"
+  end
+
+  test "peephole folds local.set+get to tee, removes self-copy, drops pure pushes, and keeps call offsets" effects [alloc]
+  do
+    var locals: List<WasmType> = listNew()
+    listPush(edit locals, WasmInt64)
+    listPush(edit locals, WasmInt32)
+    var fragment = emptyFragment()
+    constantWord64(edit fragment, 7)
+    indexed(edit fragment, 33, 0)
+    indexed(edit fragment, 32, 0)
+    indexed(edit fragment, 32, 0)
+    indexed(edit fragment, 33, 0)
+    operation(edit fragment, 1)
+    constantWord32(edit fragment, 99)
+    operation(edit fragment, 26)
+    indexed(edit fragment, 32, 0)
+    operation(edit fragment, 26)
+    callTarget(edit fragment, "helper")
+    indexed(edit fragment, 32, 0)
+    operation(edit fragment, 15)
+    operation(edit fragment, 0)
+
+    let beforeBytes = bytesLength(fragment.octets)
+    let optimized = optimizeRoutineBody(0, locals, fragment)
+    assert(bytesLength(optimized.code.octets) < beforeBytes)
+    assertEq(bytesHex(optimized.code.octets), "420722001020000f")
+    assertEq(listLength(optimized.code.offsets), 1)
+    assertEq(listGet(optimized.code.offsets, 0), 5)
+    assertEq(listGet(optimized.code.targets, 0), "helper")
+    assertEq(listLength(optimized.locals), 1)
+    assert(listGet(optimized.locals, 0) == WasmInt64)
+  end
+
+  test "peephole rewrites zero comparisons, integer identities, and preserves float NaN comparisons" effects [alloc]
+  do
+    var locals: List<WasmType> = listNew()
+    var fragment = emptyFragment()
+    indexed(edit fragment, 32, 0)
+    constantWord64(edit fragment, 0)
+    operation(edit fragment, 124)
+    constantWord64(edit fragment, 1)
+    operation(edit fragment, 126)
+    constantWord64(edit fragment, 0)
+    operation(edit fragment, 81)
+    constantWord32(edit fragment, 0)
+    operation(edit fragment, 106)
+    constantWord32(edit fragment, 0)
+    operation(edit fragment, 70)
+    indexed(edit fragment, 32, 0)
+    constantWord64(edit fragment, 5)
+    operation(edit fragment, 83)
+    operation(edit fragment, 69)
+    operation(edit fragment, 99)
+    operation(edit fragment, 69)
+
+    let optimized = optimizeRoutineBody(1, locals, fragment)
+    assertEq(bytesHex(optimized.code.octets), "2000504520004205596345")
+  end
+
+  test "peephole never folds across control-flow boundaries and compacts alternating local types" effects [alloc]
+  do
+    var locals: List<WasmType> = listNew()
+    listPush(edit locals, WasmInt32)
+    listPush(edit locals, WasmInt64)
+    listPush(edit locals, WasmFloat64)
+    listPush(edit locals, WasmInt32)
+    listPush(edit locals, WasmInt64)
+    var fragment = emptyFragment()
+    -- Set local 1 (i64) before block, read inside block: must NOT fold to local.tee
+    constantWord64(edit fragment, 11)
+    indexed(edit fragment, 33, 1)
+    operation(edit fragment, 2)
+    operation(edit fragment, 64)
+    indexed(edit fragment, 32, 1)
+    callTarget(edit fragment, "sink_word")
+    -- Keep locals 0 (i32), 2 (f64), and 3 (i32) genuinely live; leave local 4 dead
+    indexed(edit fragment, 32, 0)
+    indexed(edit fragment, 32, 3)
+    operation(edit fragment, 106)
+    callTarget(edit fragment, "sink_flag")
+    indexed(edit fragment, 32, 2)
+    callTarget(edit fragment, "sink_double")
+    operation(edit fragment, 11)
+
+    let optimized = optimizeRoutineBody(0, locals, fragment)
+    -- Dead local 4 pruned; remaining 4 grouped into [i32, i32, i64, f64] (3 RLE runs instead of 5).
+    assertEq(listLength(optimized.locals), 4)
+    assert(listGet(optimized.locals, 0) == WasmInt32)
+    assert(listGet(optimized.locals, 1) == WasmInt32)
+    assert(listGet(optimized.locals, 2) == WasmInt64)
+    assert(listGet(optimized.locals, 3) == WasmFloat64)
+    -- `local.set 2` (remapped from 1) before `block` stays `42 0b 21 02 02 40` (never `local.tee`)
+    assert(startsWith(bytesHex(optimized.code.octets), "420b21020240200210"))
+  end
+
+  test "peephole fails closed on unknown opcodes without altering original fragment" effects [alloc]
+  do
+    var locals: List<WasmType> = listNew()
+    listPush(edit locals, WasmInt64)
+    var fragment = emptyFragment()
+    operation(edit fragment, 253)
+    operation(edit fragment, 1)
+    let optimized = optimizeRoutineBody(0, locals, fragment)
+    assertEq(bytesHex(optimized.code.octets), "fd01")
+    assertEq(listLength(optimized.locals), 1)
+  end
+
+  test "peephole preserves float NaN semantics and loop re-initialization parity with VM" effects [alloc, ffi, hw]
+  do
+    let nanBinary = verifyWasmMatchesVm(nanSoundnessProgram())
+    assertEq(runNodeWasmMain(nanBinary), "150")
+    let resetBinary = verifyWasmMatchesVm(loopResetSoundnessProgram())
+    assertEq(runNodeWasmMain(resetBinary), "9")
+  end
+
+  test "realistic MIR programs shrink Code section and match VM results under V8 WebAssembly validation" effects [alloc, ffi, hw]
+  do
+    let sampleBinary = verifyWasmMatchesVm(samplePeepholeProgram())
+    let sampleCodeBytes = readSectionPayloadLength(sampleBinary, 10)
+    assert(sampleCodeBytes > 0 and sampleCodeBytes <= 1160)
+
+    let integersBinary = verifyWasmMatchesVm(integersProgram())
+    let integersCodeBytes = readSectionPayloadLength(integersBinary, 10)
+    assert(integersCodeBytes > 0 and integersCodeBytes <= 2880)
+
+    let aggregatesBinary = verifyWasmMatchesVm(aggregatesProgram())
+    let aggregatesCodeBytes = readSectionPayloadLength(aggregatesBinary, 10)
+    assert(aggregatesCodeBytes > 0 and aggregatesCodeBytes <= 3450)
+
+    let containersBinary = verifyWasmMatchesVm(containersProgram())
+    let containersCodeBytes = readSectionPayloadLength(containersBinary, 10)
+    assert(containersCodeBytes > 0 and containersCodeBytes <= 4150)
+  end
+end

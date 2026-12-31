@@ -30,12 +30,14 @@ namespace shell.native_entry
     c11EnableHeap: Bool
     emitHeader: Bool
     outputPath: String
+    releaseMode: Bool
+    wasmOptimize: WasmOptimizeMode
   end
 
   -- Captures output-finalization flags before `executeParsedCommand` consumes the command.
   function parityFinishPlan(command: ShellCommand) returns ParityFinishPlan
   do
-    return ParityFinishPlan(command.kind, command.targetName, command.parity.leanProveMode, command.parity.c11EnableHeap, command.emitHeader, command.outputPath)
+    return ParityFinishPlan(command.kind, command.targetName, command.parity.leanProveMode, command.parity.c11EnableHeap, command.emitHeader, command.outputPath, command.releaseMode, command.parity.wasmOptimize)
   end
 
   private function nativeWorkingDirectory() returns String effects [alloc, ffi]
@@ -163,6 +165,69 @@ namespace shell.native_entry
     return true
   end
 
+  private function removeStagedFile(stagedPath: String) effects [alloc, ffi]
+  do
+    var removeCommand: List<String> = listNew()
+    listPush(edit removeCommand, "rm")
+    listPush(edit removeCommand, "-f")
+    listPush(edit removeCommand, stagedPath)
+    let _ = runHostCommands(oneCommand(removeCommand), 0)
+  end
+
+  -- Runs Binaryen `wasm-opt -Oz` into a sibling staging file and atomically replaces `wasmPath`.
+  -- A missing tool skips silently on best-effort (`--release`), fails clearly on `--wasm-opt`,
+  -- and any optimizer error cleans up the staging file without corrupting `wasmPath`.
+  function nativeOptimizeWasmFile(wasmPath: String, pass: WasmOptimizePass) returns Int effects [alloc, ffi]
+  do
+    if pass == WasmOptimizePassSkip
+      return 0
+    end
+    let stagedPath = wasmPath + ".wasm-opt.stage"
+    let invocation = planInvocation(ToolWasmOpt, wasmPath, stagedPath)
+    var commands: List<HostCommand> = listNew()
+    listPush(edit commands, HostCommand(invocation.command, "", "", 120))
+    let result = listGet(runHostCommands(commands, 1536), 0)
+    let classified = classifyProcess(result.exitCode, result.timedOut, result.output)
+    match classified.status
+      case ProcessToolMissing
+        if pass == WasmOptimizePassRequired
+          let message = "wasm-opt not found on PATH (required by --wasm-opt); install Binaryen or pass --no-wasm-opt"
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        end
+        return 0
+      case ProcessTimedOut
+        removeStagedFile(stagedPath)
+        let message = "wasm-opt timed out optimizing " + wasmPath
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      case ProcessFailed
+        removeStagedFile(stagedPath)
+        let detail = trimHorizontal(classified.standardError)
+        let message = if detail != ""
+          "wasm-opt failed: " + detail
+        else
+          "wasm-opt failed optimizing " + wasmPath
+        end
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      case ProcessSucceeded
+        var moveCommand: List<String> = listNew()
+        listPush(edit moveCommand, "mv")
+        listPush(edit moveCommand, "-f")
+        listPush(edit moveCommand, stagedPath)
+        listPush(edit moveCommand, wasmPath)
+        let moveResult = listGet(runHostCommands(oneCommand(moveCommand), 0), 0)
+        if moveResult.exitCode != Some(0)
+          removeStagedFile(stagedPath)
+          let message = "failed to replace " + wasmPath + " with wasm-opt output"
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        end
+        return 0
+    end
+  end
+
   function nativeFinishParityOutcome(plan: ParityFinishPlan, outcome: ShellOutcome, form: ArtifactForm) returns Int
     effects [alloc, ffi, io]
   do
@@ -184,7 +249,23 @@ namespace shell.native_entry
       end
       return 0
     end
-    return nativeFinishOutcome(audited, form, plan.outputPath)
+    let finishStatus = nativeFinishOutcome(audited, form, plan.outputPath)
+    if finishStatus != 0
+      return finishStatus
+    end
+    let optimizePass = resolveWasmOptimizePass(plan.targetName, plan.releaseMode, plan.wasmOptimize)
+    if optimizePass == WasmOptimizePassSkip
+      return 0
+    end
+    if plan.outputPath == ""
+      if optimizePass == WasmOptimizePassRequired
+        let message = "--wasm-opt requires -o PATH"
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      end
+      return 0
+    end
+    return nativeOptimizeWasmFile(plan.outputPath, optimizePass)
   end
 
   function solverScheduleOptionsForCommand(

@@ -7,6 +7,19 @@ namespace shell.proc
     ToolBitwuzla
     ToolLean
     ToolQuint
+    ToolWasmOpt
+  end
+
+  choice WasmOptimizeMode
+    WasmOptimizeAuto
+    WasmOptimizeForce
+    WasmOptimizeSkip
+  end
+
+  choice WasmOptimizePass
+    WasmOptimizePassSkip
+    WasmOptimizePassBestEffort
+    WasmOptimizePassRequired
   end
 
   record ProcessInvocation
@@ -28,6 +41,50 @@ namespace shell.proc
     standardError: String
   end
 
+  -- Applies `--wasm-opt` or `--no-wasm-opt`, failing closed if both conflict.
+  function applyWasmOptimizeSwitch(current: WasmOptimizeMode, token: String) returns Result<WasmOptimizeMode, String>
+  do
+    let requested = if token == "--wasm-opt"
+      WasmOptimizeForce
+    else
+      WasmOptimizeSkip
+    end
+    if current != WasmOptimizeAuto and current != requested
+      return Err("conflicting flags: --wasm-opt and --no-wasm-opt")
+    end
+    return Ok(requested)
+  end
+
+  function isWasmOptimizeTarget(isEmit: Bool, targetName: String) returns Bool
+  do
+    if targetName == "wasm" or targetName == "wasi"
+      return true
+    end
+    return not isEmit and targetName == "web"
+  end
+
+  -- Decides whether the Binaryen `wasm-opt -Oz` post-pass is skipped, best-effort (`--release`), or required (`--wasm-opt`).
+  function resolveWasmOptimizePass(
+    targetName: String,
+    releaseMode: Bool,
+    optimizeMode: WasmOptimizeMode
+  ) returns WasmOptimizePass
+  do
+    if targetName != "wasm" and targetName != "wasi" and targetName != "web"
+      return WasmOptimizePassSkip
+    end
+    if optimizeMode == WasmOptimizeSkip
+      return WasmOptimizePassSkip
+    end
+    if optimizeMode == WasmOptimizeForce
+      return WasmOptimizePassRequired
+    end
+    if releaseMode
+      return WasmOptimizePassBestEffort
+    end
+    return WasmOptimizePassSkip
+  end
+
   -- No shell expansion: each path is a single argv element, including spaces.
   function planInvocation(tool: ExternalTool, inputPath: String, outputPath: String) returns ProcessInvocation
     effects [alloc]
@@ -43,12 +100,14 @@ namespace shell.proc
         words("lean")
       case ToolQuint
         words("quint run --mbt")
+      case ToolWasmOpt
+        words("wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals")
     end
     if tool == ToolQuint
       listPush(edit command, "--out-itf=" + outputPath)
     end
     listPush(edit command, inputPath)
-    if tool == ToolClang
+    if tool == ToolClang or tool == ToolWasmOpt
       listPush(edit command, "-o")
       listPush(edit command, outputPath)
     end

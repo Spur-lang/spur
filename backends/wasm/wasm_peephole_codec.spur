@@ -1,0 +1,223 @@
+namespace backends.wasm.wasm_peephole_codec
+  use backends::wasm::encode
+
+  -- Decoded WebAssembly instruction inside a deferred-call CodeFragment.
+  -- When `rawStart >= 0`, unmodified bytes live in `sourceOctets[rawStart..rawEnd]`.
+  record WasmInstruction
+    opcode: Int
+    firstImmediate: Int64
+    targetName: String
+    rawStart: Int
+    rawEnd: Int
+  end
+
+  record DecodedStream
+    instructions: List<WasmInstruction>
+    valid: Bool
+  end
+
+  private record LebDecoded
+    value: Int64
+    nextOffset: Int
+    valid: Bool
+  end
+
+  private record DecodedInstruction
+    instruction: WasmInstruction
+    valid: Bool
+  end
+
+  function emptyInstruction() returns WasmInstruction
+  do
+    return WasmInstruction(0, 0, "", 0, 0)
+  end
+
+  function syntheticInstruction(opcode: Int, immediate: Int64) returns WasmInstruction
+  do
+    return WasmInstruction(opcode, immediate, "", -1, -1)
+  end
+
+  private function decodeUnsignedLeb(data: Bytes, offset: Int) returns LebDecoded
+  do
+    var cursor = offset
+    var bits: UInt64 = 0
+    var shift = 0
+    let limit = bytesLength(data)
+    while cursor < limit
+      if shift >= 64
+        return LebDecoded(0, cursor, false)
+      end
+      let octet = bytesGet(data, cursor) as Int
+      cursor = cursor + 1
+      let payload = (octet & 127) as UInt64
+      bits = bits | payload << shift as UInt32
+      shift = shift + 7
+      if octet & 128 == 0
+        if bits > 2147483647 as UInt64
+          return LebDecoded(0, cursor, false)
+        end
+        return LebDecoded(bits as Int64, cursor, true)
+      end
+    end
+    return LebDecoded(0, cursor, false)
+  end
+
+  private function decodeSignedLeb(data: Bytes, offset: Int) returns LebDecoded
+  do
+    var cursor = offset
+    var bits: UInt64 = 0
+    var shift = 0
+    var lastOctet = 0
+    let limit = bytesLength(data)
+    while cursor < limit
+      if shift >= 64
+        return LebDecoded(0, cursor, false)
+      end
+      let octet = bytesGet(data, cursor) as Int
+      cursor = cursor + 1
+      lastOctet = octet
+      let payload = (octet & 127) as UInt64
+      bits = bits | payload << shift as UInt32
+      shift = shift + 7
+      if octet & 128 == 0
+        if shift < 64 and lastOctet & 64 != 0
+          bits = bits | wrappingSub(0 as UInt64, 1 as UInt64) << shift as UInt32
+        end
+        let signedValue = if bits > 9223372036854775807 as UInt64
+          (bits - 9223372036854775808 as UInt64) as Int64 - 9223372036854775807 - 1
+        else
+          bits as Int64
+        end
+        return LebDecoded(signedValue, cursor, true)
+      end
+    end
+    return LebDecoded(0, cursor, false)
+  end
+
+  private function decodeBranchTable(octets: Bytes, edit cursor: Int, start: Int) returns DecodedInstruction
+  do
+    let tableCount = decodeUnsignedLeb(octets, cursor)
+    if not tableCount.valid
+      return DecodedInstruction(emptyInstruction(), false)
+    end
+    cursor = tableCount.nextOffset
+    for _ in 0..tableCount.value as Int + 1
+      let label = decodeUnsignedLeb(octets, cursor)
+      if not label.valid
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      cursor = label.nextOffset
+    end
+    return DecodedInstruction(WasmInstruction(14, 0, "", start, cursor), true)
+  end
+
+  private function decodeOneInstruction(code: CodeFragment, edit cursor: Int, edit callIndex: Int) returns DecodedInstruction
+    effects [alloc]
+  do
+    let octets = code.octets
+    let start = cursor
+    let opcode = bytesGet(octets, cursor) as Int
+    cursor = cursor + 1
+    if opcode == 0 or opcode == 1 or opcode == 5 or opcode == 11 or opcode == 15 or opcode == 26 or opcode == 27 or opcode >= 69 and opcode <= 191
+      return DecodedInstruction(WasmInstruction(opcode, 0, "", start, cursor), true)
+    end
+    if opcode == 2 or opcode == 3 or opcode == 4
+      let blockType = decodeSignedLeb(octets, cursor)
+      if not blockType.valid
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      cursor = blockType.nextOffset
+      return DecodedInstruction(WasmInstruction(opcode, blockType.value, "", start, cursor), true)
+    end
+    if opcode == 12 or opcode == 13 or opcode >= 32 and opcode <= 36 or opcode == 63 or opcode == 64
+      let immediate = decodeUnsignedLeb(octets, cursor)
+      if not immediate.valid
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      cursor = immediate.nextOffset
+      return DecodedInstruction(WasmInstruction(opcode, immediate.value, "", start, cursor), true)
+    end
+    if opcode == 14
+      return decodeBranchTable(octets, edit cursor, start)
+    end
+    if opcode == 16
+      if callIndex >= listLength(code.offsets) or listGet(code.offsets, callIndex) != cursor
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      let target = listGet(code.targets, callIndex)
+      callIndex = callIndex + 1
+      return DecodedInstruction(WasmInstruction(opcode, 0, target, start, cursor), true)
+    end
+    if opcode == 17 or opcode >= 40 and opcode <= 62
+      let first = decodeUnsignedLeb(octets, cursor)
+      if not first.valid
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      let second = decodeUnsignedLeb(octets, first.nextOffset)
+      if not second.valid
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      cursor = second.nextOffset
+      return DecodedInstruction(WasmInstruction(opcode, first.value, "", start, cursor), true)
+    end
+    if opcode == 65 or opcode == 66
+      let constant = decodeSignedLeb(octets, cursor)
+      if not constant.valid
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      cursor = constant.nextOffset
+      return DecodedInstruction(WasmInstruction(opcode, constant.value, "", start, cursor), true)
+    end
+    if opcode == 67 or opcode == 68
+      let width = if opcode == 67
+        4
+      else
+        8
+      end
+      if cursor + width > bytesLength(octets)
+        return DecodedInstruction(emptyInstruction(), false)
+      end
+      cursor = cursor + width
+      return DecodedInstruction(WasmInstruction(opcode, 0, "", start, cursor), true)
+    end
+    return DecodedInstruction(emptyInstruction(), false)
+  end
+
+  function decodeCodeFragment(code: CodeFragment) returns DecodedStream effects [alloc]
+  do
+    var instructions: List<WasmInstruction> = listNew()
+    var cursor = 0
+    var callIndex = 0
+    let limit = bytesLength(code.octets)
+    while cursor < limit
+      let decoded = decodeOneInstruction(code, edit cursor, edit callIndex)
+      if not decoded.valid
+        return DecodedStream(listNew(), false)
+      end
+      listPush(edit instructions, decoded.instruction)
+    end
+    if callIndex != listLength(code.offsets)
+      return DecodedStream(listNew(), false)
+    end
+    return DecodedStream(instructions, true)
+  end
+
+  function encodeInstructions(sourceOctets: Bytes, instructions: List<WasmInstruction>) returns CodeFragment
+    effects [alloc]
+  do
+    var output = emptyFragment()
+    for index in 0..listLength(instructions)
+      let item = listGet(instructions, index)
+      if item.opcode == 16
+        callTarget(edit output, item.targetName)
+      else if item.rawStart >= 0
+        bytesAppend(edit output.octets, bytesSlice(sourceOctets, item.rawStart, item.rawEnd))
+      else if item.opcode == 32 or item.opcode == 33 or item.opcode == 34
+        indexed(edit output, item.opcode, item.firstImmediate as Int)
+      else
+        operation(edit output, item.opcode)
+      end
+    end
+    return output
+  end
+end

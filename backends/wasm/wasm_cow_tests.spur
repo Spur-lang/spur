@@ -1,9 +1,50 @@
 namespace backends.wasm.wasm_cow_tests
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  use ir::thinning_pass
+
   use backends::caps
+
+  use backends::wasm::encode
 
   use backends::wasm::wasm_emit
 
   use backends::wasm::wasm_tests
+
+  private function encodeAllEntriesWithOptions(source: String, options: WasmEmitOptions) returns Bytes effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    for index in 0..listLength(program.diagnostics)
+      assertEq(listGet(program.diagnostics, index).message, "")
+    end
+    let request = PipelineRequest(listNew(), wasmTarget(), noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        assert(false)
+        bytesNew()
+      case MirReady(module)
+        match emitWasmBytesWithOptions(module, options)
+          case Ok(binary)
+            binary
+          case Err(_)
+            assert(false)
+            bytesNew()
+        end
+    end
+  end
+
+  private function binaryHasText(binary: Bytes, needle: String) returns Bool effects [alloc]
+  do
+    return containsText(bytesHex(binary), bytesHex(bytesFromString(needle)))
+  end
 
   test "WASM emits valid binary with CoW container isolation across list, map, bytes, and nested records" effects [alloc]
   do
@@ -12,5 +53,32 @@ namespace backends.wasm.wasm_cow_tests
     assert(bytesLength(output) > 100)
     let explicitOutput = checkedOutput(source, capabilitiesFor(TargetWasm))
     assert(bytesLength(explicitOutput) > 100)
+  end
+
+  test "WASM reachability pruning strips unreachable functions, static data, and runtime helpers" effects [alloc]
+  do
+    let source = "function liveAdd(left: Int, right: Int) returns Int\ndo\n  return left + right\nend\n\nfunction deadHeavy() returns Int effects [alloc]\ndo\n  var table: Map<String, Int> = mapNew()\n  mapSet(edit table, \"DEAD_RODATA_SENTINEL\", 42)\n  var items: Set<String> = setNew()\n  let _ = setInsert(edit items, \"DEAD_SET_SENTINEL\")\n  return mapGet(table, \"DEAD_RODATA_SENTINEL\") + setLength(items)\nend\n"
+    let fullBinary = encodeAllEntriesWithOptions(source, defaultWasmOptions())
+    var exported: List<String> = listNew()
+    listPush(edit exported, "liveAdd")
+    let prunedBinary = encodeAllEntriesWithOptions(source, wasmOptionsWithExports(16, exported))
+    assert(bytesLength(prunedBinary) < bytesLength(fullBinary))
+    assert(binaryHasText(fullBinary, "DEAD_RODATA_SENTINEL"))
+    assert(not binaryHasText(prunedBinary, "DEAD_RODATA_SENTINEL"))
+    assert(not binaryHasText(prunedBinary, "DEAD_SET_SENTINEL"))
+    assert(sectionEntries(prunedBinary, 10) < sectionEntries(fullBinary, 10))
+  end
+
+  test "WASM thinning lowers exclusive container mutations in place and prunes CoW clone helpers" effects [alloc]
+  do
+    let source = "function main() returns Int effects [alloc]\ndo\n  var numbers: List<String> = listNew()\n  listPush(edit numbers, \"alpha\")\n  let _ = listSet(edit numbers, 0, \"beta\")\n  var table: Map<String, Int> = mapNew()\n  mapSet(edit table, \"one\", 30)\n  let _ = mapRemove(edit table, \"one\")\n  var items: Set<String> = setNew()\n  let _ = setInsert(edit items, \"tag\")\n  let _ = setRemove(edit items, \"tag\")\n  var queue: Queue<Int> = queueNew()\n  let _ = queuePush(edit queue, 7)\n  let front = queuePop(edit queue)\n  return front\nend\n"
+    let module = loweredModule(source, wasmTarget())
+    let baseline = encodedModule(module)
+    let thinned = applyThinningForTarget(module, ThinningTargetRequest(listNew(), defaultThinningOptions(), wasmTarget(), 0))
+    assert(thinned.verified)
+    assertEq(thinned.report.exclusiveCowElisions, 8)
+    let thinnedBinary = encodedModule(thinned.moduleValue)
+    assert(bytesLength(thinnedBinary) < bytesLength(baseline))
+    assert(sectionEntries(thinnedBinary, 10) < sectionEntries(baseline, 10))
   end
 end

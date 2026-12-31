@@ -10,7 +10,8 @@ namespace backends.wasm.aggregates
   use backends::wasm::layout
 
   -- A record keeps one word per field. A choice puts its tag in front, so
-  -- `prefix` is 1. `managedWords` is the map that memory routines expect.
+  -- `prefix` is 1. `managedWords` is the map that memory routines expect, or
+  -- `-1` when a mixed handle-map table is deferred until first allocation.
   record AggregateLayout
     fields: MirSeq<MirField>
     prefix: Int
@@ -33,12 +34,46 @@ namespace backends.wasm.aggregates
     return (total - 16) / 8
   end
 
+  -- Computes a layout without writing a mixed handle-map table to `StaticData`.
+  -- Uses built-in maps 0 (none), 1 (all), and 4 (first word only); otherwise
+  -- marks `managedWords` as `-1` for lazy on-demand materialization.
+  function lazyAggregateLayout(fields: MirSeq<MirField>, prefix: Int) returns AggregateLayout effects [alloc]
+  do
+    var count = prefix
+    var handles = 0
+    var firstManaged = false
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if managed(unbox(head).valueType)
+            if count == 0
+              firstManaged = true
+            end
+            handles = handles + 1
+          end
+          count = count + 1
+          cursor = unbox(tail)
+      end
+    end
+    if handles == 0 or handles == count
+      return AggregateLayout(fields, prefix, count * 8, min(handles, 1))
+    end
+    if prefix == 0 and handles == 1 and firstManaged
+      return AggregateLayout(fields, prefix, count * 8, 4)
+    end
+    return AggregateLayout(fields, prefix, count * 8, -1)
+  end
+
   function aggregateLayout(edit data: StaticData, fields: MirSeq<MirField>, prefix: Int) returns AggregateLayout
     effects [alloc]
   do
     var table = bytesNew()
     var count = prefix
     var key = "map "
+    var firstManaged = false
     if prefix == 1
       bytesPush(edit table, 0)
       key = "map 0"
@@ -51,6 +86,9 @@ namespace backends.wasm.aggregates
           break
         case MirCons(head, tail)
           if managed(unbox(head).valueType)
+            if count == 0
+              firstManaged = true
+            end
             bytesPush(edit table, 1)
             key = key + "1"
             handles = handles + 1
@@ -65,10 +103,22 @@ namespace backends.wasm.aggregates
     if handles == 0 or handles == count
       return AggregateLayout(fields, prefix, count * 8, min(handles, 1))
     end
+    if prefix == 0 and handles == 1 and firstManaged
+      return AggregateLayout(fields, prefix, count * 8, 4)
+    end
     while bytesLength(table) < capacityWords(count)
       bytesPush(edit table, 0)
     end
     return AggregateLayout(fields, prefix, count * 8, placeOctets(edit data, key, table))
+  end
+
+  -- Materializes a deferred mixed handle-map table into `StaticData` on first use.
+  function materializeLayout(edit data: StaticData, layout: AggregateLayout) returns AggregateLayout effects [alloc]
+  do
+    if layout.managedWords >= 0
+      return layout
+    end
+    return aggregateLayout(edit data, layout.fields, layout.prefix)
   end
 
   record FieldSlot
@@ -95,8 +145,8 @@ namespace backends.wasm.aggregates
     return None
   end
 
-  function moduleLayouts(
-    edit data: StaticData,
+  -- Indexes all record and choice layouts without placing unused handle-map tables in `StaticData`.
+  function indexLazyLayouts(
     recordTypes: MirSeq<MirRecordDeclaration>,
     choiceTypes: MirSeq<MirChoiceDeclaration>
   ) returns MirNameIndex<AggregateLayout>
@@ -109,7 +159,7 @@ namespace backends.wasm.aggregates
         case MirNil
           break
         case MirCons(head, tail)
-          let layout = aggregateLayout(edit data, unbox(head).fields, 0)
+          let layout = lazyAggregateLayout(unbox(head).fields, 0)
           indexName(edit layouts, layoutKey(unbox(head).name, 0), own(layout))
           records = unbox(tail)
       end
@@ -126,7 +176,7 @@ namespace backends.wasm.aggregates
               case MirNil
                 break
               case MirCons(variant, rest)
-                let layout = aggregateLayout(edit data, unbox(variant).fields, 1)
+                let layout = lazyAggregateLayout(unbox(variant).fields, 1)
                 indexName(edit layouts, layoutKey(unbox(head).name, unbox(variant).tag), own(layout))
                 variants = unbox(rest)
             end

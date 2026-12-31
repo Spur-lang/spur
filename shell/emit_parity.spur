@@ -3,6 +3,8 @@ namespace shell.emit_parity
 
   use types::mir
 
+  use types::span
+
   use util::text
 
   use backends::formal::lean
@@ -17,6 +19,8 @@ namespace shell.emit_parity
 
   use backends::wasm::wasm_emit
 
+  use frontend::flat::ast
+
   use frontend::flat_check::declared_kinds
 
   use frontend::flat_check::table
@@ -26,6 +30,8 @@ namespace shell.emit_parity
   use shell::cli_args
 
   use shell::emit_targets
+
+  use shell::fs_io
 
   use shell::law_tests
 
@@ -43,15 +49,87 @@ namespace shell.emit_parity
     end
   end
 
-  -- Builds an explicit WASM export policy from `FlatIndex`. Retains `main` whenever the module
-  -- defines a non-extern `main` function, keeps all non-private functions and explicit `--entry`
-  -- names, and disables demotion only when `--no-dead-strip` is set.
+  -- Resolves a single `--entry` name against `FlatIndex`. Exact qualified names win;
+  -- an unqualified leaf name resolves to a unique matching function (preferring `OriginUser`)
+  -- and fails closed if ambiguous. Unmatched names pass through so lowering reports `unknown entry`.
+  function resolveSingleEntryName(index: FlatIndex, requested: String) returns Result<String, String> effects [alloc]
+  do
+    let isQualified = containsText(requested, "::")
+    let leafSuffix = "::" + requested
+    var userCandidates: List<String> = listNew()
+    var allCandidates: List<String> = listNew()
+    for declarationIndex in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declarationIndex)
+      if declarationKind(row) != declaredFunction() or declarationHas(row, declarationDuplicate()) or declarationHas(row, declarationExtern()) or childListLength(index.tree, row.typeParameters) != 0
+        continue
+      end
+      if row.node != 0 and hasFlag(nodeAt(index.tree, row.node), flagGhost())
+        continue
+      end
+      let qualifiedName = pathName(index.types, row.path, "::")
+      if qualifiedName == requested
+        return Ok(requested)
+      end
+      if not isQualified and endsWith(qualifiedName, leafSuffix)
+        pushUniqueName(edit allCandidates, qualifiedName)
+        if declarationOrigin(index, declarationIndex) == OriginUser
+          pushUniqueName(edit userCandidates, qualifiedName)
+        end
+      end
+    end
+    if isQualified
+      return Ok(requested)
+    end
+    var chosen = if listLength(userCandidates) > 0
+      userCandidates
+    else
+      allCandidates
+    end
+    if listLength(chosen) == 1
+      return Ok(listGet(chosen, 0))
+    end
+    if listLength(chosen) > 1
+      sortArchivePaths(edit chosen)
+      return Err("ambiguous entry " + requested + ": found " + joinText(chosen, ", ") + "; pass --entry <name>")
+    end
+    return Ok(requested)
+  end
+
+  -- Resolves every requested `--entry` name in order, deduplicating matches and failing closed on ambiguity.
+  function resolveRequestedEntries(index: FlatIndex, requested: List<String>) returns Result<List<String>, String>
+    effects [alloc]
+  do
+    var resolved: List<String> = listNew()
+    for entryIndex in 0..listLength(requested)
+      let name = try resolveSingleEntryName(index, listGet(requested, entryIndex))
+      pushUniqueName(edit resolved, name)
+    end
+    return Ok(resolved)
+  end
+
+  -- Builds an explicit WASM export policy from `FlatIndex`.
+  -- When `--entry` roots are specified, restricts Section 7 exports and JS/TS wrappers strictly to
+  -- those resolved entry roots (plus the runtime ABI hooks emitted unconditionally by `wasm_emit`).
+  -- Without `--entry`, exports all non-private functions plus `main`, disabling demotion only on `--no-dead-strip`.
   function wasmExportPolicyForProgram(index: FlatIndex, command: ShellCommand) returns WasmExportPolicy effects [alloc]
   do
     if command.parity.noDeadStrip
       return WasmExportPolicy(false, listNew())
     end
+    let requested = allRequestedEntries(command)
     var exported: List<String> = listNew()
+    if listLength(requested) > 0
+      for entryIndex in 0..listLength(requested)
+        let candidate = listGet(requested, entryIndex)
+        match resolveSingleEntryName(index, candidate)
+          case Ok(resolvedName)
+            pushUniqueName(edit exported, resolvedName)
+          case Err(_)
+            pushUniqueName(edit exported, candidate)
+        end
+      end
+      return WasmExportPolicy(true, exported)
+    end
     for position in 1..listLength(index.declarations)
       let row = listGet(index.declarations, position)
       if declarationKind(row) == declaredFunction() and not declarationHas(row, declarationExtern()) and not declarationHas(row, declarationDuplicate())
@@ -60,10 +138,6 @@ namespace shell.emit_parity
           pushUniqueName(edit exported, qualifiedName)
         end
       end
-    end
-    let requested = allRequestedEntries(command)
-    for entryIndex in 0..listLength(requested)
-      pushUniqueName(edit exported, listGet(requested, entryIndex))
     end
     return WasmExportPolicy(true, exported)
   end

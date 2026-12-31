@@ -1,0 +1,369 @@
+namespace backends.wasm.wasm_peephole
+  use backends::wasm::encode
+
+  use backends::wasm::wasm_peephole_codec
+
+  -- Optimized function body returned to the statement emitter: declared locals
+  -- grouped by WebAssembly type and the shrunk instruction fragment.
+  record OptimizedBody
+    locals: List<WasmType>
+    code: CodeFragment
+  end
+
+  private record PassOutcome
+    instructions: List<WasmInstruction>
+    changed: Bool
+  end
+
+  private record LocalSpan
+    parameterCount: Int
+    totalLocals: Int
+  end
+
+  private record CompactedLocals
+    locals: List<WasmType>
+    instructions: List<WasmInstruction>
+  end
+
+  private function isPurePushOpcode(opcode: Int) returns Bool
+  do
+    return opcode == 32 or opcode == 35 or opcode >= 65 and opcode <= 68
+  end
+
+  private function isComparisonOpcode(opcode: Int) returns Bool
+  do
+    return opcode >= 69 and opcode <= 102
+  end
+
+  -- Exact logical negation of i32/i64 comparisons (never floats because of NaN).
+  private function invertIntegerComparison(opcode: Int) returns Int
+  do
+    let base = if opcode >= 70 and opcode <= 79
+      70
+    else if opcode >= 81 and opcode <= 90
+      81
+    else
+      -1
+    end
+    if base < 0
+      return -1
+    end
+    let delta = opcode - base
+    return base + (match delta
+      case 0
+        1
+      case 1
+        0
+      case 2
+        8
+      case 3
+        9
+      case 4
+        6
+      case 5
+        7
+      case 6
+        4
+      case 7
+        5
+      case 8
+        2
+      else
+        3
+    end)
+  end
+
+  -- Integer algebraic identities that preserve every bit pattern identically.
+  private function isIdentityOperation(constant: WasmInstruction, operationItem: WasmInstruction) returns Bool
+  do
+    let opcode = operationItem.opcode
+    if constant.opcode == 65
+      let value = constant.firstImmediate
+      if value == 0
+        return opcode == 106 or opcode == 107 or opcode >= 114 and opcode <= 120
+      end
+      if value == 1
+        return opcode == 108
+      end
+      if value == -1 or value == 4294967295
+        return opcode == 113
+      end
+      return false
+    end
+    if constant.opcode == 66
+      let value = constant.firstImmediate
+      if value == 0
+        return opcode == 124 or opcode == 125 or opcode >= 132 and opcode <= 138
+      end
+      if value == 1
+        return opcode == 126
+      end
+      if value == -1
+        return opcode == 131
+      end
+    end
+    return false
+  end
+
+  -- Applies sound adjacent peepholes against the tail of `output`. Never crosses
+  -- branch targets, labels, or side-effecting instructions.
+  private function pushPeepholeInstruction(edit output: List<WasmInstruction>, current: WasmInstruction) returns Bool
+    effects [alloc]
+  do
+    if current.opcode == 1
+      return true
+    end
+    let count = listLength(output)
+    if count == 0
+      listPush(edit output, current)
+      return false
+    end
+    let top = listGet(output, count - 1)
+    if top.opcode == 33 and current.opcode == 32 and top.firstImmediate == current.firstImmediate
+      listSet(edit output, count - 1, syntheticInstruction(34, top.firstImmediate))
+      return true
+    end
+    if top.opcode == 32 and current.opcode == 33 and top.firstImmediate == current.firstImmediate
+      let _ = listPop(edit output)
+      return true
+    end
+    if top.opcode == 32 and current.opcode == 34 and top.firstImmediate == current.firstImmediate
+      return true
+    end
+    if top.opcode == 34 and current.opcode == 33 and top.firstImmediate == current.firstImmediate
+      listSet(edit output, count - 1, syntheticInstruction(33, top.firstImmediate))
+      return true
+    end
+    if top.opcode == 34 and current.opcode == 26
+      listSet(edit output, count - 1, syntheticInstruction(33, top.firstImmediate))
+      return true
+    end
+    if isPurePushOpcode(top.opcode) and current.opcode == 26
+      let _ = listPop(edit output)
+      return true
+    end
+    if top.opcode == 65 and top.firstImmediate == 0 and current.opcode == 70
+      listSet(edit output, count - 1, syntheticInstruction(69, 0))
+      return true
+    end
+    if top.opcode == 66 and top.firstImmediate == 0 and current.opcode == 81
+      listSet(edit output, count - 1, syntheticInstruction(80, 0))
+      return true
+    end
+    if top.opcode == 65 and top.firstImmediate == 0 and current.opcode == 71
+      listSet(edit output, count - 1, syntheticInstruction(69, 0))
+      listPush(edit output, syntheticInstruction(69, 0))
+      return true
+    end
+    if top.opcode == 66 and top.firstImmediate == 0 and current.opcode == 82
+      listSet(edit output, count - 1, syntheticInstruction(80, 0))
+      listPush(edit output, syntheticInstruction(69, 0))
+      return true
+    end
+    if current.opcode == 69
+      let inverted = invertIntegerComparison(top.opcode)
+      if inverted >= 0
+        listSet(edit output, count - 1, syntheticInstruction(inverted, 0))
+        return true
+      end
+      if top.opcode == 69 and count >= 2 and isComparisonOpcode(listGet(output, count - 2).opcode)
+        let _ = listPop(edit output)
+        return true
+      end
+    end
+    if isIdentityOperation(top, current)
+      let _ = listPop(edit output)
+      return true
+    end
+    if current.opcode == 0 and (top.opcode == 0 or top.opcode == 12 or top.opcode == 15)
+      return true
+    end
+    listPush(edit output, current)
+    return false
+  end
+
+  private function applyPeepholePass(instructions: List<WasmInstruction>) returns PassOutcome effects [alloc]
+  do
+    var output: List<WasmInstruction> = listNew()
+    var changed = false
+    for index in 0..listLength(instructions)
+      if pushPeepholeInstruction(edit output, listGet(instructions, index))
+        changed = true
+      end
+    end
+    return PassOutcome(output, changed)
+  end
+
+  -- Non-parameter locals are zero-initialized by the WebAssembly runtime on entry,
+  -- so storing zero to an unwritten local in the straight-line entry prefix is a no-op.
+  private function eliminateEntryZeroStores(instructions: List<WasmInstruction>, span: LocalSpan) returns PassOutcome
+    effects [alloc]
+  do
+    var written: List<Bool> = listNew()
+    for _ in 0..span.totalLocals
+      listPush(edit written, false)
+    end
+    var output: List<WasmInstruction> = listNew()
+    var inEntryPrefix = true
+    var changed = false
+    for index in 0..listLength(instructions)
+      let current = listGet(instructions, index)
+      if inEntryPrefix and current.opcode < 16
+        inEntryPrefix = false
+      end
+      if inEntryPrefix and (current.opcode == 33 or current.opcode == 34)
+        let localIndex = current.firstImmediate as Int
+        let count = listLength(output)
+        let hasZeroOnTop = count > 0 and (listGet(output, count - 1).opcode == 65 or listGet(output, count - 1).opcode == 66) and listGet(output, count - 1).firstImmediate == 0
+        if localIndex >= span.parameterCount and localIndex < span.totalLocals and not listGet(written, localIndex) and hasZeroOnTop
+          if current.opcode == 33
+            let _ = listPop(edit output)
+          end
+          changed = true
+          continue
+        end
+        if localIndex >= 0 and localIndex < span.totalLocals
+          listSet(edit written, localIndex, true)
+        end
+      end
+      listPush(edit output, current)
+    end
+    return PassOutcome(output, changed)
+  end
+
+  -- A local with zero `local.get` reads anywhere in the function never needs to
+  -- be stored: `local.tee` becomes a no-op and `local.set` becomes `drop`.
+  private function eliminateDeadLocalWrites(instructions: List<WasmInstruction>, totalLocals: Int) returns PassOutcome
+    effects [alloc]
+  do
+    var readCounts: List<Int> = listNew()
+    for _ in 0..totalLocals
+      listPush(edit readCounts, 0)
+    end
+    for index in 0..listLength(instructions)
+      let item = listGet(instructions, index)
+      if item.opcode == 32
+        let localIndex = item.firstImmediate as Int
+        if localIndex >= 0 and localIndex < totalLocals
+          let nextCount = listGet(readCounts, localIndex) + 1
+          listSet(edit readCounts, localIndex, nextCount)
+        end
+      end
+    end
+    var output: List<WasmInstruction> = listNew()
+    var changed = false
+    for index in 0..listLength(instructions)
+      let item = listGet(instructions, index)
+      let localIndex = item.firstImmediate as Int
+      if (item.opcode == 33 or item.opcode == 34) and localIndex >= 0 and localIndex < totalLocals and listGet(readCounts, localIndex) == 0
+        if item.opcode == 33
+          listPush(edit output, syntheticInstruction(26, 0))
+        end
+        changed = true
+      else
+        listPush(edit output, item)
+      end
+    end
+    return PassOutcome(output, changed)
+  end
+
+  -- Drops unused declared locals and groups remaining locals by WasmType so
+  -- Code-section headers use at most four run-length-encoded (count, valtype) pairs.
+  private function compactDeclaredLocals(
+    parameterCount: Int,
+    locals: List<WasmType>,
+    instructions: List<WasmInstruction>
+  ) returns CompactedLocals
+    effects [alloc]
+  do
+    let totalLocals = parameterCount + listLength(locals)
+    var used: List<Bool> = listNew()
+    for _ in 0..totalLocals
+      listPush(edit used, false)
+    end
+    for index in 0..listLength(instructions)
+      let item = listGet(instructions, index)
+      if item.opcode == 32 or item.opcode == 33 or item.opcode == 34
+        let localIndex = item.firstImmediate as Int
+        if localIndex < 0 or localIndex >= totalLocals
+          return CompactedLocals(locals, instructions)
+        end
+        listSet(edit used, localIndex, true)
+      end
+    end
+    var remap: List<Int> = listNew()
+    for index in 0..totalLocals
+      listPush(edit remap, index)
+    end
+    var grouped: List<WasmType> = listNew()
+    var buckets: List<WasmType> = listNew()
+    listPush(edit buckets, WasmInt32)
+    listPush(edit buckets, WasmInt64)
+    listPush(edit buckets, WasmFloat32)
+    listPush(edit buckets, WasmFloat64)
+    for bucketIndex in 0..listLength(buckets)
+      let wanted = listGet(buckets, bucketIndex)
+      for offset in 0..listLength(locals)
+        let oldIndex = parameterCount + offset
+        if listGet(used, oldIndex) and listGet(locals, offset) == wanted
+          let nextIndex = parameterCount + listLength(grouped)
+          listSet(edit remap, oldIndex, nextIndex)
+          listPush(edit grouped, wanted)
+        end
+      end
+    end
+    var rewritten: List<WasmInstruction> = listNew()
+    for index in 0..listLength(instructions)
+      let item = listGet(instructions, index)
+      if item.opcode == 32 or item.opcode == 33 or item.opcode == 34
+        let mapped = listGet(remap, item.firstImmediate as Int)
+        if mapped != item.firstImmediate as Int
+          listPush(edit rewritten, syntheticInstruction(item.opcode, mapped as Int64))
+        else
+          listPush(edit rewritten, item)
+        end
+      else
+        listPush(edit rewritten, item)
+      end
+    end
+    return CompactedLocals(grouped, rewritten)
+  end
+
+  -- Runs provably sound instruction-level peepholes and RLE local compaction on a
+  -- single emitted function body. Returns the original body unchanged if decoding fails.
+  function optimizeRoutineBody(parameterCount: Int, locals: List<WasmType>, code: CodeFragment) returns OptimizedBody
+    effects [alloc]
+  do
+    let decoded = decodeCodeFragment(code)
+    if not decoded.valid
+      return OptimizedBody(locals, code)
+    end
+    let totalLocals = parameterCount + listLength(locals)
+    let span = LocalSpan(parameterCount, totalLocals)
+    var instructions = decoded.instructions
+    var iteration = 0
+    while iteration < 8
+      let peephole = applyPeepholePass(instructions)
+      let zeroed = eliminateEntryZeroStores(peephole.instructions, span)
+      let deadCleaned = eliminateDeadLocalWrites(zeroed.instructions, totalLocals)
+      instructions = deadCleaned.instructions
+      if not peephole.changed and not zeroed.changed and not deadCleaned.changed
+        break
+      end
+      iteration = iteration + 1
+    end
+    let compacted = compactDeclaredLocals(parameterCount, locals, instructions)
+    return OptimizedBody(compacted.locals, encodeInstructions(code.octets, compacted.instructions))
+  end
+
+  -- Extracts non-parameter locals from `allLocals` and optimizes the emitted body.
+  function finalizeRoutineBody(parameterCount: Int, allLocals: List<WasmType>, code: CodeFragment) returns OptimizedBody
+    effects [alloc]
+  do
+    var declared: List<WasmType> = listNew()
+    for index in parameterCount..listLength(allLocals)
+      listPush(edit declared, listGet(allLocals, index))
+    end
+    return optimizeRoutineBody(parameterCount, declared, code)
+  end
+end

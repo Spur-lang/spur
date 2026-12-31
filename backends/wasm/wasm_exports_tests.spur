@@ -1,0 +1,229 @@
+namespace backends.wasm.wasm_exports_tests
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  use backends::wasm::encode
+
+  use backends::wasm::loader
+
+  use backends::wasm::wasm_dts
+
+  use backends::wasm::wasm_emit
+
+  use backends::wasm::wasm_tests
+
+  private record DecodedCount
+    value: Int
+    nextOffset: Int
+  end
+
+  private function readLeb(binary: Bytes, offset: Int) returns DecodedCount
+  do
+    var cursor = offset
+    var total = 0
+    var shift = 0
+    while cursor < bytesLength(binary)
+      let octet = bytesGet(binary, cursor) as Int
+      total = total | (octet & 127) << shift
+      cursor = cursor + 1
+      if octet & 128 == 0
+        break
+      end
+      shift = shift + 7
+    end
+    return DecodedCount(total, cursor)
+  end
+
+  private function sectionBytes(binary: Bytes, wantedId: Int) returns Bytes effects [alloc]
+  do
+    var cursor = 8
+    let limit = bytesLength(binary)
+    while cursor < limit
+      let sectionId = bytesGet(binary, cursor) as Int
+      let sizeDecoded = readLeb(binary, cursor + 1)
+      let payloadStart = sizeDecoded.nextOffset
+      let payloadEnd = payloadStart + sizeDecoded.value
+      if sectionId == wantedId
+        return bytesSlice(binary, payloadStart, payloadEnd)
+      end
+      cursor = payloadEnd
+    end
+    return bytesNew()
+  end
+
+  private function sectionExportNames(binary: Bytes) returns List<String> effects [alloc]
+  do
+    let section = sectionBytes(binary, 7)
+    var names: List<String> = listNew()
+    if bytesLength(section) == 0
+      return names
+    end
+    let countDecoded = readLeb(section, 0)
+    var cursor = countDecoded.nextOffset
+    for _ in 0..countDecoded.value
+      let nameLength = readLeb(section, cursor)
+      let start = nameLength.nextOffset
+      let finish = start + nameLength.value
+      listPush(edit names, bytesToString(bytesSlice(section, start, finish)))
+      let indexDecoded = readLeb(section, finish + 1)
+      cursor = indexDecoded.nextOffset
+    end
+    return names
+  end
+
+  private function lowerAllWasm(source: String, entries: List<String>) returns MirModule effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    for index in 0..listLength(program.diagnostics)
+      assertEq(listGet(program.diagnostics, index).message, "")
+    end
+    let request = PipelineRequest(entries, wasmTarget(), noProvedFacts())
+    match lowerFlatMir(edit program, take request)
+      case MirFailed(_, _)
+        assert(false)
+      case MirReady(module)
+        return module
+    end
+    return MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+  end
+
+  private function sampleProgram() returns String
+  do
+    return "function helperCompute(value: Int) returns Int\ndo\n  return value * 3 + 1\nend\n\nfunction alpha(value: Int) returns Int\ndo\n  return helperCompute(value) + 10\nend\n\nfunction beta(value: Int) returns Int\ndo\n  return helperCompute(value) + 20\nend\n\nfunction unusedPublic(value: Int) returns Int\ndo\n  return value + 99\nend\n"
+  end
+
+  test "without export allowlist all public functions are exported in Section 7, .wasm.mjs, and .d.mts" effects [alloc]
+  do
+    let module = lowerAllWasm(sampleProgram(), listNew())
+    let options = defaultWasmOptions()
+    let binary = match emitWasmBytesWithOptions(module, options)
+      case Ok(output)
+        output
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    let exported = sectionExportNames(binary)
+    assert(listHas(exported, "alpha"))
+    assert(listHas(exported, "beta"))
+    assert(listHas(exported, "helperCompute"))
+    assert(listHas(exported, "unusedPublic"))
+    assert(listHas(exported, "memory"))
+    assert(listHas(exported, "spur_allocate"))
+    assert(listHas(exported, "spur_release"))
+    assert(listHas(exported, "spur_trap_code"))
+    assert(listHas(exported, "spur_live_blocks"))
+
+    let loaderScript = wasmLoaderSourceWithOptions(module, options)
+    assert(containsText(loaderScript, "\"alpha\":"))
+    assert(containsText(loaderScript, "\"beta\":"))
+    assert(containsText(loaderScript, "\"helperCompute\":"))
+    assert(containsText(loaderScript, "\"unusedPublic\":"))
+
+    let declarations = match emitWasmTypeScriptDeclarationsWithOptions(module, WasmLoaderDirect, options)
+      case Ok(text)
+        text
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(containsText(declarations, "readonly \"alpha\":"))
+    assert(containsText(declarations, "readonly \"beta\":"))
+    assert(containsText(declarations, "readonly \"helperCompute\":"))
+    assert(containsText(declarations, "readonly \"unusedPublic\":"))
+  end
+
+  test "with entry allowlist only alpha, beta, and runtime ABI hooks are exported while helperCompute stays internal" effects [alloc]
+  do
+    let allowlist = words("alpha beta")
+    let module = lowerAllWasm(sampleProgram(), listClone(allowlist))
+    let options = wasmOptionsWithExports(1, allowlist)
+    let binary = match emitWasmBytesWithOptions(module, options)
+      case Ok(output)
+        output
+      case Err(reason)
+        assertEq(reason, "")
+        bytesNew()
+    end
+    let exported = sectionExportNames(binary)
+    assertEq(listLength(exported), 7)
+    assert(listHas(exported, "alpha"))
+    assert(listHas(exported, "beta"))
+    assert(listHas(exported, "memory"))
+    assert(listHas(exported, "spur_allocate"))
+    assert(listHas(exported, "spur_release"))
+    assert(listHas(exported, "spur_trap_code"))
+    assert(listHas(exported, "spur_live_blocks"))
+    assert(not listHas(exported, "helperCompute"))
+    assert(not listHas(exported, "unusedPublic"))
+
+    -- Code section still compiles alpha, beta, helperCompute, and runtime routines.
+    let functionCount = sectionEntries(binary, 3)
+    assertEq(sectionEntries(binary, 10), functionCount)
+    assert(functionCount >= 7)
+
+    let loaderScript = wasmLoaderSourceWithOptions(module, options)
+    assert(containsText(loaderScript, "\"alpha\":"))
+    assert(containsText(loaderScript, "\"beta\":"))
+    assert(not containsText(loaderScript, "helperCompute"))
+    assert(not containsText(loaderScript, "unusedPublic"))
+
+    let directDts = match emitWasmTypeScriptDeclarationsWithOptions(module, WasmLoaderDirect, options)
+      case Ok(text)
+        text
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(containsText(directDts, "readonly \"alpha\":"))
+    assert(containsText(directDts, "readonly \"beta\":"))
+    assert(containsText(directDts, "readonly spur_allocate:"))
+    assert(containsText(directDts, "readonly spur_release:"))
+    assert(containsText(directDts, "readonly spur_live_blocks:"))
+    assert(not containsText(directDts, "helperCompute"))
+    assert(not containsText(directDts, "unusedPublic"))
+
+    let webDts = match emitWasmTypeScriptDeclarationsWithOptions(module, WasmLoaderWeb, options)
+      case Ok(text)
+        text
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(containsText(webDts, "readonly \"alpha\":"))
+    assert(containsText(webDts, "readonly \"beta\":"))
+    assert(not containsText(webDts, "helperCompute"))
+  end
+
+  test "internal Secret helper excluded by entry allowlist does not fail .d.mts generation" effects [alloc]
+  do
+    let source = "function internalSecret(seed: Int) returns Secret<Int>\ndo\n  return secret(seed + 1)\nend\n\nfunction entryPoint(seed: Int) returns Int\ndo\n  let token = internalSecret(seed)\n  let _ = token\n  return seed + 2\nend\n"
+    let allowlist = words("entryPoint")
+    let module = lowerAllWasm(source, listClone(allowlist))
+    let options = wasmOptionsWithExports(1, allowlist)
+    let checkedLoader = wasmLoaderSourceCheckedWithOptions(module, options)
+    match checkedLoader
+      case Ok(script)
+        assert(containsText(script, "\"entryPoint\":"))
+        assert(not containsText(script, "internalSecret"))
+      case Err(reason)
+        assertEq(reason, "")
+    end
+    match emitWasmTypeScriptDeclarationsWithOptions(module, WasmLoaderDirect, options)
+      case Ok(text)
+        assert(containsText(text, "readonly \"entryPoint\":"))
+        assert(not containsText(text, "internalSecret"))
+      case Err(reason)
+        assertEq(reason, "")
+    end
+  end
+end

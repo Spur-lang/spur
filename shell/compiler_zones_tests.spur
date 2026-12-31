@@ -1,0 +1,245 @@
+namespace shell.compiler_zones_tests
+  use shell::object_cache
+
+  use util::text
+
+  use pkg::package_spur
+
+  use pkg::unsafe_scan
+
+  use pkg::zone_manifest
+
+  use pkg::zone_policy
+
+  private function compilerZoneManifest() returns String effects [alloc]
+  do
+    return "package spur \"0.3.0\" {\n  sources [\"runtime\", \"frontend\", \"ir\", \"prove\", \"backends\", \"shell\"]\n\n  zone Runtime {\n    match runtime::spur::*\n  }\n  zone Frontend {\n    match frontend::*\n  }\n  zone Ir {\n    match ir::*\n  }\n  zone Prove {\n    match prove::*\n  }\n  zone GpuDevices {\n    match backends::devices::*\n    entry GpuDevices.Pipeline\n\n    subzone Pipeline {\n      match backends::devices::gpu_pipeline::*\n    }\n    subzone Emitters {\n      match backends::devices::wgsl_expr::*, backends::devices::msl_expr::*, backends::devices::spirv_expr::*, backends::devices::glsl_webgl::*\n    }\n    subzone Shared {\n      match backends::devices::common::*, backends::devices::names::*, backends::devices::gpu_layout_emit::*, backends::devices::gpu_math::*, backends::devices::gpu_raw_ops::*, backends::devices::gpu_stages::*, backends::devices::gpu_trap_emit::*, backends::devices::gpu_intrinsics::*, backends::devices::spirv_raw::*\n    }\n  }\n  zone Backends {\n    match backends::*\n\n    subzone Caps {\n      match backends::caps::*\n    }\n    subzone Llvm {\n      match backends::llvm::*\n    }\n  }\n  zone Shell {\n    match shell::*\n  }\n\n  allow Ir -> Frontend, Backends.Caps\n  allow Prove -> Frontend, Ir, Backends.Caps\n  allow GpuDevices -> Frontend, Ir, Backends.Caps\n  allow GpuDevices.Pipeline -> GpuDevices.Emitters, GpuDevices.Shared\n  allow GpuDevices.Emitters -> GpuDevices.Shared\n  allow Backends -> Frontend, Ir, Backends.Caps\n  allow Backends.Llvm -> Backends.Caps\n  allow Shell -> Frontend, Ir, Prove, GpuDevices, Backends, Backends.Caps, Backends.Llvm\n}\n"
+  end
+
+  private function parsedCompilerZonePolicy() returns ZonePolicy effects [alloc]
+  do
+    let details = match parsePackageSpurDetails(compilerZoneManifest())
+      case Err(problem)
+        assertEq(problem, "")
+        return emptyZonePolicy()
+      case Ok(parsed)
+        parsed
+    end
+    match validateZonePolicy(details.zones)
+      case Err(problem)
+        assertEq(problem, "")
+      case Ok(zoneCount)
+        assertEq(zoneCount, 12)
+    end
+    return details.zones
+  end
+
+  private function loadRealCompilerUnit(filePath: String) returns SourceUnit effects [alloc, ffi]
+  do
+    match readBinaryFileBytes(filePath)
+      case None
+        assertEq("missing file: " + filePath, "")
+        return SourceUnit(filePath, "", false)
+      case Some(payload)
+        let content = bytesToString(payload)
+        assert(stringLength(content) > 0)
+        return SourceUnit(filePath, content, false)
+    end
+  end
+
+  private function collectCompilerSliceUnits() returns List<SourceUnit> effects [alloc, ffi]
+  do
+    var units: List<SourceUnit> = listNew()
+    let corePaths = words("runtime/spur/bump_allocator.spur runtime/spur/stack_buffer.spur runtime/spur/byte_slice.spur frontend/flat_check/table_origins.spur ir/verify_state.spur prove/types.spur backends/caps.spur backends/llvm/abi.spur shell/outcome.spur")
+    for index in 0..listLength(corePaths)
+      listPush(edit units, loadRealCompilerUnit(listGet(corePaths, index)))
+    end
+    let devicePaths = words("backends/devices/gpu_pipeline.spur backends/devices/wgsl_expr.spur backends/devices/msl_expr.spur backends/devices/spirv_expr.spur backends/devices/glsl_webgl.spur backends/devices/common.spur backends/devices/names.spur backends/devices/gpu_layout_emit.spur backends/devices/gpu_math.spur backends/devices/gpu_raw_ops.spur backends/devices/gpu_stages.spur backends/devices/gpu_trap_emit.spur backends/devices/gpu_intrinsics.spur backends/devices/spirv_raw.spur")
+    for index in 0..listLength(devicePaths)
+      listPush(edit units, loadRealCompilerUnit(listGet(devicePaths, index)))
+    end
+    return units
+  end
+
+  private function formatZoneViolations(violations: List<ZonePolicyViolation>) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    for index in 0..listLength(violations)
+      listPush(edit lines, listGet(violations, index).message)
+    end
+    return joinText(lines, "\n")
+  end
+
+  private function hasCallViolation(violations: List<ZonePolicyViolation>) returns Bool
+  do
+    for index in 0..listLength(violations)
+      if listGet(violations, index).kind == ZoneCallViolation
+        return true
+      end
+    end
+    return false
+  end
+
+  test "Spur compiler layer DAG manifest parses, validates, and resolves every layer zone" effects [alloc]
+  do
+    let policy = parsedCompilerZonePolicy()
+    assertEq(resolveSymbolZone(policy, "runtime::spur::bump_allocator::bumpNew"), Some("Runtime"))
+    assertEq(resolveSymbolZone(policy, "frontend::flat_check::table::fileOriginOf"), Some("Frontend"))
+    assertEq(resolveSymbolZone(policy, "ir::verify_state::VerifyStage"), Some("Ir"))
+    assertEq(resolveSymbolZone(policy, "prove::types::ProofOwner"), Some("Prove"))
+    assertEq(resolveSymbolZone(policy, "backends::devices::gpu_pipeline::compileDeviceModule"), Some("GpuDevices.Pipeline"))
+    assertEq(resolveSymbolZone(policy, "backends::devices::wgsl_expr::wgslType"), Some("GpuDevices.Emitters"))
+    assertEq(resolveSymbolZone(policy, "backends::devices::names::DeviceLanguage"), Some("GpuDevices.Shared"))
+    assertEq(resolveSymbolZone(policy, "backends::devices::prepare::prepareModule"), Some("GpuDevices"))
+    assertEq(resolveSymbolZone(policy, "backends::caps::TargetId"), Some("Backends.Caps"))
+    assertEq(resolveSymbolZone(policy, "backends::llvm::abi::llvmName"), Some("Backends.Llvm"))
+    assertEq(resolveSymbolZone(policy, "shell::outcome::shellLine"), Some("Shell"))
+  end
+
+  test "Spur compiler layer DAG enforces non-transitive call edges across all layers" effects [alloc]
+  do
+    let policy = parsedCompilerZonePolicy()
+
+    assert(isZoneCallAllowed(policy, "Runtime", "Runtime"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "Frontend"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "Ir"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "Prove"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "Backends.Caps"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "Runtime", "Shell"))
+
+    assert(not isZoneCallAllowed(policy, "Frontend", "Ir"))
+    assert(not isZoneCallAllowed(policy, "Frontend", "Prove"))
+    assert(not isZoneCallAllowed(policy, "Frontend", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "Frontend", "Backends"))
+    assert(not isZoneCallAllowed(policy, "Frontend", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "Frontend", "Shell"))
+
+    assert(isZoneCallAllowed(policy, "Ir", "Frontend"))
+    assert(isZoneCallAllowed(policy, "Ir", "Backends.Caps"))
+    assert(not isZoneCallAllowed(policy, "Ir", "Backends"))
+    assert(not isZoneCallAllowed(policy, "Ir", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "Ir", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "Ir", "Shell"))
+
+    assert(isZoneCallAllowed(policy, "Prove", "Frontend"))
+    assert(isZoneCallAllowed(policy, "Prove", "Ir"))
+    assert(isZoneCallAllowed(policy, "Prove", "Backends.Caps"))
+    assert(not isZoneCallAllowed(policy, "Prove", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "Prove", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "Prove", "GpuDevices.Emitters"))
+    assert(not isZoneCallAllowed(policy, "Prove", "Shell"))
+
+    assert(isZoneCallAllowed(policy, "GpuDevices", "Frontend"))
+    assert(isZoneCallAllowed(policy, "GpuDevices", "Ir"))
+    assert(isZoneCallAllowed(policy, "GpuDevices", "Backends.Caps"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices", "Shell"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Pipeline", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Pipeline", "Shell"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Emitters", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Emitters", "Shell"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Shared", "Backends.Llvm"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Shared", "Shell"))
+
+    assert(isZoneCallAllowed(policy, "Shell", "GpuDevices.Pipeline"))
+    assert(isZoneCallAllowed(policy, "GpuDevices.Pipeline", "GpuDevices.Emitters"))
+    assert(isZoneCallAllowed(policy, "GpuDevices.Pipeline", "GpuDevices.Shared"))
+    assert(isZoneCallAllowed(policy, "GpuDevices.Emitters", "GpuDevices.Shared"))
+    assert(not isZoneCallAllowed(policy, "Shell", "GpuDevices.Emitters"))
+    assert(not isZoneCallAllowed(policy, "Shell", "GpuDevices.Shared"))
+    assert(not isZoneCallAllowed(policy, "Shell", "GpuDevices"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Emitters", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Shared", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "GpuDevices.Shared", "GpuDevices.Emitters"))
+
+    assert(isZoneCallAllowed(policy, "Backends.Llvm", "Ir"))
+    assert(isZoneCallAllowed(policy, "Backends.Llvm", "Frontend"))
+    assert(isZoneCallAllowed(policy, "Backends.Llvm", "Backends.Caps"))
+    assert(not isZoneCallAllowed(policy, "Backends.Llvm", "GpuDevices.Pipeline"))
+    assert(not isZoneCallAllowed(policy, "Backends.Llvm", "Shell"))
+  end
+
+  test "validateZoneBoundaries rejects forbidden reverse and non-transitive compiler calls" effects [alloc, ffi]
+  do
+    let policy = parsedCompilerZonePolicy()
+
+    var runtimeBreachUnits = collectCompilerSliceUnits()
+    listPush(edit runtimeBreachUnits, SourceUnit("runtime/spur/synthetic_breach.spur", "namespace runtime.spur.synthetic_breach\n  use frontend::flat_check::table\n  use shell::outcome\n  function illegalCall() returns Int\n  do\n    let _ = fileOriginOf(index, 0)\n    let _ = shellLine(\"no\", 1)\n    return 0\n  end\nend\n", false))
+    let runtimeViolations = validateZoneBoundaries(policy, runtimeBreachUnits)
+    assertEq(listLength(runtimeViolations), 2)
+    assert(hasCallViolation(runtimeViolations))
+    let runtimeText = formatZoneViolations(runtimeViolations)
+    assert(containsText(runtimeText, "zone violation in Runtime"))
+    assert(containsText(runtimeText, "frontend::flat_check::table::fileOriginOf"))
+    assert(containsText(runtimeText, "shell::outcome::shellLine"))
+
+    var frontendBreachUnits = collectCompilerSliceUnits()
+    listPush(edit frontendBreachUnits, SourceUnit("frontend/synthetic_breach.spur", "namespace frontend.synthetic_breach\n  use backends::llvm::abi\n  use shell::outcome\n  function illegalCall() returns Int\n  do\n    let _ = llvmName(\"bad\")\n    let _ = shellLine(\"no\", 1)\n    return 0\n  end\nend\n", false))
+    let frontendViolations = validateZoneBoundaries(policy, frontendBreachUnits)
+    assertEq(listLength(frontendViolations), 2)
+    assert(hasCallViolation(frontendViolations))
+    let frontendText = formatZoneViolations(frontendViolations)
+    assert(containsText(frontendText, "zone violation in Frontend"))
+    assert(containsText(frontendText, "backends::llvm::abi::llvmName"))
+    assert(containsText(frontendText, "shell::outcome::shellLine"))
+
+    var loweringBreachUnits = collectCompilerSliceUnits()
+    listPush(edit loweringBreachUnits, SourceUnit("ir/synthetic_breach.spur", "namespace ir.synthetic_breach\n  use backends::llvm::abi\n  use shell::outcome\n  function illegalCall() returns Int\n  do\n    let _ = llvmName(\"bad\")\n    let _ = shellLine(\"no\", 1)\n    return 0\n  end\nend\n", false))
+    let loweringViolations = validateZoneBoundaries(policy, loweringBreachUnits)
+    assertEq(listLength(loweringViolations), 2)
+    let loweringText = formatZoneViolations(loweringViolations)
+    assert(containsText(loweringText, "zone violation in Ir"))
+    assert(containsText(loweringText, "backends::llvm::abi::llvmName"))
+    assert(containsText(loweringText, "shell::outcome::shellLine"))
+
+    var proveBreachUnits = collectCompilerSliceUnits()
+    listPush(edit proveBreachUnits, SourceUnit("prove/synthetic_breach.spur", "namespace prove.synthetic_breach\n  use backends::llvm::abi\n  use shell::outcome\n  function illegalCall() returns Int\n  do\n    let _ = llvmName(\"bad\")\n    let _ = shellLine(\"no\", 1)\n    return 0\n  end\nend\n", false))
+    let proveViolations = validateZoneBoundaries(policy, proveBreachUnits)
+    assertEq(listLength(proveViolations), 2)
+    let proveText = formatZoneViolations(proveViolations)
+    assert(containsText(proveText, "zone violation in Prove"))
+    assert(containsText(proveText, "backends::llvm::abi::llvmName"))
+    assert(containsText(proveText, "shell::outcome::shellLine"))
+
+    var gpuBreachUnits = collectCompilerSliceUnits()
+    listPush(edit gpuBreachUnits, SourceUnit("backends/devices/synthetic_breach.spur", "namespace backends.devices.synthetic_breach\n  use backends::llvm::abi\n  use shell::outcome\n  function illegalCall() returns Int\n  do\n    let _ = llvmName(\"bad\")\n    let _ = shellLine(\"no\", 1)\n    return 0\n  end\nend\n", false))
+    let gpuViolations = validateZoneBoundaries(policy, gpuBreachUnits)
+    assertEq(listLength(gpuViolations), 2)
+    assert(hasCallViolation(gpuViolations))
+    let gpuText = formatZoneViolations(gpuViolations)
+    assert(containsText(gpuText, "zone violation in GpuDevices"))
+    assert(containsText(gpuText, "backends::llvm::abi::llvmName"))
+    assert(containsText(gpuText, "shell::outcome::shellLine"))
+
+    var nonTransitiveUnits = collectCompilerSliceUnits()
+    listPush(edit nonTransitiveUnits, SourceUnit("shell/synthetic_bypass.spur", "namespace shell.synthetic_bypass\n  use backends::devices::wgsl_expr\n  function bypassPipeline() returns Int\n  do\n    let _ = wgslType(edit writer, valueType)\n    return 0\n  end\nend\n", false))
+    let bypassViolations = validateZoneBoundaries(policy, nonTransitiveUnits)
+    assertEq(listLength(bypassViolations), 1)
+    assert(hasCallViolation(bypassViolations))
+    let bypassText = formatZoneViolations(bypassViolations)
+    assert(containsText(bypassText, "zone violation in Shell"))
+    assert(containsText(bypassText, "backends::devices::wgsl_expr::wgslType"))
+    assert(containsText(bypassText, "GpuDevices.Emitters"))
+    assert(containsText(bypassText, "allowed callers: GpuDevices.Pipeline"))
+  end
+
+  test "real Spur compiler source slices pass validateZoneBoundaries cleanly" effects [alloc, ffi]
+  do
+    let policy = parsedCompilerZonePolicy()
+    let units = collectCompilerSliceUnits()
+    assertEq(listLength(units), 23)
+    let violations = validateZoneBoundaries(policy, units)
+    assertEq(formatZoneViolations(violations), "")
+    assertEq(listLength(violations), 0)
+
+    match validateManifestZoneBoundaries(compilerZoneManifest(), units)
+      case Err(problem)
+        assertEq(problem, "")
+      case Ok(manifestViolations)
+        assertEq(formatZoneViolations(manifestViolations), "")
+        assertEq(listLength(manifestViolations), 0)
+    end
+  end
+end

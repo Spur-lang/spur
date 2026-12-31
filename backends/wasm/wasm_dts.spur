@@ -11,6 +11,8 @@ namespace backends.wasm.wasm_dts
 
   use backends::wasm::layout
 
+  use backends::wasm::wasm_emit
+
   choice WasmLoaderKind
     WasmLoaderDirect
     WasmLoaderWeb
@@ -129,7 +131,7 @@ namespace backends.wasm.wasm_dts
     return false
   end
 
-  function wasmModuleSecretError(module: MirModule) returns String effects [alloc]
+  function wasmModuleSecretErrorWithOptions(module: MirModule, options: WasmEmitOptions) returns String effects [alloc]
   do
     var lookup = WasmSecretLookup(indexRecords(module.records), indexChoices(module.choices), newTextIndex())
     var functions = module.functions
@@ -139,7 +141,7 @@ namespace backends.wasm.wasm_dts
           break
         case MirCons(head, tail)
           let routine = unbox(head)
-          if not startsWith(routine.name, "__spur") and wasmSignatureHasSecret(edit lookup, routine.parameters, routine.returnType)
+          if shouldExportWasmRoutine(routine.name, options) and wasmSignatureHasSecret(edit lookup, routine.parameters, routine.returnType)
             return unsupportedFeatureDiagnostic(TargetWasm, "exported Secret value in `" + routine.name + "`")
           end
           functions = unbox(tail)
@@ -158,7 +160,12 @@ namespace backends.wasm.wasm_dts
           externs = unbox(tail)
       end
     end
-    return backends::wasm::interface_plan::validateWasmLoaderExports(module)
+    return backends::wasm::interface_plan::validateWasmLoaderExportsWithOptions(module, options)
+  end
+
+  function wasmModuleSecretError(module: MirModule) returns String effects [alloc]
+  do
+    return wasmModuleSecretErrorWithOptions(module, defaultWasmOptions())
   end
 
   private function wasmAbiType(valueType: MirType, wrapped: Bool) returns String effects [alloc]
@@ -251,11 +258,15 @@ namespace backends.wasm.wasm_dts
     end
   end
 
-  -- Emit strict TypeScript `.d.mts` declarations matching either the direct `.wasm.mjs` loader or the web bundle runtime.
-  function emitWasmTypeScriptDeclarationsFor(module: MirModule, loader: WasmLoaderKind) returns Result<String, String>
+  -- Emit strict TypeScript `.d.mts` declarations restricted to the routines allowed by `options`.
+  function emitWasmTypeScriptDeclarationsWithOptions(
+    module: MirModule,
+    loader: WasmLoaderKind,
+    options: WasmEmitOptions
+  ) returns Result<String, String>
     effects [alloc]
   do
-    let validationError = wasmModuleSecretError(module)
+    let validationError = wasmModuleSecretErrorWithOptions(module, options)
     if validationError != ""
       return Err(validationError)
     end
@@ -269,7 +280,7 @@ namespace backends.wasm.wasm_dts
           break
         case MirCons(head, tail)
           let routine = unbox(head)
-          if not startsWith(routine.name, "__spur")
+          if shouldExportWasmRoutine(routine.name, options)
             listPush(edit rawLines, try spellWasmSignature(WasmCallableSignature(routine.name, routine.parameters, routine.returnType, false, false, false)))
             let isAsync = plan.hasAsyncCode and (routine.effectMask.concurrent or listLength(plan.suspendPoints) > 0)
             listPush(edit wrappedLines, try spellWasmSignature(WasmCallableSignature(routine.name, routine.parameters, routine.returnType, true, isAsync, false)))
@@ -310,9 +321,14 @@ namespace backends.wasm.wasm_dts
     return Ok(header + webTypes + webFunctions)
   end
 
+  function emitWasmTypeScriptDeclarationsFor(module: MirModule, loader: WasmLoaderKind) returns Result<String, String>
+    effects [alloc]
+  do
+    return emitWasmTypeScriptDeclarationsWithOptions(module, loader, defaultWasmOptions())
+  end
+
   function emitWasmTypeScriptDeclarations(module: MirModule) returns Result<String, String> effects [alloc]
   do
     return emitWasmTypeScriptDeclarationsFor(module, WasmLoaderDirect)
   end
-
 end

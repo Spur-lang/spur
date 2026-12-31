@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Reproducible static site build for https://spur-lang.org.
-# Compiles website/app/*.spur -> website/dist/spur_site.wasm, runs `spur doc`
-# for stdlib API docs, renders PACKAGES.md & BACKEND_MATRIX.md, and copies assets.
+# Compiles website/app/*.spur -> website/dist/spur_site.wasm, optionally runs
+# wasm-opt -Oz with Node RC verification, runs `spur doc` for stdlib API docs,
+# renders PACKAGES.md & BACKEND_MATRIX.md, and copies assets.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,6 +30,87 @@ resolve_spur3() {
   return 1
 }
 
+file_bytes() {
+  wc -c < "$1" | tr -d ' '
+}
+
+gzip_bytes() {
+  if command -v gzip >/dev/null 2>&1; then
+    gzip -n -c -9 "$1" | wc -c | tr -d ' '
+  else
+    printf 'n/a\n'
+  fi
+}
+
+verify_wasm_in_node() {
+  local wasm_path="$1"
+  node --input-type=module - "$wasm_path" <<'NODE_EOF'
+import fs from "node:fs";
+
+const wasmPath = process.argv[2];
+const bytes = fs.readFileSync(wasmPath);
+const decoder = new TextDecoder("utf-8");
+let raw = null;
+const env = {
+  print_text: (s, n) => raw && console.log(decoder.decode(new Uint8Array(raw.memory.buffer, s, n))),
+  print_int: (v) => console.log(String(v)),
+};
+const { instance } = await WebAssembly.instantiate(bytes, { env });
+raw = instance.exports;
+const call = (name, ...args) => raw["website::app::" + name](...args);
+const readStr = (handle) => {
+  if (!handle) return "";
+  const view = new DataView(raw.memory.buffer);
+  const len = view.getUint32(handle + 12, true);
+  const text = decoder.decode(new Uint8Array(raw.memory.buffer, handle + 16, len));
+  if (typeof raw.spur_release === "function") raw.spur_release(handle);
+  return text;
+};
+const assertNonEmpty = (label, text) => {
+  if (typeof text !== "string" || text.length === 0) {
+    throw new Error(`Expected non-empty output for ${label}`);
+  }
+};
+
+let state = call("createSiteState", BigInt(bytes.byteLength));
+const transition = (name, ...args) => {
+  const next = call(name, state, ...args);
+  if (typeof raw.spur_release === "function") raw.spur_release(state);
+  state = next;
+};
+
+assertNonEmpty("badge", readStr(call("renderWasmLiveBadge", state)));
+assertNonEmpty("proof", readStr(call("renderProofWalkthrough", state)));
+assertNonEmpty("target", readStr(call("renderTargetInspector", state)));
+assertNonEmpty("package", readStr(call("renderPackageExplorer", state)));
+
+transition("selectProofStep", 1n);
+assertNonEmpty("proof[1]", readStr(call("renderProofWalkthrough", state)));
+assertNonEmpty("proofCopy", readStr(call("proofCopyText", call("currentProofStep", state))));
+
+transition("selectTarget", 1n);
+assertNonEmpty("target[1]", readStr(call("renderTargetInspector", state)));
+
+transition("selectPackage", 2n);
+assertNonEmpty("package[2]", readStr(call("renderPackageExplorer", state)));
+const pkgIdx = call("currentPackageIndex", state);
+assertNonEmpty("manifestCopy", readStr(call("packageManifestCopyText", pkgIdx)));
+assertNonEmpty("commandsCopy", readStr(call("packageCommandsCopyText", pkgIdx)));
+
+transition("pingLiveBadge");
+assertNonEmpty("ping", readStr(call("renderWasmLiveBadge", state)));
+
+transition("resetSite");
+assertNonEmpty("reset", readStr(call("renderWasmLiveBadge", state)));
+
+if (typeof raw.spur_release === "function") raw.spur_release(state);
+const liveBlocks = typeof raw.spur_live_blocks === "function" ? raw.spur_live_blocks() : 0n;
+if (liveBlocks !== 0n) {
+  throw new Error(`Expected liveBlocks === 0n after release, got ${liveBlocks}`);
+}
+NODE_EOF
+}
+
 SPUR3_BIN="$(resolve_spur3 || true)"
 if [[ -z "$SPUR3_BIN" ]]; then
   echo "error: spur3 compiler not found (set SPUR3=/path/to/spur3 or put spur3 on PATH)" >&2
@@ -52,9 +134,57 @@ if [[ "${#app_sources[@]}" -eq 0 ]]; then
   exit 1
 fi
 
-"$SPUR3_BIN" build --target wasm --dts -o "$DIST_DIR/spur_site.wasm" "${app_sources[@]}"
-wasm_bytes="$(wc -c < "$DIST_DIR/spur_site.wasm" | tr -d ' ')"
-echo "    compiled spur_site.wasm (${wasm_bytes} bytes)"
+# Exact website/app/site_exports.spur roots invoked by website/spur_site_host.mjs.
+site_entries=(
+  website::app::createSiteState
+  website::app::selectProofStep
+  website::app::selectTarget
+  website::app::selectPackage
+  website::app::pingLiveBadge
+  website::app::resetSite
+  website::app::currentProofStep
+  website::app::currentPackageIndex
+  website::app::renderWasmLiveBadge
+  website::app::renderProofWalkthrough
+  website::app::renderTargetInspector
+  website::app::renderPackageExplorer
+  website::app::proofCopyText
+  website::app::packageManifestCopyText
+  website::app::packageCommandsCopyText
+)
+entry_args=()
+for entry in "${site_entries[@]}"; do
+  entry_args+=(--entry "$entry")
+done
+
+"$SPUR3_BIN" build --target wasm --release --size --dts "${entry_args[@]}" -o "$DIST_DIR/spur_site.wasm" "${app_sources[@]}"
+compiled_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
+echo "    compiled spur_site.wasm (${compiled_bytes} B)"
+
+if [[ "${SPUR_SKIP_WASM_OPT:-0}" != "1" ]] && command -v wasm-opt >/dev/null 2>&1; then
+  opt_tmp="$DIST_DIR/spur_site.opt.wasm"
+  if wasm-opt -Oz "$DIST_DIR/spur_site.wasm" -o "$opt_tmp"; then
+    if command -v node >/dev/null 2>&1; then
+      if verify_wasm_in_node "$opt_tmp"; then
+        mv "$opt_tmp" "$DIST_DIR/spur_site.wasm"
+        opt_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
+        echo "    wasm-opt -Oz: ${compiled_bytes} B -> ${opt_bytes} B (verified in Node: liveBlocks === 0n)"
+      else
+        rm -f "$opt_tmp"
+        echo "    warning: wasm-opt -Oz failed Node verification; keeping unoptimized spur_site.wasm" >&2
+      fi
+    else
+      mv "$opt_tmp" "$DIST_DIR/spur_site.wasm"
+      opt_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
+      echo "    wasm-opt -Oz: ${compiled_bytes} B -> ${opt_bytes} B (node not found; skipped RC verification)"
+    fi
+  else
+    rm -f "$opt_tmp"
+    echo "    warning: wasm-opt -Oz failed; keeping unoptimized spur_site.wasm" >&2
+  fi
+else
+  echo "    wasm-opt not found on PATH; skipping optional -Oz pass"
+fi
 
 # 2. Generate API docs with `spur doc` across pure-Spur stdlib modules
 doc_sources=()
@@ -161,4 +291,12 @@ cp -R "$SITE_DIR/assets/." "$DIST_DIR/assets/"
 printf 'spur-lang.org\n' > "$DIST_DIR/CNAME"
 : > "$DIST_DIR/.nojekyll"
 
-echo "==> Done: $DIST_DIR ready ($(find "$DIST_DIR" -type f | wc -l | tr -d ' ') files, spur_site.wasm=${wasm_bytes} B)"
+wasm_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
+wasm_gz="$(gzip_bytes "$DIST_DIR/spur_site.wasm")"
+echo "    spur_site.wasm:     ${wasm_bytes} B raw / ${wasm_gz} B gzip"
+if [[ -f "$DIST_DIR/spur_site.wasm.mjs" ]]; then
+  mjs_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm.mjs")"
+  mjs_gz="$(gzip_bytes "$DIST_DIR/spur_site.wasm.mjs")"
+  echo "    spur_site.wasm.mjs: ${mjs_bytes} B raw / ${mjs_gz} B gzip"
+fi
+echo "==> Done: $DIST_DIR ready ($(find "$DIST_DIR" -type f | wc -l | tr -d ' ') files, spur_site.wasm=${wasm_bytes} B raw / ${wasm_gz} B gzip)"

@@ -1,0 +1,250 @@
+namespace backends.wasm.wasm_data_pruning_tests
+  use types::mir
+
+  use kernels::effect
+
+  use util::text
+
+  use util::text_index
+
+  use backends::wasm::encode
+
+  use backends::wasm::layout
+
+  use backends::wasm::aggregates
+
+  use backends::wasm::state
+
+  use backends::wasm::rodata
+
+  use backends::wasm::reachability
+
+  use backends::wasm::wasm_emit
+
+  use backends::wasm::wasm_tests
+
+  private function extractSectionPayload(binary: Bytes, targetSection: Int) returns Bytes effects [alloc]
+  do
+    var cursor = 8
+    let totalBytes = bytesLength(binary)
+    while cursor < totalBytes
+      let sectionKind = bytesGet(binary, cursor) as Int
+      cursor = cursor + 1
+      let payloadLength = readUnsigned(binary, edit cursor)
+      let sectionFinish = cursor + payloadLength
+      if sectionKind == targetSection
+        return bytesSlice(binary, cursor, sectionFinish)
+      end
+      cursor = sectionFinish
+    end
+    return bytesNew()
+  end
+
+  private function countAsciiOccurrences(haystack: Bytes, textNeedle: String) returns Int effects [alloc]
+  do
+    let haystackHex = bytesHex(haystack)
+    let needleHex = bytesHex(bytesFromString(textNeedle))
+    let needleWidth = stringLength(needleHex)
+    if needleWidth == 0
+      return 0
+    end
+    var matches = 0
+    var offset = 0
+    let limit = stringLength(haystackHex) - needleWidth
+    while offset <= limit
+      if stringSlice(haystackHex, offset, offset + needleWidth) == needleHex
+        matches = matches + 1
+        offset = offset + needleWidth
+      else
+        offset = offset + 2
+      end
+    end
+    return matches
+  end
+
+  private function compileWasmWithOptions(source: String, options: WasmEmitOptions) returns Bytes effects [alloc]
+  do
+    let lowered = loweredModule(source, wasmTarget())
+    return match emitWasmBytesWithOptions(lowered, options)
+      case Ok(binary)
+        binary
+      case Err(problem)
+        assertEq("", problem)
+        bytesNew()
+    end
+  end
+
+  private function makeFiberRoutine(name: String, literalText: String) returns MirFunction effects [alloc]
+  do
+    let scopeParameter = MirParameter("scope", MirTypeInteger(MirInt64), MirModeRead)
+    let environmentParameter = MirParameter("environment", MirTypeInteger(MirInt64), MirModeRead)
+    let parameters = MirCons(own(scopeParameter), own(MirCons(own(environmentParameter), own(MirNil))))
+    let message = MirExpression(MirExpressionString(literalText), MirTypeString)
+    let discard = MirExpressionStatement(message)
+    let finish = MirReturn(None)
+    let body = MirCons(own(discard), own(MirCons(own(finish), own(MirNil))))
+    return MirFunction(
+      name: name,
+      parameters: parameters,
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: body,
+      span: None,
+      origin: mirOriginUser(),
+    )
+  end
+
+  private function makeFiberSpawner(name: String, fiberName: String) returns MirFunction effects [alloc]
+  do
+    let zeroWord = MirExpression(MirExpressionInteger(0), MirTypeInteger(MirInt64))
+    let arguments = MirCons(own(MirArgumentValue(zeroWord)), own(MirCons(own(MirArgumentValue(zeroWord)), own(MirNil))))
+    let spawnCall = MirExpression(MirExpressionCall(fiberName, arguments), MirTypeUnit)
+    let body = MirCons(own(MirExpressionStatement(spawnCall)), own(MirCons(own(MirReturn(None)), own(MirNil))))
+    return MirFunction(
+      name: name,
+      parameters: MirNil,
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: body,
+      span: None,
+      origin: mirOriginUser(),
+    )
+  end
+
+  test "identical string literals share one data segment offset in Section 11" effects [alloc]
+  do
+    let singleSource = "function main() returns Int effects [alloc]\ndo\n  let first = \"shared-data-payload-alpha\"\n  return stringLength(first)\nend\n"
+    let repeatedSource = "function helper() returns Int effects [alloc]\ndo\n  let copyOne = \"shared-data-payload-alpha\"\n  let copyTwo = \"shared-data-payload-alpha\"\n  return stringLength(copyOne) + stringLength(copyTwo)\nend\n\nfunction main() returns Int effects [alloc]\ndo\n  let first = \"shared-data-payload-alpha\"\n  let second = \"shared-data-payload-alpha\"\n  return stringLength(first) + stringLength(second) + helper()\nend\n"
+    let singleBinary = compileWasmWithOptions(singleSource, defaultWasmOptions())
+    let repeatedBinary = compileWasmWithOptions(repeatedSource, defaultWasmOptions())
+    let singleData = extractSectionPayload(singleBinary, 11)
+    let repeatedData = extractSectionPayload(repeatedBinary, 11)
+    assertEq(countAsciiOccurrences(singleData, "shared-data-payload-alpha"), 1)
+    assertEq(countAsciiOccurrences(repeatedData, "shared-data-payload-alpha"), 1)
+    assertEq(bytesLength(repeatedData), bytesLength(singleData))
+  end
+
+  test "canonical static data deduplication shares identical records and padded handle maps" effects [alloc]
+  do
+    var data = emptyData()
+    var firstPayload = bytesNew()
+    appendLittleEndian(edit firstPayload, 101 as UInt64, 8)
+    appendLittleEndian(edit firstPayload, 202 as UInt64, 8)
+    let firstAddress = placeBlock(edit data, "rodata record PointAlpha a", StaticBlock(0, 0, firstPayload))
+    let endAfterFirst = dataEnd(data)
+    let secondAddress = placeBlock(edit data, "rodata record PointBeta b", StaticBlock(0, 0, firstPayload))
+    assertEq(secondAddress, firstAddress)
+    assertEq(dataEnd(data), endAfterFirst)
+
+    let integerType = MirTypeInteger(MirInt64)
+    let fieldCount = MirField("count", integerType, 0)
+    let fieldLabel = MirField("label", MirTypeString, 8)
+    let fieldWeight = MirField("weight", integerType, 16)
+    let fieldExtra = MirField("extra", integerType, 24)
+    let threeFields = MirCons(own(fieldCount), own(MirCons(own(fieldLabel), own(MirCons(own(fieldWeight), own(MirNil))))))
+    let fourFields = MirCons(own(fieldCount), own(MirCons(own(fieldLabel), own(MirCons(own(fieldWeight), own(MirCons(own(fieldExtra), own(MirNil))))))))
+    let threeLayout = aggregateLayout(edit data, threeFields, 0)
+    let endAfterThree = dataEnd(data)
+    let fourLayout = aggregateLayout(edit data, fourFields, 0)
+    assertEq(fourLayout.managedWords, threeLayout.managedWords)
+    assertEq(dataEnd(data), endAfterThree)
+
+    let leadingFields = MirCons(own(MirField("title", MirTypeString, 0)), own(MirCons(own(MirField("total", integerType, 8)), own(MirNil))))
+    let beforeLeading = dataEnd(data)
+    let leadingLayout = aggregateLayout(edit data, leadingFields, 0)
+    assertEq(leadingLayout.managedWords, 4)
+    assertEq(dataEnd(data), beforeLeading)
+  end
+
+  test "unreachable functions and their string literals and constants are pruned from WASM output" effects [alloc]
+  do
+    let source = "record DeadMixed\n  count: Int\n  banner: String\n  weight: Int\nend\n\nfunction deadEntry(seed: Int) returns Int effects [alloc]\ndo\n  let deadBanner = \"DEAD_STRING_SHOULD_NOT_EXIST\"\n  let deadNumbers: Array<Int, 4> = [701, 702, 703, 704]\n  let deadPrice: Decimal = 98765.4321\n  let mixed = DeadMixed(seed, deadBanner, 3)\n  let bonus = if deadPrice > 0.0\n    1\n  else\n    0\n  end\n  return stringLength(mixed.banner) + arrayGet(deadNumbers, 0) + bonus\nend\n\nfunction liveEntry() returns Int effects [alloc]\ndo\n  let liveBanner = \"LIVE_ONLY_TOKEN\"\n  return stringLength(liveBanner)\nend\n\nfunction main() returns Int effects [alloc]\ndo\n  return liveEntry() + deadEntry(1)\nend\n"
+    let fullBinary = compileWasmWithOptions(source, defaultWasmOptions())
+    var onlyLive: List<String> = listNew()
+    listPush(edit onlyLive, "liveEntry")
+    let prunedBinary = compileWasmWithOptions(source, wasmOptionsWithExports(1, onlyLive))
+
+    let fullData = extractSectionPayload(fullBinary, 11)
+    let prunedData = extractSectionPayload(prunedBinary, 11)
+    assertEq(countAsciiOccurrences(fullData, "DEAD_STRING_SHOULD_NOT_EXIST"), 1)
+    assertEq(countAsciiOccurrences(prunedData, "DEAD_STRING_SHOULD_NOT_EXIST"), 0)
+    assertEq(countAsciiOccurrences(prunedBinary, "DEAD_STRING_SHOULD_NOT_EXIST"), 0)
+    assertEq(countAsciiOccurrences(prunedData, "LIVE_ONLY_TOKEN"), 1)
+    assert(bytesLength(prunedData) < bytesLength(fullData) - 80)
+    assert(sectionEntries(prunedBinary, 10) < sectionEntries(fullBinary, 10))
+  end
+
+  test "internal dead helpers and unused mixed records emit zero Section 11 bytes" effects [alloc]
+  do
+    let source = "record UnusedMixed\n  count: Int\n  label: String\n  weight: Int\nend\n\nfunction _deadHelper(seed: Int) returns Int effects [alloc]\ndo\n  let recordValue = UnusedMixed(seed, \"INTERNAL_DEAD_BANNER\", 9)\n  return stringLength(recordValue.label)\nend\n\nfunction main() returns Int\ndo\n  return 42\nend\n"
+    let binary = compileWasmWithOptions(source, defaultWasmOptions())
+    assertEq(sectionEntries(binary, 11), -1)
+    assertEq(countAsciiOccurrences(binary, "INTERNAL_DEAD_BANNER"), 0)
+    assert(containsName(binary, "main"))
+    assert(not containsName(binary, "_deadHelper"))
+  end
+
+  test "failed static array packing leaks zero orphaned bytes into StaticData" effects [alloc]
+  do
+    var emitter = newEmitter()
+    let stringArrayType = MirTypeArray(own(MirTypeString), 2 as UInt32)
+    let firstElement = MirExpression(MirExpressionString("ORPHAN_CANDIDATE_TEXT"), MirTypeString)
+    let dynamicElement = MirExpression(MirExpressionLocal("runtimeText"), MirTypeString)
+    let elements = MirCons(own(firstElement), own(MirCons(own(dynamicElement), own(MirNil))))
+    let beforeBytes = bytesLength(emitter.data.octets)
+    let packed = placeStaticArray(edit emitter, elements, stringArrayType)
+    assert(isNone(packed))
+    assertEq(bytesLength(emitter.data.octets), beforeBytes)
+  end
+
+  test "unspawned and unreachable fibers do not enter fiber dispatch table or emit spur_fiber_run" effects [alloc]
+  do
+    let integerType = MirTypeInteger(MirInt64)
+    let liveReturn = MirReturn(Some(MirExpression(MirExpressionInteger(42), integerType)))
+    let liveMain = MirFunction(
+      name: "main",
+      parameters: MirNil,
+      returnType: integerType,
+      effectMask: effectNone(),
+      body: MirCons(own(liveReturn), own(MirNil)),
+      span: None,
+      origin: mirOriginUser(),
+    )
+    let deadSpawner = makeFiberSpawner("deadSpawner", "__spur_fiber_0")
+    let liveSpawner = makeFiberSpawner("liveSpawner", "__spur_fiber_2")
+    let deadFiber = makeFiberRoutine("__spur_fiber_0", "DEAD_FIBER_STRING")
+    let orphanFiber = makeFiberRoutine("__spur_fiber_1", "ORPHAN_FIBER_STRING")
+    let liveFiber = makeFiberRoutine("__spur_fiber_2", "LIVE_FIBER_STRING")
+    let allFunctions = MirCons(own(liveMain), own(MirCons(own(deadSpawner), own(MirCons(own(liveSpawner), own(MirCons(own(deadFiber), own(MirCons(own(orphanFiber), own(MirCons(own(liveFiber), own(MirNil))))))))))))
+    var mainOnlyRoots = newTextIndex()
+    let _ = indexFirstText(edit mainOnlyRoots, "main", 1)
+    let prunedNoFiber = pruneUnreachableWasm(allFunctions, mainOnlyRoots)
+    assertEq(listLength(prunedNoFiber.fiberEntries), 0)
+    assertEq(prunedNoFiber.prunedFunctionCount, 5)
+    assertEq(prunedNoFiber.prunedFiberCount, 3)
+
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, allFunctions, listNew())
+    var onlyMain: List<String> = listNew()
+    listPush(edit onlyMain, "main")
+    let binaryNoFiber = match emitWasmBytesWithOptions(moduleValue, wasmOptionsWithExports(1, onlyMain))
+      case Ok(output)
+        output
+      case Err(problem)
+        assertEq("", problem)
+        bytesNew()
+    end
+    assert(containsName(binaryNoFiber, "main"))
+    assert(not containsName(binaryNoFiber, "spur_fiber_run"))
+    assertEq(sectionEntries(binaryNoFiber, 11), -1)
+    assertEq(countAsciiOccurrences(binaryNoFiber, "DEAD_FIBER_STRING"), 0)
+    assertEq(countAsciiOccurrences(binaryNoFiber, "ORPHAN_FIBER_STRING"), 0)
+    assertEq(countAsciiOccurrences(binaryNoFiber, "LIVE_FIBER_STRING"), 0)
+
+    var spawnerRoots = newTextIndex()
+    let _ = indexFirstText(edit spawnerRoots, "liveSpawner", 1)
+    let prunedOneFiber = pruneUnreachableWasm(allFunctions, spawnerRoots)
+    assertEq(listLength(prunedOneFiber.fiberEntries), 1)
+    assertEq(listGet(prunedOneFiber.fiberEntries, 0), "__spur_fiber_2")
+    assertEq(prunedOneFiber.prunedFiberCount, 2)
+  end
+end
