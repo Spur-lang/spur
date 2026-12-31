@@ -23,6 +23,7 @@ fn capture_wait(child: &mut ProcChild, deadline: Option<Instant>, over: &AtomicB
         }
     }
 }
+
 // @sace-calls capture_settle
 // @sace-calls capture_join
 /// Collects both output streams once the child is gone, within `deadline`.
@@ -35,6 +36,7 @@ fn capture_collect(pumps: CapturePumps, deadline: Option<Instant>) -> Result<(Ve
     let stderr = capture_join(pumps.stderr);
     Ok((stdout?, stderr?))
 }
+
 // @sace-calls new
 // @sace-calls capture_start
 // @sace-calls capture_wait
@@ -58,6 +60,7 @@ fn capture_run(mut cmd: Command, input: Vec<u8>, deadline: Option<Instant>, cap:
         }
     }
 }
+
 // @sace-calls proc_command
 // @sace-calls capture_run
 // @sace-calls deadline_after
@@ -82,6 +85,7 @@ pub extern "C" fn spur_std_proc_run_capture(
         Err(code) => code,
     }
 }
+
 /// The exit code of capture `cap` (`128 + signal` for a signal death).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_proc_cap_exit(cap: i64, out: Option<&mut i64>) -> i32 {
@@ -94,12 +98,14 @@ pub extern "C" fn spur_std_proc_cap_exit(cap: i64, out: Option<&mut i64>) -> i32
         None => ERR_INVALID_HANDLE,
     }
 }
+
 // @sace-calls put_bytes
 /// Copies one captured stream of `cap` into a fresh SPUR `Bytes` written to `out`.
 fn capture_bytes(cap: i64, out: Option<&mut i64>, pick: fn(&ProcCapture) -> &[u8]) -> i32 {
     let Some(slot) = out else { return ERR_INVALID_ARG };
     CAPTURES.with(cap, |c| put_bytes(slot, pick(c))).unwrap_or(ERR_INVALID_HANDLE)
 }
+
 // @sace-calls capture_bytes
 /// The captured standard output of `cap` as a fresh SPUR `Bytes`.
 #[unsafe(no_mangle)]

@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// A staged write's slot (`None` once committed or aborted by a concurrent call).
 pub(crate) type StagedSlot = Arc<Mutex<Option<Staged>>>;
+
 /// One live durable `stdlib::fs` resource.
 pub(crate) enum FsHandle {
     /// An open regular file (`must record File`).
@@ -35,6 +36,7 @@ pub(crate) enum FsHandle {
     /// A staged replacement (`must record StagedWrite` / `SyncedWrite`).
     Staged(StagedSlot),
 }
+
 /// The kind of an [`FsHandle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FsKind {
@@ -45,6 +47,7 @@ pub(crate) enum FsKind {
     /// [`FsHandle::Staged`].
     Staged,
 }
+
 impl FsHandle {
     /// The kind of `self`.
     const fn kind(&self) -> FsKind {
@@ -55,12 +58,16 @@ impl FsHandle {
         }
     }
 }
+
 /// Every open durable `stdlib::fs` handle, of every kind.
 static FS_HANDLES: HandleTable<FsHandle> = HandleTable::new();
+
 /// Weak references to the per-inode mutation gates, by `(device, inode)`.
 type GateMap = BTreeMap<(u64, u64), Weak<Mutex<()>>>;
+
 /// The mutation gate of every open file, by `(device, inode)`.
 static INODE_GATES: Mutex<GateMap> = Mutex::new(BTreeMap::new());
+
 /// Stores `val` under a fresh handle; `ERR_LIMIT` (and `val` dropped) on handle exhaustion.
 pub(crate) fn insert_fs(val: FsHandle) -> Result<i64, i32> {
     match FS_HANDLES.insert(val) {
@@ -68,37 +75,44 @@ pub(crate) fn insert_fs(val: FsHandle) -> Result<i64, i32> {
         h => Ok(h),
     }
 }
+
 /// Runs `pick` on live handle `h`; `ERR_INVALID_HANDLE` when `h` is dead or `pick` declines.
 fn pick_fs<R>(h: i64, pick: impl FnOnce(&FsHandle) -> Option<R>) -> Result<R, i32> {
     FS_HANDLES.with(h, pick).flatten().ok_or(ERR_INVALID_HANDLE)
 }
+
 // @sace-calls pick_fs
 /// The open file of handle `h` (`ERR_INVALID_HANDLE` for any other kind).
 pub(crate) fn open_file_of(h: i64) -> Result<Arc<OpenFile>, i32> {
     pick_fs(h, |v| if let FsHandle::File(f) = v { Some(Arc::clone(f)) } else { None })
 }
+
 // @sace-calls pick_fs
 /// The open directory of handle `h` (`ERR_INVALID_HANDLE` for any other kind).
 pub(crate) fn open_dir_of(h: i64) -> Result<Arc<File>, i32> {
     pick_fs(h, |v| if let FsHandle::Dir(d) = v { Some(Arc::clone(d)) } else { None })
 }
+
 // @sace-calls pick_fs
 /// The staged-write slot of handle `h` (`ERR_INVALID_HANDLE` for any other kind).
 pub(crate) fn staged_slot_of(h: i64) -> Result<StagedSlot, i32> {
     pick_fs(h, |v| if let FsHandle::Staged(s) = v { Some(Arc::clone(s)) } else { None })
 }
+
 // @sace-calls remove_if
 // @sace-calls kind
 /// Takes handle `h` out of the table when it is of kind `kind`; it is dead from then on.
 pub(crate) fn remove_fs(h: i64, kind: FsKind) -> Option<FsHandle> {
     FS_HANDLES.remove_if(h, |v| v.kind() == kind)
 }
+
 // @sace-calls count_where
 // @sace-calls kind
 /// The number of live handles of kind `kind`, saturated to `i64`.
 pub(crate) fn live_fs_count(kind: FsKind) -> i64 {
     i64::try_from(FS_HANDLES.count_where(|v| v.kind() == kind)).unwrap_or(i64::MAX)
 }
+
 /// The mutation gate shared by every open handle on file `id` (`(device, inode)`).
 pub(crate) fn inode_gate(id: (u64, u64)) -> Arc<Mutex<()>> {
     let mut gates = INODE_GATES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -110,6 +124,7 @@ pub(crate) fn inode_gate(id: (u64, u64)) -> Arc<Mutex<()>> {
     gates.insert(id, Arc::downgrade(&gate));
     gate
 }
+
 /// The number of tracked per-inode gates (live or not yet pruned), for leak assertions.
 #[must_use]
 pub fn inode_gate_count() -> usize {

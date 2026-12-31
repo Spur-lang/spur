@@ -21,6 +21,7 @@ impl Aead {
         }
     }
 }
+
 impl Kem {
     /// The KEM with algorithm id `id`.
     ///
@@ -36,6 +37,7 @@ impl Kem {
         }
     }
 }
+
 impl Sig {
     /// The signature algorithm with id `id`.
     ///
@@ -61,14 +63,17 @@ impl Sig {
         }
     }
 }
+
 /// The public bytes of SPUR `Bytes` handle `h` (`ERR_INVALID_ARG` if invalid).
 pub(crate) fn bytes_arg(h: i64) -> Res<Vec<u8>> {
     read_spur_bytes(h).ok_or(ERR_INVALID_ARG)
 }
+
 /// The bytes of SPUR `Secret<Bytes>` handle `h` in a buffer zeroized on drop.
 pub(crate) fn secret_arg(h: i64) -> Res<Zeroizing<Vec<u8>>> {
     read_spur_bytes(h).map(Zeroizing::new).ok_or(ERR_INVALID_ARG)
 }
+
 /// A non-negative byte count no larger than [`MAX_OUTPUT_BYTES`].
 pub(crate) fn output_len(n: i64) -> Res<usize> {
     if n > MAX_OUTPUT_BYTES {
@@ -76,6 +81,7 @@ pub(crate) fn output_len(n: i64) -> Res<usize> {
     }
     usize::try_from(n).map_err(|_| ERR_INVALID_ARG)
 }
+
 // @sace-calls nonce_count
 // @sace-calls ring_count
 /// Live nonces plus live key rings (for zero-leak assertions).

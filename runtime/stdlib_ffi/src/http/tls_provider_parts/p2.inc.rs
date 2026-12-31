@@ -7,6 +7,7 @@ fn tls_native_roots() -> Arc<RootCertStore> {
         Arc::new(store)
     }))
 }
+
 // @sace-calls tls_pem_certs
 // @sace-calls tls_native_roots
 /// The client trust anchors: `custom_ca_pem` if it holds any text, else the system roots.
@@ -21,14 +22,17 @@ fn tls_roots(custom_ca_pem: &str) -> Result<Arc<RootCertStore>, i32> {
     }
     Ok(Arc::new(store))
 }
+
 /// Sends a key share for the first group alone, so a strict client never sends one for X25519.
 #[derive(Debug)]
 struct FirstKeyShare;
+
 impl KeyShareSelector for FirstKeyShare {
     fn select_key_shares(&self, _: Option<usize>, _: &[&'static dyn SupportedKxGroup]) -> KeyShareSelection {
         KeyShareSelection::new().with(0)
     }
 }
+
 // @sace-calls spur_crypto_provider
 // @sace-calls client_kx_groups
 // @sace-calls tls_roots
@@ -49,6 +53,7 @@ pub fn tls_client_config(policy: TlsPolicy, custom_ca_pem: &str) -> Result<Arc<C
     }
     Ok(Arc::new(config))
 }
+
 // @sace-calls spur_crypto_provider
 // @sace-calls tls_pem_certs
 /// A TLS 1.3-only server configuration for `policy` serving the PEM chain `cert_pem` (leaf
@@ -68,6 +73,7 @@ pub fn tls_server_config(policy: TlsPolicy, cert_pem: &str, key_pem: &str) -> Re
         .map_err(|_| ERR_INVALID_ARG)?;
     Ok(Arc::new(config))
 }
+
 /// `ERR_POLICY` unless the negotiated `group` is allowed: `PostQuantumStrict` requires
 /// `X25519MLKEM768`, the other policies accept any group their provider offered.
 ///
@@ -79,6 +85,7 @@ pub fn tls_enforce_policy(policy: TlsPolicy, group: Option<NamedGroup>) -> Resul
         _ => Err(ERR_POLICY),
     }
 }
+
 /// The status of a failed handshake: `ERR_POLICY` when a `PostQuantumStrict` endpoint found
 /// no common key-exchange group, otherwise `ERR_HTTP_TLS`. A `handshake_failure` alert of the
 /// peer can have many reasons, so it proves nothing about its groups.
@@ -87,6 +94,7 @@ pub fn tls_error_status(policy: TlsPolicy, err: &Error) -> i32 {
     let no_common_group = matches!(err, Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon));
     if policy == TlsPolicy::PostQuantumStrict && no_common_group { ERR_POLICY } else { handles::ERR_HTTP_TLS }
 }
+
 /// The IANA name of a key-exchange group (`"X25519MLKEM768"`, `"X25519"`, ...).
 #[must_use]
 pub fn tls_group_name(group: NamedGroup) -> String {
@@ -96,6 +104,7 @@ pub fn tls_group_name(group: NamedGroup) -> String {
         other => format!("{other:?}"),
     }
 }
+
 /// The IANA name of a cipher suite (`"TLS13_AES_256_GCM_SHA384"`, ...).
 #[must_use]
 pub fn tls_suite_name(suite: CipherSuite) -> String {

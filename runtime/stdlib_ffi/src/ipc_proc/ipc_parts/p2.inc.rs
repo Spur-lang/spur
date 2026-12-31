@@ -14,6 +14,7 @@ fn ipc_read(stream: i64, max_bytes: i64) -> Result<Vec<u8>, i32> {
         }
     }
 }
+
 // @sace-calls ipc_read
 // @sace-calls put_bytes
 pub(super) fn unix_read(stream: i64, max_bytes: i64, out: Option<&mut i64>) -> i32 {
@@ -23,6 +24,7 @@ pub(super) fn unix_read(stream: i64, max_bytes: i64, out: Option<&mut i64>) -> i
         Err(code) => code,
     }
 }
+
 /// Writes all of `data` to `sock`; the bytes written and the status of the first failure.
 fn ipc_write_all(sock: &UnixStream, data: &[u8]) -> (usize, i32) {
     let mut done = 0;
@@ -36,6 +38,7 @@ fn ipc_write_all(sock: &UnixStream, data: &[u8]) -> (usize, i32) {
     }
     (done, ERR_OK)
 }
+
 // @sace-calls ipc_write_all
 pub(super) fn unix_write(stream: i64, data: i64, out_written: Option<&mut i64>) -> i32 {
     let (Some(slot), Some(bytes)) = (out_written, read_spur_bytes(data)) else { return ERR_INVALID_ARG };
@@ -44,6 +47,7 @@ pub(super) fn unix_write(stream: i64, data: i64, out_written: Option<&mut i64>) 
     *slot = i64::try_from(done).unwrap_or(i64::MAX);
     status
 }
+
 pub(super) fn unix_shutdown_write(stream: i64) -> i32 {
     let Some(sock) = STREAMS.with(stream, Arc::clone) else { return ERR_INVALID_HANDLE };
     match sock.shutdown(Shutdown::Write) {
@@ -51,11 +55,13 @@ pub(super) fn unix_shutdown_write(stream: i64) -> i32 {
         Err(err) => ffi_helpers::io_status(&err),
     }
 }
+
 pub(super) fn unix_stream_close(stream: i64) -> i32 {
     let Some(sock) = STREAMS.remove(stream) else { return ERR_INVALID_HANDLE };
     let _ = sock.shutdown(Shutdown::Both);
     ERR_OK
 }
+
 pub(super) fn open_count() -> i64 {
     LISTENERS.live_count().saturating_add(STREAMS.live_count())
 }

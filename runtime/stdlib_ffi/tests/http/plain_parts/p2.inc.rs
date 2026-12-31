@@ -24,6 +24,7 @@ fn max_body_bytes_caps_every_framing() {
     close_server(srv);
     assert_eq!(open_count(), before);
 }
+
 #[test]
 fn timeouts_and_refused_connections() {
     let _guard = serial();
@@ -44,6 +45,7 @@ fn timeouts_and_refused_connections() {
     assert_eq!(request(&Req::get(format!("http://127.0.0.1:{closed}/"))).map(|m| m.status), Err(handles::ERR_HTTP_CONNECT));
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls text
 // @sace-calls call
 #[test]
@@ -75,6 +77,7 @@ fn injection_and_malformed_input_are_rejected() {
     assert_eq!(call(|o| super::spur_std_http_server_bind(text("not an address"), o)).0, ERR_INVALID_ARG);
     assert_eq!(open_count(), before);
 }
+
 #[test]
 fn url_parsing_normalizes_targets_and_host_headers() {
     let url = parse_url("HTTPS://Example.COM?q=1").expect("valid");

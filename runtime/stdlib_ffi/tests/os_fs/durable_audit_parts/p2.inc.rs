@@ -32,6 +32,7 @@ fn a_staged_write_stays_in_the_canonical_directory_it_started_in() {
     assert!(!a.join("new").exists() && temp_leftovers(&a).is_empty());
     assert_eq!(durable::close_dir(d), Ok(()));
 }
+
 // @sace-calls stage
 // @sace-calls staged_abort
 // @sace-calls write_atomic
@@ -61,6 +62,7 @@ fn replacement_temps_start_private_and_links_never_lend_permissions() {
     assert_eq!(mode(&link), mode(&tmp.0.join("fresh")), "a new file's default bits, not the link target's");
     assert_eq!((fs::read(&target).ok(), mode(&target)), (Some(b"t".to_vec()), 0o604), "the target is untouched");
 }
+
 // @sace-calls dir_sync_fault_guard
 // @sace-calls fail_next_dir_sync_for_test
 // @sace-calls spur_std_fs_reset_dir_sync_failures_for_test

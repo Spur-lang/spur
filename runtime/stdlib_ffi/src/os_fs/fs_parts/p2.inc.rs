@@ -11,6 +11,7 @@ pub extern "C" fn spur_std_fs_read_text(path: i64, out: Option<&mut i64>) -> i32
         Err(e) => ffi_helpers::io_status(&e),
     }
 }
+
 // @sace-calls spur_path
 // @sace-calls write_atomic
 // @sace-calls io_status
@@ -20,6 +21,7 @@ pub extern "C" fn spur_std_fs_write_atomic(path: i64, data: i64) -> i32 {
     let (Some(path), Some(data)) = (ffi_helpers::spur_path(path), read_spur_bytes(data)) else { return ERR_INVALID_ARG };
     write_atomic(&path, &data).map_or_else(|e| ffi_helpers::io_status(&e), |()| ERR_OK)
 }
+
 // @sace-calls spur_path
 // @sace-calls write_atomic
 // @sace-calls io_status
@@ -29,24 +31,28 @@ pub extern "C" fn spur_std_fs_write_text_atomic(path: i64, text: i64) -> i32 {
     let (Some(path), Some(text)) = (ffi_helpers::spur_path(path), read_spur_str(text)) else { return ERR_INVALID_ARG };
     write_atomic(&path, text.as_bytes()).map_or_else(|e| ffi_helpers::io_status(&e), |()| ERR_OK)
 }
+
 // @sace-calls spur_path
 /// `1` if `path` exists (following links), else `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_fs_exists(path: i64) -> i64 {
     i64::from(ffi_helpers::spur_path(path).is_some_and(|p| fs::metadata(p).is_ok()))
 }
+
 // @sace-calls spur_path
 /// `1` if `path` is a regular file (following links), else `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_fs_is_file(path: i64) -> i64 {
     i64::from(ffi_helpers::spur_path(path).is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.is_file())))
 }
+
 // @sace-calls spur_path
 /// `1` if `path` is a directory (following links), else `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_fs_is_dir(path: i64) -> i64 {
     i64::from(ffi_helpers::spur_path(path).is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.is_dir())))
 }
+
 // @sace-calls spur_path
 // @sace-calls io_status
 /// The byte size of regular file `path` through `out` (`ERR_INVALID_ARG` for a non-file).
@@ -62,6 +68,7 @@ pub extern "C" fn spur_std_fs_file_size(path: i64, out: Option<&mut i64>) -> i32
         Err(e) => ffi_helpers::io_status(&e),
     }
 }
+
 // @sace-calls spur_path
 // @sace-calls io_status
 // @sace-calls status
@@ -71,6 +78,7 @@ pub extern "C" fn spur_std_fs_mkdir_all(path: i64) -> i32 {
     let Some(path) = ffi_helpers::spur_path(path) else { return ERR_INVALID_ARG };
     ffi_helpers::status(fs::create_dir_all(path).map_err(|e| ffi_helpers::io_status(&e)))
 }
+
 // @sace-calls spur_path
 // @sace-calls io_status
 // @sace-calls status
@@ -80,6 +88,7 @@ pub extern "C" fn spur_std_fs_remove_file(path: i64) -> i32 {
     let Some(path) = ffi_helpers::spur_path(path) else { return ERR_INVALID_ARG };
     ffi_helpers::status(fs::remove_file(path).map_err(|e| ffi_helpers::io_status(&e)))
 }
+
 // @sace-calls spur_path
 // @sace-calls io_status
 // @sace-calls status
@@ -90,6 +99,7 @@ pub extern "C" fn spur_std_fs_remove_dir_all(path: i64) -> i32 {
     let Some(path) = ffi_helpers::spur_path(path).filter(|p| p.parent().is_some()) else { return ERR_INVALID_ARG };
     ffi_helpers::status(fs::remove_dir_all(path).map_err(|e| ffi_helpers::io_status(&e)))
 }
+
 // @sace-calls put_str
 /// The system temp directory through `out` (`ERR_INVALID_ARG` if it is not UTF-8).
 #[unsafe(no_mangle)]

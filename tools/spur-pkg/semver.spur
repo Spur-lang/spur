@@ -1,0 +1,270 @@
+namespace tools.spur_pkg.semver
+  use util::text
+
+  -- Semantic Versioning 2.0.0 parser, comparator, range matcher, MVS minimal solver,
+  -- and highest-compatible selector (for outdated checks).
+  record SemverVersion
+    major: Int
+    minor: Int
+    patch: Int
+    prerelease: String
+    buildMetadata: String
+  end
+
+  choice SemverConstraintKind
+    ConstraintExact
+    ConstraintCaret
+    ConstraintTilde
+    ConstraintGreaterEqual
+    ConstraintGreater
+    ConstraintLessEqual
+    ConstraintLess
+    ConstraintWildcard
+  end
+
+  record SemverComparator
+    kind: SemverConstraintKind
+    version: SemverVersion
+  end
+
+  record SemverRange
+    comparators: List<SemverComparator>
+  end
+
+  private function isDigitByte(byte: Int) returns Bool
+  do
+    return byte >= 48 and byte <= 57
+  end
+
+  function trimSemverWhitespace(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var startIndex = 0
+    while startIndex < total and (byteAt(text, startIndex) == 32 or byteAt(text, startIndex) == 9 or byteAt(text, startIndex) == 10 or byteAt(text, startIndex) == 13)
+      startIndex = startIndex + 1
+    end
+    var endIndex = total
+    while endIndex > startIndex and (byteAt(text, endIndex - 1) == 32 or byteAt(text, endIndex - 1) == 9 or byteAt(text, endIndex - 1) == 10 or byteAt(text, endIndex - 1) == 13)
+      endIndex = endIndex - 1
+    end
+    return stringSlice(text, startIndex, endIndex)
+  end
+
+  private function findByteOffset(text: String, needle: Int) returns Int
+  do
+    for index in 0..stringLength(text)
+      if byteAt(text, index) == needle
+        return index
+      end
+    end
+    return -1
+  end
+
+  function parseSemverNumericSegment(segment: String) returns Result<Int, String> effects [alloc]
+  do
+    let total = stringLength(segment)
+    if total == 0 or total > 1 and byteAt(segment, 0) == 48
+      return Err("invalid numeric SemVer component: " + segment)
+    end
+    var value = 0
+    for index in 0..total
+      let byte = byteAt(segment, index)
+      if not isDigitByte(byte) or value > 999999999
+        return Err("invalid numeric SemVer component: " + segment)
+      end
+      value = value * 10 + (byte - 48)
+    end
+    return Ok(value)
+  end
+
+  private function isAllDigits(text: String) returns Bool
+  do
+    let total = stringLength(text)
+    if total == 0
+      return false
+    end
+    for index in 0..total
+      if not isDigitByte(byteAt(text, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  private function validateDotIdentifiers(text: String, disallowLeadingZero: Bool) returns Result<Unit, String> effects [alloc]
+  do
+    let parts = splitText(text, ".")
+    for partIndex in 0..listLength(parts)
+      let part = listGet(parts, partIndex)
+      let partLength = stringLength(part)
+      if partLength == 0
+        return Err("empty identifier in SemVer metadata")
+      end
+      for charIndex in 0..partLength
+        let byte = byteAt(part, charIndex)
+        let allowed = isDigitByte(byte) or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122 or byte == 45
+        if not allowed
+          return Err("invalid character in SemVer identifier: " + part)
+        end
+      end
+      if disallowLeadingZero and isAllDigits(part) and partLength > 1 and byteAt(part, 0) == 48
+        return Err("leading zero in numeric prerelease identifier: " + part)
+      end
+    end
+    return Ok()
+  end
+
+  function parseSemver(rawText: String) returns Result<SemverVersion, String> effects [alloc]
+  do
+    let text = trimSemverWhitespace(rawText)
+    if stringLength(text) == 0
+      return Err("empty SemVer string")
+    end
+    var coreAndPre = text
+    var buildMetadata = ""
+    let plusOffset = findByteOffset(text, 43)
+    if plusOffset >= 0
+      coreAndPre = stringSlice(text, 0, plusOffset)
+      buildMetadata = stringSlice(text, plusOffset + 1, stringLength(text))
+      try validateDotIdentifiers(buildMetadata, false)
+    end
+    var coreText = coreAndPre
+    var prerelease = ""
+    let dashOffset = findByteOffset(coreAndPre, 45)
+    if dashOffset >= 0
+      coreText = stringSlice(coreAndPre, 0, dashOffset)
+      prerelease = stringSlice(coreAndPre, dashOffset + 1, stringLength(coreAndPre))
+      try validateDotIdentifiers(prerelease, true)
+    end
+    let coreParts = splitText(coreText, ".")
+    if listLength(coreParts) != 3
+      return Err("expected MAJOR.MINOR.PATCH in SemVer: " + rawText)
+    end
+    let major = try parseSemverNumericSegment(listGet(coreParts, 0))
+    let minor = try parseSemverNumericSegment(listGet(coreParts, 1))
+    let patch = try parseSemverNumericSegment(listGet(coreParts, 2))
+    return Ok(SemverVersion(major, minor, patch, prerelease, buildMetadata))
+  end
+
+  function parseSemverTag(rawTag: String) returns Result<SemverVersion, String> effects [alloc]
+  do
+    let cleaned = trimSemverWhitespace(rawTag)
+    if startsWith(cleaned, "v") or startsWith(cleaned, "V")
+      return parseSemver(stringSlice(cleaned, 1, stringLength(cleaned)))
+    end
+    return parseSemver(cleaned)
+  end
+
+  function formatSemver(version: SemverVersion) returns String effects [alloc]
+  do
+    var formatted = integerText(version.major) + "." + integerText(version.minor) + "." + integerText(version.patch)
+    if version.prerelease != ""
+      formatted = formatted + "-" + version.prerelease
+    end
+    if version.buildMetadata != ""
+      formatted = formatted + "+" + version.buildMetadata
+    end
+    return formatted
+  end
+
+  private function compareIntegers(left: Int, right: Int) returns Int
+  do
+    return if left < right
+      -1
+    else if left > right
+      1
+    else
+      0
+    end
+  end
+
+  private function comparePrereleasePart(leftPart: String, rightPart: String) returns Int
+  do
+    let leftNumeric = isAllDigits(leftPart)
+    let rightNumeric = isAllDigits(rightPart)
+    if leftNumeric and rightNumeric
+      var leftStart = 0
+      var rightStart = 0
+      let leftLength = stringLength(leftPart)
+      let rightLength = stringLength(rightPart)
+      while leftStart + 1 < leftLength and byteAt(leftPart, leftStart) == 48
+        leftStart = leftStart + 1
+      end
+      while rightStart + 1 < rightLength and byteAt(rightPart, rightStart) == 48
+        rightStart = rightStart + 1
+      end
+      let lengthOrder = compareIntegers(leftLength - leftStart, rightLength - rightStart)
+      if lengthOrder != 0
+        return lengthOrder
+      end
+      for offset in 0..leftLength - leftStart
+        let digitOrder = compareIntegers(byteAt(leftPart, leftStart + offset), byteAt(rightPart, rightStart + offset))
+        if digitOrder != 0
+          return digitOrder
+        end
+      end
+      return 0
+    end
+    return if leftNumeric
+      -1
+    else if rightNumeric
+      1
+    else if leftPart < rightPart
+      -1
+    else if leftPart > rightPart
+      1
+    else
+      0
+    end
+  end
+
+  private function comparePrerelease(left: String, right: String) returns Int effects [alloc]
+  do
+    if left == right
+      return 0
+    else if left == ""
+      return 1
+    else if right == ""
+      return -1
+    end
+    let leftParts = splitText(left, ".")
+    let rightParts = splitText(right, ".")
+    let limit = min(listLength(leftParts), listLength(rightParts))
+    for index in 0..limit
+      let leftPart = listGet(leftParts, index)
+      let rightPart = listGet(rightParts, index)
+      if leftPart != rightPart
+        return comparePrereleasePart(leftPart, rightPart)
+      end
+    end
+    return compareIntegers(listLength(leftParts), listLength(rightParts))
+  end
+
+  function compareSemver(left: SemverVersion, right: SemverVersion) returns Int effects [alloc]
+  do
+    let majorOrder = compareIntegers(left.major, right.major)
+    if majorOrder != 0
+      return majorOrder
+    end
+    let minorOrder = compareIntegers(left.minor, right.minor)
+    if minorOrder != 0
+      return minorOrder
+    end
+    let patchOrder = compareIntegers(left.patch, right.patch)
+    if patchOrder != 0
+      return patchOrder
+    end
+    return comparePrerelease(left.prerelease, right.prerelease)
+  end
+
+  function hasCompatibleMajor(left: SemverVersion, right: SemverVersion) returns Bool
+  do
+    if left.major != right.major
+      return false
+    end
+    if left.major == 0
+      return left.minor == right.minor
+    end
+    return true
+  end
+end

@@ -1,9 +1,12 @@
 /// AES-128-GCM for `TLS13_AES_128_GCM_SHA256`.
 pub static AES_128_GCM: TlsAead = TlsAead::Aes128;
+
 /// AES-256-GCM for `TLS13_AES_256_GCM_SHA384`.
 pub static AES_256_GCM: TlsAead = TlsAead::Aes256;
+
 /// ChaCha20-Poly1305 for `TLS13_CHACHA20_POLY1305_SHA256`.
 pub static CHACHA20_POLY1305: TlsAead = TlsAead::ChaCha;
+
 /// One TLS 1.3 AEAD algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsAead {
@@ -14,9 +17,11 @@ pub enum TlsAead {
     /// ChaCha20-Poly1305.
     ChaCha,
 }
+
 /// An AEAD seal or open failure (bad key, bad tag or cipher error); carries no detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AeadFailure;
+
 /// A keyed record cipher.
 pub enum TlsCipher {
     /// AES-128-GCM.
@@ -28,6 +33,7 @@ pub enum TlsCipher {
     /// A key of the wrong length: every operation fails.
     Broken,
 }
+
 impl Drop for TlsCipher {
     fn drop(&mut self) {
         if let Self::ChaCha(key) = self {
@@ -35,6 +41,7 @@ impl Drop for TlsCipher {
         }
     }
 }
+
 impl TlsCipher {
     /// A cipher for `alg` keyed with `key` ([`TlsCipher::Broken`] on a bad key length).
     #[must_use]
@@ -78,6 +85,7 @@ impl TlsCipher {
         opened.map_err(|_| AeadFailure)
     }
 }
+
 impl Tls13AeadAlgorithm for TlsAead {
     // @sace-calls new
     fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {

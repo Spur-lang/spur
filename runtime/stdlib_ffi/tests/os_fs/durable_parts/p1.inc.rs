@@ -4,6 +4,7 @@ fn names(dir: &Path) -> Vec<String> {
     all.sort();
     all
 }
+
 // @sace-calls achieved_for
 // @sace-calls from_code
 #[test]
@@ -21,6 +22,7 @@ fn achieved_durability_is_never_overstated() {
     let certified = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple"));
     assert_eq!(durable::POWER_LOSS_CERTIFIED, certified);
 }
+
 // @sace-calls open_file
 // @sace-calls write_all_at
 // @sace-calls read_exact_at
@@ -61,6 +63,7 @@ fn positioned_io_is_exact_and_fails_closed() {
     assert_eq!(durable::open_file(&tmp.0, true), Err(ERR_INVALID_ARG), "a directory is not a file");
     assert_eq!(fs::read(&path).ok(), Some(b"012a".to_vec()));
 }
+
 // @sace-calls open_file
 // @sace-calls append_all
 // @sace-calls read_exact_at
@@ -80,6 +83,7 @@ fn concurrent_appends_never_interleave() {
     assert!(all.chunks(8).all(|r| r[0] == r[2] && r[1] == r[3] && r[..4] == r[4..]), "a torn record");
     assert_eq!(durable::close_file(h), Ok(()));
 }
+
 // @sace-calls spur_std_fs_file_open
 // @sace-calls spur_std_fs_file_read_exact_at
 // @sace-calls spur_std_fs_dir_open

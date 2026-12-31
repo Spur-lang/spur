@@ -1,0 +1,105 @@
+namespace tools.spur_pkg.lockfile
+  use util::text
+
+  use util::toml
+
+  -- Deterministic `spur.lock` TOML serializer with canonical alphabetical ordering
+  -- for `[[package]]`, `native_libs`, `dependencies`, and `[unsafe_hashes]`.
+  private record LockFieldTarget
+    tableId: Int
+    fieldName: String
+  end
+
+  private function orderStringsAlphabetically(items: List<String>) returns List<String> effects [alloc]
+  do
+    let order = sortIndicesByText(items)
+    var sorted: List<String> = listNew()
+    for index in 0..listLength(order)
+      listPush(edit sorted, listGet(items, listGet(order, index)))
+    end
+    return sorted
+  end
+
+  private function appendStringListField(edit document: TomlDocument, target: LockFieldTarget, items: List<String>)
+    effects [alloc]
+  do
+    if listLength(items) == 0
+      return
+    end
+    let sortedItems = orderStringsAlphabetically(items)
+    let arrayId = tomlAddArray(edit document, false)
+    for index in 0..listLength(sortedItems)
+      let itemId = tomlAddString(edit document, listGet(sortedItems, index))
+      tomlArrayPush(edit document, arrayId, itemId)
+    end
+    tomlTableSet(edit document, target.tableId, TomlEntry(target.fieldName, arrayId))
+  end
+
+  private function writeLockedPackageTable(edit document: TomlDocument, arrayId: Int, entry: LockedPackage) effects [alloc]
+  do
+    let tableId = tomlAddTable(edit document, false, true)
+    let nameId = tomlAddString(edit document, entry.name)
+    tomlTableSet(edit document, tableId, TomlEntry("name", nameId))
+    let resolvedNamespace = if entry.namespacePrefix != ""
+      normalizeLockNamespace(entry.namespacePrefix)
+    else
+      normalizeLockNamespace(entry.name)
+    end
+    if resolvedNamespace != ""
+      let namespaceId = tomlAddString(edit document, resolvedNamespace)
+      tomlTableSet(edit document, tableId, TomlEntry("namespace", namespaceId))
+    end
+    let versionId = tomlAddString(edit document, entry.version)
+    tomlTableSet(edit document, tableId, TomlEntry("version", versionId))
+    let sourceId = tomlAddString(edit document, encodePackageSource(entry.source))
+    tomlTableSet(edit document, tableId, TomlEntry("source", sourceId))
+    let shaId = tomlAddString(edit document, entry.sha256Digest)
+    tomlTableSet(edit document, tableId, TomlEntry("sha256", shaId))
+    if entry.vendorPath != ""
+      let vendorId = tomlAddString(edit document, entry.vendorPath)
+      tomlTableSet(edit document, tableId, TomlEntry("vendor_path", vendorId))
+    end
+    if entry.nativeArchiveRelPath != ""
+      let nativeArchiveId = tomlAddString(edit document, entry.nativeArchiveRelPath)
+      tomlTableSet(edit document, tableId, TomlEntry("native_archive", nativeArchiveId))
+    end
+    if listLength(entry.nativeLibraries) > 0
+      appendStringListField(edit document, LockFieldTarget(tableId, "native_libs"), entry.nativeLibraries)
+    end
+    if entry.unsafeAuditDigest != ""
+      let unsafeId = tomlAddString(edit document, entry.unsafeAuditDigest)
+      tomlTableSet(edit document, tableId, TomlEntry("unsafe_audit_digest", unsafeId))
+    end
+    if listLength(entry.dependencies) > 0
+      appendStringListField(edit document, LockFieldTarget(tableId, "dependencies"), entry.dependencies)
+    end
+    tomlArrayPush(edit document, arrayId, tableId)
+  end
+
+  function encodeSpurLockfile(lockfile: SpurLockfile) returns String effects [alloc]
+  do
+    var document = tomlDocumentNew()
+    let rootId = tomlRoot(document)
+    let versionId = tomlAddInt64(edit document, lockfile.formatVersion as Int64)
+    tomlTableSet(edit document, rootId, TomlEntry("version", versionId))
+    let sortedPackages = orderLockedPackages(lockfile.packages)
+    if listLength(sortedPackages) > 0
+      let arrayId = tomlAddArray(edit document, true)
+      for index in 0..listLength(sortedPackages)
+        writeLockedPackageTable(edit document, arrayId, listGet(sortedPackages, index))
+      end
+      tomlTableSet(edit document, rootId, TomlEntry("package", arrayId))
+    end
+    let sortedHashes = orderUnsafeHashes(lockfile.unsafeHashes)
+    if listLength(sortedHashes) > 0
+      let unsafeTableId = tomlAddTable(edit document, false, true)
+      for index in 0..listLength(sortedHashes)
+        let hashEntry = listGet(sortedHashes, index)
+        let digestId = tomlAddString(edit document, hashEntry.digest)
+        tomlTableSet(edit document, unsafeTableId, TomlEntry(hashEntry.namespaceName, digestId))
+      end
+      tomlTableSet(edit document, rootId, TomlEntry("unsafe_hashes", unsafeTableId))
+    end
+    return tomlToString(document)
+  end
+end

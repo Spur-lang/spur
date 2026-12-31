@@ -1,0 +1,343 @@
+namespace util.json_tree
+  use types::span
+
+  use types::diag
+
+  use util::json_scan
+
+  use util::text
+
+  -- Recursive-descent JSON values over the `util.json_scan` lexer (serde_json error order), then
+  -- Stage 0 `reject_duplicate_json_keys` (duplicate keys, nesting > 64) and child accessors.
+  function jsonMaximumCheckDepth() returns Int
+  do
+    return 64
+  end
+
+  -- Where a parsed value lands: its parent node, nesting depth and member key ("" in arrays).
+  record JsonSlot
+    parent: Int
+    depth: Int
+    key: String
+  end
+
+  -- A node's own payload: kind, decoded text and the start byte of its span.
+  record JsonLeaf
+    kind: JsonKind
+    text: String
+    start: Int
+  end
+
+  function pushNode(edit scanner: JsonScanner, slot: JsonSlot, leaf: JsonLeaf) returns Int effects [alloc]
+  do
+    let node = JsonNode(
+      kind: leaf.kind,
+      parent: slot.parent,
+      depth: slot.depth,
+      key: slot.key,
+      text: leaf.text,
+      span: spanFrom(scanner, ByteRange(startOffset: leaf.start, endOffset: scanner.offset)),
+    )
+    listPush(edit scanner.nodes, node)
+    return listLength(scanner.nodes) - 1
+  end
+
+  function closeNode(edit scanner: JsonScanner, nodeIndex: Int) effects [alloc]
+  do
+    var node = listGet(scanner.nodes, nodeIndex)
+    node.span.endOffset = scanner.offset as UInt32
+    listSet(edit scanner.nodes, nodeIndex, node)
+  end
+
+  -- After a member/element of the container closed by `close` (`}` 125 or `]` 93): `,` then the
+  -- next item, or the closing byte. Returns false at close.
+  function nextItem(edit scanner: JsonScanner, close: Int, first: Bool) returns Result<Bool, Diagnostic> effects [alloc]
+  do
+    skipWhitespace(edit scanner)
+    if scanner.offset >= scanner.length
+      if close == 125
+        return Err(syntaxError(scanner, "EOF while parsing an object"))
+      end
+      return Err(syntaxError(scanner, "EOF while parsing a list"))
+    end
+    if currentByte(scanner) == close
+      scanner.offset = scanner.offset + 1
+      return Ok(false)
+    end
+    if not first
+      if currentByte(scanner) != 44
+        return Err(syntaxError(scanner, "expected `,` or `" + stringSlice("]}", close / 125, close / 125 + 1) + "`"))
+      end
+      scanner.offset = scanner.offset + 1
+      skipWhitespace(edit scanner)
+      if scanner.offset >= scanner.length
+        return Err(syntaxError(scanner, "EOF while parsing a value"))
+      end
+      if currentByte(scanner) == close
+        return Err(syntaxError(scanner, "trailing comma"))
+      end
+    end
+    return Ok(true)
+  end
+
+  -- An object member's `"key":` prefix; leaves `scanner.offset` on the value.
+  function parseMemberKey(edit scanner: JsonScanner) returns Result<String, Diagnostic> effects [alloc]
+  do
+    if currentByte(scanner) != 34
+      return Err(syntaxError(scanner, "key must be a string"))
+    end
+    let memberKey = try parseJsonString(edit scanner)
+    skipWhitespace(edit scanner)
+    if scanner.offset >= scanner.length
+      return Err(syntaxError(scanner, "EOF while parsing an object"))
+    end
+    if currentByte(scanner) != 58
+      return Err(syntaxError(scanner, "expected `:`"))
+    end
+    scanner.offset = scanner.offset + 1
+    return Ok(memberKey)
+  end
+
+  -- An object or array at `scanner.offset` (its open byte), children in document order.
+  function parseJsonNest(edit scanner: JsonScanner, slot: JsonSlot) returns Result<Unit, Diagnostic> effects [alloc]
+  do
+    let isObj = currentByte(scanner) == 123
+    let kind = if isObj
+      JsonObject
+    else
+      JsonArray
+    end
+    let close = if isObj
+      125
+    else
+      93
+    end
+    let start = scanner.offset
+    scanner.offset = scanner.offset + 1
+    let nodeIndex = pushNode(edit scanner, slot, JsonLeaf(kind: kind, text: "", start: start))
+    var first = true
+    while try nextItem(edit scanner, close, first)
+      first = false
+      var key = ""
+      if isObj
+        key = try parseMemberKey(edit scanner)
+      end
+      try parseJsonValue(edit scanner, JsonSlot(parent: nodeIndex, depth: slot.depth + 1, key: key))
+    end
+    closeNode(edit scanner, nodeIndex)
+    return Ok()
+  end
+
+  -- Scalar kind from a value's first byte, or None (`expected value`).
+  function scalarKind(byte: Int) returns Option<JsonKind>
+  do
+    if byte == 34
+      return Some(JsonString)
+    end
+    if byte == 45 or byte >= 48 and byte <= 57
+      return Some(JsonNumber)
+    end
+    if byte == 116 or byte == 102
+      return Some(JsonBool)
+    end
+    if byte == 110
+      return Some(JsonNull)
+    end
+    return None
+  end
+
+  function parseScalar(edit scanner: JsonScanner, kind: JsonKind) returns Result<String, Diagnostic> effects [alloc]
+  do
+    if kind == JsonString
+      return parseJsonString(edit scanner)
+    end
+    if kind == JsonNumber
+      return parseJsonNumber(edit scanner)
+    end
+    var word = "null"
+    if currentByte(scanner) == 116
+      word = "true"
+    end
+    if currentByte(scanner) == 102
+      word = "false"
+    end
+    return parseJsonIdentifier(edit scanner, word)
+  end
+
+  -- serde_json `remaining_depth` 128: the 128th nested container is rejected before it opens.
+  function parseJsonValue(edit scanner: JsonScanner, slot: JsonSlot) returns Result<Unit, Diagnostic> effects [alloc]
+  do
+    skipWhitespace(edit scanner)
+    if scanner.offset >= scanner.length
+      return Err(syntaxError(scanner, "EOF while parsing a value"))
+    end
+    let byte = currentByte(scanner)
+    let start = scanner.offset
+    if byte == 123 or byte == 91
+      if slot.depth >= 127
+        return Err(syntaxError(scanner, "recursion limit exceeded"))
+      end
+      return parseJsonNest(edit scanner, slot)
+    end
+    let kind = match scalarKind(byte)
+      case Some(found)
+        found
+      case None
+        return Err(syntaxError(scanner, "expected value"))
+    end
+    let text = try parseScalar(edit scanner, kind)
+    let _ = pushNode(edit scanner, slot, JsonLeaf(kind: kind, text: text, start: start))
+    return Ok()
+  end
+
+  function nodeError(node: JsonNode, message: String) returns Diagnostic
+  do
+    return makeError(jsonSyntaxCode(), node.span, message)
+  end
+
+  -- Stage 0 `JsonKeyChecker` walks in document order: per node, duplicate key then depth.
+  function checkKeysAndDepth(nodes: List<JsonNode>) returns Option<Diagnostic> effects [alloc]
+  do
+    for nodeIndex in 0..listLength(nodes)
+      let node = listGet(nodes, nodeIndex)
+      if node.parent >= 0 and listGet(nodes, node.parent).kind == JsonObject
+        for siblingIndex in node.parent + 1..nodeIndex
+          let sibling = listGet(nodes, siblingIndex)
+          if sibling.parent == node.parent and sibling.key == node.key
+            return Some(nodeError(node, "invalid manifest JSON: duplicate JSON key `" + node.key + "`"))
+          end
+        end
+      end
+      if node.depth > jsonMaximumCheckDepth()
+        return Some(nodeError(node, "invalid manifest JSON: JSON nesting exceeds 64"))
+      end
+    end
+    return None
+  end
+
+  function scanDoc(edit scanner: JsonScanner) returns Result<Unit, Diagnostic> effects [alloc]
+  do
+    try parseJsonValue(edit scanner, JsonSlot(parent: -1, depth: 0, key: ""))
+    skipWhitespace(edit scanner)
+    if scanner.offset < scanner.length
+      return Err(syntaxError(scanner, "trailing characters"))
+    end
+    return Ok()
+  end
+
+  function parseJsonDoc(source: String, fileId: UInt32) returns JsonDocument effects [alloc]
+  do
+    var scanner = newScanner(source, fileId)
+    return match scanDoc(edit scanner)
+      case Ok(_)
+        JsonDocument(nodes: scanner.nodes, error: checkKeysAndDepth(scanner.nodes))
+      case Err(failure)
+        JsonDocument(nodes: scanner.nodes, error: Some(failure))
+    end
+  end
+
+  function childrenOf(nodes: List<JsonNode>, parent: Int) returns List<Int> effects [alloc]
+  do
+    var out: List<Int> = listNew()
+    for nodeIndex in parent + 1..listLength(nodes)
+      let node = listGet(nodes, nodeIndex)
+      if node.depth <= listGet(nodes, parent).depth
+        return out
+      end
+      if node.parent == parent
+        listPush(edit out, nodeIndex)
+      end
+    end
+    return out
+  end
+
+  -- Index of member `key` in object `obj`, or -1 (keys are unique after `checkKeysAndDepth`).
+  function memberOf(nodes: List<JsonNode>, obj: Int, key: String) returns Int
+  do
+    if obj < 0 or obj >= listLength(nodes)
+      return -1
+    end
+    let parentDepth = listGet(nodes, obj).depth
+    for member in obj + 1..listLength(nodes)
+      let node = listGet(nodes, member)
+      if node.depth <= parentDepth
+        break
+      end
+      if node.parent == obj and node.key == key
+        return member
+      end
+    end
+    return -1
+  end
+
+  function jsonErrorText(source: String) returns String effects [alloc]
+  do
+    return match parseJsonDoc(source, 0).error
+      case Some(failure)
+        failure.message
+      case None
+        ""
+    end
+  end
+
+  test "pkg.json_tree builds a pre-order arena with spans and member lookup" effects [alloc]
+  do
+    let doc = parseJsonDoc("{\"a\": [1, {\"b\": null}],\n \"c\": false}", 2)
+    assert(isNone(doc.error))
+    assertEq(listLength(doc.nodes), 6)
+    let root = listGet(doc.nodes, 0)
+    assert(root.kind == JsonObject)
+    assertEq(root.span.endOffset as Int, 36)
+    let memberA = memberOf(doc.nodes, 0, "a")
+    assertEq(memberA, 1)
+    assertEq(listLength(childrenOf(doc.nodes, memberA)), 2)
+    let memberC = memberOf(doc.nodes, 0, "c")
+    let cn = listGet(doc.nodes, memberC)
+    assert(cn.kind == JsonBool)
+    assertEq(cn.text, "false")
+    assertEq(cn.span.line as Int, 2)
+    assertEq(cn.span.column as Int, 7)
+    assertEq(cn.span.file as Int, 2)
+    assertEq(memberOf(doc.nodes, 0, "zz"), -1)
+    assertEq(listGet(doc.nodes, 4).depth, 3)
+  end
+
+  test "pkg.json_tree reports serde_json-shaped syntax errors" effects [alloc]
+  do
+    assertEq(jsonErrorText(""), "invalid manifest JSON: EOF while parsing a value at line 1 column 0")
+    assertEq(jsonErrorText("{"), "invalid manifest JSON: EOF while parsing an object at line 1 column 1")
+    assertEq(jsonErrorText("[1,"), "invalid manifest JSON: EOF while parsing a value at line 1 column 3")
+    assertEq(jsonErrorText("[1"), "invalid manifest JSON: EOF while parsing a list at line 1 column 2")
+    assertEq(jsonErrorText("{\"a\" 1}"), "invalid manifest JSON: expected `:` at line 1 column 6")
+    assertEq(jsonErrorText("{\"a\":1,}"), "invalid manifest JSON: trailing comma at line 1 column 8")
+    assertEq(jsonErrorText("[1,]"), "invalid manifest JSON: trailing comma at line 1 column 4")
+    assertEq(jsonErrorText("{1:2}"), "invalid manifest JSON: key must be a string at line 1 column 2")
+    assertEq(jsonErrorText("{\"a\":1 \"b\":2}"), "invalid manifest JSON: expected `,` or `}` at line 1 column 8")
+    assertEq(jsonErrorText("[1 2]"), "invalid manifest JSON: expected `,` or `]` at line 1 column 4")
+    assertEq(jsonErrorText("{} x"), "invalid manifest JSON: trailing characters at line 1 column 4")
+    assertEq(jsonErrorText("tru"), "invalid manifest JSON: EOF while parsing a value at line 1 column 3")
+    assertEq(jsonErrorText("nul1"), "invalid manifest JSON: expected ident at line 1 column 4")
+    assertEq(jsonErrorText("\n +1"), "invalid manifest JSON: expected value at line 2 column 2")
+    assertEq(jsonErrorText("\"ab"), "invalid manifest JSON: EOF while parsing a string at line 1 column 3")
+  end
+
+  test "pkg.json_tree rejects duplicate keys and nesting deeper than 64 like Stage 0" effects [alloc]
+  do
+    let dup = "{\"a\": {\"x\": 1, \"x\": 2}, \"a\": 3}"
+    assertEq(jsonErrorText(dup), "invalid manifest JSON: duplicate JSON key `x`")
+    assertEq(jsonErrorText("{\"\\u0061\": 1, \"a\": 2}"), "invalid manifest JSON: duplicate JSON key `a`")
+    var deep = ""
+    var close = ""
+    for index in 0..65
+      deep = deep + "["
+      close = close + "]"
+    end
+    assertEq(jsonErrorText(deep + close), "")
+    assertEq(jsonErrorText(deep + "1" + close), "invalid manifest JSON: JSON nesting exceeds 64")
+    var huge = ""
+    for index in 0..128
+      huge = huge + "["
+    end
+    assertEq(jsonErrorText(huge), "invalid manifest JSON: recursion limit exceeded at line 1 column 128")
+  end
+end

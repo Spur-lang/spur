@@ -13,6 +13,7 @@ use std::net::Ipv6Addr;
 
 /// Longest accepted URL in bytes.
 pub const MAX_URL_LEN: usize = 8192;
+
 /// A parsed request URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpUrl {
@@ -27,6 +28,7 @@ pub struct HttpUrl {
     /// The `Host` header value (`host`, `host:port`, `[v6]:port`).
     pub host_header: String,
 }
+
 /// Splits off a case-insensitive scheme prefix; `(tls, rest)`.
 fn url_scheme(url: &str) -> Option<(bool, &str)> {
     for (prefix, tls) in [("https://", true), ("http://", false)] {
@@ -36,10 +38,12 @@ fn url_scheme(url: &str) -> Option<(bool, &str)> {
     }
     None
 }
+
 /// Whether `host` is a plausible DNS name or IPv4 address (letters, digits, `-`, `.`, `_`).
 fn url_host_ok(host: &str) -> bool {
     !host.is_empty() && host.len() <= 253 && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
+
 // @sace-calls url_host_ok
 /// `(host, explicit port)` of an authority (`host`, `host:port`, `[v6]`, `[v6]:port`).
 fn url_authority(authority: &str) -> Option<(String, Option<&str>)> {
@@ -55,6 +59,7 @@ fn url_authority(authority: &str) -> Option<(String, Option<&str>)> {
     };
     url_host_ok(host).then(|| (host.to_ascii_lowercase(), port))
 }
+
 // @sace-calls url_scheme
 // @sace-calls url_authority
 /// Parses an absolute `http` / `https` URL.
@@ -86,26 +91,31 @@ pub fn parse_url(url: &str) -> Result<HttpUrl, i32> {
     let host_header = if port == default_port { shown } else { format!("{shown}:{port}") };
     Ok(HttpUrl { tls, host, port, target, host_header })
 }
+
 /// Whether `b` is an RFC 9110 `tchar`.
 fn url_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
+
 // @sace-calls url_tchar
 /// Whether `name` is a valid header field name (a non-empty token).
 #[must_use]
 pub fn valid_header_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 256 && name.bytes().all(url_tchar)
 }
+
 /// Whether `value` is a valid header field value: no CR / LF / NUL / controls except HTAB.
 #[must_use]
 pub fn valid_header_value(value: &str) -> bool {
     value.len() <= 8192 && value.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7F))
 }
+
 /// Framing and connection headers the library writes itself; callers may not set them.
 #[must_use]
 pub fn reserved_header(name: &str) -> bool {
     ["host", "content-length", "transfer-encoding", "connection"].iter().any(|r| name.eq_ignore_ascii_case(r))
 }
+
 /// Whether `method` is a supported request method.
 #[must_use]
 pub fn valid_method(method: &str) -> bool {

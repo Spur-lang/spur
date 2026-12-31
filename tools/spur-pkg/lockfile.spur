@@ -1,0 +1,346 @@
+namespace tools.spur_pkg.lockfile
+  use util::text
+
+  use util::toml
+
+  -- Deterministic `spur.lock` TOML reader/writer recording exact package versions,
+  -- namespaces, sources (`registry` / `git` / `path`), SHA-256 content pins,
+  -- `vendor_path`, `native_libs`, and `[unsafe_hashes]` capability audit digests.
+  choice PackageSource
+    SourceRegistry(registryUrl: String)
+    SourceGit(repositoryUrl: String, revision: String)
+    SourcePath(localPath: String)
+  end
+
+  record UnsafeHashEntry
+    namespaceName: String
+    digest: String
+  end
+
+  record LockedPackage
+    name: String
+    namespacePrefix: String
+    version: String
+    source: PackageSource
+    sha256Digest: String
+    vendorPath: String
+    nativeArchiveRelPath: String
+    nativeLibraries: List<String>
+    unsafeAuditDigest: String
+    dependencies: List<String>
+  end
+
+  record SpurLockfile
+    formatVersion: Int
+    packages: List<LockedPackage>
+    unsafeHashes: List<UnsafeHashEntry>
+  end
+
+  function normalizeLockNamespace(raw: String) returns String effects [alloc]
+  do
+    let total = stringLength(raw)
+    var startOffset = 0
+    while startOffset < total and (byteAt(raw, startOffset) == 32 or byteAt(raw, startOffset) == 9 or byteAt(raw, startOffset) == 13 or byteAt(raw, startOffset) == 10)
+      startOffset = startOffset + 1
+    end
+    var endOffset = total
+    while endOffset > startOffset and (byteAt(raw, endOffset - 1) == 32 or byteAt(raw, endOffset - 1) == 9 or byteAt(raw, endOffset - 1) == 13 or byteAt(raw, endOffset - 1) == 10)
+      endOffset = endOffset - 1
+    end
+    let trimmed = stringSlice(raw, startOffset, endOffset)
+    if trimmed == ""
+      return ""
+    end
+    return joinText(splitText(trimmed, "::"), ".")
+  end
+
+  function newEmptyLockfile() returns SpurLockfile effects [alloc]
+  do
+    return SpurLockfile(1, listNew(), listNew())
+  end
+
+  function packageSourceKind(source: PackageSource) returns String
+  do
+    match source
+      case SourceRegistry(_)
+        return "registry"
+      case SourceGit(_, _)
+        return "git"
+      case SourcePath(_)
+        return "path"
+    end
+  end
+
+  function encodePackageSource(source: PackageSource) returns String effects [alloc]
+  do
+    match source
+      case SourceRegistry(registryUrl)
+        return "registry+" + registryUrl
+      case SourceGit(repositoryUrl, revision)
+        if revision == ""
+          return "git+" + repositoryUrl
+        end
+        return "git+" + repositoryUrl + "#" + revision
+      case SourcePath(localPath)
+        return "path+" + localPath
+    end
+  end
+
+  function decodePackageSource(rawSource: String) returns Result<PackageSource, String> effects [alloc]
+  do
+    if startsWith(rawSource, "registry+")
+      let url = stringSlice(rawSource, 9, stringLength(rawSource))
+      if url == ""
+        return Err("empty registry URL in lockfile source")
+      end
+      return Ok(SourceRegistry(url))
+    end
+    if startsWith(rawSource, "git+")
+      let body = stringSlice(rawSource, 4, stringLength(rawSource))
+      let parts = splitText(body, "#")
+      let repositoryUrl = listGet(parts, 0)
+      if repositoryUrl == ""
+        return Err("empty git repository URL in lockfile source")
+      end
+      let revision = if listLength(parts) > 1
+        listGet(parts, 1)
+      else
+        ""
+      end
+      return Ok(SourceGit(repositoryUrl, revision))
+    end
+    if startsWith(rawSource, "path+")
+      let localPath = stringSlice(rawSource, 5, stringLength(rawSource))
+      if localPath == ""
+        return Err("empty local path in lockfile source")
+      end
+      return Ok(SourcePath(localPath))
+    end
+    return Err("unknown lockfile source scheme: " + rawSource)
+  end
+
+  function orderLockedPackages(packages: List<LockedPackage>) returns List<LockedPackage> effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    for index in 0..listLength(packages)
+      let entry = listGet(packages, index)
+      listPush(edit keys, entry.name + "@" + entry.version)
+    end
+    let order = sortIndicesByText(keys)
+    var sorted: List<LockedPackage> = listNew()
+    for index in 0..listLength(order)
+      listPush(edit sorted, listGet(packages, listGet(order, index)))
+    end
+    return sorted
+  end
+
+  function orderUnsafeHashes(entries: List<UnsafeHashEntry>) returns List<UnsafeHashEntry> effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    for index in 0..listLength(entries)
+      listPush(edit keys, normalizeLockNamespace(listGet(entries, index).namespaceName))
+    end
+    let order = sortIndicesByText(keys)
+    var sorted: List<UnsafeHashEntry> = listNew()
+    for index in 0..listLength(order)
+      let item = listGet(entries, listGet(order, index))
+      listPush(edit sorted, UnsafeHashEntry(normalizeLockNamespace(item.namespaceName), item.digest))
+    end
+    return sorted
+  end
+
+  private function readStringListField(
+    document: TomlDocument,
+    tableId: Int,
+    fieldName: String
+  ) returns Result<List<String>, String>
+    effects [alloc]
+  do
+    var values: List<String> = listNew()
+    match tomlGetArray(document, tableId, fieldName)
+      case None
+      case Some(items)
+        for index in 0..listLength(items)
+          match tomlNodeString(document, listGet(items, index))
+            case Some(text)
+              listPush(edit values, text)
+            case None
+              return Err("non-string entry in `" + fieldName + "`")
+          end
+        end
+    end
+    return Ok(values)
+  end
+
+  private function decodeLockedPackageTable(document: TomlDocument, tableId: Int) returns Result<LockedPackage, String>
+    effects [alloc]
+  do
+    let name = match tomlGetString(document, tableId, "name")
+      case Some(found)
+        found
+      case None
+        return Err("missing `name` in [[package]] entry")
+    end
+    let namespacePrefix = normalizeLockNamespace(unwrapOr(tomlGetString(document, tableId, "namespace"), name))
+    let version = match tomlGetString(document, tableId, "version")
+      case Some(found)
+        found
+      case None
+        return Err("missing `version` in [[package]] entry for " + name)
+    end
+    let rawSource = match tomlGetString(document, tableId, "source")
+      case Some(found)
+        found
+      case None
+        let kind = unwrapOr(tomlGetString(document, tableId, "source_kind"), "")
+        let reference = unwrapOr(tomlGetString(document, tableId, "source_ref"), "")
+        if kind != "" and reference != ""
+          kind + "+" + reference
+        else
+          return Err("missing `source` in [[package]] entry for " + name)
+        end
+    end
+    let source = try decodePackageSource(rawSource)
+    let sha256Digest = match tomlGetString(document, tableId, "sha256")
+      case Some(found)
+        found
+      case None
+        return Err("missing `sha256` in [[package]] entry for " + name)
+    end
+    let vendorPath = unwrapOr(tomlGetString(document, tableId, "vendor_path"), "")
+    let nativeArchiveRelPath = unwrapOr(tomlGetString(document, tableId, "native_archive"), "")
+    let nativeLibraries = try readStringListField(document, tableId, "native_libs")
+    let unsafeAuditDigest = unwrapOr(tomlGetString(document, tableId, "unsafe_audit_digest"), "")
+    let dependencies = try readStringListField(document, tableId, "dependencies")
+    return Ok(LockedPackage(name, namespacePrefix, version, source, sha256Digest, vendorPath, nativeArchiveRelPath, nativeLibraries, unsafeAuditDigest, dependencies))
+  end
+
+  private function readUnsafeHashSection(
+    document: TomlDocument,
+    tableId: Int,
+    edit entries: List<UnsafeHashEntry>
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let keys = tomlNodeKeys(document, tableId)
+    for index in 0..listLength(keys)
+      let key = listGet(keys, index)
+      let normalized = normalizeLockNamespace(key)
+      if normalized == ""
+        return Err("spur.lock: empty namespace key under unsafe lock section")
+      end
+      match tomlGetString(document, tableId, key)
+        case Some(digest)
+          if digest == ""
+            return Err("spur.lock: empty digest under unsafe lock section for " + key)
+          end
+          for existingIndex in 0..listLength(entries)
+            if listGet(entries, existingIndex).namespaceName == normalized
+              return Err("spur.lock: duplicate unsafe hash entry for namespace `" + normalized + "`")
+            end
+          end
+          listPush(edit entries, UnsafeHashEntry(normalized, digest))
+        case None
+          return Err("non-string hash under unsafe lock section for " + key)
+      end
+    end
+    return Ok(0)
+  end
+
+  function decodeSpurLockfile(tomlText: String) returns Result<SpurLockfile, String> effects [alloc]
+  do
+    let document = match tomlParse(tomlText)
+      case Err(problem)
+        return Err("spur.lock parse error at line " + integerText(problem.line) + ": " + problem.message)
+      case Ok(parsed)
+        parsed
+    end
+    let rootId = tomlRoot(document)
+    let formatVersion = match tomlGetInteger(document, rootId, "version")
+      case Some(number)
+        number as Int
+      case None
+        1
+    end
+    var packages: List<LockedPackage> = listNew()
+    match tomlGetArray(document, rootId, "package")
+      case None
+      case Some(items)
+        for index in 0..listLength(items)
+          listPush(edit packages, try decodeLockedPackageTable(document, listGet(items, index)))
+        end
+    end
+    var unsafeHashes: List<UnsafeHashEntry> = listNew()
+    match tomlGetTable(document, rootId, "unsafe")
+      case None
+      case Some(unsafeTableId)
+        let _ = try readUnsafeHashSection(document, unsafeTableId, edit unsafeHashes)
+    end
+    match tomlGetTable(document, rootId, "unsafe_hashes")
+      case None
+      case Some(hashesTableId)
+        let _ = try readUnsafeHashSection(document, hashesTableId, edit unsafeHashes)
+    end
+    return Ok(SpurLockfile(formatVersion, orderLockedPackages(packages), orderUnsafeHashes(unsafeHashes)))
+  end
+
+  private function decodeOptionalLockfile(existingText: Option<String>) returns Result<SpurLockfile, String> effects [alloc]
+  do
+    match existingText
+      case None
+        return Ok(newEmptyLockfile())
+      case Some(rawText)
+        if rawText == ""
+          return Ok(newEmptyLockfile())
+        end
+        return decodeSpurLockfile(rawText)
+    end
+  end
+
+  private function namespaceMatchesPrefix(namespaceName: String, prefix: String) returns Bool effects [alloc]
+  do
+    if prefix == ""
+      return false
+    end
+    return namespaceName == prefix or startsWith(namespaceName, prefix + ".")
+  end
+
+  private function findOldDigestForNamespace(packages: List<LockedPackage>, namespaceName: String) returns Option<String>
+    effects [alloc]
+  do
+    for index in 0..listLength(packages)
+      let entry = listGet(packages, index)
+      if namespaceMatchesPrefix(namespaceName, entry.namespacePrefix) or namespaceMatchesPrefix(namespaceName, normalizeLockNamespace(entry.name))
+        return Some(entry.sha256Digest)
+      end
+    end
+    return None
+  end
+
+  -- Rewrites `[[package]]` deterministically while preserving `[unsafe_hashes]` ONLY for
+  -- namespaces whose owning package digest did not change (dropping stale pins for re-audit).
+  function rewriteLockfilePackages(
+    existingText: Option<String>,
+    newPackages: List<LockedPackage>
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    let previous = try decodeOptionalLockfile(existingText)
+    var keptHashes: List<UnsafeHashEntry> = listNew()
+    for index in 0..listLength(previous.unsafeHashes)
+      let hashEntry = listGet(previous.unsafeHashes, index)
+      let previousDigest = findOldDigestForNamespace(previous.packages, hashEntry.namespaceName)
+      let updatedDigest = findOldDigestForNamespace(newPackages, hashEntry.namespaceName)
+      let preserve = match previousDigest
+        case None
+          isNone(updatedDigest)
+        case Some(oldSha)
+          updatedDigest == Some(oldSha)
+      end
+      if preserve
+        listPush(edit keptHashes, hashEntry)
+      end
+    end
+    return Ok(encodeSpurLockfile(SpurLockfile(previous.formatVersion, newPackages, keptHashes)))
+  end
+end

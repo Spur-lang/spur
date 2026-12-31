@@ -22,10 +22,12 @@ pub fn read_body<S: Read>(rd: &mut Inbound<'_, S>, framing: Framing, max: usize)
         }
     }
 }
+
 /// Owned `(name, value)` pairs; non-UTF-8 value bytes become U+FFFD.
 fn wire_headers(headers: &[httparse::Header<'_>]) -> HeaderList {
     headers.iter().map(|h| (h.name.to_owned(), String::from_utf8_lossy(h.value).into_owned())).collect()
 }
+
 // @sace-calls wire_headers
 /// `(status, headers)` of a response head.
 ///
@@ -41,6 +43,7 @@ pub fn parse_response_head(head: &[u8]) -> Result<(u16, HeaderList), i32> {
     let status = resp.code.ok_or(handles::ERR_HTTP_PROTOCOL)?;
     Ok((status, wire_headers(resp.headers)))
 }
+
 // @sace-calls wire_headers
 /// `(method, target, headers)` of a request head.
 ///
@@ -57,6 +60,7 @@ pub fn parse_request_head(head: &[u8]) -> Result<(String, String, HeaderList), i
     let target = req.path.ok_or(handles::ERR_HTTP_PROTOCOL)?.to_owned();
     Ok((method, target, wire_headers(req.headers)))
 }
+
 /// Appends `name: value\r\n`.
 fn wire_field(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(name.as_bytes());
@@ -64,6 +68,7 @@ fn wire_field(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(value.as_bytes());
     out.extend_from_slice(b"\r\n");
 }
+
 // @sace-calls wire_field
 /// A complete `Connection: close` request (headers must already be validated).
 #[must_use]
@@ -85,6 +90,7 @@ pub fn wire_request(method: &str, url: &HttpUrl, headers: &[(String, String)], b
     out.extend_from_slice(body);
     out
 }
+
 /// The reason phrase of common status codes (`""` otherwise, which RFC 9112 allows).
 fn wire_reason(status: u16) -> &'static str {
     match status {

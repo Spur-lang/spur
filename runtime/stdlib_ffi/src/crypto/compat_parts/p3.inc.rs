@@ -12,6 +12,7 @@ pub fn rsa_pss_verify(public_der: &[u8], message: &[u8], signature: &[u8]) -> Re
         .map_err(|_| ERR_INVALID_KEY)?;
     rsa_pss_verify_key::<Sha256>(rsa_check_bits(key)?, message, signature)
 }
+
 // @sace-calls compat_allowed
 // @sace-calls bytes_arg
 // @sace-calls rsa_pss_verify
@@ -21,6 +22,7 @@ pub fn rsa_pss_verify(public_der: &[u8], message: &[u8], signature: &[u8]) -> Re
 pub extern "C" fn spur_std_crypto_compat_rsa_pss_verify(policy: i64, public_der: i64, message: i64, signature: i64) -> i32 {
     ffi_helpers::status(compat_allowed(policy).and_then(|()| rsa_pss_verify(&bytes_arg(public_der)?, &bytes_arg(message)?, &bytes_arg(signature)?)))
 }
+
 // @sace-calls compat_allowed
 // @sace-calls bytes_arg
 // @sace-calls deliver_bytes

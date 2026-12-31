@@ -1,0 +1,320 @@
+namespace tools.spur_pkg.toml_manifest
+  use util::text
+
+  -- Non-destructive patching for `package.spur` (`override` / `fork`).
+  function escapeTomlBasicString(value: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    for index in 0..stringLength(value)
+      let byte = byteAt(value, index)
+      if byte == 92
+        bytesAppend(edit output, bytesFromString("\\\\"))
+      else if byte == 34
+        bytesAppend(edit output, bytesFromString("\\\""))
+      else if byte == 10
+        bytesAppend(edit output, bytesFromString("\\n"))
+      else if byte == 13
+        bytesAppend(edit output, bytesFromString("\\r"))
+      else if byte == 9
+        bytesAppend(edit output, bytesFromString("\\t"))
+      else
+        bytesPush(edit output, byte as UInt8)
+      end
+    end
+    return bytesToString(output)
+  end
+
+  private function splitManifestLines(rawText: String) returns List<String> effects [alloc]
+  do
+    if rawText == ""
+      return listNew()
+    end
+    let rawLines = splitText(rawText, "\n")
+    let count = listLength(rawLines)
+    let limit = if endsWith(rawText, "\n") and count > 0 and listGet(rawLines, count - 1) == ""
+      count - 1
+    else
+      count
+    end
+    var lines: List<String> = listNew()
+    for index in 0..limit
+      listPush(edit lines, listGet(rawLines, index))
+    end
+    return lines
+  end
+
+  private function parseSectionHeader(line: String) returns Option<String> effects [alloc]
+  do
+    let trimmed = trimManifestWhitespace(line)
+    let total = stringLength(trimmed)
+    if total < 2 or byteAt(trimmed, 0) != 91
+      return None
+    end
+    if startsWith(trimmed, "[[")
+      return Some("[[array]]")
+    end
+    var inDoubleQuote = false
+    var inSingleQuote = false
+    for index in 1..total
+      let byte = byteAt(trimmed, index)
+      if byte == 34 and not inSingleQuote
+        inDoubleQuote = not inDoubleQuote
+      else if byte == 39 and not inDoubleQuote
+        inSingleQuote = not inSingleQuote
+      else if not inDoubleQuote and not inSingleQuote
+        if byte == 35
+          return None
+        end
+        if byte == 93
+          return Some(trimManifestWhitespace(stringSlice(trimmed, 1, index)))
+        end
+      end
+    end
+    return None
+  end
+
+  private function extractAssignmentKey(line: String) returns Option<String> effects [alloc]
+  do
+    let trimmed = trimManifestWhitespace(line)
+    let total = stringLength(trimmed)
+    if total == 0 or byteAt(trimmed, 0) == 35 or byteAt(trimmed, 0) == 91
+      return None
+    end
+    var inDoubleQuote = false
+    var inSingleQuote = false
+    var escaped = false
+    for index in 0..total
+      let byte = byteAt(trimmed, index)
+      if escaped
+        escaped = false
+      else if inDoubleQuote and byte == 92
+        escaped = true
+      else if byte == 34 and not inSingleQuote
+        inDoubleQuote = not inDoubleQuote
+      else if byte == 39 and not inDoubleQuote
+        inSingleQuote = not inSingleQuote
+      else if not inDoubleQuote and not inSingleQuote
+        if byte == 35
+          return None
+        end
+        if byte == 61
+          let rawKey = trimManifestWhitespace(stringSlice(trimmed, 0, index))
+          let keyLength = stringLength(rawKey)
+          if keyLength >= 2
+            let firstByte = byteAt(rawKey, 0)
+            let lastByte = byteAt(rawKey, keyLength - 1)
+            if firstByte == 34 and lastByte == 34 or firstByte == 39 and lastByte == 39
+              return Some(stringSlice(rawKey, 1, keyLength - 1))
+            end
+          end
+          return Some(rawKey)
+        end
+      end
+    end
+    return None
+  end
+
+  private function isBareKeySlug(key: String) returns Bool
+  do
+    let total = stringLength(key)
+    if total == 0
+      return false
+    end
+    for index in 0..total
+      let byte = byteAt(key, index)
+      let allowed = byte >= 97 and byte <= 122 or byte >= 65 and byte <= 90 or byte >= 48 and byte <= 57 or byte == 45 or byte == 95
+      if not allowed
+        return false
+      end
+    end
+    return true
+  end
+
+  private function formatTomlKey(key: String) returns String effects [alloc]
+  do
+    if isBareKeySlug(key)
+      return key
+    end
+    return "\"" + escapeTomlBasicString(key) + "\""
+  end
+
+  function formatDirectiveOverrideLine(entry: ManifestOverride) returns String effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(entry.namespacePrefix)
+    return "override " + normalized + " path \"" + escapeTomlBasicString(entry.localPath) + "\""
+  end
+
+  function formatTomlOverrideLine(entry: ManifestOverride) returns String effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(entry.namespacePrefix)
+    return formatTomlKey(normalized) + " = { path = \"" + escapeTomlBasicString(entry.localPath) + "\" }"
+  end
+
+  private function directiveOverrideTarget(line: String) returns Option<String> effects [alloc]
+  do
+    let trimmed = trimManifestWhitespace(line)
+    if not startsWith(trimmed, "override ")
+      return None
+    end
+    let remainder = trimManifestWhitespace(stringSlice(trimmed, 9, stringLength(trimmed)))
+    let parts = splitText(remainder, " ")
+    if listLength(parts) < 1
+      return None
+    end
+    let rawTarget = listGet(parts, 0)
+    let normalized = normalizePackageNamespace(rawTarget)
+    if normalized == ""
+      return None
+    end
+    return Some(normalized)
+  end
+
+  private function patchDirectiveUpsertOverride(rawText: String, entry: ManifestOverride) returns String effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(entry.namespacePrefix)
+    let formattedLine = formatDirectiveOverrideLine(entry)
+    let lines = splitManifestLines(rawText)
+    var updated: List<String> = listNew()
+    var replaced = false
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if directiveOverrideTarget(line) == Some(normalized)
+        if not replaced
+          listPush(edit updated, formattedLine)
+          replaced = true
+        end
+      else
+        listPush(edit updated, line)
+      end
+    end
+    if not replaced
+      listPush(edit updated, formattedLine)
+    end
+    return joinText(updated, "\n") + "\n"
+  end
+
+  private function patchTomlUpsertOverride(rawText: String, entry: ManifestOverride) returns String effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(entry.namespacePrefix)
+    let formattedLine = formatTomlOverrideLine(entry)
+    let lines = splitManifestLines(rawText)
+    var updated: List<String> = listNew()
+    var currentSection = ""
+    var sectionFound = false
+    var replaced = false
+    var insertAfterIndex = -1
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if directiveOverrideTarget(line) == Some(normalized)
+        continue
+      end
+      match parseSectionHeader(line)
+        case Some(header)
+          currentSection = header
+          if header == "overrides"
+            sectionFound = true
+            insertAfterIndex = listLength(updated)
+          end
+          listPush(edit updated, line)
+        case None
+          let matchedKey = if currentSection == "overrides"
+            match extractAssignmentKey(line)
+              case Some(foundKey)
+                normalizePackageNamespace(foundKey) == normalized
+              case None
+                false
+            end
+          else
+            false
+          end
+          if matchedKey and not replaced
+            listPush(edit updated, formattedLine)
+            replaced = true
+            insertAfterIndex = listLength(updated) - 1
+          else if not matchedKey
+            listPush(edit updated, line)
+            if currentSection == "overrides" and trimManifestWhitespace(line) != ""
+              insertAfterIndex = listLength(updated) - 1
+            end
+          end
+      end
+    end
+    if sectionFound and not replaced
+      var inserted: List<String> = listNew()
+      for index in 0..listLength(updated)
+        listPush(edit inserted, listGet(updated, index))
+        if index == insertAfterIndex
+          listPush(edit inserted, formattedLine)
+        end
+      end
+      return joinText(inserted, "\n") + "\n"
+    end
+    if not sectionFound
+      if listLength(updated) > 0 and trimManifestWhitespace(listGet(updated, listLength(updated) - 1)) != ""
+        listPush(edit updated, "")
+      end
+      listPush(edit updated, "[overrides]")
+      listPush(edit updated, formattedLine)
+    end
+    return joinText(updated, "\n") + "\n"
+  end
+
+  -- Patches `package.spur` non-destructively: directive manifests get `override <ns> path "<dir>"`,
+  -- TOML manifests get `[overrides]` entry `"<ns>" = { path = "<dir>" }`.
+  function patchManifestUpsertOverride(rawText: String, entry: ManifestOverride) returns String effects [alloc]
+  do
+    if isDirectiveManifestText(rawText)
+      return patchDirectiveUpsertOverride(rawText, entry)
+    end
+    return patchTomlUpsertOverride(rawText, entry)
+  end
+
+  function patchManifestRemoveOverride(rawText: String, targetNamespace: String) returns String effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(targetNamespace)
+    let lines = splitManifestLines(rawText)
+    var kept: List<String> = listNew()
+    var currentSection = ""
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if directiveOverrideTarget(line) == Some(normalized)
+        continue
+      end
+      match parseSectionHeader(line)
+        case Some(header)
+          currentSection = header
+          listPush(edit kept, line)
+        case None
+          let dropToml = currentSection == "overrides" and (match extractAssignmentKey(line)
+            case Some(foundKey)
+              normalizePackageNamespace(foundKey) == normalized
+            case None
+              false
+          end)
+          if not dropToml
+            listPush(edit kept, line)
+          end
+      end
+    end
+    if listLength(kept) == 0
+      return ""
+    end
+    return joinText(kept, "\n") + "\n"
+  end
+
+  function validatedPatchUpsertOverride(rawText: String, entry: ManifestOverride) returns Result<String, String>
+    effects [alloc]
+  do
+    let patched = patchManifestUpsertOverride(rawText, entry)
+    let _ = try parsePackageManifest(patched)
+    return Ok(patched)
+  end
+
+  function validatedPatchRemoveOverride(rawText: String, targetNamespace: String) returns Result<String, String>
+    effects [alloc]
+  do
+    let patched = patchManifestRemoveOverride(rawText, targetNamespace)
+    let _ = try parsePackageManifest(patched)
+    return Ok(patched)
+  end
+end

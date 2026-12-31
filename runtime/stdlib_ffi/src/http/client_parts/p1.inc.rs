@@ -1,9 +1,12 @@
 /// Default response body cap (16 MiB).
 pub const DEFAULT_MAX_BODY: i64 = 16 * 1024 * 1024;
+
 /// Largest accepted response body cap (1 GiB).
 pub const MAX_BODY_LIMIT: i64 = 1024 * 1024 * 1024;
+
 /// Most interim (`1xx`) responses skipped before the final one.
 const MAX_INTERIM: usize = 8;
+
 /// A request, fully copied out of the SPUR runtime.
 #[derive(Clone, Debug)]
 pub struct ClientRequest {
@@ -24,11 +27,13 @@ pub struct ClientRequest {
     /// Trusted CA PEM bundle (empty: the system roots).
     pub custom_ca_pem: String,
 }
+
 /// The effective body cap for `max_body_bytes`.
 fn client_body_cap(max_body_bytes: i64) -> usize {
     let cap = if max_body_bytes <= 0 { DEFAULT_MAX_BODY } else { max_body_bytes.min(MAX_BODY_LIMIT) };
     usize::try_from(cap).unwrap_or(usize::MAX)
 }
+
 // @sace-calls valid_method
 // @sace-calls reserved_header
 // @sace-calls valid_header_name
@@ -42,6 +47,7 @@ fn client_validate(req: &ClientRequest) -> Result<HttpUrl, i32> {
     }
     parse_url(&req.url)
 }
+
 // @sace-calls new
 // @sace-calls read_head
 // @sace-calls parse_response_head
@@ -62,6 +68,7 @@ fn client_read_response(conn: &mut Conn, head_request: bool, cap: usize) -> Resu
     }
     Err(handles::ERR_HTTP_PROTOCOL)
 }
+
 // @sace-calls client_validate
 // @sace-calls client_body_cap
 // @sace-calls deadline_after

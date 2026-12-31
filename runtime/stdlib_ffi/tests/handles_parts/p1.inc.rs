@@ -13,6 +13,7 @@ fn handles_start_at_one_and_increase() {
     assert!(!table.is_empty());
     assert_eq!(table.with(3, String::clone).as_deref(), Some("v2"));
 }
+
 // @sace-calls default
 // @sace-calls insert
 // @sace-calls remove
@@ -28,6 +29,7 @@ fn removed_handles_are_never_reused() {
     assert_eq!(table.with(a, |v| *v), None, "the stale handle does not see the new value");
     assert_eq!(table.with(b, |v| *v), Some(20));
 }
+
 // @sace-calls insert
 // @sace-calls contains
 // @sace-calls remove
@@ -51,6 +53,7 @@ fn double_remove_and_unknown_handles_fail_cleanly() {
     assert_eq!(status, ERR_INVALID_HANDLE);
     assert_eq!(table.len(), 0);
 }
+
 // @sace-calls insert
 // @sace-calls with_mut
 // @sace-calls with
@@ -63,6 +66,7 @@ fn with_mut_updates_in_place() {
     }
     assert_eq!(table.with(h, |v| v.iter().sum::<i64>()), Some(6));
 }
+
 // @sace-calls insert
 // @sace-calls with
 #[test]

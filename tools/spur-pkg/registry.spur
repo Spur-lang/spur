@@ -1,0 +1,395 @@
+namespace tools.spur_pkg.registry
+  use util::text
+
+  use stdlib::json
+
+  use tools::spur_pkg::cache
+
+  use tools::spur_pkg::semver
+
+  -- Registry protocol client (`GET /index/<name>.json`, `GET /tarballs/<name>/<version>.tar.gz`),
+  -- MVS constraint resolver, latest-version lookup for `outdated`, and Git shorthand parser.
+  record PackageCoordinate
+    name: String
+    version: String
+  end
+
+  record RegistryConfig
+    baseUrl: String
+    authToken: String
+  end
+
+  record RegistryHttpRequest
+    method: String
+    url: String
+    authorizationHeader: String
+    contentType: String
+  end
+
+  record RegistryDependencyRequirement
+    name: String
+    requirement: String
+  end
+
+  record RegistryVersionEntry
+    version: String
+    sha256Digest: String
+    yanked: Bool
+    tarballUrl: String
+    unsafeAuditDigest: String
+    nativeLibraries: List<String>
+    dependencies: List<RegistryDependencyRequirement>
+  end
+
+  record RegistryIndexRecord
+    name: String
+    namespacePrefix: String
+    versions: List<RegistryVersionEntry>
+  end
+
+  record GitPackageTarget
+    host: String
+    owner: String
+    repository: String
+    reference: String
+    cloneUrl: String
+    tarballUrl: String
+  end
+
+  function defaultRegistryUrl() returns String
+  do
+    return "https://pkg.spur-lang.org"
+  end
+
+  function defaultRegistryConfig(authToken: String) returns RegistryConfig
+  do
+    return RegistryConfig(defaultRegistryUrl(), authToken)
+  end
+
+  private function stripTrailingSlash(url: String) returns String effects [alloc]
+  do
+    var endIndex = stringLength(url)
+    while endIndex > 0 and byteAt(url, endIndex - 1) == 47
+      endIndex = endIndex - 1
+    end
+    return stringSlice(url, 0, endIndex)
+  end
+
+  function isValidPackageSlug(name: String) returns Bool
+  do
+    let total = stringLength(name)
+    if total == 0 or total > 64
+      return false
+    end
+    let first = byteAt(name, 0)
+    if not (first >= 97 and first <= 122)
+      return false
+    end
+    for index in 0..total
+      let byte = byteAt(name, index)
+      let allowed = byte >= 97 and byte <= 122 or byte >= 48 and byte <= 57 or byte == 45 or byte == 95 or byte == 46
+      if not allowed
+        return false
+      end
+    end
+    return true
+  end
+
+  function registryIndexUrl(baseUrl: String, packageName: String) returns Result<String, String> effects [alloc]
+  do
+    if not isValidPackageSlug(packageName)
+      return Err("invalid package name for registry lookup: " + packageName)
+    end
+    let root = stripTrailingSlash(baseUrl)
+    if root == ""
+      return Err("registry base URL cannot be empty")
+    end
+    return Ok(root + "/index/" + packageName + ".json")
+  end
+
+  function registryTarballUrl(baseUrl: String, coordinate: PackageCoordinate) returns Result<String, String>
+    effects [alloc]
+  do
+    if not isValidPackageSlug(coordinate.name)
+      return Err("invalid package name for tarball download: " + coordinate.name)
+    end
+    let _ = try parseSemver(coordinate.version)
+    let root = stripTrailingSlash(baseUrl)
+    if root == ""
+      return Err("registry base URL cannot be empty")
+    end
+    return Ok(root + "/tarballs/" + coordinate.name + "/" + coordinate.version + ".tar.gz")
+  end
+
+  private function bearerHeader(token: String) returns String effects [alloc]
+  do
+    if token == ""
+      return ""
+    end
+    return "Bearer " + token
+  end
+
+  function buildIndexRequest(config: RegistryConfig, packageName: String) returns Result<RegistryHttpRequest, String>
+    effects [alloc]
+  do
+    let url = try registryIndexUrl(config.baseUrl, packageName)
+    return Ok(RegistryHttpRequest("GET", url, bearerHeader(config.authToken), "application/json"))
+  end
+
+  function buildTarballRequest(
+    config: RegistryConfig,
+    coordinate: PackageCoordinate
+  ) returns Result<RegistryHttpRequest, String>
+    effects [alloc]
+  do
+    let url = try registryTarballUrl(config.baseUrl, coordinate)
+    return Ok(RegistryHttpRequest("GET", url, bearerHeader(config.authToken), "application/gzip"))
+  end
+
+  private function jsonStringField(document: JsonDoc, objectId: Int, key: String) returns Option<String> effects [alloc]
+  do
+    match objectGet(document, objectId, key)
+      case Some(valueId)
+        return asString(document, valueId)
+      case None
+        return None
+    end
+  end
+
+  private function jsonBoolField(document: JsonDoc, objectId: Int, key: String) returns Bool
+  do
+    match objectGet(document, objectId, key)
+      case Some(valueId)
+        return unwrapOr(asBool(document, valueId), false)
+      case None
+        return false
+    end
+  end
+
+  private function parseIndexDependencies(document: JsonDoc, versionObjectId: Int) returns List<RegistryDependencyRequirement>
+    effects [alloc]
+  do
+    var dependencies: List<RegistryDependencyRequirement> = listNew()
+    let dependenciesId = match objectGet(document, versionObjectId, "dependencies")
+      case Some(found)
+        found
+      case None
+        return dependencies
+    end
+    let count = match objectLen(document, dependenciesId)
+      case Some(found)
+        found
+      case None
+        return dependencies
+    end
+    for index in 0..count
+      let maybeKey = objectKeyAt(document, dependenciesId, index)
+      let maybeValue = objectValueAt(document, dependenciesId, index)
+      match maybeKey
+        case Some(name)
+          match maybeValue
+            case Some(valueId)
+              match asString(document, valueId)
+                case Some(rangeText)
+                  listPush(edit dependencies, RegistryDependencyRequirement(name, rangeText))
+                case None
+              end
+            case None
+          end
+        case None
+      end
+    end
+    return dependencies
+  end
+
+  private function parseIndexNativeLibraries(document: JsonDoc, versionObjectId: Int) returns List<String> effects [alloc]
+  do
+    var libraries: List<String> = listNew()
+    let listId = match objectGet(document, versionObjectId, "native_libs")
+      case Some(found)
+        found
+      case None
+        return libraries
+    end
+    let count = match arrayLen(document, listId)
+      case Some(found)
+        found
+      case None
+        return libraries
+    end
+    for index in 0..count
+      match stdlib::json::arrayGet(document, listId, index)
+        case Some(itemId)
+          match asString(document, itemId)
+            case Some(entryPath)
+              listPush(edit libraries, entryPath)
+            case None
+          end
+        case None
+      end
+    end
+    return libraries
+  end
+
+  private function parseRegistryVersionObject(document: JsonDoc, entryId: Int) returns Result<RegistryVersionEntry, String>
+    effects [alloc]
+  do
+    if kind(document, entryId) != Some(JsonKind::Object)
+      return Err("registry version entry must be a JSON object")
+    end
+    let version = match jsonStringField(document, entryId, "version")
+      case Some(found)
+        found
+      case None
+        return Err("registry version entry missing `version`")
+    end
+    let sha256Digest = match jsonStringField(document, entryId, "sha256")
+      case Some(found)
+        found
+      case None
+        return Err("registry version entry missing `sha256`")
+    end
+    let tarballUrl = unwrapOr(jsonStringField(document, entryId, "tarball_url"), "")
+    let unsafeAuditDigest = unwrapOr(jsonStringField(document, entryId, "unsafe_audit_digest"), "")
+    let yanked = jsonBoolField(document, entryId, "yanked")
+    let nativeLibraries = parseIndexNativeLibraries(document, entryId)
+    let dependencies = parseIndexDependencies(document, entryId)
+    return Ok(RegistryVersionEntry(version, sha256Digest, yanked, tarballUrl, unsafeAuditDigest, nativeLibraries, dependencies))
+  end
+
+  function parseRegistryIndexJson(source: String) returns Result<RegistryIndexRecord, String> effects [alloc]
+  do
+    let document = match parse(source)
+      case Err(problem)
+        return Err("invalid registry index JSON at line " + integerText(problem.line))
+      case Ok(parsed)
+        parsed
+    end
+    let rootId = root(document)
+    if kind(document, rootId) != Some(JsonKind::Object)
+      return Err("registry index root must be a JSON object")
+    end
+    let packageName = match jsonStringField(document, rootId, "name")
+      case Some(found)
+        found
+      case None
+        return Err("registry index JSON missing `name`")
+    end
+    let namespacePrefix = unwrapOr(jsonStringField(document, rootId, "namespace"), packageName)
+    let versionsId = match objectGet(document, rootId, "versions")
+      case Some(found)
+        found
+      case None
+        return Err("registry index JSON missing `versions` array")
+    end
+    let versionCount = match arrayLen(document, versionsId)
+      case Some(count)
+        count
+      case None
+        return Err("registry index `versions` must be an array")
+    end
+    var versions: List<RegistryVersionEntry> = listNew()
+    for index in 0..versionCount
+      match stdlib::json::arrayGet(document, versionsId, index)
+        case Some(entryId)
+          listPush(edit versions, try parseRegistryVersionObject(document, entryId))
+        case None
+      end
+    end
+    return Ok(RegistryIndexRecord(packageName, namespacePrefix, versions))
+  end
+
+  private function resolveRegistryWithMode(
+    indexRecord: RegistryIndexRecord,
+    rangeTexts: List<String>,
+    useMinimalSelection: Bool
+  ) returns Result<RegistryVersionEntry, String>
+    effects [alloc]
+  do
+    var ranges: List<SemverRange> = listNew()
+    for index in 0..listLength(rangeTexts)
+      let rawRange = listGet(rangeTexts, index)
+      let rangeText = if rawRange != ""
+        rawRange
+      else
+        "*"
+      end
+      listPush(edit ranges, try parseSemverRange(rangeText))
+    end
+    var candidates: List<SemverVersion> = listNew()
+    var activeEntries: List<RegistryVersionEntry> = listNew()
+    for index in 0..listLength(indexRecord.versions)
+      let entry = listGet(indexRecord.versions, index)
+      if not entry.yanked
+        match parseSemver(entry.version)
+          case Ok(parsed)
+            listPush(edit candidates, parsed)
+            listPush(edit activeEntries, entry)
+          case Err(_)
+        end
+      end
+    end
+    let chosen = if useMinimalSelection
+      solveVersionConstraintsMvs(candidates, ranges)
+    else
+      solveVersionConstraintsHighest(candidates, ranges)
+    end
+    match chosen
+      case None
+        return Err("no non-yanked version of " + indexRecord.name + " satisfies " + joinText(rangeTexts, ", "))
+      case Some(best)
+        let bestText = formatSemver(best)
+        for index in 0..listLength(activeEntries)
+          let entry = listGet(activeEntries, index)
+          if entry.version == bestText
+            return Ok(entry)
+          end
+        end
+        return Err("resolved version missing from index: " + bestText)
+    end
+  end
+
+  -- Deterministic MVS selection across all requirer ranges for a package.
+  function resolveRegistryVersionConstraintsMvs(
+    indexRecord: RegistryIndexRecord,
+    rangeTexts: List<String>
+  ) returns Result<RegistryVersionEntry, String>
+    effects [alloc]
+  do
+    return resolveRegistryWithMode(indexRecord, rangeTexts, true)
+  end
+
+  -- Highest compatible release matching `rangeText` (used by `outdated`).
+  function resolveRegistryLatestCompatible(
+    indexRecord: RegistryIndexRecord,
+    rangeText: String
+  ) returns Result<RegistryVersionEntry, String>
+    effects [alloc]
+  do
+    var ranges: List<String> = listNew()
+    listPush(edit ranges, rangeText)
+    return resolveRegistryWithMode(indexRecord, ranges, false)
+  end
+
+  -- Highest non-yanked release overall including breaking major versions (used by `outdated`).
+  function resolveRegistryLatestOverall(indexRecord: RegistryIndexRecord) returns Result<RegistryVersionEntry, String>
+    effects [alloc]
+  do
+    var ranges: List<String> = listNew()
+    listPush(edit ranges, "*")
+    return resolveRegistryWithMode(indexRecord, ranges, false)
+  end
+
+  function resolveEntryTarballUrl(
+    baseUrl: String,
+    packageName: String,
+    entry: RegistryVersionEntry
+  ) returns Result<String, String>
+    effects [alloc]
+  do
+    if entry.tarballUrl != ""
+      return Ok(entry.tarballUrl)
+    end
+    return registryTarballUrl(baseUrl, PackageCoordinate(packageName, entry.version))
+  end
+end

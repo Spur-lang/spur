@@ -1,0 +1,175 @@
+namespace tools.spur_pkg.toml_manifest
+  use util::text
+
+  -- Directive-style `package.spur` parser (`package`, `namespace`, `require`,
+  -- `override <ns> path "<dir>"`, `native_lib`).
+  private function stripDirectiveComment(line: String) returns String effects [alloc]
+  do
+    var inQuotes = false
+    let total = stringLength(line)
+    for index in 0..total
+      let byte = byteAt(line, index)
+      if byte == 34
+        inQuotes = not inQuotes
+      else if not inQuotes and (byte == 35 or byte == 45 and index + 1 < total and byteAt(line, index + 1) == 45)
+        return trimManifestWhitespace(stringSlice(line, 0, index))
+      end
+    end
+    return trimManifestWhitespace(line)
+  end
+
+  private function tokenizeDirectiveLine(line: String) returns Result<List<String>, String> effects [alloc]
+  do
+    let cleaned = stripDirectiveComment(line)
+    let total = stringLength(cleaned)
+    var tokens: List<String> = listNew()
+    var cursor = 0
+    while cursor < total
+      while cursor < total and (byteAt(cleaned, cursor) == 32 or byteAt(cleaned, cursor) == 9)
+        cursor = cursor + 1
+      end
+      if cursor >= total
+        break
+      end
+      if byteAt(cleaned, cursor) == 34
+        cursor = cursor + 1
+        var buffer = bytesNew()
+        var closed = false
+        while cursor < total
+          let byte = byteAt(cleaned, cursor)
+          if byte == 92 and cursor + 1 < total
+            bytesPush(edit buffer, byteAt(cleaned, cursor + 1) as UInt8)
+            cursor = cursor + 2
+          else if byte == 34
+            cursor = cursor + 1
+            closed = true
+            break
+          else
+            bytesPush(edit buffer, byte as UInt8)
+            cursor = cursor + 1
+          end
+        end
+        if not closed
+          return Err("unterminated quoted string in package.spur directive: " + cleaned)
+        end
+        listPush(edit tokens, bytesToString(buffer))
+      else
+        let start = cursor
+        while cursor < total and byteAt(cleaned, cursor) != 32 and byteAt(cleaned, cursor) != 9
+          cursor = cursor + 1
+        end
+        listPush(edit tokens, stringSlice(cleaned, start, cursor))
+      end
+    end
+    return Ok(tokens)
+  end
+
+  function isDirectiveManifestText(sourceText: String) returns Bool effects [alloc]
+  do
+    let lines = splitText(sourceText, "\n")
+    for index in 0..listLength(lines)
+      let trimmed = stripDirectiveComment(listGet(lines, index))
+      if trimmed == ""
+        continue
+      end
+      if startsWith(trimmed, "[")
+        return false
+      end
+      if startsWith(trimmed, "package ") or startsWith(trimmed, "require ") or startsWith(trimmed, "override ")
+        return true
+      end
+      if containsText(trimmed, "=")
+        return false
+      end
+    end
+    return false
+  end
+
+  function parseDirectiveManifest(sourceText: String) returns Result<PackageManifest, String> effects [alloc]
+  do
+    var name = ""
+    var version = "0.1.0"
+    var namespacePrefix = ""
+    var dependencies: List<ManifestDependency> = listNew()
+    var overrides: List<ManifestOverride> = listNew()
+    var nativeLibraries: List<ManifestNativeLibrary> = listNew()
+    let lines = splitText(sourceText, "\n")
+    for index in 0..listLength(lines)
+      let tokens = try tokenizeDirectiveLine(listGet(lines, index))
+      if listLength(tokens) == 0
+        continue
+      end
+      let keyword = listGet(tokens, 0)
+      if keyword == "package" and listLength(tokens) >= 2
+        name = listGet(tokens, 1)
+        if listLength(tokens) >= 3
+          version = listGet(tokens, 2)
+        end
+      else if keyword == "namespace" and listLength(tokens) >= 2
+        namespacePrefix = normalizePackageNamespace(listGet(tokens, 1))
+      else if keyword == "require" and listLength(tokens) >= 3
+        let rawTarget = listGet(tokens, 1)
+        let normalized = normalizePackageNamespace(rawTarget)
+        let modeOrRange = listGet(tokens, 2)
+        if modeOrRange == "path" and listLength(tokens) >= 4
+          listPush(edit dependencies, ManifestDependency(rawTarget, normalized, "", "", listGet(tokens, 3), false))
+        else if modeOrRange == "git" and listLength(tokens) >= 4
+          listPush(edit dependencies, ManifestDependency(rawTarget, normalized, "", listGet(tokens, 3), "", false))
+        else
+          listPush(edit dependencies, ManifestDependency(rawTarget, normalized, modeOrRange, "", "", false))
+        end
+      else if keyword == "override" and listLength(tokens) >= 4 and listGet(tokens, 2) == "path"
+        let normalized = normalizePackageNamespace(listGet(tokens, 1))
+        let localPath = listGet(tokens, 3)
+        if normalized == "" or localPath == ""
+          return Err("package.spur:" + integerText(index + 1) + ": invalid override directive")
+        end
+        overrides = upsertOverrideList(overrides, ManifestOverride(normalized, localPath))
+      else if keyword == "native_lib" and listLength(tokens) >= 3
+        let normalized = normalizePackageNamespace(listGet(tokens, 1))
+        listPush(edit nativeLibraries, ManifestNativeLibrary(normalized, listGet(tokens, 2), listNew()))
+      else if keyword == "unsafe" or keyword == "source" or keyword == "sources"
+        let _ = 0
+      else
+        return Err("package.spur:" + integerText(index + 1) + ": unrecognized directive `" + keyword + "`")
+      end
+    end
+    if name == ""
+      return Err("package.spur missing `package` declaration")
+    end
+    let finalNamespace = if namespacePrefix != ""
+      namespacePrefix
+    else
+      normalizePackageNamespace(name)
+    end
+    return Ok(PackageManifest(name, version, finalNamespace, "2026", "", dependencies, overrides, nativeLibraries))
+  end
+
+  function extractInlineOverrideLines(
+    sourceText: String,
+    edit keptLines: List<String>
+  ) returns Result<List<ManifestOverride>, String>
+    effects [alloc]
+  do
+    var overrides: List<ManifestOverride> = listNew()
+    let lines = splitText(sourceText, "\n")
+    for index in 0..listLength(lines)
+      let rawLine = listGet(lines, index)
+      let trimmed = stripDirectiveComment(rawLine)
+      if startsWith(trimmed, "override ")
+        let tokens = try tokenizeDirectiveLine(trimmed)
+        if listLength(tokens) >= 4 and listGet(tokens, 2) == "path"
+          let normalized = normalizePackageNamespace(listGet(tokens, 1))
+          let localPath = listGet(tokens, 3)
+          if normalized == "" or localPath == ""
+            return Err("package.spur:" + integerText(index + 1) + ": invalid override directive")
+          end
+          overrides = upsertOverrideList(overrides, ManifestOverride(normalized, localPath))
+          continue
+        end
+      end
+      listPush(edit keptLines, rawLine)
+    end
+    return Ok(overrides)
+  end
+end

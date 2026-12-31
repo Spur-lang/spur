@@ -8,6 +8,7 @@ pub struct TlsInfo {
     /// The negotiated cipher suite name.
     pub cipher: String,
 }
+
 impl TlsInfo {
     /// Whether the key exchange was post-quantum (`X25519MLKEM768`).
     #[must_use]
@@ -15,15 +16,19 @@ impl TlsInfo {
         self.is_tls && self.group == "X25519MLKEM768"
     }
 }
+
 /// Combined `Read + Write` object-safe bound for [`Transport::io_mut`].
 trait ReadWrite: Read + Write {}
+
 impl<T: Read + Write> ReadWrite for T {}
+
 /// The transport under a [`Conn`].
 enum Transport {
     Plain(TcpStream),
     Client(Box<StreamOwned<ClientConnection, TcpStream>>),
     Server(Box<StreamOwned<ServerConnection, TcpStream>>),
 }
+
 impl Transport {
     /// The transport as a single `Read + Write` stream.
     fn io_mut(&mut self) -> &mut dyn ReadWrite {
@@ -34,12 +39,14 @@ impl Transport {
         }
     }
 }
+
 /// A connection with a deadline.
 pub struct Conn {
     transport: Transport,
     deadline: Option<Instant>,
     tls: TlsInfo,
 }
+
 /// Sets `sock`'s read / write timeouts to the time left before `deadline` (`None`: block).
 fn conn_arm(sock: &TcpStream, deadline: Option<Instant>) -> io::Result<()> {
     let Some(end) = deadline else { return Ok(()) };
@@ -51,6 +58,7 @@ fn conn_arm(sock: &TcpStream, deadline: Option<Instant>) -> io::Result<()> {
     sock.set_read_timeout(Some(left))?;
     sock.set_write_timeout(Some(left))
 }
+
 // @sace-calls conn_arm
 /// Connects to `host:port`, trying every resolved address before `deadline`.
 ///

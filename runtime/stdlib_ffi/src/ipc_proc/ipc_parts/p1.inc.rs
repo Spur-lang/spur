@@ -5,6 +5,7 @@ struct BoundListener {
     dev: u64,
     ino: u64,
 }
+
 impl Drop for BoundListener {
     /// Removes the socket file if it is still the one this listener created.
     fn drop(&mut self) {
@@ -15,8 +16,10 @@ impl Drop for BoundListener {
         }
     }
 }
+
 static LISTENERS: HandleTable<Arc<BoundListener>> = HandleTable::new();
 static STREAMS: HandleTable<Arc<UnixStream>> = HandleTable::new();
+
 /// Binds a non-blocking listener at `path`, removing the socket file again if setup fails.
 fn ipc_bind(path: PathBuf) -> io::Result<BoundListener> {
     let sock = UnixListener::bind(&path)?;
@@ -29,6 +32,7 @@ fn ipc_bind(path: PathBuf) -> io::Result<BoundListener> {
         }
     }
 }
+
 // @sace-calls ipc_bind
 // @sace-calls read_name
 pub(super) fn unix_bind(path: i64, out: Option<&mut i64>) -> i32 {
@@ -38,6 +42,7 @@ pub(super) fn unix_bind(path: i64, out: Option<&mut i64>) -> i32 {
         Err(err) => ffi_helpers::io_status(&err),
     }
 }
+
 // @sace-calls poll_accept
 // @sace-calls deadline_after
 pub(super) fn unix_accept(listener: i64, timeout_ms: i64, out: Option<&mut i64>) -> i32 {
@@ -54,9 +59,11 @@ pub(super) fn unix_accept(listener: i64, timeout_ms: i64, out: Option<&mut i64>)
         Err(code) => code,
     }
 }
+
 pub(super) fn unix_listener_close(listener: i64) -> i32 {
     LISTENERS.remove_status(listener)
 }
+
 // @sace-calls read_name
 pub(super) fn unix_connect(path: i64, out: Option<&mut i64>) -> i32 {
     let (Some(slot), Some(path)) = (out, read_name(path)) else { return ERR_INVALID_ARG };
@@ -65,10 +72,12 @@ pub(super) fn unix_connect(path: i64, out: Option<&mut i64>) -> i32 {
         Err(err) => ffi_helpers::io_status(&err),
     }
 }
+
 /// A socket timeout: `None` (block) for `ms <= 0`.
 fn ipc_timeout(ms: i64) -> Option<Duration> {
     u64::try_from(ms).ok().filter(|m| *m > 0).map(Duration::from_millis)
 }
+
 // @sace-calls ipc_timeout
 pub(super) fn unix_set_timeout(stream: i64, read_ms: i64, write_ms: i64) -> i32 {
     let Some(sock) = STREAMS.with(stream, Arc::clone) else { return ERR_INVALID_HANDLE };

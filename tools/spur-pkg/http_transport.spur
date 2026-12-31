@@ -1,0 +1,114 @@
+namespace tools.spur_pkg.http_transport
+  use util::text
+
+  use stdlib::path
+
+  use tools::spur_pkg::host_io
+
+  -- HTTP GET transport for standalone `spur-pkg` registry index fetches and
+  -- tarball downloads. Zero HTTP code is ever compiled into the `spur` compiler binary.
+  record HttpDownloadTarget
+    url: String
+    authorizationHeader: String
+    destinationPath: String
+  end
+
+  private function parseHttpStatusDigits(statusText: String) returns Int
+  do
+    let total = stringLength(statusText)
+    if total == 0
+      return 0
+    end
+    var value = 0
+    for index in 0..total
+      let byte = byteAt(statusText, index)
+      if byte < 48 or byte > 57
+        return 0
+      end
+      value = value * 10 + (byte - 48)
+    end
+    return value
+  end
+
+  private function splitTrailingStatusLine(output: String) returns List<String> effects [alloc]
+  do
+    let total = stringLength(output)
+    var splitOffset = total - 1
+    while splitOffset >= 0 and byteAt(output, splitOffset) != 10
+      splitOffset = splitOffset - 1
+    end
+    var pair: List<String> = listNew()
+    if splitOffset < 0
+      listPush(edit pair, "")
+      listPush(edit pair, stripAsciiPadding(output))
+      return pair
+    end
+    listPush(edit pair, stringSlice(output, 0, splitOffset))
+    listPush(edit pair, stripAsciiPadding(stringSlice(output, splitOffset + 1, total)))
+    return pair
+  end
+
+  function hostHttpGetText(url: String, authorizationHeader: String) returns Result<String, String> effects [alloc, io]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, "curl")
+    listPush(edit command, "-sS")
+    listPush(edit command, "-L")
+    listPush(edit command, "--max-time")
+    listPush(edit command, "30")
+    listPush(edit command, "-w")
+    listPush(edit command, "\n%{http_code}")
+    if authorizationHeader != ""
+      listPush(edit command, "-H")
+      listPush(edit command, "Authorization: " + authorizationHeader)
+    end
+    listPush(edit command, url)
+    let outcome = hostRunProcess(command, 35)
+    if outcome.exitCode != Some(0)
+      return Err("HTTP GET " + url + " failed: " + stripAsciiPadding(outcome.standardError))
+    end
+    let parts = splitTrailingStatusLine(outcome.standardOutput)
+    let body = listGet(parts, 0)
+    let statusText = listGet(parts, 1)
+    let statusCode = parseHttpStatusDigits(statusText)
+    if statusCode < 200 or statusCode >= 300
+      return Err("HTTP GET " + url + " returned status " + statusText + ": " + stripAsciiPadding(body))
+    end
+    return Ok(body)
+  end
+
+  function hostHttpDownloadBytes(target: HttpDownloadTarget) returns Result<Bytes, String> effects [alloc, io]
+  do
+    let parent = pathDirname(target.destinationPath)
+    if parent != "" and parent != "."
+      if not hostEnsureFolder(parent)
+        return Err("cannot create download directory: " + parent)
+      end
+    end
+    var command: List<String> = listNew()
+    listPush(edit command, "curl")
+    listPush(edit command, "-sS")
+    listPush(edit command, "-L")
+    listPush(edit command, "--max-time")
+    listPush(edit command, "60")
+    listPush(edit command, "-o")
+    listPush(edit command, target.destinationPath)
+    listPush(edit command, "-w")
+    listPush(edit command, "%{http_code}")
+    if target.authorizationHeader != ""
+      listPush(edit command, "-H")
+      listPush(edit command, "Authorization: " + target.authorizationHeader)
+    end
+    listPush(edit command, target.url)
+    let outcome = hostRunProcess(command, 65)
+    if outcome.exitCode != Some(0)
+      return Err("HTTP GET " + target.url + " failed: " + stripAsciiPadding(outcome.standardError))
+    end
+    let statusText = stripAsciiPadding(outcome.standardOutput)
+    let statusCode = parseHttpStatusDigits(statusText)
+    if statusCode < 200 or statusCode >= 300
+      return Err("HTTP GET " + target.url + " returned status " + statusText)
+    end
+    return hostReadBinaryFile(target.destinationPath)
+  end
+end

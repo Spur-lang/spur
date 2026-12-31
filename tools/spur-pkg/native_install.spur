@@ -1,0 +1,230 @@
+namespace tools.spur_pkg.cli
+  use util::text
+
+  use stdlib::path
+
+  use tools::spur_pkg::cache
+
+  use tools::spur_pkg::host_io
+
+  use tools::spur_pkg::http_transport
+
+  use tools::spur_pkg::lockfile
+
+  use tools::spur_pkg::registry
+
+  use tools::spur_pkg::toml_manifest
+
+  -- Strictly frozen `spur-pkg install` (populates read-only cache, never mutates
+  -- `spur.lock`, never clobbers `override`, zero postinstall hooks) and shared
+  -- cache/tarball verification primitives.
+  record InstallEnvironment
+    cacheRoot: String
+    registryUrl: String
+    authToken: String
+    scratchFolder: String
+  end
+
+  record PendingDependency
+    dependency: ManifestDependency
+    baseDirectory: String
+    parentChain: List<String>
+    requirerName: String
+  end
+
+  record ResolvedInstallNode
+    lockedPackage: LockedPackage
+    children: List<PendingDependency>
+  end
+
+  private record LockedVerifyContext
+    manifest: PackageManifest
+    lockfile: SpurLockfile
+    environment: InstallEnvironment
+  end
+
+  function authorizationHeaderFor(token: String) returns String effects [alloc]
+  do
+    if token == ""
+      return ""
+    end
+    return "Bearer " + token
+  end
+
+  function readPackageManifestInFolder(folderPath: String) returns Result<PackageManifest, String> effects [alloc, io]
+  do
+    let primaryPath = pathJoin(folderPath, "package.spur")
+    match hostReadTextFile(primaryPath)
+      case Some(text)
+        return parsePackageManifest(text)
+      case None
+        let fallbackPath = pathJoin(folderPath, "spur.toml")
+        match hostReadTextFile(fallbackPath)
+          case Some(text)
+            return parsePackageManifest(text)
+          case None
+            return Err("missing package.spur in " + folderPath)
+        end
+    end
+  end
+
+  function cacheAndExtractReadOnlyTarball(
+    cacheRoot: String,
+    tarballBytes: Bytes,
+    expectedDigest: String
+  ) returns Result<String, String>
+    effects [alloc, io]
+  do
+    let unpackedFiles = match unpackVerifiedArchive(tarballBytes, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(files)
+        files
+    end
+    let entryFolder = match cacheTreeDirectory(cacheRoot, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(folder)
+        folder
+    end
+    let tarballPath = match cacheArchiveFilePath(cacheRoot, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(path)
+        path
+    end
+    if not hostFileExists(tarballPath)
+      if not hostWriteBinaryFile(tarballPath, tarballBytes)
+        return Err("cannot write cached tarball: " + tarballPath)
+      end
+    end
+    if not hostIsDirectory(entryFolder)
+      let _ = try hostWriteReadOnlyCacheTree(entryFolder, unpackedFiles)
+    end
+    return Ok(entryFolder)
+  end
+
+  function loadOrFetchVerifiedTarball(
+    environment: InstallEnvironment,
+    downloadUrl: String,
+    expectedDigest: String
+  ) returns Result<Bytes, String>
+    effects [alloc, io]
+  do
+    let tarballPath = match cacheArchiveFilePath(environment.cacheRoot, expectedDigest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(path)
+        path
+    end
+    if hostFileExists(tarballPath)
+      match hostReadBinaryFile(tarballPath)
+        case Ok(cachedBytes)
+          match verifyArchiveDigest(cachedBytes, expectedDigest)
+            case Ok(_)
+              return Ok(cachedBytes)
+            case Err(_)
+          end
+        case Err(_)
+      end
+    end
+    let scratchFile = pathJoin(environment.scratchFolder, expectedDigest + ".tar.gz")
+    let downloaded = try hostHttpDownloadBytes(HttpDownloadTarget(downloadUrl, authorizationHeaderFor(environment.authToken), scratchFile))
+    match verifyArchiveDigest(downloaded, expectedDigest)
+      case Err(problem)
+        return Err("downloaded tarball failed SHA-256 verification for " + downloadUrl + ": " + problem.message)
+      case Ok(_)
+        return Ok(downloaded)
+    end
+  end
+
+  function gitArchiveUrl(cloneUrl: String, revision: String) returns String effects [alloc]
+  do
+    let base = if endsWith(cloneUrl, ".git")
+      stringSlice(cloneUrl, 0, stringLength(cloneUrl) - 4)
+    else
+      cloneUrl
+    end
+    return base + "/archive/" + revision + ".tar.gz"
+  end
+
+  private function verifyLockedPackage(entry: LockedPackage, verifyContext: LockedVerifyContext) returns Result<Int, String>
+    effects [alloc, io]
+  do
+    let environment = verifyContext.environment
+    if isSome(findManifestOverride(verifyContext.manifest, entry.namespacePrefix)) or isSome(findManifestOverride(verifyContext.manifest, entry.name))
+      return Ok(0)
+    end
+    if entry.vendorPath != "" and hostIsDirectory(entry.vendorPath)
+      let vendorFiles = try hostCollectPackageFiles(entry.vendorPath)
+      let packed = match packArchiveFiles(vendorFiles)
+        case Err(problem)
+          return Err("failed to pack vendored package `" + entry.name + "`: " + problem.message)
+        case Ok(result)
+          result
+      end
+      if packed.sha256Digest == entry.sha256Digest
+        let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, packed.tarballBytes, entry.sha256Digest)
+        return Ok(0)
+      end
+    end
+    match entry.source
+      case SourcePath(localPath)
+        let targetManifest = try readPackageManifestInFolder(localPath)
+        let _ = try verifyLocalManifestDependencies(entry, targetManifest, verifyContext.lockfile)
+        let files = try hostCollectPackageFiles(localPath)
+        let packed = match packArchiveFiles(files)
+          case Err(problem)
+            return Err("failed to pack locked path dependency `" + entry.name + "`: " + problem.message)
+          case Ok(result)
+            result
+        end
+        if packed.sha256Digest != entry.sha256Digest
+          return Err("locked SHA-256 mismatch for `" + entry.name + "`: spur.lock has " + entry.sha256Digest + ", disk has " + packed.sha256Digest)
+        end
+        let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, packed.tarballBytes, entry.sha256Digest)
+        return Ok(0)
+      case SourceRegistry(sourceRegistry)
+        let tarballUrl = try registryTarballUrl(sourceRegistry, PackageCoordinate(entry.name, entry.version))
+        let tarballBytes = try loadOrFetchVerifiedTarball(environment, tarballUrl, entry.sha256Digest)
+        let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, tarballBytes, entry.sha256Digest)
+        return Ok(0)
+      case SourceGit(repositoryUrl, revision)
+        let tarballBytes = try loadOrFetchVerifiedTarball(environment, gitArchiveUrl(repositoryUrl, revision), entry.sha256Digest)
+        let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, tarballBytes, entry.sha256Digest)
+        return Ok(0)
+    end
+  end
+
+  -- Strictly frozen install: validates `spur.lock`, populates read-only cache,
+  -- never mutates `spur.lock`, never clobbers `override`, zero postinstall hooks.
+  function executeFrozenInstall(
+    context: PackageCommandContext,
+    environment: InstallEnvironment
+  ) returns Result<List<String>, String>
+    effects [alloc, io]
+  do
+    let manifestText = match context.manifestText
+      case None
+        return Err("no package.spur found in current workspace")
+      case Some(text)
+        text
+    end
+    let manifest = try parsePackageManifest(manifestText)
+    let lockText = match context.lockfileText
+      case None
+        return Err("spur.lock is required for frozen `spur-pkg install` (run `spur-pkg update` first)")
+      case Some(text)
+        text
+    end
+    let lockfile = try decodeSpurLockfile(lockText)
+    let _ = try validateLockfileAgainstManifest(manifest, lockfile)
+    let verifyContext = LockedVerifyContext(manifest, lockfile, environment)
+    for index in 0..listLength(lockfile.packages)
+      let _ = try verifyLockedPackage(listGet(lockfile.packages, index), verifyContext)
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, "Installed " + integerText(listLength(lockfile.packages)) + " locked package(s) into read-only cache " + environment.cacheRoot)
+    return Ok(lines)
+  end
+end

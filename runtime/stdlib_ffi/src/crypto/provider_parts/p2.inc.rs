@@ -7,10 +7,12 @@ fn aead_key(key: &[u8]) -> Res<Zeroizing<[u8; KEY_LEN]>> {
     out.copy_from_slice(key);
     Ok(out)
 }
+
 /// Copies a 12-byte nonce (`ERR_INVALID_ARG` on a length mismatch).
 fn aead_nonce(nonce: &[u8]) -> Res<[u8; NONCE_LEN]> {
     nonce.try_into().map_err(|_| ERR_INVALID_ARG)
 }
+
 /// Seals `buf` in place with an AES-GCM cipher (128 or 256) and returns the detached 16-byte tag.
 ///
 /// # Errors
@@ -20,6 +22,7 @@ pub(crate) fn aead_gcm_seal<C: AeadInOut>(cipher: &C, nonce: &[u8; NONCE_LEN], a
     let tag: Tag<C> = cipher.encrypt_inout_detached(&nonce, aad, buf.into()).map_err(|_| ERR_CRYPTO)?;
     <[u8; TAG_LEN]>::try_from(tag.as_slice()).map_err(|_| ERR_CRYPTO)
 }
+
 /// Opens `buf` in place with an AES-GCM cipher (128 or 256) and detached `tag`.
 ///
 /// # Errors
@@ -29,6 +32,7 @@ pub(crate) fn aead_gcm_open<C: AeadInOut>(cipher: &C, nonce: &[u8; NONCE_LEN], a
     let tag = Tag::<C>::try_from(tag).map_err(|_| ERR_CRYPTO)?;
     cipher.decrypt_inout_detached(&nonce, aad, buf.into(), &tag).map_err(|_| ERR_CRYPTO)
 }
+
 /// Seals `buf` in place with `libcrux-chacha20poly1305` and returns the detached 16-byte tag.
 ///
 /// # Errors
@@ -40,6 +44,7 @@ pub(crate) fn chacha_seal_detached(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN],
     plain.zeroize();
     res.map(|()| tag)
 }
+
 /// Opens `buf` in place with `libcrux-chacha20poly1305` and detached `tag`.
 ///
 /// # Errors
@@ -49,6 +54,7 @@ pub(crate) fn chacha_open_detached(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN],
     let sealed = buf.to_vec();
     libcrux_chacha20poly1305::decrypt_detached(key, buf, &sealed, tag, aad, nonce).map(|_| ()).map_err(|_| ERR_CRYPTO)
 }
+
 // @sace-calls aead_key
 // @sace-calls aead_nonce
 // @sace-calls aead_gcm_seal
@@ -69,6 +75,7 @@ fn seal_with(alg: Aead, key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8]) 
     out.extend_from_slice(&tag);
     Ok(out)
 }
+
 // @sace-calls aead_key
 // @sace-calls aead_nonce
 // @sace-calls aead_gcm_open

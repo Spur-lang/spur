@@ -6,6 +6,7 @@ pub struct Staged {
     parent: (u64, u64),
     synced: Option<(SyncStrength, Achieved)>,
 }
+
 /// The directory (`.` for a bare name) and file name of `dest`; `InvalidInput` when `dest` has
 /// no file name or names a directory (`..`, a trailing `/` or `/.`).
 fn parent_of(dest: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -35,10 +36,12 @@ fn parent_of(dest: &Path) -> io::Result<(&Path, &OsStr)> {
     };
     Ok((dir, name))
 }
+
 /// `InvalidInput`, the refusal of a fail-closed check.
 fn refused() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidInput)
 }
+
 // @sace-calls file_identity
 /// `Ok` when `canon` still names directory `parent` and `tmp` still names open temp `file`.
 fn still_placed(canon: &Path, parent: (u64, u64), tmp: &Path, file: &File) -> io::Result<()> {
@@ -49,6 +52,7 @@ fn still_placed(canon: &Path, parent: (u64, u64), tmp: &Path, file: &File) -> io
     }
     Ok(())
 }
+
 /// The permission bits to carry over from an existing regular-file destination `dest` (never
 /// following a link); `None` when it does not exist or is not a regular file.
 fn kept_mode(dest: &Path) -> io::Result<Option<u32>> {

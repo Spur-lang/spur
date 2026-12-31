@@ -1,0 +1,227 @@
+namespace pkg.package_spur
+  use util::text
+
+  use util::toml
+
+  private function stripCommentsForDeclarative(source: String) returns String effects [alloc]
+  do
+    let lines = splitText(source, "\n")
+    var cleaned: List<String> = listNew()
+    for index in 0..listLength(lines)
+      listPush(edit cleaned, stripSpurManifestComment(listGet(lines, index)))
+    end
+    return joinText(cleaned, "\n")
+  end
+
+  private function readTomlStringList(document: TomlDocument, tableId: Int, key: String) returns Result<List<String>, String>
+    effects [alloc]
+  do
+    var values: List<String> = listNew()
+    match tomlGetArray(document, tableId, key)
+      case None
+        return Ok(values)
+      case Some(items)
+        for index in 0..listLength(items)
+          match tomlNodeString(document, listGet(items, index))
+            case Some(found)
+              listPush(edit values, found)
+            case None
+              return Err("package.spur: non-string element in `" + key + "`")
+          end
+        end
+    end
+    return Ok(values)
+  end
+
+  private function parseNativeLibArray(
+    document: TomlDocument,
+    tableId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    match tomlGetArray(document, tableId, "native_libs")
+      case None
+        return Ok(0)
+      case Some(items)
+        for index in 0..listLength(items)
+          let itemId = listGet(items, index)
+          let rawNamespace = match tomlGetString(document, itemId, "namespace")
+            case Some(found)
+              found
+            case None
+              match tomlGetString(document, itemId, "namespace_prefix")
+                case Some(found)
+                  found
+                case None
+                  return Err("package.spur: native_libs entry missing `namespace`")
+              end
+          end
+          let archivePath = match tomlGetString(document, itemId, "archive")
+            case Some(found)
+              found
+            case None
+              match tomlGetString(document, itemId, "archive_path")
+                case Some(found)
+                  found
+                case None
+                  return Err("package.spur: native_libs entry missing `archive`")
+              end
+          end
+          let linkFlags = try readTomlStringList(document, itemId, "link_flags")
+          listPush(edit state.nativeLibs, SpurNativeLib(canonicalNamespacePrefix(rawNamespace), archivePath, linkFlags))
+        end
+    end
+    return Ok(0)
+  end
+
+  private function parseDeclarativeDependencies(
+    document: TomlDocument,
+    tableId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let keys = tomlNodeKeys(document, tableId)
+    for index in 0..listLength(keys)
+      let name = listGet(keys, index)
+      let entryId = match tomlGet(document, tableId, name)
+        case Some(found)
+          found
+        case None
+          continue
+      end
+      match tomlNodeString(document, entryId)
+        case Some(versionRange)
+          let namespacePrefix = canonicalNamespacePrefix(name)
+          listPush(edit state.dependencies, SpurDependency(name, namespacePrefix, versionRange, "", "", ""))
+        case None
+          let rawNamespace = match tomlGetString(document, entryId, "namespace")
+            case Some(found)
+              found
+            case None
+              name
+          end
+          let namespacePrefix = canonicalNamespacePrefix(rawNamespace)
+          let versionRange = unwrapOr(tomlGetString(document, entryId, "version"), "")
+          let localPath = unwrapOr(tomlGetString(document, entryId, "path"), "")
+          let gitUrl = unwrapOr(tomlGetString(document, entryId, "git"), "")
+          let gitRev = unwrapOr(tomlGetString(document, entryId, "rev"), "")
+          let parsedEffects = try readTomlStringList(document, entryId, "effects")
+          listPush(edit state.dependencies, SpurDependency(name, namespacePrefix, versionRange, localPath, gitUrl, gitRev))
+          upsertDependencyEffects(edit state, namespacePrefix, parsedEffects)
+      end
+    end
+    return Ok(0)
+  end
+
+  private function parseDeclarativeOverrides(
+    document: TomlDocument,
+    tableId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let keys = tomlNodeKeys(document, tableId)
+    for index in 0..listLength(keys)
+      let name = listGet(keys, index)
+      let entryId = match tomlGet(document, tableId, name)
+        case Some(found)
+          found
+        case None
+          continue
+      end
+      match tomlNodeString(document, entryId)
+        case Some(localPath)
+          applyDependencyOverride(edit state, canonicalNamespacePrefix(name), localPath)
+        case None
+          let localPath = match tomlGetString(document, entryId, "path")
+            case Some(found)
+              found
+            case None
+              return Err("package.spur: override `" + name + "` missing `path`")
+          end
+          let rawNamespace = unwrapOr(tomlGetString(document, entryId, "namespace"), name)
+          let namespacePrefix = canonicalNamespacePrefix(rawNamespace)
+          let parsedEffects = try readTomlStringList(document, entryId, "effects")
+          applyDependencyOverride(edit state, namespacePrefix, localPath)
+          upsertDependencyEffects(edit state, namespacePrefix, parsedEffects)
+      end
+    end
+    return Ok(0)
+  end
+
+  private function parseDeclarativeUnsafe(
+    document: TomlDocument,
+    tableId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let keys = tomlNodeKeys(document, tableId)
+    for index in 0..listLength(keys)
+      let key = listGet(keys, index)
+      if key != "default" and key != "allow"
+        return Err("package.spur: unknown key `" + key + "` in [unsafe]")
+      end
+    end
+    match tomlGetString(document, tableId, "default")
+      case Some(modeText)
+        state.unsafeMode = try parseUnsafeModeLabel(modeText, "package.spur [unsafe]")
+      case None
+    end
+    let allowed = try readTomlStringList(document, tableId, "allow")
+    return appendAllowedUnsafeNamespaces(edit state, allowed, "package.spur [unsafe]")
+  end
+
+  function parsePackageSpurDeclarative(source: String) returns Result<SpurManifestDetails, String> effects [alloc]
+  do
+    let sanitized = stripCommentsForDeclarative(source)
+    let document = match tomlParse(sanitized)
+      case Err(problem)
+        return Err("package.spur parse error at line " + integerText(problem.line) + ": " + problem.message)
+      case Ok(parsed)
+        parsed
+    end
+    let rootId = tomlRoot(document)
+    let metaTableId = match tomlGetTable(document, rootId, "package")
+      case Some(found)
+        found
+      case None
+        rootId
+    end
+    var state = emptyPackageParseState()
+    state.name = match tomlGetString(document, metaTableId, "name")
+      case Some(found)
+        found
+      case None
+        return Err("package.spur missing package `name`")
+    end
+    state.version = unwrapOr(tomlGetString(document, metaTableId, "version"), "0.0.0")
+    state.entryPoint = unwrapOr(tomlGetString(document, metaTableId, "entry"), "")
+    state.packageNamespace = canonicalNamespacePrefix(unwrapOr(tomlGetString(document, metaTableId, "namespace"), ""))
+    state.sources = try readTomlStringList(document, metaTableId, "sources")
+    let _ = try parseNativeLibArray(document, metaTableId, edit state)
+    if metaTableId != rootId
+      let _ = try parseNativeLibArray(document, rootId, edit state)
+    end
+    match tomlGetTable(document, rootId, "dependencies")
+      case Some(tableId)
+        let _ = try parseDeclarativeDependencies(document, tableId, edit state)
+      case None
+    end
+    match tomlGetTable(document, rootId, "overrides")
+      case Some(tableId)
+        let _ = try parseDeclarativeOverrides(document, tableId, edit state)
+      case None
+    end
+    let topAllow = try readTomlStringList(document, rootId, "allow_unsafe")
+    let _ = try appendAllowedUnsafeNamespaces(edit state, topAllow, "package.spur")
+    match tomlGetTable(document, rootId, "unsafe")
+      case Some(tableId)
+        let _ = try parseDeclarativeUnsafe(document, tableId, edit state)
+      case None
+    end
+    return Ok(finalizePackageParseState(state))
+  end
+end

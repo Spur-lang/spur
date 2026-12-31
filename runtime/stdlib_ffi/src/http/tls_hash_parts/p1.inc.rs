@@ -1,16 +1,21 @@
 /// SHA-256 for `TLS13_AES_128_GCM_SHA256` and `TLS13_CHACHA20_POLY1305_SHA256`.
 pub static SHA256: ShaHash<Sha256> = ShaHash { algorithm: HashAlgorithm::SHA256, digest: PhantomData };
+
 /// SHA-384 for `TLS13_AES_256_GCM_SHA384`.
 pub static SHA384: ShaHash<Sha384> = ShaHash { algorithm: HashAlgorithm::SHA384, digest: PhantomData };
+
 /// HMAC-SHA256 (block size 64).
 pub static HMAC_SHA256: ShaHmac<Sha256> = ShaHmac { block_len: 64, digest: PhantomData };
+
 /// HMAC-SHA384 (block size 128).
 pub static HMAC_SHA384: ShaHmac<Sha384> = ShaHmac { block_len: 128, digest: PhantomData };
+
 /// A `sha2` hash function as a `rustls` [`Hash`].
 pub struct ShaHash<D> {
     algorithm: HashAlgorithm,
     digest: PhantomData<fn() -> D>,
 }
+
 impl<D: Digest + Clone + Send + Sync + 'static> Hash for ShaHash<D> {
     fn start(&self) -> Box<dyn Context> {
         Box::new(ShaContext(D::new()))
@@ -28,8 +33,10 @@ impl<D: Digest + Clone + Send + Sync + 'static> Hash for ShaHash<D> {
         self.algorithm
     }
 }
+
 /// A running hash.
 struct ShaContext<D>(D);
+
 impl<D: Digest + Clone + Send + Sync + 'static> Context for ShaContext<D> {
     fn fork_finish(&self) -> Output {
         Output::new(self.0.clone().finalize().as_slice())
@@ -47,11 +54,13 @@ impl<D: Digest + Clone + Send + Sync + 'static> Context for ShaContext<D> {
         Digest::update(&mut self.0, data);
     }
 }
+
 /// HMAC over a `sha2` hash with block length `block_len`.
 pub struct ShaHmac<D> {
     block_len: usize,
     digest: PhantomData<fn() -> D>,
 }
+
 /// The RFC 2104 pad of `key` XOR `pad`, `block_len` bytes long (keys longer than a block are
 /// hashed first).
 fn hmac_pad<D: Digest>(key: &[u8], block_len: usize, pad: u8) -> Vec<u8> {
@@ -62,6 +71,7 @@ fn hmac_pad<D: Digest>(key: &[u8], block_len: usize, pad: u8) -> Vec<u8> {
     }
     block
 }
+
 impl<D: Digest + Clone + Send + Sync + 'static> Hmac for ShaHmac<D> {
     // @sace-calls hmac_pad
     fn with_key(&self, key: &[u8]) -> Box<dyn Key> {
@@ -80,11 +90,13 @@ impl<D: Digest + Clone + Send + Sync + 'static> Hmac for ShaHmac<D> {
         <D as Digest>::output_size()
     }
 }
+
 /// An HMAC key as its two pre-keyed hash states.
 struct ShaHmacKey<D> {
     inner: D,
     outer: D,
 }
+
 impl<D: Digest + Clone + Send + Sync + 'static> Key for ShaHmacKey<D> {
     fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> Tag {
         let mut inner = self.inner.clone();

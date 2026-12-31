@@ -29,6 +29,7 @@ fn nonces_are_single_use_even_through_raw_ffi() {
     assert_eq!(cr_out(|o| spur_std_crypto_aead_keygen(0, o)), Err(ERR_POLICY));
     assert_eq!(spur_std_crypto_open_count(), 0, "no nonce or ring leaked");
 }
+
 // @sace-calls spur_std_crypto_random_bytes
 // @sace-calls spur_std_crypto_ct_eq
 // @sace-calls spur_std_crypto_secret_eq

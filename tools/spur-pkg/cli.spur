@@ -1,0 +1,208 @@
+namespace tools.spur_pkg.cli
+  use util::text
+
+  use stdlib::args
+
+  use tools::spur_pkg::cache
+
+  use tools::spur_pkg::lockfile
+
+  use tools::spur_pkg::toml_manifest
+
+  -- Lean MVP CLI definition and pure command logic for standalone `spur-pkg`:
+  -- `install`, `update`, `fork`, `override`, `outdated`, `vendor`.
+  record PackageCommandContext
+    homeDirectory: String
+    manifestPath: String
+    manifestText: Option<String>
+    lockfileText: Option<String>
+  end
+
+  record PackageCommandOutcome
+    exitCode: Int
+    stdoutLines: List<String>
+    stderrLines: List<String>
+    updatedManifestText: Option<String>
+    updatedLockfileText: Option<String>
+  end
+
+  function defaultPackageCommandContext() returns PackageCommandContext
+  do
+    return PackageCommandContext("", "package.spur", None, None)
+  end
+
+  function buildPackageCommandDefinition() returns CommandDefinition effects [alloc]
+  do
+    var definition = commandDefinitionNew("spur-pkg", "Manage Spur packages, frozen lockfiles, overrides, and vendor trees")
+    commandAddFlag(edit definition, flagOption("registry", "Registry base URL"))
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("install", "Strictly frozen install from spur.lock into read-only cache"))
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("update", "Deterministic MVS dependency resolution (1 version per namespace)"))
+    var forkSubcommand = subcommandDefinitionNew("fork", "Copy locked cached package into a local folder and record override")
+    subcommandAddFlag(edit forkSubcommand, flagBoolean("force", "Overwrite an existing destination folder"))
+    commandAddSubcommand(edit definition, forkSubcommand)
+    var overrideSubcommand = subcommandDefinitionNew("override", "Add or update a local path override in package.spur")
+    subcommandAddFlag(edit overrideSubcommand, flagBoolean("remove", "Remove an existing override from package.spur"))
+    commandAddSubcommand(edit definition, overrideSubcommand)
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("outdated", "Report locked vs latest compatible and breaking releases"))
+    commandAddSubcommand(edit definition, subcommandDefinitionNew("vendor", "Copy locked cached packages into ./vendor/ for air-gapped builds"))
+    return definition
+  end
+
+  private function outcomeSuccess(lines: List<String>) returns PackageCommandOutcome effects [alloc]
+  do
+    return PackageCommandOutcome(0, lines, listNew(), None, None)
+  end
+
+  private function outcomeError(message: String) returns PackageCommandOutcome effects [alloc]
+  do
+    var errors: List<String> = listNew()
+    listPush(edit errors, "error: " + message)
+    return PackageCommandOutcome(1, listNew(), errors, None, None)
+  end
+
+  private function loadManifestFromContext(context: PackageCommandContext) returns Result<PackageManifest, String> effects [alloc]
+  do
+    match context.manifestText
+      case None
+        return Err("no package.spur found in current workspace")
+      case Some(text)
+        return parsePackageManifest(text)
+    end
+  end
+
+  private function handleFrozenInstallPure(context: PackageCommandContext) returns PackageCommandOutcome effects [alloc]
+  do
+    let manifest = match loadManifestFromContext(context)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        loaded
+    end
+    let lockText = match context.lockfileText
+      case None
+        return outcomeError("spur.lock is required for frozen `spur-pkg install` (run `spur-pkg update` first)")
+      case Some(text)
+        text
+    end
+    let lockfile = match decodeSpurLockfile(lockText)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(parsed)
+        parsed
+    end
+    match validateLockfileAgainstManifest(manifest, lockfile)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(_)
+        let _ = 0
+    end
+    for index in 0..listLength(lockfile.packages)
+      let entry = listGet(lockfile.packages, index)
+      match canonicalizeSha256Digest(entry.sha256Digest)
+        case Err(problem)
+          return outcomeError("invalid SHA-256 digest for locked package `" + entry.name + "`: " + problem.message)
+        case Ok(_)
+          let _ = 0
+      end
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, "Verified " + integerText(listLength(lockfile.packages)) + " locked package(s) from spur.lock")
+    return outcomeSuccess(lines)
+  end
+
+  private function handleOverridePure(parsed: ParsedCommand, context: PackageCommandContext) returns PackageCommandOutcome
+    effects [alloc]
+  do
+    let rawManifestText = match context.manifestText
+      case None
+        return outcomeError("no package.spur found in current workspace")
+      case Some(text)
+        text
+    end
+    let _ = match parsePackageManifest(rawManifestText)
+      case Err(problem)
+        return outcomeError(problem)
+      case Ok(loaded)
+        loaded
+    end
+    let rawNamespace = match parsedPositionalAt(parsed, 0)
+      case Some(found)
+        found
+      case None
+        return outcomeError("usage: spur-pkg override <namespace> <dir>")
+    end
+    let normalized = normalizePackageNamespace(rawNamespace)
+    if normalized == ""
+      return outcomeError("invalid namespace for override: " + rawNamespace)
+    end
+    if parsedHasFlag(parsed, "remove")
+      let patched = match validatedPatchRemoveOverride(rawManifestText, normalized)
+        case Err(problem)
+          return outcomeError("failed to remove override: " + problem)
+        case Ok(updated)
+          updated
+      end
+      var lines: List<String> = listNew()
+      listPush(edit lines, "Removed override for " + normalized + " from " + context.manifestPath)
+      return PackageCommandOutcome(0, lines, listNew(), Some(patched), None)
+    end
+    let localPath = match parsedPositionalAt(parsed, 1)
+      case Some(found)
+        found
+      case None
+        return outcomeError("usage: spur-pkg override <namespace> <dir>")
+    end
+    if localPath == ""
+      return outcomeError("override path cannot be empty")
+    end
+    let patched = match validatedPatchUpsertOverride(rawManifestText, ManifestOverride(normalized, localPath))
+      case Err(problem)
+        return outcomeError("patched package.spur failed validation: " + problem)
+      case Ok(updated)
+        updated
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, "Recorded override " + normalized + " -> " + localPath + " in " + context.manifestPath)
+    return PackageCommandOutcome(0, lines, listNew(), Some(patched), None)
+  end
+
+  function executePackageCommand(arguments: List<String>, context: PackageCommandContext) returns PackageCommandOutcome
+    effects [alloc]
+  do
+    let definition = buildPackageCommandDefinition()
+    let parsed = match cliParse(definition, arguments)
+      case Err(problem)
+        return outcomeError(problem.message)
+      case Ok(value)
+        value
+    end
+    if parsed.helpRequested or parsed.subcommand == ""
+      var lines: List<String> = listNew()
+      if parsed.subcommand != ""
+        listPush(edit lines, cliSubcommandHelpText(definition, parsed.subcommand))
+      else
+        listPush(edit lines, cliHelpText(definition))
+      end
+      return outcomeSuccess(lines)
+    end
+    if parsed.subcommand == "install"
+      return handleFrozenInstallPure(context)
+    end
+    if parsed.subcommand == "override"
+      return handleOverridePure(parsed, context)
+    end
+    if parsed.subcommand == "update"
+      return outcomeError("`spur-pkg update` requires native host access")
+    end
+    if parsed.subcommand == "fork"
+      return outcomeError("`spur-pkg fork` requires native host access")
+    end
+    if parsed.subcommand == "outdated"
+      return outcomeError("`spur-pkg outdated` requires native host access")
+    end
+    if parsed.subcommand == "vendor"
+      return outcomeError("`spur-pkg vendor` requires native host access")
+    end
+    return outcomeError("unknown subcommand: " + parsed.subcommand)
+  end
+end

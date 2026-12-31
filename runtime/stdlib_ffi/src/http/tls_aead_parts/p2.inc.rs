@@ -3,6 +3,7 @@ struct RecordCipher {
     cipher: TlsCipher,
     iv: Iv,
 }
+
 impl MessageEncrypter for RecordCipher {
     // @sace-calls seal
     fn encrypt(&mut self, msg: OutboundPlainMessage<'_>, seq: u64) -> Result<OutboundOpaqueMessage, Error> {
@@ -21,6 +22,7 @@ impl MessageEncrypter for RecordCipher {
         payload_len + 1 + provider::TAG_LEN
     }
 }
+
 impl MessageDecrypter for RecordCipher {
     // @sace-calls open
     fn decrypt<'a>(&mut self, mut msg: InboundOpaqueMessage<'a>, seq: u64) -> Result<InboundPlainMessage<'a>, Error> {

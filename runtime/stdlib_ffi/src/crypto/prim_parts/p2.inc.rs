@@ -8,6 +8,7 @@ pub extern "C" fn spur_std_crypto_secret_eq(a: i64, b: i64) -> i64 {
         _ => 0,
     }
 }
+
 // @sace-calls fill_random
 // @sace-calls insert
 // @sace-calls deliver_int
@@ -21,6 +22,7 @@ pub extern "C" fn spur_std_crypto_nonce_new(out: Option<&mut i64>) -> i32 {
     });
     ffi_helpers::deliver_int(out, res)
 }
+
 // @sace-calls take_nonce
 // @sace-calls crypto_status
 /// Burns unused nonce `h` (`ERR_INVALID_HANDLE` if it was already used or discarded).
@@ -28,12 +30,14 @@ pub extern "C" fn spur_std_crypto_nonce_new(out: Option<&mut i64>) -> i32 {
 pub extern "C" fn spur_std_crypto_nonce_discard(h: i64) -> i32 {
     ffi_helpers::status(take_nonce(h).map(|_| ()))
 }
+
 // @sace-calls nonce_count
 /// The number of live nonces.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_crypto_nonce_open_count() -> i64 {
     nonce_count()
 }
+
 // @sace-calls random_vec
 // @sace-calls deliver_secret
 /// A fresh 32-byte AEAD key for algorithm id `alg`.
@@ -41,6 +45,7 @@ pub extern "C" fn spur_std_crypto_nonce_open_count() -> i64 {
 pub extern "C" fn spur_std_crypto_aead_keygen(alg: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_secret(out, Aead::from_id(alg).and_then(|_| random_vec(KEY_LEN)))
 }
+
 // @sace-calls take_nonce
 // @sace-calls secret_arg
 // @sace-calls bytes_arg
@@ -61,6 +66,7 @@ pub extern "C" fn spur_std_crypto_aead_seal(alg: i64, key: i64, nonce: i64, plai
     });
     ffi_helpers::deliver_bytes(out, res)
 }
+
 // @sace-calls secret_arg
 // @sace-calls bytes_arg
 // @sace-calls aead_open

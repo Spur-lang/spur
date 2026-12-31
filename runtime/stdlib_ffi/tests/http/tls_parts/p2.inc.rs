@@ -12,6 +12,7 @@ fn https_to_a_plain_server_is_a_tls_failure() {
     close_server(srv);
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls call
 // @sace-calls text
 // @sace-calls request

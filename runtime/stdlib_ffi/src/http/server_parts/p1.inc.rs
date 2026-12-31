@@ -1,20 +1,25 @@
 /// Largest accepted request body (16 MiB).
 pub const SERVER_MAX_BODY: usize = 16 * 1024 * 1024;
+
 /// Time allowed for an accepted connection's handshake and request, and again for writing
 /// the response.
 pub const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A bound listener and its TLS setup (`None`: plain HTTP).
 struct HttpListener {
     sock: TcpListener,
     tls: Option<(Arc<ServerConfig>, TlsPolicy)>,
 }
+
 /// An accepted connection and its request.
 struct Exchange {
     conn: Conn,
     request: HttpMessage,
 }
+
 static SERVERS: HandleTable<Arc<HttpListener>> = HandleTable::new();
 static EXCHANGES: HandleTable<Exchange> = HandleTable::new();
+
 // @sace-calls io_status
 /// Binds a non-blocking listener at `addr` and stores it.
 fn server_listen(addr: i64, tls: Option<(Arc<ServerConfig>, TlsPolicy)>, slot: &mut i64) -> i32 {
@@ -26,6 +31,7 @@ fn server_listen(addr: i64, tls: Option<(Arc<ServerConfig>, TlsPolicy)>, slot: &
     };
     SERVERS.insert_out(Arc::new(HttpListener { sock, tls }), slot)
 }
+
 // @sace-calls server_listen
 /// Binds a plain HTTP listener at `addr` (`"127.0.0.1:0"` picks a free port).
 #[unsafe(no_mangle)]
@@ -33,6 +39,7 @@ pub extern "C" fn spur_std_http_server_bind(addr: i64, out: Option<&mut i64>) ->
     let Some(slot) = out else { return ERR_INVALID_ARG };
     server_listen(addr, None, slot)
 }
+
 // @sace-calls from_code
 // @sace-calls tls_server_config
 // @sace-calls server_listen
@@ -47,6 +54,7 @@ pub extern "C" fn spur_std_http_server_bind_tls(addr: i64, cert_pem: i64, key_pe
         Err(code) => code,
     }
 }
+
 // @sace-calls io_status
 /// The bound TCP port.
 #[unsafe(no_mangle)]
@@ -61,6 +69,7 @@ pub extern "C" fn spur_std_http_server_port(srv: i64, out: Option<&mut i64>) -> 
         Err(err) => io_status(&err),
     }
 }
+
 // @sace-calls new
 // @sace-calls read_head
 // @sace-calls parse_request_head

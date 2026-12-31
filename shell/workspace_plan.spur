@@ -1,0 +1,241 @@
+namespace shell.native_entry
+  use diag::render
+
+  use pkg::manifest_discovery
+
+  use shell::cli_args
+
+  use shell::fs_io
+
+  use shell::standard_library
+
+  use shell::workspace_plan
+
+  use stdlib::path
+
+  use util::text
+
+  use util::text_index
+
+  private record DependencyScanRequest
+    rootDirectory: String
+    manifest: shell::workspace_plan::ParsedWorkspaceManifest
+    lockText: Option<String>
+    targetTriple: String
+  end
+
+  function discoverPackageSpurPath(startFolder: String) returns Option<String> effects [alloc, ffi]
+  do
+    var current = normalizeDiscoveryFolder(startFolder)
+    while true
+      let candidate = if current == "/"
+        "/package.spur"
+      else if current == "."
+        "package.spur"
+      else
+        current + "/package.spur"
+      end
+      if nativeFileStamp(asStrSlice(candidate)) != 0
+        return Some(candidate)
+      end
+      let parent = pathDirname(current)
+      if parent == "" or parent == current or current == "."
+        return None
+      end
+      current = parent
+    end
+    return None
+  end
+
+  private function resolveSpurCacheRoot() returns String effects [alloc, ffi]
+  do
+    let explicit = trimHorizontal(environmentText("SPUR_CACHE_DIR"))
+    if explicit != ""
+      return explicit
+    end
+    let home = trimHorizontal(environmentText("HOME"))
+    if home != ""
+      return joinPath(home, ".cache/spur")
+    end
+    return ".spur-cache"
+  end
+
+  private function collectPackageSpurSources(packageRoot: String, includeTests: Bool) returns List<String> effects [alloc, ffi]
+  do
+    if packageRoot == ""
+      return listNew()
+    end
+    let sourceFolder = joinPath(packageRoot, "src")
+    let scanRoot = if runScript("[ -d \"$1\" ]", oneText(folderOperand(sourceFolder))).exitCode == Some(0)
+      sourceFolder
+    else
+      packageRoot
+    end
+    let listing = runScript(folderScript(), oneText(folderOperand(scanRoot)))
+    if listing.exitCode != Some(0)
+      return listNew()
+    end
+    let rawPaths = listedPaths(listing.output.standardOutput)
+    var kept: List<String> = listNew()
+    for index in 0..listLength(rawPaths)
+      let candidate = listGet(rawPaths, index)
+      if shell::workspace_plan::isPackageSpurPath(candidate) or not includeTests and endsWith(candidate, "_tests.spur")
+        continue
+      end
+      listPush(edit kept, candidate)
+    end
+    sortArchivePaths(edit kept)
+    return kept
+  end
+
+  private function collectDependencyMetadata(request: DependencyScanRequest) returns shell::workspace_plan::WorkspaceFilePlan
+    effects [alloc, ffi]
+  do
+    let cacheRoot = resolveSpurCacheRoot()
+    var packageRoots: List<String> = listNew()
+    var libraries: List<PackageNativeLibrary> = listNew()
+    var seenRoots = newTextIndex()
+    match request.lockText
+      case None
+      case Some(rawLock)
+        if trimHorizontal(rawLock) != ""
+          match shell::workspace_plan::parseWorkspaceLockToml(rawLock)
+            case Err(_)
+            case Ok(entries)
+              for index in 0..listLength(entries)
+                let entry = listGet(entries, index)
+                let overridePath = shell::workspace_plan::lookupOverridePath(request.manifest, entry.name)
+                let packageRoot = if overridePath != ""
+                  shell::workspace_plan::joinWorkspaceRelative(request.rootDirectory, overridePath)
+                else
+                  shell::workspace_plan::resolveLockedPackageRoot(entry, request.rootDirectory, cacheRoot)
+                end
+                if packageRoot != "" and indexFirstText(edit seenRoots, packageRoot, index) < 0
+                  listPush(edit packageRoots, packageRoot)
+                end
+                if entry.namespacePrefix != "" and entry.nativeArchive != ""
+                  let archivePath = shell::workspace_plan::resolveArchiveTemplatePath(shell::workspace_plan::ArchiveResolveRequest(packageRoot, entry.nativeArchive, request.targetTriple))
+                  if archivePath != ""
+                    listPush(edit libraries, PackageNativeLibrary(entry.namespacePrefix, archivePath, entry.extraLinkFlags))
+                  end
+                end
+              end
+          end
+        end
+    end
+    for index in 0..listLength(request.manifest.overridePaths)
+      let resolvedOverride = shell::workspace_plan::joinWorkspaceRelative(request.rootDirectory, listGet(request.manifest.overridePaths, index))
+      if resolvedOverride != "" and indexFirstText(edit seenRoots, resolvedOverride, index) < 0
+        listPush(edit packageRoots, resolvedOverride)
+      end
+    end
+    var sourcePaths: List<String> = listNew()
+    for index in 0..listLength(packageRoots)
+      let packageRoot = listGet(packageRoots, index)
+      let foundSources = collectPackageSpurSources(packageRoot, false)
+      for sourceIndex in 0..listLength(foundSources)
+        listPush(edit sourcePaths, listGet(foundSources, sourceIndex))
+      end
+      let childManifestPath = joinPath(packageRoot, "package.spur")
+      let childHandle = nativeReadFile(asStrSlice(childManifestPath))
+      if childHandle != 0
+        match shell::workspace_plan::parseWorkspaceManifestToml(nativeText(childHandle), shell::workspace_plan::NativeLibraryContext(packageRoot, request.targetTriple))
+          case Err(_)
+          case Ok(childManifest)
+            for libraryIndex in 0..listLength(childManifest.nativeLibraries)
+              listPush(edit libraries, listGet(childManifest.nativeLibraries, libraryIndex))
+            end
+        end
+      end
+    end
+    return shell::workspace_plan::WorkspaceFilePlan("", request.rootDirectory, sourcePaths, listNew(), libraries, "", 0)
+  end
+
+  -- Resolves a metadata-only workspace plan from `package.spur` + `spur.lock` (or JSON manifest).
+  function resolveWorkspacePlan(
+    request: shell::workspace_plan::WorkspacePlanRequest
+  ) returns Result<shell::workspace_plan::WorkspaceFilePlan, String>
+    effects [alloc, ffi]
+  do
+    var manifestPath = trimHorizontal(request.manifestPath)
+    if manifestPath != ""
+      if nativeFileStamp(asStrSlice(manifestPath)) == 0
+        return Err("`--manifest` file not found: `" + manifestPath + "`")
+      end
+    else
+      match discoverPackageSpurPath(request.workingDirectory)
+        case Some(foundPackage)
+          manifestPath = foundPackage
+        case None
+          if listLength(request.inputPaths) > 0
+            return Ok(shell::workspace_plan::WorkspaceFilePlan("", request.workingDirectory, listClone(request.inputPaths), listNew(), listNew(), request.entryName, 0))
+          end
+          match discoverManifestPath("", request.workingDirectory)
+            case Err(reason)
+              return Err(reason)
+            case Ok(foundOption)
+              match foundOption
+                case None
+                  return Ok(shell::workspace_plan::WorkspaceFilePlan("", request.workingDirectory, listClone(request.inputPaths), listNew(), listNew(), request.entryName, 0))
+                case Some(foundJson)
+                  manifestPath = foundJson
+              end
+          end
+      end
+    end
+    let handle = nativeReadFile(asStrSlice(manifestPath))
+    if handle == 0
+      return Err("cannot read manifest: " + manifestPath)
+    end
+    let manifestText = nativeText(handle)
+    let rootDirectory = pathDirname(manifestPath)
+    let effectiveTriple = if request.targetTriple != ""
+      request.targetTriple
+    else
+      hostTriple()
+    end
+    var activeRequest = request
+    activeRequest.targetTriple = effectiveTriple
+    if endsWith(manifestPath, ".json")
+      return shell::workspace_plan::resolveWorkspacePlanFromTexts(activeRequest, shell::workspace_plan::WorkspaceTextInputs(manifestPath, rootDirectory, manifestText, None), listNew())
+    end
+    let lockPath = shell::workspace_plan::joinWorkspaceRelative(rootDirectory, "spur.lock")
+    let lockText = if nativeFileStamp(asStrSlice(lockPath)) != 0
+      let lockHandle = nativeReadFile(asStrSlice(lockPath))
+      if lockHandle == 0
+        return Err("cannot read lockfile: " + lockPath)
+      end
+      Some(nativeText(lockHandle))
+    else
+      None
+    end
+    let parsedManifest = try shell::workspace_plan::parseWorkspaceManifestToml(manifestText, shell::workspace_plan::NativeLibraryContext(rootDirectory, effectiveTriple))
+    let dependencyPlan = collectDependencyMetadata(DependencyScanRequest(rootDirectory, parsedManifest, lockText, effectiveTriple))
+    if listLength(activeRequest.inputPaths) == 0 and listLength(parsedManifest.sources) == 0
+      activeRequest.inputPaths = collectPackageSpurSources(rootDirectory, activeRequest.isTestCommand)
+    end
+    var plan = try shell::workspace_plan::resolveWorkspacePlanFromTexts(activeRequest, shell::workspace_plan::WorkspaceTextInputs(manifestPath, rootDirectory, manifestText, lockText), dependencyPlan.sourcePaths)
+    var combinedLibraries = listClone(plan.nativeLibraries)
+    for index in 0..listLength(dependencyPlan.nativeLibraries)
+      listPush(edit combinedLibraries, listGet(dependencyPlan.nativeLibraries, index))
+    end
+    plan.nativeLibraries = shell::workspace_plan::deduplicateNativeLibraries(combinedLibraries)
+    return Ok(plan)
+  end
+
+  -- On-demand source loader: called ONLY when a command explicitly needs `List<SourceFile>`.
+  function loadWorkspaceSources(plan: shell::workspace_plan::WorkspaceFilePlan) returns Result<List<SourceFile>, String>
+    effects [alloc, ffi]
+  do
+    var files: List<SourceFile> = listNew()
+    for index in 0..listLength(plan.sourcePaths)
+      let path = listGet(plan.sourcePaths, index)
+      let handle = nativeReadFile(asStrSlice(path))
+      if handle == 0
+        return Err("cannot read " + path)
+      end
+      listPush(edit files, SourceFile(path, nativeText(handle)))
+    end
+    return Ok(files)
+  end
+end

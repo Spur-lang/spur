@@ -2,6 +2,7 @@
 fn hex(s: &str) -> Vec<u8> {
     super::common::hex_decode(s)
 }
+
 // @sace-calls hex
 #[test]
 fn hybrid_kx_agrees_and_has_the_ietf_layout() {
@@ -22,6 +23,7 @@ fn hybrid_kx_agrees_and_has_the_ietf_layout() {
     let rejected = other.complete(&tampered).expect("ML-KEM rejects implicitly");
     assert_ne!(rejected.secret_bytes(), server.secret.secret_bytes());
 }
+
 #[test]
 fn kx_rejects_malformed_and_low_order_shares() {
     let client = X25519MLKEM768.start().expect("share");
@@ -41,6 +43,7 @@ fn kx_rejects_malformed_and_low_order_shares() {
     assert!(X25519.start_and_complete(&[0_u8; 32]).is_err());
     assert!(X25519.start_and_complete(&[9_u8; 31]).is_err());
 }
+
 #[test]
 fn hmac_matches_rfc4231() {
     use rustls::crypto::hmac::Hmac;
@@ -59,6 +62,7 @@ fn hmac_matches_rfc4231() {
         hex("4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952")
     );
 }
+
 #[test]
 fn aead_matches_vectors_and_rejects_tampering() {
     let key: Vec<u8> = (0x80..=0x9f).collect();

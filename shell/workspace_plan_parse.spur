@@ -1,0 +1,357 @@
+namespace shell.workspace_plan
+  use shell::cli_args
+
+  use shell::standard_library
+
+  use stdlib::path
+
+  use util::toml
+
+  use util::text
+
+  use util::text_index
+
+  record ArchiveResolveRequest
+    packageRoot: String
+    rawArchive: String
+    targetTriple: String
+  end
+
+  record ParsedWorkspaceManifest
+    entryName: String
+    sources: List<String>
+    nativeLibraries: List<PackageNativeLibrary>
+    overrideNames: List<String>
+    overridePaths: List<String>
+  end
+
+  record LockedPackageEntry
+    name: String
+    namespacePrefix: String
+    source: String
+    sha256Digest: String
+    vendorPath: String
+    nativeArchive: String
+    extraLinkFlags: List<String>
+  end
+
+  record NativeLibraryContext
+    packageRoot: String
+    targetTriple: String
+  end
+
+  -- Matches basename `package.spur` regardless of `/` or `\` separators.
+  function isPackageSpurPath(path: String) returns Bool effects [alloc]
+  do
+    let trimmed = trimHorizontal(path)
+    if trimmed == "package.spur"
+      return true
+    end
+    return endsWith(trimmed, "/package.spur") or endsWith(trimmed, "\\package.spur")
+  end
+
+  -- Normalizes `spur.sqlite`, `spur::sqlite`, or `spur::sqlite::` into `spur::sqlite::`.
+  function normalizeNamespacePrefix(rawPrefix: String) returns String effects [alloc]
+  do
+    var cleaned = trimHorizontal(rawPrefix)
+    if cleaned == ""
+      return ""
+    end
+    cleaned = joinText(splitText(cleaned, "."), "::")
+    while endsWith(cleaned, ":")
+      cleaned = stringSlice(cleaned, 0, stringLength(cleaned) - 1)
+    end
+    if cleaned == ""
+      return ""
+    end
+    return cleaned + "::"
+  end
+
+  -- Resolves `{triple}` placeholders and relative paths against `packageRoot`.
+  function resolveArchiveTemplatePath(request: ArchiveResolveRequest) returns String effects [alloc]
+  do
+    let raw = trimHorizontal(request.rawArchive)
+    if raw == ""
+      return ""
+    end
+    let substituted = if request.targetTriple != "" and containsText(raw, "{triple}")
+      joinText(splitText(raw, "{triple}"), request.targetTriple)
+    else
+      raw
+    end
+    if startsWith(substituted, "/") or request.packageRoot == "" or request.packageRoot == "."
+      return substituted
+    end
+    return joinPath(request.packageRoot, substituted)
+  end
+
+  -- Deduplicates package native library entries by `(namespacePrefix, archivePath)`.
+  function deduplicateNativeLibraries(libraries: List<PackageNativeLibrary>) returns List<PackageNativeLibrary>
+    effects [alloc]
+  do
+    var seen = newTextIndex()
+    var unique: List<PackageNativeLibrary> = listNew()
+    for index in 0..listLength(libraries)
+      let item = listGet(libraries, index)
+      let key = item.namespacePrefix + "\n" + item.archivePath
+      if item.namespacePrefix != "" and item.archivePath != "" and indexFirstText(edit seen, key, index) < 0
+        listPush(edit unique, item)
+      end
+    end
+    return unique
+  end
+
+  private function readStringArrayField(document: TomlDocument, tableSlot: Int, fieldName: String) returns List<String>
+    effects [alloc]
+  do
+    var items: List<String> = listNew()
+    match tomlGetArray(document, tableSlot, fieldName)
+      case None
+        return items
+      case Some(nodes)
+        for index in 0..listLength(nodes)
+          match tomlNodeString(document, listGet(nodes, index))
+            case Some(value)
+              let cleaned = trimHorizontal(value)
+              if cleaned != ""
+                listPush(edit items, cleaned)
+              end
+            case None
+          end
+        end
+        return items
+    end
+  end
+
+  private function readFirstStringField(document: TomlDocument, tableSlot: Int, names: List<String>) returns String
+    effects [alloc]
+  do
+    for index in 0..listLength(names)
+      match tomlGetString(document, tableSlot, listGet(names, index))
+        case Some(found)
+          let cleaned = trimHorizontal(found)
+          if cleaned != ""
+            return cleaned
+          end
+        case None
+      end
+    end
+    return ""
+  end
+
+  private function appendNativeLibraryEntries(
+    document: TomlDocument,
+    tableSlot: Int,
+    context: NativeLibraryContext
+  ) returns List<PackageNativeLibrary>
+    effects [alloc]
+  do
+    var libraries: List<PackageNativeLibrary> = listNew()
+    match tomlGetArray(document, tableSlot, "native_libs")
+      case None
+        return libraries
+      case Some(nodes)
+        let prefixKeys = words("namespace namespace_prefix")
+        let archiveKeys = words("archive archive_path")
+        for index in 0..listLength(nodes)
+          let nodeSlot = listGet(nodes, index)
+          let prefix = normalizeNamespacePrefix(readFirstStringField(document, nodeSlot, prefixKeys))
+          let rawArchive = readFirstStringField(document, nodeSlot, archiveKeys)
+          let archive = resolveArchiveTemplatePath(ArchiveResolveRequest(context.packageRoot, rawArchive, context.targetTriple))
+          var flags = readStringArrayField(document, nodeSlot, "extra_link_flags")
+          if listLength(flags) == 0
+            flags = readStringArrayField(document, nodeSlot, "link_flags")
+          end
+          if prefix != "" and archive != ""
+            listPush(edit libraries, PackageNativeLibrary(prefix, archive, flags))
+          end
+        end
+        return libraries
+    end
+  end
+
+  private function appendPathOverrides(document: TomlDocument, sectionSlot: Int, edit manifest: ParsedWorkspaceManifest)
+    effects [alloc]
+  do
+    let keys = tomlNodeKeys(document, sectionSlot)
+    for index in 0..listLength(keys)
+      let name = listGet(keys, index)
+      match tomlGet(document, sectionSlot, name)
+        case None
+        case Some(valueSlot)
+          let rawPath = match tomlNodeKind(document, valueSlot)
+            case Some(TomlString)
+              trimHorizontal(unwrapOr(tomlNodeString(document, valueSlot), ""))
+            case Some(TomlTable)
+              trimHorizontal(unwrapOr(tomlGetString(document, valueSlot, "path"), ""))
+            else
+              ""
+          end
+          if rawPath != ""
+            listPush(edit manifest.overrideNames, name)
+            listPush(edit manifest.overridePaths, rawPath)
+          end
+      end
+    end
+  end
+
+  function parseWorkspaceManifestToml(
+    manifestText: String,
+    context: NativeLibraryContext
+  ) returns Result<ParsedWorkspaceManifest, String>
+    effects [alloc]
+  do
+    let document = match tomlParse(manifestText)
+      case Err(problem)
+        return Err("package.spur parse error at line " + integerText(problem.line) + ": " + problem.message)
+      case Ok(parsed)
+        parsed
+    end
+    let rootSlot = tomlRoot(document)
+    var parsed = ParsedWorkspaceManifest(trimHorizontal(unwrapOr(tomlGetString(document, rootSlot, "entry"), "")), readStringArrayField(document, rootSlot, "sources"), appendNativeLibraryEntries(document, rootSlot, context), listNew(), listNew())
+    match tomlGetTable(document, rootSlot, "package")
+      case None
+      case Some(packageSlot)
+        if parsed.entryName == ""
+          parsed.entryName = trimHorizontal(unwrapOr(tomlGetString(document, packageSlot, "entry"), ""))
+        end
+        let nestedSources = readStringArrayField(document, packageSlot, "sources")
+        for index in 0..listLength(nestedSources)
+          listPush(edit parsed.sources, listGet(nestedSources, index))
+        end
+        let nestedLibraries = appendNativeLibraryEntries(document, packageSlot, context)
+        for index in 0..listLength(nestedLibraries)
+          listPush(edit parsed.nativeLibraries, listGet(nestedLibraries, index))
+        end
+    end
+    match tomlGetTable(document, rootSlot, "overrides")
+      case None
+      case Some(overrideSlot)
+        appendPathOverrides(document, overrideSlot, edit parsed)
+    end
+    match tomlGetTable(document, rootSlot, "dependencies")
+      case None
+      case Some(dependencySlot)
+        appendPathOverrides(document, dependencySlot, edit parsed)
+    end
+    return Ok(parsed)
+  end
+
+  function parseWorkspaceLockToml(lockText: String) returns Result<List<LockedPackageEntry>, String> effects [alloc]
+  do
+    let document = match tomlParse(lockText)
+      case Err(problem)
+        return Err("spur.lock parse error at line " + integerText(problem.line) + ": " + problem.message)
+      case Ok(parsed)
+        parsed
+    end
+    var entries: List<LockedPackageEntry> = listNew()
+    let rootSlot = tomlRoot(document)
+    match tomlGetArray(document, rootSlot, "package")
+      case None
+        return Ok(entries)
+      case Some(nodes)
+        let prefixKeys = words("namespace namespace_prefix")
+        let archiveKeys = words("native_archive native_archive_rel_path")
+        for index in 0..listLength(nodes)
+          let nodeSlot = listGet(nodes, index)
+          let name = trimHorizontal(unwrapOr(tomlGetString(document, nodeSlot, "name"), ""))
+          if name == ""
+            continue
+          end
+          let namespacePrefix = normalizeNamespacePrefix(readFirstStringField(document, nodeSlot, prefixKeys))
+          let source = trimHorizontal(unwrapOr(tomlGetString(document, nodeSlot, "source"), ""))
+          let digest = trimHorizontal(unwrapOr(tomlGetString(document, nodeSlot, "sha256"), ""))
+          let vendorPath = trimHorizontal(unwrapOr(tomlGetString(document, nodeSlot, "vendor_path"), ""))
+          let nativeArchive = readFirstStringField(document, nodeSlot, archiveKeys)
+          var flags = readStringArrayField(document, nodeSlot, "extra_link_flags")
+          if listLength(flags) == 0
+            flags = readStringArrayField(document, nodeSlot, "link_flags")
+          end
+          listPush(edit entries, LockedPackageEntry(name, namespacePrefix, source, digest, vendorPath, nativeArchive, flags))
+        end
+        return Ok(entries)
+    end
+  end
+
+  function joinWorkspaceRelative(rootDirectory: String, rawPath: String) returns String effects [alloc]
+  do
+    if rawPath == "" or startsWith(rawPath, "/") or rootDirectory == "" or rootDirectory == "."
+      return rawPath
+    end
+    return joinPath(rootDirectory, rawPath)
+  end
+
+  function resolveWorkspaceManifestSourcePath(manifestPath: String, rawSource: String) returns String effects [alloc]
+  do
+    if rawSource == "" or startsWith(rawSource, "/")
+      return rawSource
+    end
+    let folder = pathDirname(manifestPath)
+    if folder == "" or folder == "."
+      return rawSource
+    end
+    return joinPath(folder, rawSource)
+  end
+
+  function extractJsonManifestSources(content: String) returns List<String> effects [alloc]
+  do
+    var items: List<String> = listNew()
+    let marker = "\"sources\""
+    var cursor = 0
+    let limit = stringLength(content)
+    while cursor + stringLength(marker) <= limit
+      if matchAt(content, cursor, marker)
+        cursor = cursor + stringLength(marker)
+        break
+      end
+      cursor = cursor + 1
+    end
+    while cursor < limit and byteAt(content, cursor) != 91
+      cursor = cursor + 1
+    end
+    if cursor >= limit
+      return items
+    end
+    cursor = cursor + 1
+    while cursor < limit and byteAt(content, cursor) != 93
+      if byteAt(content, cursor) == 34
+        let start = cursor + 1
+        cursor = start
+        while cursor < limit and byteAt(content, cursor) != 34
+          cursor = cursor + 1
+        end
+        if cursor > start
+          listPush(edit items, stringSlice(content, start, cursor))
+        end
+      end
+      cursor = cursor + 1
+    end
+    return items
+  end
+
+  function lookupOverridePath(manifest: ParsedWorkspaceManifest, packageName: String) returns String
+  do
+    for index in 0..listLength(manifest.overrideNames)
+      if listGet(manifest.overrideNames, index) == packageName
+        return listGet(manifest.overridePaths, index)
+      end
+    end
+    return ""
+  end
+
+  function resolveLockedPackageRoot(entry: LockedPackageEntry, rootDirectory: String, cacheRoot: String) returns String
+    effects [alloc]
+  do
+    if entry.vendorPath != ""
+      return joinWorkspaceRelative(rootDirectory, entry.vendorPath)
+    end
+    if startsWith(entry.source, "path+")
+      return joinWorkspaceRelative(rootDirectory, stringSlice(entry.source, 5, stringLength(entry.source)))
+    end
+    if entry.sha256Digest != ""
+      return joinPath(cacheRoot, "pkg/" + entry.sha256Digest)
+    end
+    return ""
+  end
+end

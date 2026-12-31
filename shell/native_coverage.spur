@@ -80,9 +80,84 @@ namespace shell.native_entry
     return Ok(configFiles)
   end
 
+  function collectWorkspacePolicyFromReads(
+    packageRead: Result<Option<String>, String>,
+    tomlRead: Result<Option<String>, String>,
+    lockRead: Result<Option<String>, String>
+  ) returns Result<List<SourceFile>, String>
+    effects [alloc]
+  do
+    var configFiles: List<SourceFile> = listNew()
+    var hasPackageManifest = false
+    match packageRead
+      case Err(message)
+        return Err(message)
+      case Ok(Some(text))
+        listPush(edit configFiles, SourceFile("package.spur", text))
+        hasPackageManifest = true
+      case Ok(None)
+    end
+    if not hasPackageManifest
+      match tomlRead
+        case Err(message)
+          return Err(message)
+        case Ok(Some(text))
+          listPush(edit configFiles, SourceFile("spur.toml", text))
+        case Ok(None)
+      end
+    end
+    match lockRead
+      case Err(message)
+        return Err(message)
+      case Ok(Some(text))
+        listPush(edit configFiles, SourceFile("spur.lock", text))
+      case Ok(None)
+    end
+    return Ok(configFiles)
+  end
+
   private function readNativePolicyFiles() returns Result<List<SourceFile>, String> effects [alloc, ffi]
   do
-    return collectPolicyConfigFromReads(readNativePolicyFile("spur.toml"), readNativePolicyFile("spur.lock"))
+    let packageRead = readNativePolicyFile("package.spur")
+    let tomlRead = match packageRead
+      case Ok(None)
+        readNativePolicyFile("spur.toml")
+      else
+        Ok(None)
+    end
+    return collectWorkspacePolicyFromReads(packageRead, tomlRead, readNativePolicyFile("spur.lock"))
+  end
+
+  -- Returns true only when `emit llvm --builtin-runtime` compiles files strictly under the compiler's own `runtime/spur` folder.
+  function allInputsAreBuiltinRuntimeSources(command: ShellCommand) returns Bool effects [alloc, ffi]
+  do
+    if command.kind != CommandEmit or not command.parity.builtinRuntime or listLength(command.inputPaths) == 0
+      return false
+    end
+    let runtimeFolder = runtimeSpurFolder(command.executablePath)
+    if runtimeFolder == ""
+      return false
+    end
+    let prefix = runtimeFolder + "/"
+    for index in 0..listLength(command.inputPaths)
+      let inputPath = listGet(command.inputPaths, index)
+      if not startsWith(inputPath, prefix) or containsText(inputPath, "..")
+        return false
+      end
+    end
+    return true
+  end
+
+  function nativeAppendWorkspacePolicyUnlessRuntime(
+    isBuiltinRuntime: Bool,
+    edit files: List<SourceFile>
+  ) returns Option<String>
+    effects [alloc, ffi]
+  do
+    if isBuiltinRuntime
+      return None
+    end
+    return nativeAppendPolicyConfigFiles(edit files)
   end
 
   function nativeEnforceSpurTomlPolicy(command: ShellCommand) returns Int effects [alloc, ffi]
@@ -94,7 +169,7 @@ namespace shell.native_entry
       case Ok(loaded)
         loaded
     end
-    if isNone(findVirtualFileText(configFiles, "spur.toml"))
+    if not hasWorkspacePolicyFile(configFiles)
       return 0
     end
     let sources = match readNativeSources(command.inputPaths)

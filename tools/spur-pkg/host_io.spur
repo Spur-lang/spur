@@ -1,0 +1,309 @@
+namespace tools.spur_pkg.host_io
+  use util::text
+
+  use stdlib::fs
+
+  use stdlib::os
+
+  use stdlib::path
+
+  use stdlib::proc
+
+  use tools::spur_pkg::cache
+
+  -- Cross-platform host filesystem, environment, and subprocess bridge for
+  -- standalone `spur-pkg`, built purely on `stdlib::os`, `stdlib::fs`, and `stdlib::proc`.
+  record HostProcessOutcome
+    exitCode: Option<Int>
+    timedOut: Bool
+    standardOutput: String
+    standardError: String
+  end
+
+  function hostPrintError(message: String) effects [alloc, io]
+  do
+    ignoreResult(stderrWrite(message + "\n"))
+  end
+
+  function hostFileExists(filePath: String) returns Bool effects [io]
+  do
+    return exists(filePath)
+  end
+
+  function hostIsDirectory(folderPath: String) returns Bool effects [io]
+  do
+    return isDir(folderPath)
+  end
+
+  function hostReadTextFile(filePath: String) returns Option<String> effects [alloc, io]
+  do
+    match readText(filePath)
+      case Ok(content)
+        return Some(content)
+      case Err(_)
+        return None
+    end
+  end
+
+  function hostReadBinaryFile(filePath: String) returns Result<Bytes, String> effects [alloc, io]
+  do
+    match readFile(filePath)
+      case Ok(data)
+        return Ok(data)
+      case Err(_)
+        return Err("cannot read binary file: " + filePath)
+    end
+  end
+
+  function hostEnvironmentValue(variableName: String) returns String effects [alloc, io]
+  do
+    return unwrapOr(envVar(variableName), "")
+  end
+
+  function hostEnsureFolder(folderPath: String) returns Bool effects [io]
+  do
+    if folderPath == "" or folderPath == "." or folderPath == "/"
+      return true
+    end
+    return isOk(mkdirAll(folderPath))
+  end
+
+  function hostWriteTextFile(filePath: String, content: String) returns Bool effects [alloc, io]
+  do
+    let parent = pathDirname(filePath)
+    if parent != "" and parent != "."
+      if not hostEnsureFolder(parent)
+        return false
+      end
+    end
+    return isOk(writeTextAtomic(filePath, content))
+  end
+
+  function hostWriteBinaryFile(filePath: String, content: Bytes) returns Bool effects [alloc, io]
+  do
+    let parent = pathDirname(filePath)
+    if parent != "" and parent != "."
+      if not hostEnsureFolder(parent)
+        return false
+      end
+    end
+    return isOk(writeFileAtomic(filePath, content))
+  end
+
+  function hostRunProcess(commandWords: List<String>, timeoutSeconds: Int) returns HostProcessOutcome effects [alloc, io]
+  do
+    if listLength(commandWords) == 0
+      return HostProcessOutcome(None, false, "", "empty command")
+    end
+    let program = listGet(commandWords, 0)
+    var arguments: List<String> = listNew()
+    for index in 1..listLength(commandWords)
+      listPush(edit arguments, listGet(commandWords, index))
+    end
+    let timeoutMilliseconds = if timeoutSeconds <= 0
+      60000 as Int64
+    else
+      (timeoutSeconds * 1000) as Int64
+    end
+    let spec = ProcessRunSpec(program, arguments, bytesNew(), timeoutMilliseconds)
+    match runCapture(spec)
+      case Ok(captured)
+        return HostProcessOutcome(Some(captured.exitCode as Int), false, bytesToString(captured.stdout), bytesToString(captured.stderr))
+      case Err(ProcError::Timeout)
+        return HostProcessOutcome(None, true, "", "process timed out")
+      case Err(_)
+        return HostProcessOutcome(None, false, "", "failed to execute " + program)
+    end
+  end
+
+  function hostScratchFolder() returns Result<String, String> effects [alloc, io]
+  do
+    let baseTemp = match tempDir()
+      case Ok(folder)
+        folder
+      case Err(_)
+        "/tmp"
+    end
+    var command: List<String> = listNew()
+    listPush(edit command, "mktemp")
+    listPush(edit command, "-d")
+    listPush(edit command, pathJoin(baseTemp, "spur-pkg-XXXXXX"))
+    let outcome = hostRunProcess(command, 10)
+    if outcome.exitCode != Some(0)
+      return Err("cannot create scratch folder for package transfer")
+    end
+    let created = stripAsciiPadding(outcome.standardOutput)
+    if created == ""
+      return Err("mktemp returned empty scratch folder")
+    end
+    return Ok(created)
+  end
+
+  function hostMakeReadOnlyRecursive(folderPath: String) returns Bool effects [alloc, io]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, "chmod")
+    listPush(edit command, "-R")
+    listPush(edit command, "a-w")
+    listPush(edit command, folderPath)
+    let outcome = hostRunProcess(command, 15)
+    return outcome.exitCode == Some(0)
+  end
+
+  function hostMakeWritableRecursive(folderPath: String) returns Bool effects [alloc, io]
+  do
+    var command: List<String> = listNew()
+    listPush(edit command, "chmod")
+    listPush(edit command, "-R")
+    listPush(edit command, "u+w")
+    listPush(edit command, folderPath)
+    let outcome = hostRunProcess(command, 15)
+    return outcome.exitCode == Some(0)
+  end
+
+  function hostRemoveFolderForce(folderPath: String) returns Bool effects [alloc, io]
+  do
+    if not exists(folderPath)
+      return true
+    end
+    let _ = hostMakeWritableRecursive(folderPath)
+    return isOk(removeDirAll(folderPath))
+  end
+
+  function stripAsciiPadding(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var left = 0
+    while left < total and (byteAt(text, left) == 32 or byteAt(text, left) == 9 or byteAt(text, left) == 10 or byteAt(text, left) == 13)
+      left = left + 1
+    end
+    var right = total
+    while right > left and (byteAt(text, right - 1) == 32 or byteAt(text, right - 1) == 9 or byteAt(text, right - 1) == 10 or byteAt(text, right - 1) == 13)
+      right = right - 1
+    end
+    return stringSlice(text, left, right)
+  end
+
+  private function shouldSkipPackageRelativePath(relativePath: String) returns Bool effects [alloc]
+  do
+    if relativePath == "" or relativePath == "spur.lock"
+      return true
+    end
+    let segments = splitText(relativePath, "/")
+    for index in 0..listLength(segments)
+      let segment = listGet(segments, index)
+      if segment == ".git" or segment == ".spur" or segment == ".spur-cache" or segment == "build" or segment == "target" or segment == "node_modules" or segment == "vendor"
+        return true
+      end
+    end
+    return false
+  end
+
+  private function removePackageRootPrefix(fullPath: String, cleanRoot: String) returns String effects [alloc]
+  do
+    if cleanRoot == "."
+      return if startsWith(fullPath, "./")
+        stringSlice(fullPath, 2, stringLength(fullPath))
+      else
+        fullPath
+      end
+    end
+    let prefix = cleanRoot + "/"
+    return if startsWith(fullPath, prefix)
+      stringSlice(fullPath, stringLength(prefix), stringLength(fullPath))
+    else
+      fullPath
+    end
+  end
+
+  function hostCollectPackageFiles(rootFolder: String) returns Result<List<PackageFile>, String> effects [alloc, io]
+  do
+    let cleanRoot = pathNormalize(if rootFolder == ""
+      "."
+    else
+      rootFolder
+    end)
+    if not isDir(cleanRoot)
+      return Err("package directory does not exist: " + rootFolder)
+    end
+    let walked = match walkDir(cleanRoot, 64)
+      case Err(_)
+        return Err("cannot scan package directory: " + rootFolder)
+      case Ok(entries)
+        entries
+    end
+    var collected: List<PackageFile> = listNew()
+    for index in 0..listLength(walked)
+      let rawEntry = listGet(walked, index)
+      let relative = pathNormalize(removePackageRootPrefix(rawEntry, cleanRoot))
+      if shouldSkipPackageRelativePath(relative)
+        continue
+      end
+      if not pathIsSafeRelative(relative)
+        continue
+      end
+      let fullPath = pathJoin(cleanRoot, relative)
+      if not isFile(fullPath)
+        continue
+      end
+      let content = try hostReadBinaryFile(fullPath)
+      listPush(edit collected, newPackageFile(relative, content))
+    end
+    return Ok(collected)
+  end
+
+  -- Populates `<targetFolder>` with verified package files and seals it read-only.
+  function hostWriteReadOnlyCacheTree(targetFolder: String, files: List<PackageFile>) returns Result<Int, String>
+    effects [alloc, io]
+  do
+    if isDir(targetFolder)
+      let _ = hostRemoveFolderForce(targetFolder)
+    end
+    if not hostEnsureFolder(targetFolder)
+      return Err("cannot create cache entry directory: " + targetFolder)
+    end
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      let destination = match safeUnpackDestination(targetFolder, file.relativePath)
+        case Err(problem)
+          return Err(problem.message)
+        case Ok(safePath)
+          safePath
+      end
+      if not hostWriteBinaryFile(destination, readPackageFileBytes(file))
+        return Err("cannot write extracted package file: " + destination)
+      end
+    end
+    if not hostMakeReadOnlyRecursive(targetFolder)
+      return Err("cannot seal read-only cache directory: " + targetFolder)
+    end
+    return Ok(listLength(files))
+  end
+
+  -- Copies a verified cached tree into `<targetFolder>` as writable files (for `fork` and `vendor`).
+  function hostCopyDirectoryWritable(sourceFolder: String, targetFolder: String) returns Result<Int, String>
+    effects [alloc, io]
+  do
+    let files = try hostCollectPackageFiles(sourceFolder)
+    if listLength(files) == 0
+      return Err("cached package directory is empty: " + sourceFolder)
+    end
+    if not hostEnsureFolder(targetFolder)
+      return Err("cannot create destination directory: " + targetFolder)
+    end
+    for index in 0..listLength(files)
+      let file = listGet(files, index)
+      let destination = match safeUnpackDestination(targetFolder, file.relativePath)
+        case Err(problem)
+          return Err(problem.message)
+        case Ok(safePath)
+          safePath
+      end
+      if not hostWriteBinaryFile(destination, readPackageFileBytes(file))
+        return Err("cannot write copied file: " + destination)
+      end
+    end
+    let _ = hostMakeWritableRecursive(targetFolder)
+    return Ok(listLength(files))
+  end
+end

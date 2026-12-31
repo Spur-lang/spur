@@ -1,0 +1,355 @@
+namespace tools.spur_pkg.cli
+  use util::text
+
+  use stdlib::path
+
+  use tools::spur_pkg::cache
+
+  use tools::spur_pkg::host_io
+
+  use tools::spur_pkg::http_transport
+
+  use tools::spur_pkg::lockfile
+
+  use tools::spur_pkg::registry
+
+  use tools::spur_pkg::semver
+
+  use tools::spur_pkg::toml_manifest
+
+  -- Deterministic MVS `spur-pkg update [pkg]` solver (strictly 1 version per namespace).
+  private record RegistryConstraintBucket
+    name: String
+    ranges: List<String>
+    requirers: List<String>
+    indexRecord: RegistryIndexRecord
+  end
+
+  private record ResolutionState
+    resolvedPackages: List<LockedPackage>
+    buckets: List<RegistryConstraintBucket>
+    queue: List<PendingDependency>
+  end
+
+  private function extendParentChain(parentChain: List<String>, packageName: String) returns List<String> effects [alloc]
+  do
+    var nextChain = listClone(parentChain)
+    listPush(edit nextChain, packageName)
+    return nextChain
+  end
+
+  private function collectManifestNativeArchives(manifest: PackageManifest) returns List<String> effects [alloc]
+  do
+    var archives: List<String> = listNew()
+    for index in 0..listLength(manifest.nativeLibraries)
+      let library = listGet(manifest.nativeLibraries, index)
+      if library.archivePath != "" and not listHas(archives, library.archivePath)
+        listPush(edit archives, library.archivePath)
+      end
+    end
+    return archives
+  end
+
+  private function primaryNativeArchive(archives: List<String>) returns String
+  do
+    if listLength(archives) > 0
+      return listGet(archives, 0)
+    end
+    return ""
+  end
+
+  private function installPathDependency(
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, io]
+  do
+    let dependency = pending.dependency
+    let resolvedPath = resolveLocalDependencyPath(pending.baseDirectory, dependency.localPath)
+    let targetManifest = try readPackageManifestInFolder(resolvedPath)
+    let parsedVersion = try parseSemver(targetManifest.version)
+    if dependency.versionRange != "" and not semverMatchesRange(parsedVersion, try parseSemverRange(dependency.versionRange))
+      return Err("local path dependency `" + dependency.name + "` has version " + targetManifest.version + ", which does not satisfy " + dependency.versionRange)
+    end
+    let files = try hostCollectPackageFiles(resolvedPath)
+    let packed = match packArchiveFiles(files)
+      case Err(problem)
+        return Err("failed to pack local dependency `" + dependency.name + "`: " + problem.message)
+      case Ok(result)
+        result
+    end
+    let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, packed.tarballBytes, packed.sha256Digest)
+    var childDependencies: List<String> = listNew()
+    var childQueue: List<PendingDependency> = listNew()
+    let nextChain = extendParentChain(pending.parentChain, dependency.name)
+    for index in 0..listLength(targetManifest.dependencies)
+      let child = listGet(targetManifest.dependencies, index)
+      if not child.isDevelopment
+        listPush(edit childDependencies, child.name)
+        listPush(edit childQueue, PendingDependency(child, resolvedPath, nextChain, dependency.name))
+      end
+    end
+    let archives = collectManifestNativeArchives(targetManifest)
+    let namespacePrefix = if targetManifest.namespacePrefix != ""
+      targetManifest.namespacePrefix
+    else
+      dependency.namespacePrefix
+    end
+    let entry = LockedPackage(dependency.name, namespacePrefix, targetManifest.version, SourcePath(resolvedPath), packed.sha256Digest, "", primaryNativeArchive(archives), archives, "", childDependencies)
+    return Ok(ResolvedInstallNode(entry, childQueue))
+  end
+
+  private function installRegistryEntry(
+    pending: PendingDependency,
+    environment: InstallEnvironment,
+    chosen: RegistryVersionEntry
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, io]
+  do
+    let dependency = pending.dependency
+    let tarballUrl = try resolveEntryTarballUrl(environment.registryUrl, dependency.name, chosen)
+    let tarballBytes = try loadOrFetchVerifiedTarball(environment, tarballUrl, chosen.sha256Digest)
+    let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, tarballBytes, chosen.sha256Digest)
+    var childDependencies: List<String> = listNew()
+    var childQueue: List<PendingDependency> = listNew()
+    let nextChain = extendParentChain(pending.parentChain, dependency.name)
+    for index in 0..listLength(chosen.dependencies)
+      let childRequirement = listGet(chosen.dependencies, index)
+      let normalized = normalizePackageNamespace(childRequirement.name)
+      listPush(edit childDependencies, childRequirement.name)
+      listPush(edit childQueue, PendingDependency(ManifestDependency(childRequirement.name, normalized, childRequirement.requirement, "", "", false), "", nextChain, dependency.name))
+    end
+    let entry = LockedPackage(dependency.name, dependency.namespacePrefix, chosen.version, SourceRegistry(environment.registryUrl), chosen.sha256Digest, "", primaryNativeArchive(chosen.nativeLibraries), chosen.nativeLibraries, chosen.unsafeAuditDigest, childDependencies)
+    return Ok(ResolvedInstallNode(entry, childQueue))
+  end
+
+  private function formatConstraintConflict(bucket: RegistryConstraintBucket) returns String effects [alloc]
+  do
+    var pairs: List<String> = listNew()
+    for index in 0..listLength(bucket.ranges)
+      let requirer = if index < listLength(bucket.requirers)
+        listGet(bucket.requirers, index)
+      else
+        "root"
+      end
+      listPush(edit pairs, requirer + " requires " + listGet(bucket.ranges, index))
+    end
+    return "incompatible version constraints for `" + bucket.name + "` (strictly 1 version per namespace): " + joinText(pairs, "; ")
+  end
+
+  private function installRegistryDependency(
+    edit state: ResolutionState,
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, io]
+  do
+    let dependency = pending.dependency
+    let indexRequest = try buildIndexRequest(RegistryConfig(environment.registryUrl, environment.authToken), dependency.name)
+    let indexRecord = try parseRegistryIndexJson(try hostHttpGetText(indexRequest.url, indexRequest.authorizationHeader))
+    var ranges: List<String> = listNew()
+    let rangeText = if dependency.versionRange != ""
+      dependency.versionRange
+    else
+      "*"
+    end
+    listPush(edit ranges, rangeText)
+    var requirers: List<String> = listNew()
+    listPush(edit requirers, pending.requirerName)
+    let bucket = RegistryConstraintBucket(dependency.name, ranges, requirers, indexRecord)
+    listPush(edit state.buckets, bucket)
+    let chosen = match resolveRegistryVersionConstraintsMvs(indexRecord, ranges)
+      case Ok(found)
+        found
+      case Err(_)
+        return Err(formatConstraintConflict(bucket))
+    end
+    var updatedPending = pending
+    if indexRecord.namespacePrefix != ""
+      updatedPending.dependency.namespacePrefix = normalizePackageNamespace(indexRecord.namespacePrefix)
+    end
+    return installRegistryEntry(updatedPending, environment, chosen)
+  end
+
+  private function installGitDependency(
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<ResolvedInstallNode, String>
+    effects [alloc, io]
+  do
+    let dependency = pending.dependency
+    let parts = splitText(dependency.gitUrl, "#")
+    let cloneUrl = listGet(parts, 0)
+    let revision = if listLength(parts) > 1
+      listGet(parts, 1)
+    else
+      "main"
+    end
+    let scratchFile = pathJoin(environment.scratchFolder, dependency.name + "-git.tar.gz")
+    let downloaded = try hostHttpDownloadBytes(HttpDownloadTarget(gitArchiveUrl(cloneUrl, revision), authorizationHeaderFor(environment.authToken), scratchFile))
+    let digest = computeArchiveSha256(downloaded)
+    let _ = try cacheAndExtractReadOnlyTarball(environment.cacheRoot, downloaded, digest)
+    let entry = LockedPackage(dependency.name, dependency.namespacePrefix, revision, SourceGit(cloneUrl, revision), digest, "", "", listNew(), "", listNew())
+    return Ok(ResolvedInstallNode(entry, listNew()))
+  end
+
+  private function findConstraintBucketIndex(buckets: List<RegistryConstraintBucket>, name: String) returns Int
+  do
+    for index in 0..listLength(buckets)
+      if listGet(buckets, index).name == name
+        return index
+      end
+    end
+    return -1
+  end
+
+  private function reconcileExistingDependency(
+    edit state: ResolutionState,
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Result<Int, String>
+    effects [alloc, io]
+  do
+    let dependency = pending.dependency
+    let slot = findLockedPackageIndex(state.resolvedPackages, dependency.name)
+    let existing = listGet(state.resolvedPackages, slot)
+    let _ = try checkGraphCycleFrom(state.resolvedPackages, existing.name, pending.parentChain)
+    let query = DependencyCompatibilityQuery(dependency, pending.baseDirectory, environment.registryUrl)
+    let _ = try verifyDependencySourceCompatibility(query, existing)
+    let bucketIndex = findConstraintBucketIndex(state.buckets, dependency.name)
+    if dependency.localPath != "" or dependency.gitUrl != "" or bucketIndex < 0
+      return verifyDependencyMatchesLockedWithBase(query, existing)
+    end
+    let rangeText = if dependency.versionRange != ""
+      dependency.versionRange
+    else
+      "*"
+    end
+    var bucket = listGet(state.buckets, bucketIndex)
+    listPush(edit bucket.ranges, rangeText)
+    listPush(edit bucket.requirers, pending.requirerName)
+    listSet(edit state.buckets, bucketIndex, bucket)
+    let chosen = match resolveRegistryVersionConstraintsMvs(bucket.indexRecord, bucket.ranges)
+      case Ok(found)
+        found
+      case Err(_)
+        return Err(formatConstraintConflict(bucket))
+    end
+    if chosen.version == existing.version
+      return Ok(0)
+    end
+    let installed = try installRegistryEntry(pending, environment, chosen)
+    listSet(edit state.resolvedPackages, slot, installed.lockedPackage)
+    for childIndex in 0..listLength(installed.children)
+      listPush(edit state.queue, listGet(installed.children, childIndex))
+    end
+    return Ok(0)
+  end
+
+  private function tryReuseLockedEntry(
+    existingLock: Option<SpurLockfile>,
+    pending: PendingDependency,
+    environment: InstallEnvironment
+  ) returns Option<LockedPackage>
+    effects [alloc]
+  do
+    match existingLock
+      case None
+        return None
+      case Some(previousLock)
+        match findLockedPackageByName(previousLock.packages, pending.dependency.name)
+          case None
+            return None
+          case Some(previousEntry)
+            match verifyDependencyMatchesLockedWithBase(DependencyCompatibilityQuery(pending.dependency, pending.baseDirectory, environment.registryUrl), previousEntry)
+              case Ok(_)
+                return Some(previousEntry)
+              case Err(_)
+                return None
+            end
+        end
+    end
+  end
+
+  function executeNativeUpdate(
+    targetPackage: String,
+    context: PackageCommandContext,
+    environment: InstallEnvironment
+  ) returns Result<List<String>, String>
+    effects [alloc, io]
+  do
+    let manifestText = match context.manifestText
+      case None
+        return Err("no package.spur found in current workspace")
+      case Some(text)
+        text
+    end
+    let manifest = try parsePackageManifest(manifestText)
+    let existingLock = match context.lockfileText
+      case Some(rawLock)
+        match decodeSpurLockfile(rawLock)
+          case Ok(parsed)
+            Some(parsed)
+          case Err(_)
+            None
+        end
+      case None
+        None
+    end
+    let normalizedTarget = normalizePackageNamespace(targetPackage)
+    var rootChain: List<String> = listNew()
+    listPush(edit rootChain, manifest.name)
+    var state = ResolutionState(listNew(), listNew(), listNew())
+    for index in 0..listLength(manifest.dependencies)
+      listPush(edit state.queue, PendingDependency(listGet(manifest.dependencies, index), ".", rootChain, manifest.name))
+    end
+    var queueIndex = 0
+    while queueIndex < listLength(state.queue)
+      let pending = listGet(state.queue, queueIndex)
+      queueIndex = queueIndex + 1
+      if listHas(pending.parentChain, pending.dependency.name)
+        return Err("dependency cycle detected: " + joinText(pending.parentChain, " -> ") + " -> " + pending.dependency.name)
+      end
+      if findLockedPackageIndex(state.resolvedPackages, pending.dependency.name) >= 0
+        let _ = try reconcileExistingDependency(edit state, pending, environment)
+        continue
+      end
+      let keepPin = normalizedTarget != "" and pending.dependency.name != targetPackage and normalizePackageNamespace(pending.dependency.namespacePrefix) != normalizedTarget
+      let reusedEntry = if keepPin
+        tryReuseLockedEntry(existingLock, pending, environment)
+      else
+        None
+      end
+      match reusedEntry
+        case Some(pinned)
+          listPush(edit state.resolvedPackages, pinned)
+          let nextChain = extendParentChain(pending.parentChain, pinned.name)
+          for childIndex in 0..listLength(pinned.dependencies)
+            let childName = listGet(pinned.dependencies, childIndex)
+            listPush(edit state.queue, PendingDependency(ManifestDependency(childName, normalizePackageNamespace(childName), "*", "", "", false), "", nextChain, pinned.name))
+          end
+        case None
+          let installed = if pending.dependency.localPath != ""
+            try installPathDependency(pending, environment)
+          else if pending.dependency.gitUrl != ""
+            try installGitDependency(pending, environment)
+          else
+            try installRegistryDependency(edit state, pending, environment)
+          end
+          listPush(edit state.resolvedPackages, installed.lockedPackage)
+          for childIndex in 0..listLength(installed.children)
+            listPush(edit state.queue, listGet(installed.children, childIndex))
+          end
+      end
+    end
+    let finalPackages = pruneUnreachableLockedPackages(manifest, state.resolvedPackages)
+    let _ = try verifyUniqueNamespaces(finalPackages)
+    let renderedLock = try rewriteLockfilePackages(context.lockfileText, finalPackages)
+    if not hostWriteTextFile("spur.lock", renderedLock)
+      return Err("failed to write spur.lock")
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, "Updated " + integerText(listLength(finalPackages)) + " package(s) in spur.lock using deterministic MVS")
+    return Ok(lines)
+  end
+end

@@ -4,6 +4,7 @@ fn mlkem_public(large: bool, seed: &[u8]) -> Res<Vec<u8>> {
     let seed = fixed::<MLKEM_SEED_LEN>(seed, ERR_INVALID_KEY)?;
     Ok(if large { mlkem1024::generate_key_pair(*seed).pk().to_vec() } else { mlkem768::generate_key_pair(*seed).pk().to_vec() })
 }
+
 // @sace-calls fixed
 /// ML-KEM encapsulation to a validated public key: `(ciphertext, shared secret)`.
 fn mlkem_encapsulate(large: bool, public: &[u8], coins: &[u8]) -> Res<(Vec<u8>, Zeroizing<Vec<u8>>)> {
@@ -17,6 +18,7 @@ fn mlkem_encapsulate(large: bool, public: &[u8], coins: &[u8]) -> Res<(Vec<u8>, 
     ss.zeroize();
     Ok((ct, shared))
 }
+
 // @sace-calls fixed
 /// ML-KEM decapsulation with the key re-derived from `seed`.
 fn mlkem_decapsulate(large: bool, seed: &[u8], ciphertext: &[u8]) -> Res<Zeroizing<Vec<u8>>> {
@@ -30,6 +32,7 @@ fn mlkem_decapsulate(large: bool, seed: &[u8], ciphertext: &[u8]) -> Res<Zeroizi
     ss.zeroize();
     Ok(shared)
 }
+
 /// The `X25519MLKEM768` combiner.
 fn hybrid_combine(kem_shared: &[u8], dh_shared: &[u8; X25519_LEN], ephemeral: &[u8], recipient: &[u8]) -> Res<Zeroizing<Vec<u8>>> {
     let mut ikm = Zeroizing::new(Vec::with_capacity(kem_shared.len() + 3 * X25519_LEN));
@@ -41,6 +44,7 @@ fn hybrid_combine(kem_shared: &[u8], dh_shared: &[u8; X25519_LEN], ephemeral: &[
     provider().hkdf_sha256(HYBRID_SALT, &ikm, HYBRID_INFO, &mut out)?;
     Ok(out)
 }
+
 // @sace-calls mlkem_encapsulate
 // @sace-calls pq_x25519_public
 // @sace-calls pq_x25519_shared
@@ -60,6 +64,7 @@ fn hybrid_encapsulate(public: &[u8], coins: &[u8]) -> Res<(Vec<u8>, Zeroizing<Ve
     ct.extend_from_slice(&ephemeral);
     Ok((ct, ss))
 }
+
 // @sace-calls mlkem_decapsulate
 // @sace-calls pq_x25519_public
 // @sace-calls pq_x25519_shared
@@ -77,6 +82,7 @@ fn hybrid_decapsulate(secret: &[u8], ciphertext: &[u8]) -> Res<Zeroizing<Vec<u8>
     let recipient = pq_x25519_public(scalar)?;
     hybrid_combine(&kem_shared, &dh_shared, ephemeral, &recipient)
 }
+
 // @sace-calls mlkem_public
 // @sace-calls pq_x25519_public
 /// The public key of KEM secret key `secret`.

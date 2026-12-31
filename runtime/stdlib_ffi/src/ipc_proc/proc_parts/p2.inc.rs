@@ -16,6 +16,7 @@ pub extern "C" fn spur_std_proc_try_wait(child: i64, out_code: Option<&mut i64>)
         Err(err) => io_status(&err),
     }
 }
+
 // @sace-calls proc_lock
 // @sace-calls poll
 // @sace-calls deadline_after
@@ -44,6 +45,7 @@ pub extern "C" fn spur_std_proc_wait(child: i64, timeout_ms: i64, out_code: Opti
         }
     }
 }
+
 // @sace-calls proc_lock
 // @sace-calls kill_reap
 // @sace-calls io_status
@@ -58,6 +60,7 @@ pub extern "C" fn spur_std_proc_kill(child: i64) -> i32 {
         Err(err) => io_status(&err),
     }
 }
+
 // @sace-calls proc_lock
 // @sace-calls kill_reap
 // @sace-calls io_status
@@ -71,6 +74,7 @@ pub extern "C" fn spur_std_proc_close(child: i64) -> i32 {
         Err(err) => io_status(&err),
     }
 }
+
 // @sace-calls capture_count
 /// Live child, argv-buffer and capture handles (for zero-leak assertions).
 #[unsafe(no_mangle)]

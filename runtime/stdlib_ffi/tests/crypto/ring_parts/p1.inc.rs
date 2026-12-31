@@ -3,12 +3,14 @@ fn seal(ring: i64, plaintext: &[u8], context: &[u8]) -> Result<SealedParts, i32>
     let nonce = cr_out(|o| spur_std_crypto_nonce_new(o)).expect("nonce");
     cr_read(|o| spur_std_crypto_keyring_seal(ring, nonce, cr_bytes(plaintext), cr_bytes(context), o)).map(|w| decode_sealed(&w).expect("wire"))
 }
+
 /// Opens `env` for `context` with `ring`.
 fn open(ring: i64, env: &SealedParts, context: &[u8]) -> Result<Vec<u8>, i32> {
     cr_read(|o| {
         spur_std_crypto_keyring_open(ring, env.version, env.alg_id, env.key_id, cr_bytes(&env.nonce), cr_bytes(&env.ciphertext), cr_bytes(context), o)
     })
 }
+
 // @sace-calls cr_lock
 // @sace-calls seal
 // @sace-calls open
@@ -67,6 +69,7 @@ fn keyring_rotation_lifecycle_fails_closed_after_revocation() {
     assert_eq!(spur_std_crypto_keyring_open_count(), 0);
     assert_eq!(spur_std_crypto_open_count(), 0, "zero leaked handles");
 }
+
 // @sace-calls encode_sealed
 // @sace-calls decode_sealed
 #[test]
@@ -77,6 +80,7 @@ fn sealed_wire_form_round_trips() {
     assert_eq!(decode_sealed(&wire), Ok(parts));
     assert!(decode_sealed(&wire[..27]).is_err(), "short header");
 }
+
 // @sace-calls spur_std_crypto_compat_ed25519_keygen
 // @sace-calls spur_std_crypto_compat_p256_keygen
 // @sace-calls spur_std_crypto_compat_sha256
@@ -102,5 +106,6 @@ fn compat_is_rejected_under_post_quantum_strict() {
         assert_eq!(cr_out(|o| spur_std_crypto_compat_sha256(policy, b, o)), Err(ERR_POLICY));
     }
 }
+
 const RSA_SPKI: &str = "30820122300d06092a864886f70d01010105000382010f003082010a0282010100ea036294f3fef0439f01b5949b07e2a1213196e004eac32d2de6428e0351b613432dd5924f22674d4bec29d48ba6fe683b42cda1fc334e9d57e12407daac524f421ab07405835e52fd99481566d5d3f27426490a220ba8c4fbd904e0be7b3dccf4c27318a2484097b3adbe713bf836ceacdb9d51c13a2015e466e721c03ef82b87f9a7b5765751186d3dcdb68de77c1a4b547b3e6085bd5eb84488c32de647a9e9a5645ec6c15edda84471ef876ea2e4a3477ce60fc59360cf41cd665a72f1f21fe9e7c64d2464fe0bb3f1c5a62e00c7ed3dd3389760587a18000b4ccecb7bbcb23d89557de424e433aefed62249e0a2ad34bdb750d99f1f2bd31a307abe9a130203010001";
 const RSA_PSS_SIG: &str = "b55b06e1ae1e432982e188fa8a10d524c2a99d82a4531c012a14e1395e6151fe414f9ba7a45e1177e1272a0b0792088fb0e746d55aa3956e08036590b24f1c9fbc045b8ecc30f431855d844b82453f3b60ac4760ee1d5742726fcd878eaf276d19dc12c43d51519333d7c9890b0cf37ffca920557e669a21f36f7ec47092d9889219da5fcc3d61523036b105b824bb2f1b56e17314e98abfa731c42b72d9464a983568771b5326182edd431f72bd68cea36e444c6f609468a248054c910ad60512b41234b49f785bbe2954cf3c4dcc6f09b2e914102efe89e032fcbfe4bed81ca857f41c4203ca333b4c24ca09f5e372af46d2ae897f51804b933a310f88797f";

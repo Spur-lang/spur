@@ -1,4 +1,4 @@
-//! Plain HTTP/1.1: request / response round trips through the SPURfacing server, raw wire
+//! Plain HTTP/1.1: request / response round trips through the SPUR-facing server, raw wire
 //! servers for chunked, close-delimited and interim responses, body caps, timeouts, injection
 //! defenses and zero leaked handles.
 

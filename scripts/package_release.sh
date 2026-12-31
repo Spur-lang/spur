@@ -344,7 +344,7 @@ smoke_test() {
     # The standard library, with neither Rust nor a checkout in reach.
     local program
     for program in json:'^json: .*"count":\[1,2,3\]' files:'^fs: written by SPUR$' \
-        database:'^sqlite: SPUR 2026$' web:'^http: POST /hello ping$' process:'^proc: child says hi$' \
+        web:'^http: POST /hello ping$' process:'^proc: child says hi$' \
         digest:'^crypto: 3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532$' \
         secure_web:'^https: trusted X25519MLKEM768$'; do
         expect 0 spur build --stdlib --entry "tests::package::${program%%:*}::main" -o "${program%%:*}" \

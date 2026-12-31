@@ -43,6 +43,7 @@ fn directory_sync_errors_propagate() {
         eprintln!("directory permissions are not enforced here (root?); skipped the unreadable-dir case");
     }
 }
+
 // @sace-calls stage
 // @sace-calls staged_append
 // @sace-calls staged_write_at

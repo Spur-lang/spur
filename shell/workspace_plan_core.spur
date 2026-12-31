@@ -1,0 +1,270 @@
+namespace shell.workspace_plan
+  use types::mir
+
+  use types::span
+
+  use shell::cli_args
+
+  use shell::standard_library
+
+  use util::text
+
+  use util::text_index
+
+  -- Strictly metadata-only workspace plan (paths, origins, native archives, entry, test count).
+  -- Never stores `SourceFile.text` so streaming `check`/`emit` stays within the RSS budget.
+  record WorkspaceFilePlan
+    manifestPath: String
+    rootDirectory: String
+    sourcePaths: List<String>
+    sourceOrigins: List<SourceOrigin>
+    nativeLibraries: List<PackageNativeLibrary>
+    entryName: String
+    testTargetCount: Int
+  end
+
+  record WorkspacePlanRequest
+    manifestPath: String
+    workingDirectory: String
+    inputPaths: List<String>
+    entryName: String
+    targetTriple: String
+    isTestCommand: Bool
+  end
+
+  record WorkspaceTextInputs
+    manifestPath: String
+    rootDirectory: String
+    manifestText: String
+    lockText: Option<String>
+  end
+
+  record TestLinkCommandInputs
+    triple: String
+    objects: List<String>
+    hostedLibrary: String
+    packageLibraries: List<PackageNativeLibrary>
+    graphicsFlags: List<String>
+    programPath: String
+  end
+
+  private function appendUniqueUserPaths(candidates: List<String>, edit seen: TextIndex, edit paths: List<String>) returns Int
+    effects [alloc]
+  do
+    var added = 0
+    for index in 0..listLength(candidates)
+      let path = listGet(candidates, index)
+      if path == "" or isPackageSpurPath(path)
+        continue
+      end
+      let normalized = normalizePath(path)
+      if indexFirstText(edit seen, normalized, listLength(paths)) < 0
+        listPush(edit paths, path)
+        added = added + 1
+      end
+    end
+    return added
+  end
+
+  -- Pure metadata-only planner for deterministic tests and host orchestration.
+  function resolveWorkspacePlanFromTexts(
+    request: WorkspacePlanRequest,
+    inputs: WorkspaceTextInputs,
+    packageSources: List<String>
+  ) returns Result<WorkspaceFilePlan, String>
+    effects [alloc]
+  do
+    let isJsonManifest = endsWith(inputs.manifestPath, ".json")
+    let parsedManifest = if isJsonManifest
+      ParsedWorkspaceManifest("", extractJsonManifestSources(inputs.manifestText), listNew(), listNew(), listNew())
+    else
+      try parseWorkspaceManifestToml(inputs.manifestText, NativeLibraryContext(inputs.rootDirectory, request.targetTriple))
+    end
+    var libraries = listClone(parsedManifest.nativeLibraries)
+    match inputs.lockText
+      case None
+      case Some(rawLock)
+        if trimHorizontal(rawLock) != ""
+          let locked = try parseWorkspaceLockToml(rawLock)
+          for index in 0..listLength(locked)
+            let entry = listGet(locked, index)
+            if entry.namespacePrefix != "" and entry.nativeArchive != ""
+              let overridePath = lookupOverridePath(parsedManifest, entry.name)
+              let packageRoot = if overridePath != ""
+                joinWorkspaceRelative(inputs.rootDirectory, overridePath)
+              else
+                resolveLockedPackageRoot(entry, inputs.rootDirectory, ".spur-cache")
+              end
+              let archivePath = resolveArchiveTemplatePath(ArchiveResolveRequest(packageRoot, entry.nativeArchive, request.targetTriple))
+              if archivePath != ""
+                listPush(edit libraries, PackageNativeLibrary(entry.namespacePrefix, archivePath, entry.extraLinkFlags))
+              end
+            end
+          end
+        end
+    end
+    var seen = newTextIndex()
+    var sourcePaths: List<String> = listNew()
+    var userSources: List<String> = listNew()
+    if listLength(request.inputPaths) > 0
+      userSources = listClone(request.inputPaths)
+    else
+      for index in 0..listLength(parsedManifest.sources)
+        listPush(edit userSources, resolveWorkspaceManifestSourcePath(inputs.manifestPath, listGet(parsedManifest.sources, index)))
+      end
+    end
+    let userCount = appendUniqueUserPaths(userSources, edit seen, edit sourcePaths)
+    let _ = appendUniqueUserPaths(packageSources, edit seen, edit sourcePaths)
+    var origins: List<SourceOrigin> = listNew()
+    for _ in 0..listLength(sourcePaths)
+      listPush(edit origins, OriginUser)
+    end
+    let entryName = if request.entryName != ""
+      request.entryName
+    else
+      parsedManifest.entryName
+    end
+    let testTargetCount = if request.isTestCommand and userCount > 0
+      userCount
+    else
+      0
+    end
+    return Ok(WorkspaceFilePlan(inputs.manifestPath, inputs.rootDirectory, sourcePaths, origins, deduplicateNativeLibraries(libraries), entryName, testTargetCount))
+  end
+
+  -- Applies a resolved metadata-only workspace plan to a parsed CLI command.
+  function applyWorkspacePlanToCommand(edit command: ShellCommand, plan: WorkspaceFilePlan) effects [alloc]
+  do
+    if plan.manifestPath == ""
+      return
+    end
+    if isPackageSpurPath(plan.manifestPath)
+      command.parity.workspaceManifestPath = plan.manifestPath
+      if isPackageSpurPath(command.parity.manifestPath)
+        command.parity.manifestPath = ""
+      end
+    else
+      command.parity.manifestPath = plan.manifestPath
+    end
+    if listLength(plan.sourcePaths) > 0
+      command.inputPaths = listClone(plan.sourcePaths)
+      if listLength(plan.sourceOrigins) == listLength(plan.sourcePaths)
+        command.inputOrigins = listClone(plan.sourceOrigins)
+      end
+    end
+    if listLength(plan.nativeLibraries) > 0
+      command.parity.packageNativeLibs = listClone(plan.nativeLibraries)
+    end
+    if command.entryName == "" and plan.entryName != ""
+      command.entryName = plan.entryName
+    end
+    if command.kind == CommandTest and command.testTargetCount == 0 and plan.testTargetCount > 0
+      command.testTargetCount = plan.testTargetCount
+    end
+  end
+
+  function externNamesFromMir(externs: MirSeq<MirExtern>) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          listPush(edit names, unbox(head).name)
+          cursor = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  -- Formats post-lowering reachable `MirExtern.name` entries, one per line.
+  function formatEmittedExterns(externs: MirSeq<MirExtern>) returns String effects [alloc]
+  do
+    let names = externNamesFromMir(externs)
+    if listLength(names) == 0
+      return ""
+    end
+    return joinText(names, "\n") + "\n"
+  end
+
+  -- Filters package native libraries strictly to those with at least one reachable extern
+  -- whose qualified name starts with `library.namespacePrefix`.
+  function matchReachablePackageNativeLibs(
+    reachableExterns: List<String>,
+    libraries: List<PackageNativeLibrary>
+  ) returns List<PackageNativeLibrary>
+    effects [alloc]
+  do
+    var matched: List<PackageNativeLibrary> = listNew()
+    var seenArchives: List<String> = listNew()
+    for libraryIndex in 0..listLength(libraries)
+      let library = listGet(libraries, libraryIndex)
+      let prefix = normalizeNamespacePrefix(library.namespacePrefix)
+      if prefix == "" or library.archivePath == "" or listHas(seenArchives, library.archivePath)
+        continue
+      end
+      var reached = false
+      for externIndex in 0..listLength(reachableExterns)
+        if startsWith(listGet(reachableExterns, externIndex), prefix)
+          reached = true
+          break
+        end
+      end
+      if reached
+        listPush(edit seenArchives, library.archivePath)
+        listPush(edit matched, library)
+      end
+    end
+    return matched
+  end
+
+  private function appendTestPackageFlags(libraries: List<PackageNativeLibrary>, edit command: List<String>) effects [alloc]
+  do
+    for index in 0..listLength(libraries)
+      let flags = listGet(libraries, index).extraLinkFlags
+      for flagIndex in 0..listLength(flags)
+        let flag = listGet(flags, flagIndex)
+        if flag != "" and not listHas(command, flag)
+          listPush(edit command, flag)
+        end
+      end
+    end
+  end
+
+  -- Pure assembler for the native test link command, attaching ONLY the provided reachable package archives and flags.
+  function assembleTestLinkCommand(inputs: TestLinkCommandInputs) returns List<String> effects [alloc]
+  do
+    let isDarwin = containsText(inputs.triple, "darwin") or containsText(inputs.triple, "macos")
+    var command = if isDarwin
+      words("clang -pthread -Wl,-dead_strip")
+    else
+      words("clang -pthread -fuse-ld=lld -Wl,--gc-sections")
+    end
+    for index in 0..listLength(inputs.objects)
+      listPush(edit command, listGet(inputs.objects, index))
+    end
+    if inputs.hostedLibrary != ""
+      listPush(edit command, inputs.hostedLibrary)
+    end
+    for index in 0..listLength(inputs.packageLibraries)
+      listPush(edit command, listGet(inputs.packageLibraries, index).archivePath)
+    end
+    listPush(edit command, "-lm")
+    listPush(edit command, "-ldl")
+    if inputs.hostedLibrary != "" and (isDarwin or containsText(inputs.triple, "ios"))
+      listPush(edit command, "-framework")
+      listPush(edit command, "Security")
+      listPush(edit command, "-framework")
+      listPush(edit command, "CoreFoundation")
+    end
+    appendTestPackageFlags(inputs.packageLibraries, edit command)
+    for index in 0..listLength(inputs.graphicsFlags)
+      listPush(edit command, listGet(inputs.graphicsFlags, index))
+    end
+    listPush(edit command, "-o")
+    listPush(edit command, inputs.programPath)
+    return command
+  end
+end

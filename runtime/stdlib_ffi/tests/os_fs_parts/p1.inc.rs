@@ -3,26 +3,31 @@
 pub(crate) fn spur_str(text: &str) -> i64 {
     common::spur_str(text)
 }
+
 // @sace-calls spur_bytes
 /// A fresh SPUR runtime `Bytes` handle holding `data`.
 pub(crate) fn spur_bytes(data: &[u8]) -> i64 {
     common::spur_bytes(data)
 }
+
 /// A runtime `String` handle for `path`.
 pub(crate) fn spur_p(path: &Path) -> i64 {
     spur_str(path.to_str().expect("UTF-8 temp path"))
 }
+
 // @sace-calls call_ok
 /// Runs an export with an `out` slot: `Ok(out)` on `ERR_OK`, else the status.
 pub(crate) fn with_out(f: impl FnOnce(Option<&mut i64>) -> i32) -> Result<i64, i32> {
     common::call_ok(f)
 }
+
 /// Names in `dir` that look like atomic-write temp files.
 fn temp_leftovers(dir: &Path) -> Vec<String> {
     fs::read_dir(dir)
         .map(|rd| rd.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".spur_tmp_")).collect())
         .unwrap_or_default()
 }
+
 // @sace-calls write_atomic
 // @sace-calls spur_std_fs_write_atomic
 // @sace-calls spur_std_fs_write_text_atomic
@@ -51,6 +56,7 @@ fn atomic_write_creates_overwrites_and_keeps_permissions() {
     assert_eq!(fs::read(&dest).ok(), Some(vec![49; 64]));
     assert!(temp_leftovers(&tmp.0).is_empty());
 }
+
 // @sace-calls write_atomic
 // @sace-calls spur_std_fs_write_atomic
 #[test]
@@ -74,6 +80,7 @@ fn failed_atomic_writes_leave_no_partial_or_temp_file() {
     assert_eq!(spur_std_fs_write_atomic(spur_p(&tmp.0.join("f")), -5), ERR_INVALID_ARG, "invalid data handle");
     assert!(!tmp.0.join("f").exists());
 }
+
 // @sace-calls spur_std_fs_read_bytes
 // @sace-calls spur_std_fs_read_text
 // @sace-calls read_spur_bytes

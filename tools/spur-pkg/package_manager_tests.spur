@@ -1,0 +1,238 @@
+namespace tools.spur_pkg.package_manager_tests
+  use util::text
+
+  use tools::spur_pkg::cache
+
+  use tools::spur_pkg::cli
+
+  use tools::spur_pkg::lockfile
+
+  use tools::spur_pkg::registry
+
+  use tools::spur_pkg::semver
+
+  use tools::spur_pkg::toml_manifest
+
+  private function mustParseSemver(raw: String) returns SemverVersion effects [alloc]
+  do
+    match parseSemver(raw)
+      case Ok(parsed)
+        return parsed
+      case Err(_)
+        assert(false)
+        return SemverVersion(0, 0, 0, "", "")
+    end
+  end
+
+  private function mustParseRange(raw: String) returns SemverRange effects [alloc]
+  do
+    match parseSemverRange(raw)
+      case Ok(parsed)
+        return parsed
+      case Err(_)
+        assert(false)
+        return SemverRange(listNew())
+    end
+  end
+
+  test "tools.spur_pkg.semver MVS selects minimal compatible version and highest selects latest" effects [alloc]
+  do
+    var candidates: List<SemverVersion> = listNew()
+    listPush(edit candidates, mustParseSemver("1.0.0"))
+    listPush(edit candidates, mustParseSemver("1.2.0"))
+    listPush(edit candidates, mustParseSemver("1.2.5"))
+    listPush(edit candidates, mustParseSemver("1.4.2"))
+    listPush(edit candidates, mustParseSemver("2.0.0"))
+    assertEq(selectMinimalCompatible(candidates, mustParseRange("^1.2.0")), Some(mustParseSemver("1.2.0")))
+    assertEq(selectHighestCompatible(candidates, mustParseRange("^1.2.0")), Some(mustParseSemver("1.4.2")))
+    var diamond: List<SemverRange> = listNew()
+    listPush(edit diamond, mustParseRange("^1.0.0"))
+    listPush(edit diamond, mustParseRange("^1.2.5"))
+    assertEq(solveVersionConstraintsMvs(candidates, diamond), Some(mustParseSemver("1.2.5")))
+    assert(hasCompatibleMajor(mustParseSemver("1.2.0"), mustParseSemver("1.5.0")))
+    assert(not hasCompatibleMajor(mustParseSemver("1.2.0"), mustParseSemver("2.0.0")))
+    assert(not hasCompatibleMajor(mustParseSemver("0.1.0"), mustParseSemver("0.2.0")))
+  end
+
+  test "tools.spur_pkg.cache resolves SPUR_PKG_CACHE and default ~/.cache/spur/pkg/<sha256> and rejects traversal" effects [alloc]
+  do
+    assertEq(resolvePackageCacheRoot(CacheRootEnvironment("/custom/pkg-cache", "/ignored", "/ignored", "/home/alice")), "/custom/pkg-cache")
+    assertEq(resolvePackageCacheRoot(CacheRootEnvironment("", "/var/cache/spur", "/ignored", "/home/alice")), "/var/cache/spur/pkg")
+    assertEq(resolvePackageCacheRoot(CacheRootEnvironment("", "", "", "/home/alice")), "/home/alice/.cache/spur/pkg")
+    var files: List<PackageFile> = listNew()
+    listPush(edit files, newPackageFile("src/csv.spur", bytesFromString("namespace spur.csv\nend\n")))
+    listPush(edit files, newPackageFile("package.spur", bytesFromString("[package]\nname = \"csv\"\nversion = \"0.1.0\"\n")))
+    let packed = match packArchiveFiles(files)
+      case Ok(result)
+        result
+      case Err(_)
+        assert(false)
+        PackedPackage(bytesNew(), "", 0)
+    end
+    assertEq(packed.fileCount, 2)
+    assert(validateSha256Hex(packed.sha256Digest))
+    match cacheTreeDirectory(cacheRootForHome("/home/alice"), packed.sha256Digest)
+      case Ok(entryDirectory)
+        assertEq(entryDirectory, "/home/alice/.cache/spur/pkg/" + packed.sha256Digest)
+      case Err(_)
+        assert(false)
+    end
+    match unpackVerifiedArchive(packed.tarballBytes, "sha256:" + packed.sha256Digest)
+      case Ok(extracted)
+        assertEq(listLength(extracted), 2)
+        assertEq(listGet(extracted, 0).relativePath, "package.spur")
+        assertEq(listGet(extracted, 1).relativePath, "src/csv.spur")
+      case Err(_)
+        assert(false)
+    end
+    var corrupted = bytesSlice(packed.tarballBytes, 0, bytesLength(packed.tarballBytes))
+    let flipped = bytesGet(corrupted, 10) ^ 255
+    let _ = bytesSet(edit corrupted, 10, flipped)
+    match unpackVerifiedArchive(corrupted, packed.sha256Digest)
+      case Err(problem)
+        assertEq(problem.kind, CacheHashMismatch)
+      case Ok(_)
+        assert(false)
+    end
+    match safeUnpackDestination("/cache/pkg", "../outside.spur")
+      case Err(problem)
+        assertEq(problem.kind, CachePathTraversal)
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "tools.spur_pkg.lockfile roundtrips deterministically with native_libs vendor_path and unsafe_hashes" effects [alloc]
+  do
+    var lockfile = newEmptyLockfile()
+    var sqliteLibs: List<String> = listNew()
+    listPush(edit sqliteLibs, "native/arm64-apple-darwin/libspur_sqlite_ffi.a")
+    var appDeps: List<String> = listNew()
+    listPush(edit appDeps, "csv")
+    let digestA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let digestB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let auditDigest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    listPush(edit lockfile.packages, LockedPackage("sqlite", "spur.sqlite", "1.0.0", SourceRegistry(defaultRegistryUrl()), digestA, "vendor/sqlite", "native/arm64-apple-darwin/libspur_sqlite_ffi.a", sqliteLibs, auditDigest, appDeps))
+    listPush(edit lockfile.packages, LockedPackage("csv", "spur.csv", "0.2.0", SourceGit("https://github.com/Spur-lang/spur-packages.git", "v0.2.0"), digestB, "vendor/csv", "", listNew(), "", listNew()))
+    listPush(edit lockfile.unsafeHashes, UnsafeHashEntry("spur.sqlite", auditDigest))
+    let rendered = encodeSpurLockfile(lockfile)
+    match decodeSpurLockfile(rendered)
+      case Err(_)
+        assert(false)
+      case Ok(parsed)
+        assertEq(parsed.formatVersion, 1)
+        assertEq(listLength(parsed.packages), 2)
+        assertEq(listGet(parsed.packages, 0).name, "csv")
+        assertEq(listGet(parsed.packages, 0).namespacePrefix, "spur.csv")
+        assertEq(listGet(parsed.packages, 1).name, "sqlite")
+        assertEq(listGet(parsed.packages, 1).vendorPath, "vendor/sqlite")
+        assertEq(listLength(listGet(parsed.packages, 1).nativeLibraries), 1)
+        assertEq(listLength(parsed.unsafeHashes), 1)
+        assertEq(encodeSpurLockfile(parsed), rendered)
+    end
+  end
+
+  test "tools.spur_pkg.toml_manifest supports both directive and TOML package.spur overrides" effects [alloc]
+  do
+    let directiveManifest = "package \"demo-app\" \"0.1.0\"\nrequire spur.csv \"^1.0.0\"\n"
+    let patchedDirective = match validatedPatchUpsertOverride(directiveManifest, ManifestOverride("spur.csv", "./forks/csv"))
+      case Ok(text)
+        text
+      case Err(_)
+        assert(false)
+        ""
+    end
+    assert(containsText(patchedDirective, "override spur.csv path \"./forks/csv\""))
+    let parsedDirective = match parsePackageManifest(patchedDirective)
+      case Ok(found)
+        found
+      case Err(_)
+        assert(false)
+        defaultPackageManifest("", "")
+    end
+    assertEq(parsedDirective.name, "demo-app")
+    assertEq(listLength(parsedDirective.overrides), 1)
+    assertEq(listGet(parsedDirective.overrides, 0).localPath, "./forks/csv")
+
+    let tomlManifest = "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncsv = \"^1.0.0\"\n\n[unsafe]\nallow = [\"spur.sqlite\"]\n"
+    let patchedToml = match validatedPatchUpsertOverride(tomlManifest, ManifestOverride("spur.csv", "./forks/csv"))
+      case Ok(text)
+        text
+      case Err(_)
+        assert(false)
+        ""
+    end
+    assert(containsText(patchedToml, "[unsafe]"))
+    assert(containsText(patchedToml, "[overrides]"))
+    assert(containsText(patchedToml, "./forks/csv"))
+    let parsedToml = match parsePackageManifest(patchedToml)
+      case Ok(found)
+        found
+      case Err(_)
+        assert(false)
+        defaultPackageManifest("", "")
+    end
+    assertEq(listLength(parsedToml.overrides), 1)
+  end
+
+  test "tools.spur_pkg.cli frozen install never mutates lockfile and override updates package.spur offline" effects [alloc]
+  do
+    let manifestText = "package \"app\" \"0.1.0\"\nrequire csv \"^1.0.0\"\n"
+    var installArguments: List<String> = listNew()
+    listPush(edit installArguments, "install")
+    let missingLock = executePackageCommand(installArguments, PackageCommandContext("/home/alice", "package.spur", Some(manifestText), None))
+    assertEq(missingLock.exitCode, 1)
+    assertEq(missingLock.updatedLockfileText, None)
+
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    var validLock = newEmptyLockfile()
+    listPush(edit validLock.packages, LockedPackage("csv", "csv", "1.2.0", SourceRegistry(defaultRegistryUrl()), digest, "", "", listNew(), "", listNew()))
+    let validInstall = executePackageCommand(installArguments, PackageCommandContext("/home/alice", "package.spur", Some(manifestText), Some(encodeSpurLockfile(validLock))))
+    assertEq(validInstall.exitCode, 0)
+    assertEq(validInstall.updatedLockfileText, None)
+    assertEq(validInstall.updatedManifestText, None)
+
+    var overrideArguments: List<String> = listNew()
+    listPush(edit overrideArguments, "override")
+    listPush(edit overrideArguments, "csv")
+    listPush(edit overrideArguments, "./local-csv")
+    let overrideOutcome = executePackageCommand(overrideArguments, PackageCommandContext("/home/alice", "package.spur", Some(manifestText), Some(encodeSpurLockfile(validLock))))
+    assertEq(overrideOutcome.exitCode, 0)
+    assertEq(overrideOutcome.updatedLockfileText, None)
+    match overrideOutcome.updatedManifestText
+      case Some(updated)
+        assert(containsText(updated, "override csv path \"./local-csv\""))
+      case None
+        assert(false)
+    end
+  end
+
+  test "tools.spur_pkg.outdated reports compatible and breaking upgrades accurately" effects [alloc]
+  do
+    let indexJson = "{\"name\":\"csv\",\"namespace\":\"spur.csv\",\"versions\":[{\"version\":\"1.0.0\",\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"yanked\":false,\"dependencies\":{}},{\"version\":\"1.4.0\",\"sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"yanked\":false,\"dependencies\":{}},{\"version\":\"2.1.0\",\"sha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"yanked\":false,\"dependencies\":{}}]}"
+    let parsedIndex = match parseRegistryIndexJson(indexJson)
+      case Ok(found)
+        found
+      case Err(_)
+        assert(false)
+        RegistryIndexRecord("", "", listNew())
+    end
+    var manifest = defaultPackageManifest("app", "0.1.0")
+    manifest = withManifestDependency(manifest, ManifestDependency("csv", "spur.csv", "^1.0.0", "", "", false))
+    let locked = LockedPackage("csv", "spur.csv", "1.0.0", SourceRegistry(defaultRegistryUrl()), "1111111111111111111111111111111111111111111111111111111111111111", "", "", listNew(), "", listNew())
+    let summary = match summarizeOutdatedPackage(manifest, locked, parsedIndex)
+      case Ok(found)
+        found
+      case Err(_)
+        assert(false)
+        OutdatedPackageSummary("", "", "", "", false)
+    end
+    assertEq(summary.lockedVersion, "1.0.0")
+    assertEq(summary.latestCompatible, "1.4.0")
+    assertEq(summary.latestOverall, "2.1.0")
+    assert(summary.isBreakingUpdate)
+    let formatted = formatOutdatedLine(summary)
+    assert(containsText(formatted, "1.0.0 -> 1.4.0"))
+    assert(containsText(formatted, "breaking latest: 2.1.0"))
+  end
+end

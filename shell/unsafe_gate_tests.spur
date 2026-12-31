@@ -212,4 +212,67 @@ namespace shell.unsafe_gate_tests
         assert(false)
     end
   end
+
+  test "package.spur enforces UnsafeForbid unconditionally even without allow_unsafe or spur.toml" effects [alloc]
+  do
+    let packageManifest = "package app \"0.1.0\"\n  use spur::csv \"^0.1.0\"\nend\n"
+    let markerSource = "namespace app.marker\n  unsafe function poke() returns Int\n  do\n    return 1\n  end\n  function main() returns Int\n  do\n    return unsafe do\n      poke()\n    end\n  end\nend\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("package.spur", packageManifest))
+    listPush(edit files, SourceFile("src/main.spur", markerSource))
+    let checkOutcome = executeShellCommand(words("check src/main.spur"), files)
+    assertEq(checkOutcome.exitCode, 1)
+    assert(containsText(joinText(checkOutcome.errorLines, "\n"), "unsafe forbidden in namespace `app.marker`"))
+    let buildOutcome = executeShellCommand(words("build --target wasm src/main.spur -o out.wasm"), files)
+    assertEq(buildOutcome.exitCode, 1)
+    assert(containsText(joinText(buildOutcome.errorLines, "\n"), "unsafe forbidden in namespace `app.marker`"))
+    let emitOutcome = executeShellCommand(words("emit llvm src/main.spur"), files)
+    assertEq(emitOutcome.exitCode, 1)
+    assert(containsText(joinText(emitOutcome.errorLines, "\n"), "unsafe forbidden in namespace `app.marker`"))
+    let proveOutcome = executeShellCommand(words("prove src/main.spur"), files)
+    assertEq(proveOutcome.exitCode, 1)
+    assert(containsText(joinText(proveOutcome.errorLines, "\n"), "unsafe forbidden in namespace `app.marker`"))
+  end
+
+  test "package.spur allow_unsafe pins cached dependency externs via spur.lock and excludes package.spur from write-lock" effects [alloc]
+  do
+    let packageManifest = "package csv_sqlite \"0.1.0\"\n  use spur::sqlite \"^0.1.0\" effects [ffi]\n  allow_unsafe [spur::sqlite]\nend\n"
+    let dependencyPath = "/home/user/.cache/spur/pkg/deadbeef/src/ffi.spur"
+    let dependencySource = "namespace spur.sqlite\n  extern function spur_sqlite_open(path: StrSlice, flags: Int64) returns Result<Int64, Int32> effects [ffi]\nend\n"
+    var unpinnedFiles: List<SourceFile> = listNew()
+    listPush(edit unpinnedFiles, SourceFile("package.spur", packageManifest))
+    listPush(edit unpinnedFiles, SourceFile(dependencyPath, dependencySource))
+    var dependencyPaths: List<String> = listNew()
+    listPush(edit dependencyPaths, dependencyPath)
+    var dependencySources: List<String> = listNew()
+    listPush(edit dependencySources, dependencySource)
+    match enforceSpurTomlPolicyIfPresent(dependencyPaths, dependencySources, unpinnedFiles)
+      case None
+        assert(false)
+      case Some(failure)
+        assertEq(failure.exitCode, 1)
+        assert(containsText(joinText(failure.errorLines, "\n"), "is not pinned in spur.lock [unsafe_hashes]"))
+    end
+    var auditCommand = parsedShellCommand("check --audit --write-lock")
+    auditCommand.inputPaths = dependencyPaths
+    let auditResult = executeCheckAudit(auditCommand, dependencySources, unpinnedFiles)
+    assertEq(auditResult.outcome.exitCode, 0)
+    let pinnedLock = unwrapOr(auditResult.lockfileContent, "")
+    assert(containsText(pinnedLock, "spur.sqlite"))
+    var pinnedFiles: List<SourceFile> = listNew()
+    listPush(edit pinnedFiles, SourceFile("package.spur", packageManifest))
+    listPush(edit pinnedFiles, SourceFile("spur.lock", pinnedLock))
+    listPush(edit pinnedFiles, SourceFile(dependencyPath, dependencySource))
+    assert(isNone(enforceSpurTomlPolicyIfPresent(dependencyPaths, dependencySources, pinnedFiles)))
+
+    let badPackage = classifyPolicyRead("package.spur", PolicyReadStatus(None, true))
+    let missingToml = classifyPolicyRead("spur.toml", PolicyReadStatus(None, false))
+    let missingLock = classifyPolicyRead("spur.lock", PolicyReadStatus(None, false))
+    match collectWorkspacePolicyFromReads(badPackage, missingToml, missingLock)
+      case Err(message)
+        assert(containsText(message, "cannot read existing package.spur"))
+      case Ok(_)
+        assert(false)
+    end
+  end
 end

@@ -1,9 +1,12 @@
 /// AEAD / BLAKE3 key length in bytes.
 pub const KEY_LEN: usize = 32;
+
 /// AEAD nonce length in bytes.
 pub const NONCE_LEN: usize = 12;
+
 /// AEAD tag length in bytes.
 pub const TAG_LEN: usize = 16;
+
 /// Every primitive `stdlib::crypto` and TLS 1.3 need. Secrets come in as slices the caller
 /// zeroizes and go out in `Zeroizing` buffers; failures are [`crate::handles`] statuses.
 pub trait CryptoProvider {
@@ -96,9 +99,11 @@ pub trait CryptoProvider {
     /// `ERR_INVALID_KEY` for malformed keys, `ERR_CRYPTO` for an all-zero shared secret.
     fn x25519_shared(&self, secret: &[u8], public: &[u8]) -> Res<Zeroizing<[u8; 32]>>;
 }
+
 /// Default provider built on `libcrux`, `slh-dsa`, `blake3` and `aes-gcm`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LibcruxProvider;
+
 /// The single active provider used by every `spur_std_crypto_*` export and TLS 1.3.
 #[must_use]
 pub fn provider() -> &'static LibcruxProvider {

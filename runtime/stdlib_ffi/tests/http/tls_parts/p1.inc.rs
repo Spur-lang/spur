@@ -28,6 +28,7 @@ fn https_echo(cert: &str, key: &str, server_policy: i64, client_policy: i64, ca:
     close_server(srv);
     (got, served)
 }
+
 // @sace-calls serial
 // @sace-calls open_count
 // @sace-calls header
@@ -50,6 +51,7 @@ fn strict_client_and_pq_server_negotiate_x25519mlkem768() {
     assert_eq!(served.header("x-probe"), Some("pq"));
     assert_eq!(open_count(), before);
 }
+
 #[test]
 fn strict_client_fails_closed_against_a_classical_only_server() {
     let _guard = serial();
@@ -59,6 +61,7 @@ fn strict_client_fails_closed_against_a_classical_only_server() {
     assert_eq!(served.map(|m| m.status), Err(handles::ERR_HTTP_TLS), "the classical server finds no common group");
     assert_eq!(open_count(), before);
 }
+
 #[test]
 fn hybrid_client_falls_back_to_x25519_and_reports_it_honestly() {
     let _guard = serial();
@@ -73,6 +76,7 @@ fn hybrid_client_falls_back_to_x25519_and_reports_it_honestly() {
     assert!(served.is_ok_and(|m| m.group == "X25519" && !m.is_pq));
     assert_eq!(open_count(), before);
 }
+
 #[test]
 fn hybrid_client_prefers_pq_and_strict_server_refuses_classical_offers() {
     let _guard = serial();
@@ -83,6 +87,7 @@ fn hybrid_client_prefers_pq_and_strict_server_refuses_classical_offers() {
     assert!(got.is_ok_and(|m| m.is_pq && m.group == "X25519MLKEM768"), "both sides prefer the hybrid group");
     assert_eq!(open_count(), before);
 }
+
 #[test]
 fn p256_leaf_under_an_rsa_ca_verifies_through_pkcs1_and_ecdsa() {
     let _guard = serial();
@@ -92,6 +97,7 @@ fn p256_leaf_under_an_rsa_ca_verifies_through_pkcs1_and_ecdsa() {
     assert!(got.is_pq && got.status == 200);
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls get
 #[test]
 fn untrusted_chains_and_protocol_mismatches_fail() {

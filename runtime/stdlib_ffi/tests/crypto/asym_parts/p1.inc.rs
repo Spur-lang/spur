@@ -1,5 +1,6 @@
 /// `(alg, public key, secret key, ciphertext, shared secret)` sizes of each KEM.
 const KEMS: [(i64, usize, usize, usize); 3] = [(ALG_ML_KEM_768, 1184, 64, 1088), (ALG_ML_KEM_1024, 1568, 64, 1568), (ALG_X25519_ML_KEM_768, 1216, 96, 1120)];
+
 // @sace-calls spur_std_crypto_kem_keygen
 // @sace-calls spur_std_crypto_kem_public_key
 // @sace-calls spur_std_crypto_kem_coins
@@ -36,6 +37,7 @@ fn kem_round_trips_and_rejects_wrong_ciphertexts_and_keys() {
     }
     assert_eq!(cr_out(|o| spur_std_crypto_kem_keygen(31, o)), Err(ERR_POLICY), "unknown KEM fails closed");
 }
+
 // @sace-calls pq_kem_public
 // @sace-calls pq_kem_encapsulate
 // @sace-calls pq_kem_decapsulate
@@ -64,6 +66,7 @@ fn kems_are_deterministic_in_seed_and_coins_and_validate_public_keys() {
     low_order[n - 32..].fill(0);
     assert_eq!(pq_kem_encapsulate(Kem::X25519MlKem768, &low_order, &[3; 64]).map(|r| r.0), Err(ERR_CRYPTO), "all-zero X25519 point");
 }
+
 /// Signs `payload` / `context` with a fresh `alg` key; returns `(public key, secret handle, sig)`.
 fn signed(alg: i64, key_id: u64, payload: &[u8], context: &[u8]) -> (Vec<u8>, i64, Vec<u8>) {
     let sk = cr_out(|o| spur_std_crypto_sig_keygen(alg, o)).expect("keygen");
@@ -71,6 +74,7 @@ fn signed(alg: i64, key_id: u64, payload: &[u8], context: &[u8]) -> (Vec<u8>, i6
     let sig = cr_read(|o| spur_std_crypto_sign_envelope(alg, sk, key_id, cr_bytes(payload), cr_bytes(context), o)).expect("sign");
     (pk, sk, sig)
 }
+
 // @sace-calls signed
 // @sace-calls spur_std_crypto_sig_keygen
 // @sace-calls spur_std_crypto_sig_public_key

@@ -20,6 +20,7 @@ impl Backoff {
         true
     }
 }
+
 // @sace-calls io_status
 /// Polls a non-blocking listener's `accept` until a peer connects, `handle` is removed from
 /// `table` concurrently (`ERR_INVALID_HANDLE`), or `deadline` expires (`ERR_TIMEOUT`).

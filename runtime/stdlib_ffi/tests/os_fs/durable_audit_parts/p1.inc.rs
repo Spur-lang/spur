@@ -2,10 +2,12 @@
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).map_or(0, |m| m.permissions().mode() & 0o777)
 }
+
 /// Sets the permission bits of `path`.
 fn chmod(path: &Path, bits: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(bits)).expect("chmod");
 }
+
 // @sace-calls open_dir
 // @sace-calls sync_dir_path
 // @sace-calls open_file
@@ -30,6 +32,7 @@ fn opening_a_fifo_is_refused_at_once_instead_of_hanging() {
     let got = rx.recv_timeout(Duration::from_secs(10)).expect("opening a FIFO blocked waiting for a writer");
     assert_eq!(got, ((Err(ERR_INVALID_ARG), Err(ERR_INVALID_ARG)), Err(ERR_INVALID_ARG), Err(ERR_INVALID_ARG)));
 }
+
 // @sace-calls open_file
 // @sace-calls append_all
 // @sace-calls close_file
@@ -62,6 +65,7 @@ fn appends_through_distinct_handles_on_one_file_never_tear() {
     }
     assert!(fs_handles::inode_gate_count() < 100, "{} gates kept", fs_handles::inode_gate_count());
 }
+
 // @sace-calls open_file
 // @sace-calls open_dir
 // @sace-calls stage

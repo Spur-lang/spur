@@ -16,6 +16,7 @@ fn run_capture(program: &str, argv: &[&str], input: &[u8], timeout_ms: i64, cap:
     assert_eq!(spur_std_proc_cap_stdout(h, None), ERR_INVALID_ARG, "null out-param");
     Ok((exit, read_spur_bytes(out).expect("stdout"), read_spur_bytes(err).expect("stderr")))
 }
+
 #[test]
 fn unix_echo_round_trip_across_threads() {
     let _guard = serial();
@@ -47,6 +48,7 @@ fn unix_echo_round_trip_across_threads() {
     assert!(!path.exists(), "closing the listener removes its socket file");
     std::fs::remove_dir(&dir).expect("socket dir is empty again");
 }
+
 #[test]
 fn accept_and_read_time_out_cleanly() {
     let _guard = serial();
@@ -81,6 +83,7 @@ fn accept_and_read_time_out_cleanly() {
     assert_eq!(spur_std_ipc_open_count(), base);
     std::fs::remove_dir(&dir).expect("socket dir is empty again");
 }
+
 #[test]
 fn ipc_rejects_bad_arguments_and_stale_handles() {
     let _guard = serial();

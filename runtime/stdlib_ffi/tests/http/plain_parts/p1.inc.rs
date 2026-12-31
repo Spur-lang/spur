@@ -19,6 +19,7 @@ fn raw_server(reply: &'static [u8]) -> (u16, JoinHandle<Vec<u8>>) {
     });
     (port, job)
 }
+
 // @sace-calls serial
 // @sace-calls open_count
 // @sace-calls bind_plain
@@ -57,6 +58,7 @@ fn get_and_post_round_trip_with_custom_headers() {
     close_server(srv);
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls spur_bytes
 #[test]
 fn head_and_exchange_close_and_consumed_handles() {
@@ -83,6 +85,7 @@ fn head_and_exchange_close_and_consumed_handles() {
     close_server(srv);
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls raw_server
 // @sace-calls request
 #[test]

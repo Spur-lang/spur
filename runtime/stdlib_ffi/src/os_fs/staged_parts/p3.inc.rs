@@ -19,6 +19,7 @@ pub fn write_atomic_durable(dest: &Path, data: &[u8], strength: SyncStrength) ->
     }
     staged.commit(&dir)
 }
+
 // @sace-calls create
 // @sace-calls insert_fs
 /// Stages a replacement of `dest` and returns its handle.
@@ -35,6 +36,7 @@ pub fn stage(dest: &Path) -> Result<i64, i32> {
         }
     })
 }
+
 // @sace-calls staged_slot_of
 /// Runs `f` on the live staged write `h` (`ERR_INVALID_HANDLE` for a handle of another kind).
 fn with_staged<R>(h: i64, f: impl FnOnce(&mut Staged) -> io::Result<R>) -> Result<R, i32> {
@@ -43,6 +45,7 @@ fn with_staged<R>(h: i64, f: impl FnOnce(&mut Staged) -> io::Result<R>) -> Resul
     let staged = guard.as_mut().ok_or(ERR_INVALID_HANDLE)?;
     f(staged).map_err(|e| io_status(&e))
 }
+
 // @sace-calls remove_fs
 /// Takes staged write `h` out of the table; it is dead from now on (a handle of another kind
 /// is `ERR_INVALID_HANDLE` and stays live).
@@ -50,6 +53,7 @@ fn take_staged(h: i64) -> Result<Staged, i32> {
     let Some(FsHandle::Staged(slot)) = fs_handles::remove_fs(h, FsKind::Staged) else { return Err(ERR_INVALID_HANDLE) };
     slot.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or(ERR_INVALID_HANDLE)
 }
+
 // @sace-calls non_negative
 // @sace-calls end_of
 // @sace-calls with_staged
@@ -63,6 +67,7 @@ pub fn staged_write_at(h: i64, offset: i64, data: &[u8]) -> Result<(), i32> {
     durable::end_of(offset, data.len())?;
     with_staged(h, |s| s.write_at(offset, data))
 }
+
 // @sace-calls with_staged
 // @sace-calls append
 /// Appends `data` to staged write `h`; the new end is checked with [`durable::end_of`] first.
@@ -73,6 +78,7 @@ pub fn staged_write_at(h: i64, offset: i64, data: &[u8]) -> Result<(), i32> {
 pub fn staged_append(h: i64, data: &[u8]) -> Result<(), i32> {
     with_staged(h, |s| s.append(data))
 }
+
 // @sace-calls with_staged
 /// Syncs staged write `h` with `strength`.
 ///
@@ -82,6 +88,7 @@ pub fn staged_append(h: i64, data: &[u8]) -> Result<(), i32> {
 pub fn staged_sync(h: i64, strength: SyncStrength) -> Result<Achieved, i32> {
     with_staged(h, |s| s.sync(strength))
 }
+
 // @sace-calls take_staged
 // @sace-calls dir_of
 /// Commits staged write `h` into directory `dir` (see [`Staged::commit`]); `h` is dead

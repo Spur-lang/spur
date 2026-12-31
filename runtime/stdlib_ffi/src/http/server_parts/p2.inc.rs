@@ -30,6 +30,7 @@ fn server_open(listener: &HttpListener, sock: TcpStream) -> Result<Exchange, i32
         }
     }
 }
+
 // @sace-calls poll_accept
 // @sace-calls server_open
 // @sace-calls deadline_after
@@ -50,11 +51,13 @@ pub extern "C" fn spur_std_http_server_accept(srv: i64, timeout_ms: i64, out: Op
         Err(code) => code,
     }
 }
+
 /// Closes a listener (an `accept` blocked on it returns `ERR_INVALID_HANDLE`).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_http_server_close(srv: i64) -> i32 {
     SERVERS.remove_status(srv)
 }
+
 /// A message handle holding a copy of the exchange's request.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_http_exchange_request(ex: i64, out: Option<&mut i64>) -> i32 {
@@ -64,6 +67,7 @@ pub extern "C" fn spur_std_http_exchange_request(ex: i64, out: Option<&mut i64>)
         None => ERR_INVALID_HANDLE,
     }
 }
+
 // @sace-calls header_list
 // @sace-calls reserved_header
 // @sace-calls set_deadline
@@ -81,6 +85,7 @@ fn server_respond(exchange: &mut Exchange, status: i64, headers: i64, body: i64)
     let wire = wire_response(status, &fields, &body, exchange.request.method != "HEAD");
     exchange.conn.write_all(&wire).and_then(|()| exchange.conn.flush()).map_err(|e| wire_io_status(&e))
 }
+
 // @sace-calls server_respond
 // @sace-calls finish
 /// Sends `status` (200..=599) with `headers` and `body`, then closes the connection.
@@ -91,6 +96,7 @@ pub extern "C" fn spur_std_http_respond(ex: i64, status: i64, headers: i64, body
     exchange.conn.finish();
     sent.map_or_else(|code| code, |()| ERR_OK)
 }
+
 // @sace-calls finish
 /// Closes an exchange without a response.
 #[unsafe(no_mangle)]

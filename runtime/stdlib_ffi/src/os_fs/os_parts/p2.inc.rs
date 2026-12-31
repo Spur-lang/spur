@@ -24,6 +24,7 @@ pub fn read_line_from(reader: &mut impl BufRead) -> Result<Option<String>, i32> 
     }
     String::from_utf8(buf).map(Some).map_err(|_| ERR_INVALID_ARG)
 }
+
 // @sace-calls read_line_from
 // @sace-calls put_str
 /// One line of standard input through `out`; `ERR_EOF` at end of input.
@@ -36,11 +37,13 @@ pub extern "C" fn spur_std_os_stdin_read_line(out: Option<&mut i64>) -> i32 {
         Err(code) => code,
     }
 }
+
 /// The `SIGINT` / `SIGTERM` handler: one relaxed atomic store, nothing else (async-signal-safe).
 #[cfg(unix)]
 extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
     SHUTDOWN.store(true, Ordering::Relaxed);
 }
+
 // @sace-calls on_shutdown_signal
 // @sace-calls io_status
 #[cfg(unix)]
@@ -63,6 +66,7 @@ fn install_shutdown_handler_unix() -> i32 {
     }
     crate::handles::ERR_OK
 }
+
 /// Installs the shutdown-flag handler (`SIGINT`/`SIGTERM` with `SA_RESTART` on Unix, console
 /// control handler on Windows). Idempotent.
 #[unsafe(no_mangle)]
@@ -80,18 +84,21 @@ pub extern "C" fn spur_std_os_install_shutdown_handler() -> i32 {
         crate::handles::ERR_IO
     }
 }
+
 /// `1` once `SIGINT` / `SIGTERM` arrived after [`spur_std_os_install_shutdown_handler`] (or the
 /// test hook requested shutdown), else `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_os_shutdown_requested() -> i64 {
     i64::from(SHUTDOWN.load(Ordering::Relaxed))
 }
+
 /// Test hook: sets the shutdown flag exactly as a signal would. Returns `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_os_request_shutdown_for_test() -> i64 {
     SHUTDOWN.store(true, Ordering::Relaxed);
     0
 }
+
 /// Test hook: clears the shutdown flag. Returns `0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_os_reset_shutdown_for_test() -> i64 {

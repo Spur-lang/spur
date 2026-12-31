@@ -32,10 +32,12 @@ do
   return id * 100 + stdlib::crypto::cryptoOpenCount()
 end
 ";
+
 // @sace-calls spur_bin
 fn crypto_spur() -> Option<PathBuf> {
     spur_bin("crypto cli", Some(("useRing", USE_RING)))
 }
+
 // @sace-calls crypto_spur
 // @sace-calls with_app
 // @sace-calls run_spur
@@ -48,6 +50,7 @@ fn the_crypto_surface_checks_and_runs_through_the_jit() {
     let (out, text) = run_spur(&bin, &["run", &app.to_string_lossy(), "useRing"], None);
     assert!(out.status.success() && text.contains("useRing([]) = 100"), "key 1 active, ring closed, nothing leaked:\n{text}");
 }
+
 const NONCE_DROPPED: &str = "function dropNonce() returns Int effects [alloc]
 do
   match stdlib::crypto::nonceNew()
@@ -58,6 +61,7 @@ do
   end
 end
 ";
+
 const NONCE_TWICE: &str = "function sealTwice(key: Secret<Bytes>, nonce: stdlib::crypto::EphemeralNonce) returns Int effects [alloc]
 do
   let input = stdlib::crypto::AeadSealInput(algorithm: stdlib::crypto::ChaCha20Poly1305, plaintext: bytesNew(), associatedData: bytesNew())
@@ -66,6 +70,7 @@ do
   return 1
 end
 ";
+
 const RING_DROPPED: &str = "function dropRing() returns Int effects [alloc]
 do
   match stdlib::crypto::keyringNew(stdlib::crypto::PostQuantumStrict, stdlib::crypto::Aes256Gcm)
@@ -76,18 +81,21 @@ do
   end
 end
 ";
+
 const KEY_TO_LOG: &str = "function leakKey(key: Secret<Bytes>) returns Unit effects [alloc, log]
 do
   let fs: List<stdlib::log::LogField> = listNew()
   stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Info, false), key, fs)
 end
 ";
+
 const KEY_TO_FS: &str = "function saveKey(key: Secret<Bytes>) returns Int effects [alloc, io]
 do
   let r = stdlib::fs::writeFileAtomic(\"/tmp/spur_w3a_key.bin\", key)
   return 0
 end
 ";
+
 // @sace-calls crypto_spur
 // @sace-calls with_app
 // @sace-calls run_spur
@@ -108,6 +116,7 @@ fn nonce_and_keyring_linearity_and_secret_flow_are_compile_time_errors() {
         assert!(text.contains(want), "{tag}: expected `{want}` in:\n{text}");
     }
 }
+
 // @sace-calls crypto_spur
 // @sace-calls run_spur
 #[test]

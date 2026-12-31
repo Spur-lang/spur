@@ -13,6 +13,8 @@ namespace shell.native_entry
 
   use shell::outcome
 
+  use pkg::package_spur
+
   use util::text
 
   -- Commands that compile, verify, emit, run, or test user SPUR sources must pass the shared `[unsafe]` policy gate.
@@ -114,11 +116,22 @@ namespace shell.native_entry
     return classifyPolicyRead(path, PolicyReadStatus(None, nativePathExistsOnDisk(path)))
   end
 
-  -- Appends workspace `spur.toml` and `spur.lock` to a virtual file list when present, failing closed if unreadable.
+  -- Appends workspace `package.spur` (primary), legacy `spur.toml` (fallback), and `spur.lock`
+  -- to a virtual file list when present, failing closed if any existing policy file is unreadable.
   function nativeAppendPolicyConfigFiles(edit files: List<SourceFile>) returns Option<String> effects [alloc, ffi]
   do
+    let packagePath = "package.spur"
+    if isNone(findVirtualFileText(files, packagePath))
+      match readNativePolicyFile(packagePath)
+        case Err(message)
+          return Some(message)
+        case Ok(Some(text))
+          listPush(edit files, SourceFile(packagePath, text))
+        case Ok(None)
+      end
+    end
     let tomlPath = "spur.toml"
-    if isNone(findVirtualFileText(files, tomlPath))
+    if isNone(findVirtualFileText(files, packagePath)) and isNone(findVirtualFileText(files, tomlPath))
       match readNativePolicyFile(tomlPath)
         case Err(message)
           return Some(message)
@@ -140,10 +153,10 @@ namespace shell.native_entry
     return None
   end
 
-  -- Shared mandatory pre-command authorization gate enforcing `spur.toml` / `spur.lock` `[unsafe]` policy.
+  -- Shared mandatory pre-command authorization gate enforcing `package.spur` / `spur.toml` / `spur.lock` `[unsafe]` policy.
   function nativePolicyGate(command: ShellCommand) returns Int effects [alloc, ffi]
   do
-    if not commandRequiresUnsafePolicyGate(command)
+    if not commandRequiresUnsafePolicyGate(command) or allInputsAreBuiltinRuntimeSources(command)
       return 0
     end
     if command.kind == CommandCheck and (command.showsAudit or command.writesLock)
@@ -156,7 +169,7 @@ namespace shell.native_entry
         return 1
       case None
     end
-    if isNone(findVirtualFileText(configFiles, "spur.toml"))
+    if not hasWorkspacePolicyFile(configFiles)
       return 0
     end
     let sources = match readPolicySources(command.inputPaths)
@@ -174,9 +187,16 @@ namespace shell.native_entry
     end
   end
 
-  -- Production cache manifest key combining compiler semantic stamp with active `spur.toml` / `spur.lock` policy digest.
-  function nativeManifestStampKey(strictImports: Bool) returns ManifestStampKey effects [alloc, ffi]
+  function nativeWorkspacePolicyStamp() returns String effects [alloc, ffi]
   do
+    let packageText = match readNativePolicyFile("package.spur")
+      case Ok(Some(text))
+        text
+      case Ok(None)
+        ""
+      case Err(_)
+        "<unreadable-package-spur>"
+    end
     let tomlText = match readNativePolicyFile("spur.toml")
       case Ok(Some(text))
         text
@@ -184,6 +204,11 @@ namespace shell.native_entry
         ""
       case Err(_)
         "<unreadable-spur-toml>"
+    end
+    let manifestText = if packageText == ""
+      tomlText
+    else
+      "package.spur:" + packageText + "\n" + tomlText
     end
     let lockText = match readNativePolicyFile("spur.lock")
       case Ok(Some(text))
@@ -193,7 +218,13 @@ namespace shell.native_entry
       case Err(_)
         "<unreadable-spur-lock>"
     end
-    return ManifestStampKey(strictImports, compilerSemanticStamp() + ":" + policyStamp(tomlText, lockText))
+    return policyStamp(manifestText, lockText)
+  end
+
+  -- Production cache manifest key combining compiler semantic stamp with active `package.spur` / `spur.toml` / `spur.lock` policy digest.
+  function nativeManifestStampKey(strictImports: Bool) returns ManifestStampKey effects [alloc, ffi]
+  do
+    return ManifestStampKey(strictImports, compilerSemanticStamp() + ":" + nativeWorkspacePolicyStamp())
   end
 
   function workspaceProbeCommand(rootDirectory: String) returns ShellCommand effects [alloc]
@@ -209,7 +240,7 @@ namespace shell.native_entry
   function appendDiskWorkspaceSources(edit configFiles: List<SourceFile>, rootDirectory: String) returns Option<String>
     effects [alloc, ffi, io]
   do
-    if isNone(findVirtualFileText(configFiles, "spur.toml"))
+    if not hasWorkspacePolicyFile(configFiles)
       return None
     end
     var probe = workspaceProbeCommand(rootDirectory)
@@ -219,7 +250,7 @@ namespace shell.native_entry
     end
     for index in 0..listLength(probe.inputPaths)
       let path = listGet(probe.inputPaths, index)
-      if endsWith(path, ".spur") and isNone(findVirtualFileText(configFiles, path))
+      if endsWith(path, ".spur") and not pkg::package_spur::isPackageSpurPath(path) and isNone(findVirtualFileText(configFiles, path))
         let handle = nativeReadFile(asStrSlice(path))
         if handle == 0
           return Some("cannot read workspace file `" + path + "` during --audit --write-lock")
@@ -357,6 +388,7 @@ namespace shell.native_entry
   function nativeLoadOrEmitShardDelta(edit command: ShellCommand, edit files: List<SourceFile>) returns Int
     effects [alloc, ffi, io]
   do
+    let isBuiltinRuntime = allInputsAreBuiltinRuntimeSources(command)
     if not nativeLoadSourcesWithStdlib(edit command, edit files)
       return 1
     end
@@ -378,7 +410,7 @@ namespace shell.native_entry
       end
       return 0
     end
-    match nativeAppendPolicyConfigFiles(edit files)
+    match nativeAppendWorkspacePolicyUnlessRuntime(isBuiltinRuntime, edit files)
       case Some(message)
         nativeErrorLine(asStrSlice(message))
         return 1

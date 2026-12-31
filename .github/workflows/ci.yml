@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_ecosystem: ${{ steps.filter.outputs.run_ecosystem }}
     steps:
       - uses: actions/checkout@v5
         if: github.event_name == 'pull_request'
@@ -37,8 +38,22 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then echo "run_macos=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            printf "run_macos=true\nrun_ecosystem=true\n" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           bash tests/ci/detect_changes.sh
+          run_eco=false
+          if [[ -n "$BASE_SHA" && -n "$HEAD_SHA" ]] && base="$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)"; then
+            while IFS= read -r f; do
+              case "$f" in
+                types/*|kernels/*|util/*|stdlib/*|diag/*|frontend/*|ir/*|prove/*|backends/*|bindgen/*|pkg/*|runtime/*|shell/*|.github/workflows/ci.yml)
+                  run_eco=true; break ;;
+              esac
+            done < <(git -c core.quotepath=false diff --name-only --no-renames "$base" "$HEAD_SHA")
+          else
+            run_eco=true
+          fi
+          echo "run_ecosystem=${run_eco}" >> "$GITHUB_OUTPUT"
 
   c-runtime-and-style:
     runs-on: ubuntu-latest
@@ -379,3 +394,46 @@ jobs:
       - name: Compile, link, and run real SPURemitted Windows MSVC program
         shell: pwsh
         run: pwsh -File tests/ci/run_windows_e2e.ps1
+
+  ecosystem-smoke:
+    needs: [bootstrap-selfhost, changes]
+    if: needs.changes.outputs.run_ecosystem == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with: { name: spur3-linux-x86_64, path: build }
+      - id: eco
+        run: |
+          chmod +x build/spur3
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          mkdir -p "$RUNNER_TEMP/ecosystem"
+          for r in spur-packages spur-gfx spur-ui spur-ai; do
+            git clone --depth 1 "https://github.com/Spur-lang/${r}.git" "$RUNNER_TEMP/ecosystem/$r"
+          done
+          sq="$RUNNER_TEMP/ecosystem/spur-packages/packages/spur-sqlite/ffi"
+          echo "sqlite_key=$((cat "$sq/Cargo.toml" "$sq/Cargo.lock" "$sq"/src/*.rs) | sha256sum | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/spur-sqlite-cache
+          key: spur-sqlite-ffi-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ steps.eco.outputs.sqlite_key }}
+      - name: Check ecosystem repos and run pure-Spur + cached SQLite smoke tests
+        run: |
+          set -euo pipefail
+          ECO="$RUNNER_TEMP/ecosystem"
+          STD="--stdlib=$GITHUB_WORKSPACE/stdlib"
+          for dir in spur-packages/packages/spur-csv/src spur-packages/packages/spur-toml/src spur-packages/packages/spur-compress/src spur-ui/src/ui spur-ui/packages/spur-mobile spur-ai/src/ai spur-ai/src/tensor; do
+            ./build/spur3 check --no-hints "$STD" "$ECO/$dir"/*.spur
+            ./build/spur3 test --native "$STD" "$ECO/$dir"/*.spur
+          done
+          ./build/spur3 check --no-hints "$STD" "$ECO/spur-gfx/src/gfx"/*.spur "$ECO/spur-gfx/src/platform"/*.spur "$ECO/spur-gfx/packages/spur-web/spur_web_tests.spur"
+          ./build/spur3 check --no-hints "$STD" "$ECO/spur-packages/packages/spur-sqlite/src"/*.spur
+          SQ_ARCHIVE="$RUNNER_TEMP/spur-sqlite-cache/libspur_sqlite_ffi.a"
+          if [[ ! -f "$SQ_ARCHIVE" ]]; then
+            rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+            built="$(bash "$ECO/spur-packages/packages/spur-sqlite/ffi/build_archive.sh")"
+            mkdir -p "$RUNNER_TEMP/spur-sqlite-cache" && cp "$built" "$SQ_ARCHIVE"
+          fi
+          ./build/spur3 build "$STD" --link "$SQ_ARCHIVE" --entry spur::sqlite::runAllSqliteTests -o "$RUNNER_TEMP/spur_sqlite_tests" "$ECO/spur-packages/packages/spur-sqlite/src"/*.spur
+          "$RUNNER_TEMP/spur_sqlite_tests"

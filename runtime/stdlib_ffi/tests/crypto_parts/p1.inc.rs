@@ -1,9 +1,11 @@
 /// Serializes tests that create nonces or key rings, so `spur_std_crypto_open_count` is exact.
 static TABLES: Mutex<()> = Mutex::new(());
+
 /// The table lock (recovering from a poisoned lock after a failed test).
 pub(crate) fn cr_lock() -> MutexGuard<'static, ()> {
     TABLES.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
 // @sace-calls link_runtime
 // @sace-calls make_spur_bytes
 /// A fresh runtime `Bytes` handle holding `data`.
@@ -11,22 +13,27 @@ pub(crate) fn cr_lock() -> MutexGuard<'static, ()> {
 pub(crate) fn cr_bytes(data: &[u8]) -> i64 {
     common::spur_bytes(data)
 }
+
 // @sace-calls spur_secret
 pub(crate) fn cr_secret(data: &[u8]) -> i64 {
     common::spur_secret(data)
 }
+
 // @sace-calls call_ok
 pub(crate) fn cr_out(f: impl FnOnce(Option<&mut i64>) -> i32) -> Result<i64, i32> {
     common::call_ok(f)
 }
+
 pub(crate) fn cr_read(f: impl FnOnce(Option<&mut i64>) -> i32) -> Result<Vec<u8>, i32> {
     let h = cr_out(f)?;
     Ok(read_spur_bytes(h).expect("runtime bytes"))
 }
+
 // @sace-calls hex_decode
 pub(crate) fn cr_hex(text: &str) -> Vec<u8> {
     common::hex_decode(text)
 }
+
 #[test]
 fn sha3_and_shake256_match_fips_202_vectors() {
     let vectors = [
@@ -46,6 +53,7 @@ fn sha3_and_shake256_match_fips_202_vectors() {
     assert_eq!(cr_out(|o| spur_std_crypto_sha3_256(0, o)), Err(ERR_INVALID_ARG), "invalid handle");
     assert_eq!(spur_std_crypto_sha3_256(cr_bytes(b"x"), None), ERR_INVALID_ARG, "null out");
 }
+
 // @sace-calls cr_read
 // @sace-calls cr_secret
 // @sace-calls spur_std_crypto_blake3
@@ -58,6 +66,7 @@ fn blake3_matches_the_official_vectors() {
     assert_eq!(cr_read(|o| spur_std_crypto_blake3_keyed(key, cr_bytes(b""), o)), Ok(cr_hex("92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26")));
     assert_eq!(cr_out(|o| spur_std_crypto_blake3_keyed(cr_secret(b"short"), cr_bytes(b""), o)), Err(spur_stdlib_ffi::crypto::ERR_INVALID_KEY));
 }
+
 // @sace-calls aead_seal
 // @sace-calls aead_open
 // @sace-calls provider

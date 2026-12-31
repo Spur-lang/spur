@@ -1,20 +1,20 @@
 namespace pkg.unsafe_policy_tests
   use util::text
 
-  use pkg::lockfile
+  use pkg::spur_lock
 
   use pkg::unsafe_audit
 
-  use pkg::unsafe_hash
+  use util::sha256
 
   use pkg::unsafe_policy
 
   use pkg::unsafe_scan
 
-  test "sha256Digest matches standard SHA-256 test vectors" effects [alloc]
+  test "sha256Prefixed matches standard SHA-256 test vectors" effects [alloc]
   do
-    assertEq(sha256Digest(""), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-    assertEq(sha256Digest("abc"), "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assertEq(sha256Prefixed(""), "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assertEq(sha256Prefixed("abc"), "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
   end
 
   test "spur.toml [unsafe] policy and spur.lock [unsafe_hashes] parse and round-trip cleanly" effects [alloc]
@@ -40,7 +40,7 @@ namespace pkg.unsafe_policy_tests
     listPush(edit entries, NamespaceHashEntry("alpha.mmio", "sha256:2222"))
     let rendered = renderSpurLockUnsafeHashes(entries)
     assertEq(rendered, "[unsafe_hashes]\n\"alpha.mmio\" = \"sha256:2222\"\n\"zeta.hw\" = \"sha256:1111\"\n")
-    match pkg::lockfile::parseSpurLockUnsafeHashes(rendered)
+    match pkg::spur_lock::parseSpurLockUnsafeHashes(rendered)
       case Err(_)
         assert(false)
       case Ok(lockfile)
@@ -80,7 +80,7 @@ namespace pkg.unsafe_policy_tests
     listPush(edit approvedUnits, listGet(units, 1))
     let baseline = evaluateUnsafePolicy(approvedUnits, policy, emptyUnsafeLockfile())
     let lockText = renderSpurLockUnsafeHashes(lockEntriesFromAudit(baseline))
-    let lockfile = match pkg::lockfile::parseSpurLockUnsafeHashes(lockText)
+    let lockfile = match pkg::spur_lock::parseSpurLockUnsafeHashes(lockText)
       case Ok(parsed)
         parsed
       case Err(_)
@@ -95,7 +95,7 @@ namespace pkg.unsafe_policy_tests
     let driftReport = evaluateUnsafePolicy(mutatedUnits, policy, lockfile)
     assertEq(listLength(driftReport.violations), 1)
     assert(containsText(listGet(driftReport.violations, 0).message, "hash mismatch vs spur.lock"))
-    assert(containsText(listGet(driftReport.violations, 0).message, "spur3 check --audit --write-lock"))
+    assert(containsText(listGet(driftReport.violations, 0).message, "spur check --audit --write-lock"))
   end
 
   test "AST scanner catches extern unsafe, double-space unsafe, inline unsafe args, ignores strings, and hashes multi-namespace files" effects [alloc]
@@ -152,7 +152,7 @@ namespace pkg.unsafe_policy_tests
   test "QA-20 single lockfile parser rejects duplicate unsafe keys, tracks mutable globals, and guards partial --write-lock" effects [alloc]
   do
     let crossSectionDuplicate = "[unsafe]\n\"board.mmio\" = \"sha256:1111\"\n\n[unsafe_hashes]\n\"board.mmio\" = \"sha256:2222\"\n"
-    match pkg::lockfile::parseSpurLockUnsafeHashes(crossSectionDuplicate)
+    match pkg::spur_lock::parseSpurLockUnsafeHashes(crossSectionDuplicate)
       case Err(message)
         assert(containsText(message, "duplicate unsafe hash entry"))
       case Ok(_)
@@ -178,5 +178,16 @@ namespace pkg.unsafe_policy_tests
     let missing = missingPinnedNamespaces(globalUnits, UnsafeLockfile(pinnedEntries))
     assertEq(listLength(missing), 1)
     assertEq(listGet(missing, 0), "other.hw")
+  end
+
+  test "dependency extern functions require explicit allow_unsafe and spur.lock pin" effects [alloc]
+  do
+    var dependencyUnits: List<SourceUnit> = listNew()
+    listPush(edit dependencyUnits, SourceUnit("/home/user/.cache/spur/pkg/abc123/src/ffi.spur", "namespace spur.sqlite\n  extern function spur_sqlite_open(path: StrSlice, flags: Int64) returns Result<Int64, Int32> effects [ffi]\nend\n", true))
+    let forbiddenReport = evaluateUnsafePolicy(dependencyUnits, defaultUnsafePolicy(), emptyUnsafeLockfile())
+    assertEq(listLength(forbiddenReport.namespaces), 1)
+    assertEq(listGet(forbiddenReport.namespaces, 0).namespaceName, "spur.sqlite")
+    assertEq(listLength(forbiddenReport.violations), 1)
+    assert(containsText(listGet(forbiddenReport.violations, 0).message, "unsafe forbidden in namespace `spur.sqlite` (transitive dependency)"))
   end
 end

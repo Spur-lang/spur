@@ -97,7 +97,8 @@ impl<T> HandleTable<T> {
         self.lock().live.is_empty()
     }
 }
-/// A capped list-builder handle table (`proc` argv lists, `http` header lists, `sqlite` params).
+
+/// A capped list-builder handle table (`proc` argv lists, `http` header lists).
 pub struct ListTable<T> {
     table: HandleTable<Vec<T>>,
     cap: usize,

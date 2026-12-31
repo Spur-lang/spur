@@ -1,9 +1,12 @@
 /// Largest single `read_exact_at` (1 GiB): a larger read is `ERR_LIMIT`.
 pub const MAX_READ_BYTES: u64 = 1 << 30;
+
 /// Whether `File::sync_all` on this target is a power-loss barrier this crate vouches for.
 pub const POWER_LOSS_CERTIFIED: bool = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple"));
+
 /// Whether `File::sync_data` on this target is `F_FULLFSYNC` (Apple) rather than `fdatasync`.
 pub const DATA_SYNC_IS_FULL: bool = cfg!(target_vendor = "apple");
+
 /// What a caller asks a sync to guarantee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncStrength {
@@ -12,6 +15,7 @@ pub enum SyncStrength {
     /// Survives power loss (`F_FULLFSYNC` on Apple, `fsync` on Linux).
     PowerLoss,
 }
+
 impl SyncStrength {
     /// The strength of SPUR code `code` (`0` = `Ordered`, `1` = `PowerLoss`).
     #[must_use]
@@ -23,6 +27,7 @@ impl SyncStrength {
         }
     }
 }
+
 /// What a sync actually achieved; ordered weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Achieved {
@@ -33,6 +38,7 @@ pub enum Achieved {
     /// A certified power-loss barrier.
     PowerLoss,
 }
+
 impl Achieved {
     /// The SPUR code of `self` (`0` = `Ordered`, `1` = `PowerLoss`, `2` = `Degraded`).
     #[must_use]
@@ -44,6 +50,7 @@ impl Achieved {
         }
     }
 }
+
 /// What asking for `strength` achieves on a target with the given sync guarantees.
 #[must_use]
 pub const fn achieved_for(strength: SyncStrength, certified: bool, data_sync_is_full: bool) -> Achieved {
@@ -54,6 +61,7 @@ pub const fn achieved_for(strength: SyncStrength, certified: bool, data_sync_is_
         SyncStrength::Ordered => Achieved::Ordered,
     }
 }
+
 // @sace-calls achieved_for
 /// Syncs `file` (a regular file or a directory) with `strength`; the error is never swallowed.
 ///
@@ -68,29 +76,35 @@ pub fn sync_file(file: &File, strength: SyncStrength) -> io::Result<Achieved> {
     }
     Ok(achieved_for(strength, POWER_LOSS_CERTIFIED, DATA_SYNC_IS_FULL))
 }
+
 thread_local! {
     /// Test hook: directory syncs on this thread still to fail with `EIO`.
     static FAIL_DIR_SYNCS: Cell<u32> = const { Cell::new(0) };
 }
+
 /// Makes the next directory sync on the calling thread fail with `EIO` (fault injection for
 /// fail-closed tests; directory syncs on other threads are unaffected).
 pub fn fail_next_dir_sync_for_test() {
     FAIL_DIR_SYNCS.with(|n| n.set(n.get().saturating_add(1)));
 }
+
 /// Clears every injected directory sync failure still pending on the calling thread.
 pub fn reset_dir_sync_failures_for_test() {
     FAIL_DIR_SYNCS.with(|n| n.set(0));
 }
+
 /// Clears pending injected directory sync failures when created and again when dropped (also
 /// while unwinding), so a failing test cannot leave a poisoned counter behind.
 #[must_use = "the guard clears injected failures when dropped"]
 pub struct DirSyncFaultGuard(());
+
 impl Drop for DirSyncFaultGuard {
     // @sace-calls reset_dir_sync_failures_for_test
     fn drop(&mut self) {
         reset_dir_sync_failures_for_test();
     }
 }
+
 // @sace-calls reset_dir_sync_failures_for_test
 /// A [`DirSyncFaultGuard`] for the calling thread (pending injected failures are cleared now).
 pub fn dir_sync_fault_guard() -> DirSyncFaultGuard {

@@ -4,7 +4,7 @@ set -euo pipefail
 export ASAN_OPTIONS=detect_leaks=1
 
 echo "=== Pure-SPUR anti-entropy ratchets ==="
-deps_list=$(find types kernels util diag frontend pkg ir prove runtime/abi.spur backends/caps.spur backends/vm backends/formal backends/wasm backends/text backends/devices backends/llvm shell/proc.spur shell/cli_args.spur shell/cli_parity_options.spur shell/cli_validate.spur shell/emit_targets.spur shell/target_registry.spur stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path -name "*.spur" ! -name "*_tests.spur" ! -path "backends/llvm/*_verify.spur" -print | LC_ALL=C sort)
+deps_list=$(find types kernels util diag frontend pkg ir prove runtime/abi.spur backends/caps.spur backends/vm backends/formal backends/wasm backends/text backends/devices backends/llvm shell/proc.spur shell/cli_args.spur shell/cli_parity_options.spur shell/cli_validate.spur shell/emit_targets.spur shell/target_registry.spur stdlib/args stdlib/path -name "*.spur" ! -name "*_tests.spur" ! -path "backends/llvm/*_verify.spur" -print | LC_ALL=C sort)
 deps=()
 while IFS= read -r path; do
   [[ -n $path ]] && deps+=("$path")

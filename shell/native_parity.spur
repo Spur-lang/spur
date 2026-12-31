@@ -21,6 +21,8 @@ namespace shell.native_entry
 
   use shell::standard_library
 
+  use shell::workspace_plan
+
   record ParityFinishPlan
     kind: CommandKind
     targetName: String
@@ -34,42 +36,6 @@ namespace shell.native_entry
   function parityFinishPlan(command: ShellCommand) returns ParityFinishPlan
   do
     return ParityFinishPlan(command.kind, command.targetName, command.parity.leanProveMode, command.parity.c11EnableHeap, command.emitHeader, command.outputPath)
-  end
-
-  private function extractNativeManifestSources(content: String) returns List<String> effects [alloc]
-  do
-    var items: List<String> = listNew()
-    let marker = "\"sources\""
-    var cursor = 0
-    let limit = stringLength(content)
-    while cursor + stringLength(marker) <= limit
-      if matchAt(content, cursor, marker)
-        cursor = cursor + stringLength(marker)
-        break
-      end
-      cursor = cursor + 1
-    end
-    while cursor < limit and byteAt(content, cursor) != 91
-      cursor = cursor + 1
-    end
-    if cursor >= limit
-      return items
-    end
-    cursor = cursor + 1
-    while cursor < limit and byteAt(content, cursor) != 93
-      if byteAt(content, cursor) == 34
-        let start = cursor + 1
-        cursor = start
-        while cursor < limit and byteAt(content, cursor) != 34
-          cursor = cursor + 1
-        end
-        if cursor > start
-          listPush(edit items, stringSlice(content, start, cursor))
-        end
-      end
-      cursor = cursor + 1
-    end
-    return items
   end
 
   private function nativeWorkingDirectory() returns String effects [alloc, ffi]
@@ -100,34 +66,17 @@ namespace shell.native_entry
 
   function nativePrepareManifestCommand(edit command: ShellCommand) returns Int effects [alloc, ffi]
   do
-    if command.parity.manifestPath == "" and listLength(command.inputPaths) > 0
-      return 0
-    end
-    if command.kind == CommandHelp or command.kind == CommandFormat or command.kind == CommandBindgen or command.kind == CommandLsp or command.kind == CommandPackage or command.kind == CommandDoc or command.kind == CommandRepl
+    if command.kind == CommandHelp or command.kind == CommandFormat or command.kind == CommandBindgen or command.kind == CommandLsp or command.kind == CommandPackage or command.kind == CommandDoc or command.kind == CommandRepl or allInputsAreBuiltinRuntimeSources(command)
       return 0
     end
     let workingDirectory = nativeWorkingDirectory()
-    match discoverManifestPath(command.parity.manifestPath, workingDirectory)
+    let request = shell::workspace_plan::WorkspacePlanRequest(command.parity.manifestPath, workingDirectory, listClone(command.inputPaths), command.entryName, command.targetTriple, command.kind == CommandTest)
+    match resolveWorkspacePlan(request)
       case Err(reason)
         nativeErrorLine(asStrSlice(reason))
         return 2
-      case Ok(None)
-        return 0
-      case Ok(Some(manifestPath))
-        command.parity.manifestPath = manifestPath
-        if listLength(command.inputPaths) == 0
-          let handle = nativeReadFile(asStrSlice(manifestPath))
-          if handle == 0
-            let message = "cannot read manifest: " + manifestPath
-            nativeErrorLine(asStrSlice(message))
-            return 2
-          end
-          let sources = extractNativeManifestSources(nativeText(handle))
-          for index in 0..listLength(sources)
-            let resolved = resolveNativeManifestSourcePath(manifestPath, listGet(sources, index))
-            listPush(edit command.inputPaths, resolved)
-          end
-        end
+      case Ok(plan)
+        shell::workspace_plan::applyWorkspacePlanToCommand(edit command, plan)
         return 0
     end
   end

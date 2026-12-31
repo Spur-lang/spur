@@ -38,11 +38,13 @@ where
     };
     Ok(Conn { transport: wrap(Box::new(stream)), deadline, tls })
 }
+
 /// Sends TLS `close_notify` (best effort) on either client or server side.
 fn conn_close_tls<D>(conn: &mut ConnectionCommon<D>, sock: &mut TcpStream) {
     conn.send_close_notify();
     let _ = conn.complete_io(sock);
 }
+
 // @sace-calls conn_finish_tls
 /// Runs a TLS 1.3 client handshake for `host` over `sock` and checks `policy`.
 ///
@@ -55,6 +57,7 @@ pub fn tls_client(sock: TcpStream, host: &str, config: Arc<ClientConfig>, policy
     conn_finish_tls(tls, sock, policy, deadline, Transport::Client)
         .map_err(|code| if code == handles::ERR_POLICY { handles::ERR_HTTP_NO_POST_QUANTUM } else { code })
 }
+
 // @sace-calls conn_finish_tls
 /// Runs a TLS 1.3 server handshake over an accepted `sock` and checks `policy`.
 ///
@@ -64,6 +67,7 @@ pub fn tls_server(sock: TcpStream, config: Arc<ServerConfig>, policy: TlsPolicy,
     let tls = ServerConnection::new(config).map_err(|_| handles::ERR_HTTP_TLS)?;
     conn_finish_tls(tls, sock, policy, deadline, Transport::Server)
 }
+
 impl Conn {
     /// A plain TCP connection.
     #[must_use]

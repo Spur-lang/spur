@@ -1,0 +1,308 @@
+namespace tools.spur_pkg.cli
+  use util::text
+
+  use stdlib::args
+
+  use stdlib::path
+
+  use tools::spur_pkg::cache
+
+  use tools::spur_pkg::host_io
+
+  use tools::spur_pkg::http_transport
+
+  use tools::spur_pkg::lockfile
+
+  use tools::spur_pkg::registry
+
+  use tools::spur_pkg::toml_manifest
+
+  -- Native CLI dispatcher and host operations for `fork`, `override`, `outdated`, and `vendor`.
+  private function resolveRegistryBaseUrl(parsed: ParsedCommand) returns String effects [alloc, io]
+  do
+    match parsedGetFlag(parsed, "registry")
+      case Some(explicit)
+        if explicit != ""
+          return explicit
+        end
+      case None
+        let _ = 0
+    end
+    let configured = hostEnvironmentValue("SPUR_REGISTRY_URL")
+    if configured != ""
+      return configured
+    end
+    return defaultRegistryUrl()
+  end
+
+  private function resolveAuthToken() returns String effects [alloc, io]
+  do
+    return hostEnvironmentValue("SPUR_REGISTRY_TOKEN")
+  end
+
+  private function resolveHostCacheRoot() returns String effects [alloc, io]
+  do
+    let environment = CacheRootEnvironment(hostEnvironmentValue("SPUR_PKG_CACHE"), hostEnvironmentValue("SPUR_CACHE_DIR"), hostEnvironmentValue("XDG_CACHE_HOME"), hostEnvironmentValue("HOME"))
+    return resolvePackageCacheRoot(environment)
+  end
+
+  private function loadDiskContext() returns PackageCommandContext effects [alloc, io]
+  do
+    let homeFolder = hostEnvironmentValue("HOME")
+    var manifestPath = "package.spur"
+    var manifestText = hostReadTextFile("package.spur")
+    if isNone(manifestText) and hostFileExists("spur.toml")
+      manifestPath = "spur.toml"
+      manifestText = hostReadTextFile("spur.toml")
+    end
+    let lockfileText = hostReadTextFile("spur.lock")
+    return PackageCommandContext(homeFolder, manifestPath, manifestText, lockfileText)
+  end
+
+  private function ensureCachedTreeForEntry(cacheRoot: String, entry: LockedPackage) returns Result<String, String>
+    effects [alloc, io]
+  do
+    let entryFolder = match cacheTreeDirectory(cacheRoot, entry.sha256Digest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(folder)
+        folder
+    end
+    if hostIsDirectory(entryFolder)
+      return Ok(entryFolder)
+    end
+    let tarballPath = match cacheArchiveFilePath(cacheRoot, entry.sha256Digest)
+      case Err(problem)
+        return Err(problem.message)
+      case Ok(found)
+        found
+    end
+    if hostFileExists(tarballPath)
+      let tarballBytes = try hostReadBinaryFile(tarballPath)
+      return cacheAndExtractReadOnlyTarball(cacheRoot, tarballBytes, entry.sha256Digest)
+    end
+    if entry.vendorPath != "" and hostIsDirectory(entry.vendorPath)
+      return Ok(entry.vendorPath)
+    end
+    return Err("cached package `" + entry.name + "` (" + entry.sha256Digest + ") not found at " + entryFolder + "; run `spur-pkg install` first")
+  end
+
+  private function runNativeFork(
+    parsed: ParsedCommand,
+    context: PackageCommandContext,
+    cacheRoot: String
+  ) returns Result<List<String>, String>
+    effects [alloc, io]
+  do
+    let rawManifestText = match context.manifestText
+      case None
+        return Err("no package.spur found in current workspace")
+      case Some(text)
+        text
+    end
+    let _ = try parsePackageManifest(rawManifestText)
+    let lockText = match context.lockfileText
+      case None
+        return Err("spur.lock is required to fork a locked package")
+      case Some(text)
+        text
+    end
+    let lockfile = try decodeSpurLockfile(lockText)
+    let target = match parsedPositionalAt(parsed, 0)
+      case Some(found)
+        found
+      case None
+        return Err("usage: spur-pkg fork <namespace> [dir]")
+    end
+    let entry = match findLockedPackageByName(lockfile.packages, target)
+      case None
+        return Err("package `" + target + "` is not locked in spur.lock")
+      case Some(found)
+        found
+    end
+    let targetNamespace = normalizePackageNamespace(if entry.namespacePrefix != ""
+      entry.namespacePrefix
+    else
+      target
+    end)
+    let destination = match parsedPositionalAt(parsed, 1)
+      case Some(explicit)
+        explicit
+      case None
+        pathJoin("forks", targetNamespace)
+    end
+    if hostIsDirectory(destination) and not parsedHasFlag(parsed, "force")
+      return Err("fork destination already exists: " + destination + " (pass --force to overwrite)")
+    end
+    let sourceFolder = try ensureCachedTreeForEntry(cacheRoot, entry)
+    if hostIsDirectory(destination)
+      let _ = hostRemoveFolderForce(destination)
+    end
+    let copiedCount = try hostCopyDirectoryWritable(sourceFolder, destination)
+    let patchedManifest = try validatedPatchUpsertOverride(rawManifestText, ManifestOverride(targetNamespace, destination))
+    if not hostWriteTextFile(context.manifestPath, patchedManifest)
+      return Err("failed to update " + context.manifestPath)
+    end
+    var lines: List<String> = listNew()
+    listPush(edit lines, "Forked " + targetNamespace + "@" + entry.version + " (" + integerText(copiedCount) + " files) -> " + destination)
+    listPush(edit lines, "Recorded override " + targetNamespace + " path \"" + destination + "\" in " + context.manifestPath)
+    return Ok(lines)
+  end
+
+  private function runNativeOutdated(parsed: ParsedCommand, context: PackageCommandContext) returns Result<List<String>, String>
+    effects [alloc, io]
+  do
+    let manifestText = match context.manifestText
+      case None
+        return Err("no package.spur found in current workspace")
+      case Some(text)
+        text
+    end
+    let manifest = try parsePackageManifest(manifestText)
+    let lockText = match context.lockfileText
+      case None
+        return Err("spur.lock is required for `spur-pkg outdated`")
+      case Some(text)
+        text
+    end
+    let lockfile = try decodeSpurLockfile(lockText)
+    let authToken = resolveAuthToken()
+    let fallbackRegistry = resolveRegistryBaseUrl(parsed)
+    var lines: List<String> = listNew()
+    for index in 0..listLength(lockfile.packages)
+      let entry = listGet(lockfile.packages, index)
+      match entry.source
+        case SourceRegistry(sourceRegistry)
+          let baseUrl = if sourceRegistry != ""
+            sourceRegistry
+          else
+            fallbackRegistry
+          end
+          let request = try buildIndexRequest(RegistryConfig(baseUrl, authToken), entry.name)
+          let indexJson = try hostHttpGetText(request.url, request.authorizationHeader)
+          let indexRecord = try parseRegistryIndexJson(indexJson)
+          let summary = try summarizeOutdatedPackage(manifest, entry, indexRecord)
+          listPush(edit lines, formatOutdatedLine(summary))
+        case SourcePath(localPath)
+          listPush(edit lines, entry.name + " " + entry.version + " (local path: " + localPath + ")")
+        case SourceGit(_, revision)
+          listPush(edit lines, entry.name + " " + entry.version + " (git ref: " + revision + ")")
+      end
+    end
+    if listLength(lines) == 0
+      listPush(edit lines, "No locked packages in spur.lock")
+    end
+    return Ok(lines)
+  end
+
+  private function runNativeVendor(context: PackageCommandContext, cacheRoot: String) returns Result<List<String>, String>
+    effects [alloc, io]
+  do
+    let lockText = match context.lockfileText
+      case None
+        return Err("spur.lock is required for `spur-pkg vendor`")
+      case Some(text)
+        text
+    end
+    let lockfile = try decodeSpurLockfile(lockText)
+    let _ = try verifyUniqueNamespaces(lockfile.packages)
+    var updatedPackages: List<LockedPackage> = listNew()
+    var lines: List<String> = listNew()
+    for index in 0..listLength(lockfile.packages)
+      var entry = listGet(lockfile.packages, index)
+      let sourceFolder = try ensureCachedTreeForEntry(cacheRoot, entry)
+      let vendorFolder = pathJoin("vendor", entry.name)
+      if hostIsDirectory(vendorFolder)
+        let _ = hostRemoveFolderForce(vendorFolder)
+      end
+      let copiedCount = try hostCopyDirectoryWritable(sourceFolder, vendorFolder)
+      entry.vendorPath = vendorFolder
+      listPush(edit updatedPackages, entry)
+      listPush(edit lines, "Vendored " + entry.name + "@" + entry.version + " (" + integerText(copiedCount) + " files) -> " + vendorFolder)
+    end
+    let updatedLock = encodeSpurLockfile(SpurLockfile(lockfile.formatVersion, updatedPackages, lockfile.unsafeHashes))
+    if not hostWriteTextFile("spur.lock", updatedLock)
+      return Err("failed to update spur.lock with vendor paths")
+    end
+    listPush(edit lines, "Vendored " + integerText(listLength(updatedPackages)) + " package(s) into ./vendor/")
+    return Ok(lines)
+  end
+
+  private function emitLinesOutcome(result: Result<List<String>, String>) returns Int effects [alloc, io]
+  do
+    match result
+      case Err(problem)
+        hostPrintError("error: " + problem)
+        return 1
+      case Ok(lines)
+        for index in 0..listLength(lines)
+          printText(listGet(lines, index))
+        end
+        return 0
+    end
+  end
+
+  function runPackageCommand(arguments: List<String>) returns Int effects [alloc, io]
+  do
+    let definition = buildPackageCommandDefinition()
+    let parsed = match cliParse(definition, arguments)
+      case Err(problem)
+        hostPrintError("error: " + problem.message)
+        return 1
+      case Ok(value)
+        value
+    end
+    if parsed.helpRequested or parsed.subcommand == ""
+      if parsed.subcommand != ""
+        printText(cliSubcommandHelpText(definition, parsed.subcommand))
+      else
+        printText(cliHelpText(definition))
+      end
+      return 0
+    end
+    let context = loadDiskContext()
+    let cacheRoot = resolveHostCacheRoot()
+    if parsed.subcommand == "install" or parsed.subcommand == "update"
+      let scratchFolder = match hostScratchFolder()
+        case Err(problem)
+          hostPrintError("error: " + problem)
+          return 1
+        case Ok(folder)
+          folder
+      end
+      let environment = InstallEnvironment(cacheRoot, resolveRegistryBaseUrl(parsed), resolveAuthToken(), scratchFolder)
+      if parsed.subcommand == "install"
+        return emitLinesOutcome(executeFrozenInstall(context, environment))
+      end
+      let targetPackage = unwrapOr(parsedPositionalAt(parsed, 0), "")
+      return emitLinesOutcome(executeNativeUpdate(targetPackage, context, environment))
+    end
+    if parsed.subcommand == "fork"
+      return emitLinesOutcome(runNativeFork(parsed, context, cacheRoot))
+    end
+    if parsed.subcommand == "outdated"
+      return emitLinesOutcome(runNativeOutdated(parsed, context))
+    end
+    if parsed.subcommand == "vendor"
+      return emitLinesOutcome(runNativeVendor(context, cacheRoot))
+    end
+    let outcome = executePackageCommand(arguments, context)
+    if outcome.exitCode == 0
+      match outcome.updatedManifestText
+        case Some(updatedText)
+          if not hostWriteTextFile(context.manifestPath, updatedText)
+            hostPrintError("error: failed to write " + context.manifestPath)
+            return 1
+          end
+        case None
+      end
+    end
+    for index in 0..listLength(outcome.stdoutLines)
+      printText(listGet(outcome.stdoutLines, index))
+    end
+    for index in 0..listLength(outcome.stderrLines)
+      hostPrintError(listGet(outcome.stderrLines, index))
+    end
+    return outcome.exitCode
+  end
+end

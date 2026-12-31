@@ -16,6 +16,7 @@ fn a_bad_certificate_fails_under_both_policies() {
     assert_eq!(status(CLASSICAL, STRICT), Err(ERR_HTTP_NO_POST_QUANTUM), "refused before any certificate arrives");
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls serial
 // @sace-calls open_count
 // @sace-calls start
@@ -38,6 +39,7 @@ fn answer_hello(policy: i64, answer: &[u8]) -> (Result<i64, i32>, Vec<u8>) {
     drop(sock);
     (finish(pending).map(|m| m.status), hello)
 }
+
 // @sace-calls answer_hello
 #[test]
 fn other_refusals_do_not_blame_the_key_exchange() {
@@ -53,6 +55,7 @@ fn other_refusals_do_not_blame_the_key_exchange() {
     }
     assert_eq!(open_count(), before);
 }
+
 // @sace-calls answer_hello
 #[test]
 fn a_strict_client_sends_no_classical_key_share() {

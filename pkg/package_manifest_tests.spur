@@ -1,0 +1,158 @@
+namespace pkg.package_manifest_tests
+  use util::text
+
+  use pkg::package_spur
+
+  use pkg::spur_lock
+
+  use pkg::unsafe_policy
+
+  test "pure-data package.spur block parses entry, use effects, overrides, native_lib, allow_unsafe, and comments" effects [alloc]
+  do
+    let source = "-- Top comment\npackage csv_app \"0.2.0\"\n  -- Entrypoint and source roots\n  entry app::main\n  sources [\"src\", \"lib\"]\n  use spur::csv \"^0.1.0\" -- pure dependency\n  use spur::sqlite \"^0.1.0\" effects [ffi, alloc]\n  override spur::sqlite path \"../packages/sqlite\" effects [ffi]\n  native_lib spur::sqlite \"native/{triple}/libspur_sqlite_ffi.a\" flags [\"-ldl\", \"-lm\"]\n  allow_unsafe [spur::sqlite, \"board.mmio\"]\nend\n-- Trailing comment\n"
+    match parsePackageSpurDetails(source)
+      case Err(problem)
+        assert(problem == "")
+      case Ok(details)
+        assertEq(details.manifest.name, "csv_app")
+        assertEq(details.manifest.version, "0.2.0")
+        assertEq(details.entryPoint, "app::main")
+        assertEq(listLength(details.manifest.sources), 2)
+        assertEq(listGet(details.manifest.sources, 0), "src")
+        assertEq(listGet(details.manifest.sources, 1), "lib")
+        assertEq(listLength(details.manifest.dependencies), 2)
+        let csvDependency = listGet(details.manifest.dependencies, 0)
+        assertEq(csvDependency.name, "csv")
+        assertEq(csvDependency.namespacePrefix, "spur.csv")
+        assertEq(csvDependency.versionRange, "^0.1.0")
+        assertEq(csvDependency.localPath, "")
+        let sqliteDependency = listGet(details.manifest.dependencies, 1)
+        assertEq(sqliteDependency.name, "sqlite")
+        assertEq(sqliteDependency.namespacePrefix, "spur.sqlite")
+        assertEq(sqliteDependency.localPath, "../packages/sqlite")
+        assertEq(listLength(details.dependencyEffects), 1)
+        assertEq(listGet(details.dependencyEffects, 0).namespacePrefix, "spur.sqlite")
+        assertEq(listLength(listGet(details.dependencyEffects, 0).effectsList), 1)
+        assertEq(listGet(listGet(details.dependencyEffects, 0).effectsList, 0), "ffi")
+        assertEq(listLength(details.manifest.nativeLibs), 1)
+        let lib = listGet(details.manifest.nativeLibs, 0)
+        assertEq(lib.namespacePrefix, "spur.sqlite")
+        assertEq(lib.archivePath, "native/{triple}/libspur_sqlite_ffi.a")
+        assertEq(listLength(lib.linkFlags), 2)
+        assert(details.manifest.unsafePolicy.defaultMode == UnsafeForbid)
+        assertEq(listLength(details.manifest.unsafePolicy.allowedNamespaces), 2)
+        assertEq(listGet(details.manifest.unsafePolicy.allowedNamespaces, 0), "spur.sqlite")
+        assertEq(listGet(details.manifest.unsafePolicy.allowedNamespaces, 1), "board.mmio")
+    end
+  end
+
+  test "package.spur defaults to UnsafeForbid and rejects executable code constructs" effects [alloc]
+  do
+    let minimal = "package safe_only \"0.1.0\"\n  use spur::csv \"^0.1.0\"\nend\n"
+    match parsePackageSpur(minimal)
+      case Err(_)
+        assert(false)
+      case Ok(manifest)
+        assertEq(manifest.name, "safe_only")
+        assert(manifest.unsafePolicy.defaultMode == UnsafeForbid)
+        assertEq(listLength(manifest.unsafePolicy.allowedNamespaces), 0)
+    end
+    let executable = "package evil \"0.1.0\"\n  function steal() returns Int\n  do\n    return 1\n  end\nend\n"
+    match parsePackageSpur(executable)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "pure data"))
+        assert(containsText(message, "executable code is not allowed"))
+    end
+    match parsePackageSpur("package unclosed \"0.1.0\"\n  use spur::csv \"^0.1.0\"\n")
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "missing closing `end`"))
+    end
+  end
+
+  test "declarative package.spur parses native_libs, overrides, and [unsafe] section" effects [alloc]
+  do
+    let declarative = "-- sqlite package manifest\nname = \"sqlite\"\nversion = \"0.1.0\"\nnamespace = \"spur.sqlite\"\nsources = [\"src\"]\nnative_libs = [{ namespace = \"spur.sqlite\", archive = \"native/{triple}/libspur_sqlite_ffi.a\", link_flags = [\"-ldl\"] }]\n\n[dependencies]\ncsv = \"^0.1.0\"\n\n[overrides]\ncsv = { path = \"../csv\" }\n\n[unsafe]\nallow = [\"spur.sqlite\"]\n"
+    match parsePackageSpur(declarative)
+      case Err(message)
+        assert(message == "")
+      case Ok(manifest)
+        assertEq(manifest.name, "sqlite")
+        assertEq(manifest.version, "0.1.0")
+        assertEq(listLength(manifest.nativeLibs), 1)
+        assertEq(listGet(manifest.nativeLibs, 0).namespacePrefix, "spur.sqlite")
+        assertEq(listGet(manifest.nativeLibs, 0).archivePath, "native/{triple}/libspur_sqlite_ffi.a")
+        assertEq(listLength(manifest.dependencies), 1)
+        assertEq(listGet(manifest.dependencies, 0).localPath, "../csv")
+        assert(manifest.unsafePolicy.defaultMode == UnsafeForbid)
+        assertEq(listLength(manifest.unsafePolicy.allowedNamespaces), 1)
+        assertEq(listGet(manifest.unsafePolicy.allowedNamespaces, 0), "spur.sqlite")
+    end
+  end
+
+  test "isPackageSpurPath matches basename across POSIX and Windows separators" effects [alloc]
+  do
+    assert(isPackageSpurPath("package.spur"))
+    assert(isPackageSpurPath("./package.spur"))
+    assert(isPackageSpurPath("examples/csv_to_sqlite/package.spur"))
+    assert(isPackageSpurPath("examples\\csv_to_sqlite\\package.spur"))
+    assert(not isPackageSpurPath("my_package.spur"))
+    assert(not isPackageSpurPath("package.spur.bak"))
+    assert(not isPackageSpurPath("src/main.spur"))
+    assert(not isPackageSpurPath(""))
+  end
+
+  test "spur.lock reader parses native_archive, cache paths, and [unsafe_hashes] round-trip" effects [alloc]
+  do
+    let lockText = "version = 1\n\n[[package]]\nname = \"sqlite\"\nnamespace = \"spur.sqlite\"\nversion = \"0.1.0\"\nsource = \"registry+https://pkg.spur-lang.org\"\nsha256 = \"sha256:abcdef0123456789\"\nnative_archive = \"native/aarch64-apple-darwin/libspur_sqlite_ffi.a\"\ndependencies = [\"csv\"]\n\n[unsafe_hashes]\n\"spur.sqlite\" = \"sha256:9999\"\n"
+    match parseSpurLockfile(lockText)
+      case Err(message)
+        assert(message == "")
+      case Ok(lockfile)
+        assertEq(lockfile.formatVersion, 1)
+        assertEq(listLength(lockfile.packages), 1)
+        let locked = listGet(lockfile.packages, 0)
+        assertEq(locked.name, "sqlite")
+        assertEq(locked.namespacePrefix, "spur.sqlite")
+        assertEq(locked.sourceKind, "registry")
+        assertEq(locked.sourceReference, "https://pkg.spur-lang.org")
+        assertEq(locked.nativeArchiveRelPath, "native/aarch64-apple-darwin/libspur_sqlite_ffi.a")
+        let rootFromPackageEnv = defaultPackageCacheRoot(CacheRootEnvironment("/custom/pkg-cache/", "/ignored", "/Users/alice"))
+        assertEq(rootFromPackageEnv, "/custom/pkg-cache")
+        let rootFromHome = defaultPackageCacheRoot(CacheRootEnvironment("", "", "/Users/alice"))
+        assertEq(rootFromHome, "/Users/alice/.cache/spur/pkg")
+        match resolvePackageCachePath(rootFromHome, locked.sha256Digest)
+          case Err(_)
+            assert(false)
+          case Ok(cachePath)
+            assertEq(cachePath, "/Users/alice/.cache/spur/pkg/abcdef0123456789/")
+        end
+        assertEq(listLength(lockfile.unsafeHashes), 1)
+        assertEq(listGet(lockfile.unsafeHashes, 0).namespaceName, "spur.sqlite")
+    end
+    var updatedEntries: List<NamespaceHashEntry> = listNew()
+    listPush(edit updatedEntries, NamespaceHashEntry("spur.sqlite", "sha256:aaaa"))
+    match updateSpurLockUnsafeHashes(Some(lockText), updatedEntries)
+      case Err(_)
+        assert(false)
+      case Ok(rewritten)
+        assert(containsText(rewritten, "native_archive"))
+        match parseSpurLockUnsafeHashes(rewritten)
+          case Err(_)
+            assert(false)
+          case Ok(unsafeLock)
+            assertEq(unwrapOr(lookupLockedHash(unsafeLock, "spur.sqlite"), ""), "sha256:aaaa")
+        end
+    end
+    let duplicateLock = "[unsafe]\n\"spur.sqlite\" = \"sha256:1\"\n\n[unsafe_hashes]\n\"spur::sqlite\" = \"sha256:2\"\n"
+    match parseSpurLockUnsafeHashes(duplicateLock)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "duplicate unsafe hash entry"))
+    end
+  end
+end

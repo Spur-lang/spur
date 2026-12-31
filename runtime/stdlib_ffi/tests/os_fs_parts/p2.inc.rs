@@ -37,6 +37,7 @@ fn metadata_mkdir_and_removal() {
     let tmpdir = with_out(|out| spur_std_fs_temp_dir(out)).ok().and_then(read_spur_str);
     assert_eq!(tmpdir.map(PathBuf::from), Some(std::env::temp_dir()));
 }
+
 // @sace-calls walk_sorted
 // @sace-calls spur_std_fs_walk_open
 // @sace-calls spur_std_fs_walk_len

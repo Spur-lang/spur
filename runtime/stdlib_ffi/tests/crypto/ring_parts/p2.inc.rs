@@ -27,6 +27,7 @@ fn compat_ed25519_rsa_pss_and_sha256_work_under_hybrid_preferred() {
     let digest = cr_read(|o| spur_std_crypto_compat_sha256(p, cr_bytes(b"abc"), o));
     assert_eq!(digest, Ok(cr_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")));
 }
+
 // @sace-calls spur_std_crypto_compat_p256_keygen
 // @sace-calls spur_std_crypto_compat_p256_public_key
 // @sace-calls spur_std_crypto_compat_p256_sign

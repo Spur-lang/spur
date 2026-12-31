@@ -30,6 +30,7 @@ unsafe extern "C" {
     /// Marks byte buffer `handle` secret: its final release zeroes it (invalid: no-op).
     safe fn spur_runtime_secret_scrub_bytes(handle: i64);
 }
+
 /// Copies the runtime view `(data, len)` out; `None` for an invalid handle (`data == 0`).
 fn copy_view(data: i64, len: i64) -> Option<Vec<u8>> {
     let addr = usize::try_from(data).ok().filter(|a| *a != 0)?;
@@ -41,16 +42,19 @@ fn copy_view(data: i64, len: i64) -> Option<Vec<u8>> {
     let view = unsafe { std::slice::from_raw_parts(ptr, len) };
     Some(view.to_vec())
 }
+
 /// The text of SPUR `String` handle `handle`; `None` if the handle is invalid or not UTF-8.
 #[must_use]
 pub fn read_spur_str(handle: i64) -> Option<String> {
     String::from_utf8(copy_view(spur_runtime_str_data(handle), spur_runtime_str_len(handle))?).ok()
 }
+
 /// The bytes of SPUR `Bytes` handle `handle`; `None` if the handle is invalid.
 #[must_use]
 pub fn read_spur_bytes(handle: i64) -> Option<Vec<u8>> {
     copy_view(spur_runtime_bytes_data(handle), spur_runtime_bytes_len(handle))
 }
+
 /// A new owned (non-interned) SPUR `String` holding `text`; `None` if the runtime refused it.
 #[must_use]
 pub fn make_spur_str(text: &str) -> Option<i64> {
@@ -60,6 +64,7 @@ pub fn make_spur_str(text: &str) -> Option<i64> {
     let handle = unsafe { spur_runtime_str_from_utf8_owned(text.as_ptr(), len) };
     (handle != 0).then_some(handle)
 }
+
 /// A new SPUR `Bytes` buffer holding a copy of `data`; `None` if the runtime refused it.
 #[must_use]
 pub fn make_spur_bytes(data: &[u8]) -> Option<i64> {
@@ -69,6 +74,7 @@ pub fn make_spur_bytes(data: &[u8]) -> Option<i64> {
     let handle = unsafe { spur_runtime_bytes_from_slice(data.as_ptr(), len) };
     (handle != 0).then_some(handle)
 }
+
 /// A new SPUR `Bytes` buffer for a `Secret<Bytes>` result: marked secret before SPUR code sees it,
 /// so its final release zeroes the runtime copy. Zeroizing the Rust-side `data` stays the
 /// caller's job.

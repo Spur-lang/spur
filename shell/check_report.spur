@@ -3,7 +3,9 @@ namespace shell.check_report
 
   use diag::render
 
-  use pkg::lockfile
+  use pkg::package_spur
+
+  use pkg::spur_lock
 
   use pkg::unsafe_audit
 
@@ -86,7 +88,32 @@ namespace shell.check_report
 
   private function isDependencySourcePath(path: String) returns Bool
   do
-    return startsWith(path, "deps/") or startsWith(path, "./deps/") or containsText(path, "/deps/") or startsWith(path, "vendor/") or startsWith(path, "./vendor/") or containsText(path, "/vendor/")
+    return startsWith(path, "deps/") or startsWith(path, "./deps/") or containsText(path, "/deps/") or startsWith(path, "vendor/") or startsWith(path, "./vendor/") or containsText(path, "/vendor/") or containsText(path, "/.cache/spur/pkg/") or containsText(path, "/spur/pkg/")
+  end
+
+  function hasWorkspacePolicyFile(files: List<SourceFile>) returns Bool
+  do
+    return isSome(findVirtualFileText(files, "package.spur")) or isSome(findVirtualFileText(files, "spur.toml")) or isSome(findVirtualFileText(files, "spur.lock"))
+  end
+
+  private function resolveWorkspaceUnsafePolicy(files: List<SourceFile>) returns Result<UnsafePolicy, String> effects [alloc]
+  do
+    match findVirtualFileText(files, "package.spur")
+      case Some(packageText)
+        return match parsePackageSpur(packageText)
+          case Ok(manifest)
+            Ok(manifest.unsafePolicy)
+          case Err(message)
+            Err(message)
+        end
+      case None
+    end
+    match findVirtualFileText(files, "spur.toml")
+      case Some(tomlText)
+        return parseSpurTomlUnsafePolicy(tomlText)
+      case None
+        return Ok(defaultUnsafePolicy())
+    end
   end
 
   private function sourceUnitsOf(paths: List<String>, sources: List<String>) returns List<SourceUnit> effects [alloc]
@@ -99,7 +126,9 @@ namespace shell.check_report
     end
     for index in 0..limit
       let path = listGet(paths, index)
-      listPush(edit units, SourceUnit(path, listGet(sources, index), isDependencySourcePath(path)))
+      if not pkg::package_spur::isPackageSpurPath(path)
+        listPush(edit units, SourceUnit(path, listGet(sources, index), isDependencySourcePath(path)))
+      end
     end
     return units
   end
@@ -124,23 +153,18 @@ namespace shell.check_report
     if command.writesLock and not command.showsAudit
       return AuditExecutionResult(shellLine("--write-lock requires --audit", 2), None)
     end
-    let policy = match findVirtualFileText(files, "spur.toml")
-      case None
-        defaultUnsafePolicy()
-      case Some(tomlText)
-        match parseSpurTomlUnsafePolicy(tomlText)
-          case Ok(parsed)
-            parsed
-          case Err(message)
-            return AuditExecutionResult(shellLine(message, 1), None)
-        end
+    let policy = match resolveWorkspaceUnsafePolicy(files)
+      case Ok(parsed)
+        parsed
+      case Err(message)
+        return AuditExecutionResult(shellLine(message, 1), None)
     end
     let existingLockText = findVirtualFileText(files, "spur.lock")
     let lockfile = match existingLockText
       case None
         emptyUnsafeLockfile()
       case Some(lockText)
-        match pkg::lockfile::parseSpurLockUnsafeHashes(lockText)
+        match pkg::spur_lock::parseSpurLockUnsafeHashes(lockText)
           case Ok(parsed)
             parsed
           case Err(message)
@@ -158,8 +182,8 @@ namespace shell.check_report
       var workspaceUnits: List<SourceUnit> = listNew()
       for fileIndex in 0..listLength(files)
         let candidate = listGet(files, fileIndex)
-        if endsWith(candidate.name, ".spur")
-          listPush(edit workspaceUnits, SourceUnit(candidate.name, candidate.text, startsWith(candidate.name, "deps/")))
+        if endsWith(candidate.name, ".spur") and not pkg::package_spur::isPackageSpurPath(candidate.name)
+          listPush(edit workspaceUnits, SourceUnit(candidate.name, candidate.text, isDependencySourcePath(candidate.name)))
         end
       end
       let omittedSiblings = omittedSameNamespaceFiles(units, workspaceUnits, lockfile)
@@ -168,7 +192,7 @@ namespace shell.check_report
         return AuditExecutionResult(shellLine(message, 1), None)
       end
       let entries = lockEntriesFromAudit(report)
-      let lockText = match updateSpurLockfileUnsafeHashes(existingLockText, entries)
+      let lockText = match pkg::spur_lock::updateSpurLockUnsafeHashes(existingLockText, entries)
         case Ok(rendered)
           rendered
         case Err(message)
@@ -196,13 +220,10 @@ namespace shell.check_report
   ) returns Option<ShellOutcome>
     effects [alloc]
   do
-    let tomlText = match findVirtualFileText(files, "spur.toml")
-      case None
-        return None
-      case Some(found)
-        found
+    if not hasWorkspacePolicyFile(files)
+      return None
     end
-    let policy = match parseSpurTomlUnsafePolicy(tomlText)
+    let policy = match resolveWorkspaceUnsafePolicy(files)
       case Ok(parsed)
         parsed
       case Err(message)
@@ -212,7 +233,7 @@ namespace shell.check_report
       case None
         emptyUnsafeLockfile()
       case Some(lockText)
-        match pkg::lockfile::parseSpurLockUnsafeHashes(lockText)
+        match pkg::spur_lock::parseSpurLockUnsafeHashes(lockText)
           case Ok(parsed)
             parsed
           case Err(message)
@@ -234,7 +255,7 @@ namespace shell.check_report
   function enforceVirtualPolicyForCommand(command: ShellCommand, files: List<SourceFile>) returns Option<ShellOutcome>
     effects [alloc]
   do
-    if isNone(findVirtualFileText(files, "spur.toml")) or listLength(command.inputPaths) == 0
+    if not hasWorkspacePolicyFile(files) or listLength(command.inputPaths) == 0
       return None
     end
     if command.kind == CommandCheck

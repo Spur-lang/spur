@@ -3,6 +3,7 @@
 fn with_ring<R>(ring: i64, f: impl FnOnce(&mut KeyRingState) -> Res<R>) -> Res<R> {
     RINGS.with_mut(ring, f).unwrap_or(Err(ERR_INVALID_HANDLE))
 }
+
 // @sace-calls random_vec
 // @sace-calls new
 // @sace-calls insert
@@ -20,6 +21,7 @@ pub extern "C" fn spur_std_crypto_keyring_new(policy: i64, aead_alg: i64, out: O
     });
     ffi_helpers::deliver_int(out, res)
 }
+
 // @sace-calls random_vec
 // @sace-calls with_ring
 // @sace-calls rotate
@@ -30,6 +32,7 @@ pub extern "C" fn spur_std_crypto_keyring_rotate(ring: i64, out: Option<&mut i64
     let res = random_vec(KEY_LEN).and_then(|key| with_ring(ring, |r| r.rotate(key))).and_then(|id| i64::try_from(id).map_err(|_| ERR_LIMIT));
     ffi_helpers::deliver_int(out, res)
 }
+
 // @sace-calls with_ring
 // @sace-calls retire
 // @sace-calls crypto_status
@@ -38,6 +41,7 @@ pub extern "C" fn spur_std_crypto_keyring_rotate(ring: i64, out: Option<&mut i64
 pub extern "C" fn spur_std_crypto_keyring_retire(ring: i64, key_id: u64) -> i32 {
     ffi_helpers::status(with_ring(ring, |r| r.retire(key_id)))
 }
+
 // @sace-calls with_ring
 // @sace-calls revoke
 // @sace-calls crypto_status
@@ -46,6 +50,7 @@ pub extern "C" fn spur_std_crypto_keyring_retire(ring: i64, key_id: u64) -> i32 
 pub extern "C" fn spur_std_crypto_keyring_revoke(ring: i64, key_id: u64) -> i32 {
     ffi_helpers::status(with_ring(ring, |r| r.revoke(key_id)))
 }
+
 // @sace-calls with_ring
 // @sace-calls active_id
 // @sace-calls deliver_int
@@ -54,6 +59,7 @@ pub extern "C" fn spur_std_crypto_keyring_revoke(ring: i64, key_id: u64) -> i32 
 pub extern "C" fn spur_std_crypto_keyring_active_id(ring: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_int(out, with_ring(ring, |r| r.active_id()).and_then(|id| i64::try_from(id).map_err(|_| ERR_LIMIT)))
 }
+
 // @sace-calls with_ring
 // @sace-calls status_of
 // @sace-calls status_code
@@ -63,6 +69,7 @@ pub extern "C" fn spur_std_crypto_keyring_active_id(ring: i64, out: Option<&mut 
 pub extern "C" fn spur_std_crypto_keyring_key_status(ring: i64, key_id: u64) -> i64 {
     with_ring(ring, |r| Ok(r.status_of(key_id).map_or(-1, KeyStatus::status_code))).unwrap_or(-1)
 }
+
 // @sace-calls take_nonce
 // @sace-calls bytes_arg
 // @sace-calls with_ring
@@ -79,6 +86,7 @@ pub extern "C" fn spur_std_crypto_keyring_seal(ring: i64, nonce: i64, plaintext:
     });
     ffi_helpers::deliver_bytes(out, res)
 }
+
 // @sace-calls bytes_arg
 // @sace-calls with_ring
 // @sace-calls open_sealed

@@ -1,0 +1,65 @@
+namespace shell.native_entry
+  use util::text
+
+  use shell::standard_library
+
+  -- Offline exec dispatch from `spur pkg` to the standalone `spur-pkg` helper binary,
+  -- keeping all HTTP, registry, and package-fetch code out of the `spur` compiler.
+  private function resolvePackageToolPath(executablePath: String) returns String effects [alloc, ffi]
+  do
+    let explicitPath = environmentText("SPUR_PKG_BIN")
+    if explicitPath != ""
+      return explicitPath
+    end
+    if executablePath != ""
+      let siblingTool = joinPath(parentFolder(executablePath), "../libexec/spur-pkg")
+      if nativeFileStamp(asStrSlice(siblingTool)) != 0
+        return siblingTool
+      end
+    end
+    let homeFolder = environmentText("HOME")
+    if homeFolder != ""
+      return joinPath(homeFolder, ".spur/libexec/spur-pkg")
+    end
+    return ""
+  end
+
+  private function trimPackageToolNewline(text: String) returns String effects [alloc]
+  do
+    let length = stringLength(text)
+    if length > 0 and byteAt(text, length - 1) == 10
+      return stringSlice(text, 0, length - 1)
+    end
+    return text
+  end
+
+  function nativeDispatchPackageTool(arguments: List<String>, executablePath: String) returns Int effects [alloc, ffi, io]
+  do
+    let toolPath = resolvePackageToolPath(executablePath)
+    if toolPath == "" or nativeFileStamp(asStrSlice(toolPath)) == 0
+      let missingMessage = "spur-pkg helper not found at ~/.spur/libexec/spur-pkg (set SPUR_PKG_BIN or install spur-pkg)"
+      nativeErrorLine(asStrSlice(missingMessage))
+      return 127
+    end
+    var commandWords: List<String> = listNew()
+    listPush(edit commandWords, toolPath)
+    for index in 0..listLength(arguments)
+      listPush(edit commandWords, listGet(arguments, index))
+    end
+    let results = runHostCommands(oneCommand(commandWords), 0)
+    if listLength(results) == 0
+      let launchMessage = "failed to execute " + toolPath
+      nativeErrorLine(asStrSlice(launchMessage))
+      return 1
+    end
+    let outcome = listGet(results, 0)
+    if outcome.output.standardOutput != ""
+      printText(trimPackageToolNewline(outcome.output.standardOutput))
+    end
+    if outcome.output.standardError != ""
+      let errorText = trimPackageToolNewline(outcome.output.standardError)
+      nativeErrorLine(asStrSlice(errorText))
+    end
+    return unwrapOr(outcome.exitCode, 1)
+  end
+end

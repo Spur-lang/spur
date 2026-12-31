@@ -1,7 +1,9 @@
 /// AES-GCM records per key before rekeying (RFC 8446 section 5.5 / `rustls` defaults).
 const GCM_CONFIDENTIALITY_LIMIT: u64 = 1 << 24;
+
 static HKDF_SHA256: HkdfUsingHmac<'static> = HkdfUsingHmac(&tls_hash::HMAC_SHA256);
 static HKDF_SHA384: HkdfUsingHmac<'static> = HkdfUsingHmac(&tls_hash::HMAC_SHA384);
+
 /// `TLS13_AES_256_GCM_SHA384`.
 pub static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
@@ -13,6 +15,7 @@ pub static TLS13_AES_256_GCM_SHA384: Tls13CipherSuite = Tls13CipherSuite {
     aead_alg: &tls_aead::AES_256_GCM,
     quic: None,
 };
+
 /// `TLS13_CHACHA20_POLY1305_SHA256`.
 pub static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
@@ -24,6 +27,7 @@ pub static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     aead_alg: &tls_aead::CHACHA20_POLY1305,
     quic: None,
 };
+
 /// `TLS13_AES_128_GCM_SHA256`.
 pub static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     common: CipherSuiteCommon {
@@ -35,15 +39,19 @@ pub static TLS13_AES_128_GCM_SHA256: Tls13CipherSuite = Tls13CipherSuite {
     aead_alg: &tls_aead::AES_128_GCM,
     quic: None,
 };
+
 /// The operating-system CSPRNG (`getrandom`).
 #[derive(Debug)]
 pub struct SpurRandom;
+
 static SPUR_RANDOM: SpurRandom = SpurRandom;
+
 impl SecureRandom for SpurRandom {
     fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
         crate::crypto::provider::CryptoProvider::fill_random(crate::crypto::provider::provider(), buf).map_err(|_| GetRandomFailed)
     }
 }
+
 /// Which key-exchange groups a connection may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsPolicy {
@@ -54,6 +62,7 @@ pub enum TlsPolicy {
     /// `X25519` only (FFI code `2`; servers only, for interoperability tests).
     ClassicalOnly,
 }
+
 impl TlsPolicy {
     /// The policy for FFI code `code` (`allow_classical`: whether code `2` is accepted).
     #[must_use]
@@ -86,6 +95,7 @@ impl TlsPolicy {
         }
     }
 }
+
 // @sace-calls kx_groups
 /// SPUR's crypto provider for `policy`.
 #[must_use]
@@ -102,6 +112,7 @@ pub fn spur_crypto_provider(policy: TlsPolicy) -> CryptoProvider {
         key_provider: &tls_sign::KEY_PROVIDER,
     }
 }
+
 /// Every certificate in a PEM bundle; `ERR_INVALID_ARG` for a malformed or empty bundle.
 fn tls_pem_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, i32> {
     let certs = rustls_pemfile::certs(&mut pem.as_bytes()).collect::<Result<Vec<_>, _>>().map_err(|_| ERR_INVALID_ARG)?;

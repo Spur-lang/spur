@@ -4,6 +4,7 @@
 pub extern "C" fn spur_std_crypto_keyring_close(ring: i64) -> i32 {
     ffi_helpers::status(RINGS.remove(ring).map(drop).ok_or(ERR_INVALID_HANDLE))
 }
+
 // @sace-calls ring_count
 /// The number of open key rings.
 #[unsafe(no_mangle)]

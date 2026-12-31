@@ -5,17 +5,11 @@
 //! `slh-dsa`, `blake3`, `aes-gcm`). No AWS-LC, no OpenSSL, no C crypto.
 
 pub mod asym;
-
 pub mod compat;
-
 pub mod envelope;
-
 pub mod keyring;
-
 pub mod pq;
-
 pub mod prim;
-
 pub mod provider;
 
 use crate::handles::{ERR_INVALID_ARG, ERR_LIMIT, ERR_NOT_FOUND, ERR_PERMISSION};

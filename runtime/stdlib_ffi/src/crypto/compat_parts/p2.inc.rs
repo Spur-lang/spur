@@ -8,6 +8,7 @@ pub extern "C" fn spur_std_crypto_compat_p256_public_key(policy: i64, secret: i6
     let res = compat_allowed(policy).and_then(|()| Ok(p256_key(&secret_arg(secret)?)?.public_key().to_sec1_bytes().to_vec()));
     ffi_helpers::deliver_bytes(out, res)
 }
+
 // @sace-calls compat_allowed
 // @sace-calls secret_arg
 // @sace-calls bytes_arg
@@ -22,11 +23,13 @@ pub extern "C" fn spur_std_crypto_compat_p256_sign(policy: i64, secret: i64, mes
     });
     ffi_helpers::deliver_bytes(out, res)
 }
+
 /// ECDSA-P256-SHA256 verification of a parsed `p256` signature against SEC1 `public`.
 fn p256_verify_sig(public: &[u8], message: &[u8], sig: &p256::ecdsa::Signature) -> Res<()> {
     let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(public).map_err(|_| ERR_INVALID_KEY)?;
     key.verify(message, sig).map_err(|_| ERR_CRYPTO)
 }
+
 // @sace-calls p256_verify_sig
 /// ECDSA-P256-SHA256 verification of a 64-byte `r || s` signature.
 ///
@@ -37,6 +40,7 @@ pub fn p256_verify(public: &[u8], message: &[u8], signature: &[u8]) -> Res<()> {
     let sig = p256::ecdsa::Signature::from_slice(signature).map_err(|_| ERR_CRYPTO)?;
     p256_verify_sig(public, message, &sig)
 }
+
 // @sace-calls p256_verify_sig
 /// ECDSA-P256-SHA256 verification of a DER-encoded signature (for TLS X.509 / `CertificateVerify`).
 ///
@@ -47,6 +51,7 @@ pub(crate) fn p256_verify_der(public: &[u8], message: &[u8], signature_der: &[u8
     let sig = p256::ecdsa::Signature::from_der(signature_der).map_err(|_| ERR_CRYPTO)?;
     p256_verify_sig(public, message, &sig)
 }
+
 /// ECDSA-P384-SHA384 verification of a DER-encoded signature against SEC1 `public` (for TLS X.509 /
 /// `CertificateVerify`).
 ///
@@ -58,6 +63,7 @@ pub(crate) fn p384_verify_der(public: &[u8], message: &[u8], signature_der: &[u8
     let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(public).map_err(|_| ERR_INVALID_KEY)?;
     key.verify(message, &sig).map_err(|_| ERR_CRYPTO)
 }
+
 // @sace-calls compat_allowed
 // @sace-calls bytes_arg
 // @sace-calls p256_verify
@@ -67,6 +73,7 @@ pub(crate) fn p384_verify_der(public: &[u8], message: &[u8], signature_der: &[u8
 pub extern "C" fn spur_std_crypto_compat_p256_verify(policy: i64, public: i64, message: i64, signature: i64) -> i32 {
     ffi_helpers::status(compat_allowed(policy).and_then(|()| p256_verify(&bytes_arg(public)?, &bytes_arg(message)?, &bytes_arg(signature)?)))
 }
+
 // @sace-calls compat_allowed
 // @sace-calls secret_arg
 // @sace-calls p256_key
@@ -82,6 +89,7 @@ pub extern "C" fn spur_std_crypto_compat_p256_ecdh(policy: i64, secret: i64, pee
     });
     ffi_helpers::deliver_secret(out, res)
 }
+
 /// Checks that an RSA public key meets [`MIN_RSA_BITS`].
 fn rsa_check_bits(key: rsa::PublicKey) -> Res<rsa::PublicKey> {
     if key.size().saturating_mul(8) < MIN_RSA_BITS {
@@ -89,11 +97,13 @@ fn rsa_check_bits(key: rsa::PublicKey) -> Res<rsa::PublicKey> {
     }
     Ok(key)
 }
+
 // @sace-calls rsa_check_bits
 /// Decodes a PKCS#1 `RSAPublicKey` with a modulus of at least [`MIN_RSA_BITS`].
 pub(crate) fn rsa_decode_pkcs1(der: &[u8]) -> Res<rsa::PublicKey> {
     rsa_check_bits(rsa::PublicKey::from_pkcs1_der(der).map_err(|_| ERR_INVALID_KEY)?)
 }
+
 /// Verifies an RSA-PSS signature under hash `D` (salt length = hash length).
 pub(crate) fn rsa_pss_verify_key<D>(key: rsa::PublicKey, message: &[u8], signature: &[u8]) -> Res<()>
 where

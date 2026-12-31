@@ -23,6 +23,7 @@ fn client_gather(
         custom_ca_pem: read_spur_str(custom_ca_pem).ok_or(ERR_INVALID_ARG)?,
     })
 }
+
 // @sace-calls client_gather
 // @sace-calls client_perform
 /// Performs one request and writes the response message handle to `out`.
@@ -46,13 +47,16 @@ pub extern "C" fn spur_std_http_request(
         Err(code) => code,
     }
 }
+
 /// Requests running on background threads.
 static PENDING: HandleTable<JoinHandle<Result<HttpMessage, i32>>> = HandleTable::new();
+
 /// Live pending requests.
 #[must_use]
 pub fn pending_count() -> i64 {
     PENDING.live_count()
 }
+
 // @sace-calls client_gather
 // @sace-calls client_validate
 // @sace-calls client_perform
@@ -81,6 +85,7 @@ pub extern "C" fn spur_std_http_request_start(
     let Ok(job) = thread::Builder::new().name("spur-http-request".into()).spawn(move || client_perform(&req)) else { return ERR_IO };
     PENDING.insert_out(job, slot)
 }
+
 /// Waits for a pending request and writes its response message handle to `out`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_http_request_finish(pending: i64, out: Option<&mut i64>) -> i32 {

@@ -19,6 +19,7 @@ fn run_capture_is_deadlock_free_under_full_pipes() {
     assert_eq!(spur_std_proc_open_count(), base);
     assert_no_children();
 }
+
 #[test]
 fn run_capture_timeout_kills_and_reaps_fast() {
     let _guard = serial();
@@ -30,6 +31,7 @@ fn run_capture_timeout_kills_and_reaps_fast() {
     assert_eq!(spur_std_proc_open_count(), base);
     assert_no_children();
 }
+
 #[test]
 fn run_capture_caps_output_and_reports_exit_codes() {
     let _guard = serial();
@@ -50,6 +52,7 @@ fn run_capture_caps_output_and_reports_exit_codes() {
     assert_eq!(spur_std_proc_open_count(), base);
     assert_no_children();
 }
+
 #[test]
 fn child_lifecycle_never_leaks_zombies() {
     let _guard = serial();

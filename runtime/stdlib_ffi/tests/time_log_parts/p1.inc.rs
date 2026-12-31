@@ -16,6 +16,7 @@ fn monotonic_clock_never_goes_backwards_across_threads() {
         assert!(worker.join().is_ok());
     }
 }
+
 #[test]
 fn sleep_waits_at_least_the_requested_time_and_clamps_non_positive() {
     let t0 = spur_std_time_monotonic_ns();
@@ -26,6 +27,7 @@ fn sleep_waits_at_least_the_requested_time_and_clamps_non_positive() {
     assert_eq!(spur_std_time_sleep_ms(15), 0);
     assert!(spur_std_time_monotonic_ns() - t1 >= 15_000_000);
 }
+
 #[test]
 fn unix_ms_tracks_the_wall_clock() {
     let a = spur_std_time_unix_ms();
@@ -34,16 +36,19 @@ fn unix_ms_tracks_the_wall_clock() {
     assert!(a < 4_102_444_800_000, "before 2100-01-01: {a}");
     assert!(b >= a && b - a < 5_000);
 }
+
 /// Writes `line` through the C ABI exactly as SPUR passes a `StrSlice`.
 fn write_view(level: i64, line: &[u8]) -> i64 {
     let len = i64::try_from(line.len()).unwrap_or(-1);
     // SAFETY: `line` is a live buffer of exactly `len` bytes for the whole call.
     unsafe { spur_std_log_write(level, line.as_ptr(), len) }
 }
+
 /// The captured text, read back byte by byte as `stdlib::log::captureTake` does.
 fn captured_bytes() -> Vec<u8> {
     (0..spur_std_log_captured_len()).filter_map(|i| u8::try_from(spur_std_log_captured_byte(i)).ok()).collect()
 }
+
 // @sace-calls write_view
 // @sace-calls captured_bytes
 #[test]
@@ -69,6 +74,7 @@ fn captured_lines_are_exact_and_per_thread() {
     assert_eq!(write_view(4, b"after capture: stderr"), 0);
     assert_eq!(take_captured_text(), "");
 }
+
 const SECRET_STRING_USER: &str = "function leak(s: Secret<String>) returns Unit effects [log, alloc]\ndo\n  let fs: List<stdlib::log::LogField> = listNew()\n  stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Info, false), s, fs)\nend\n";
 const SECRET_INT_USER: &str = "function leakInt(k: Secret<Int>) returns Unit effects [log, alloc]\ndo\n  let fs: List<stdlib::log::LogField> = listNew()\n  stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Warn, true), k, fs)\nend\n";
 const SECRET_FIELD_USER: &str = "function leakField(s: Secret<String>) returns Unit effects [log, alloc]\ndo\n  var fs: List<stdlib::log::LogField> = listNew()\n  listPush(fs, stdlib::log::field(\"token\", s))\n  stdlib::log::info(stdlib::log::loggerNew(stdlib::log::Info, false), \"login\", fs)\nend\n";

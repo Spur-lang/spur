@@ -1,9 +1,12 @@
 /// The `DigestInfo` DER prefix of SHA-256 (RFC 8017 section 9.2, note 1).
 const DIGEST_INFO_SHA256: &[u8] = &[0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+
 /// The `DigestInfo` DER prefix of SHA-384.
 const DIGEST_INFO_SHA384: &[u8] = &[0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30];
+
 /// The `DigestInfo` DER prefix of SHA-512.
 const DIGEST_INFO_SHA512: &[u8] = &[0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40];
+
 /// A SHA-2 variant used by an RSA signature algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaKind {
@@ -14,6 +17,7 @@ pub enum ShaKind {
     /// SHA-512.
     Sha512,
 }
+
 impl ShaKind {
     /// The digest of `message` and its `DigestInfo` prefix.
     fn digest_info(self, message: &[u8]) -> (&'static [u8], Vec<u8>) {
@@ -24,9 +28,11 @@ impl ShaKind {
         }
     }
 }
+
 /// Ed25519 (RFC 8032) with strict verification (no small-order keys, canonical `S`).
 #[derive(Debug)]
 pub struct Ed25519Verify;
+
 impl SignatureVerificationAlgorithm for Ed25519Verify {
     // @sace-calls ed25519_verify
     fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
@@ -41,9 +47,11 @@ impl SignatureVerificationAlgorithm for Ed25519Verify {
         alg_id::ED25519
     }
 }
+
 /// ECDSA over P-256 with SHA-256 and a DER-encoded signature.
 #[derive(Debug)]
 pub struct EcdsaP256Verify;
+
 impl SignatureVerificationAlgorithm for EcdsaP256Verify {
     // @sace-calls p256_verify_der
     fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
@@ -58,9 +66,11 @@ impl SignatureVerificationAlgorithm for EcdsaP256Verify {
         alg_id::ECDSA_SHA256
     }
 }
+
 /// ECDSA over P-384 with SHA-384 and a DER-encoded signature.
 #[derive(Debug)]
 pub struct EcdsaP384Verify;
+
 impl SignatureVerificationAlgorithm for EcdsaP384Verify {
     // @sace-calls p384_verify_der
     fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
@@ -75,6 +85,7 @@ impl SignatureVerificationAlgorithm for EcdsaP384Verify {
         alg_id::ECDSA_SHA384
     }
 }
+
 /// RSASSA-PKCS1-v1_5 verification (RFC 8017 section 8.2.2).
 fn rsa_pkcs1_check(key: &rsa::PublicKey, prefix: &[u8], digest: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
     use rsa::traits::PublicKeyParts;
@@ -102,6 +113,7 @@ fn rsa_pkcs1_check(key: &rsa::PublicKey, prefix: &[u8], digest: &[u8], signature
         Err(InvalidSignature)
     }
 }
+
 /// RSA PKCS#1 v1.5 with a SHA-2 digest.
 #[derive(Debug)]
 pub struct RsaPkcs1Verify(pub ShaKind);

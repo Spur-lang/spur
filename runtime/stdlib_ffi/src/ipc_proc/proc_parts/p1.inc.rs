@@ -1,20 +1,24 @@
 /// Most arguments one argv buffer accepts.
 pub const PROC_MAX_ARGS: usize = 1 << 16;
+
 /// A child process and its exit code once reaped.
 pub(crate) struct ProcChild {
     child: Child,
     code: Option<i64>,
 }
+
 /// The SPUR exit code of `status`: the exit status, or `128 + signal` on Unix, `-1` if unknown.
 #[cfg(unix)]
 fn proc_exit_code(status: ExitStatus) -> i64 {
     status.code().map_or_else(|| status.signal().map_or(-1, |sig| 128 + i64::from(sig)), i64::from)
 }
+
 /// The SPUR exit code of `status` on non-Unix platforms (`-1` if unknown).
 #[cfg(not(unix))]
 fn proc_exit_code(status: ExitStatus) -> i64 {
     status.code().map_or(-1, i64::from)
 }
+
 impl ProcChild {
     /// Wraps a freshly spawned child.
     pub(crate) const fn new(child: Child) -> Self {
@@ -51,6 +55,7 @@ impl ProcChild {
         Ok(code)
     }
 }
+
 impl Drop for ProcChild {
     // @sace-calls kill_reap
     /// Never leaves a zombie: kill and reap whatever still runs.
@@ -58,28 +63,34 @@ impl Drop for ProcChild {
         let _ = self.kill_reap();
     }
 }
+
 static CHILDREN: HandleTable<Arc<Mutex<ProcChild>>> = HandleTable::new();
 static ARGS: ListTable<String> = ListTable::new(PROC_MAX_ARGS);
+
 /// The child behind `entry`, recovering from a poisoned lock (the state stays consistent).
 fn proc_lock(entry: &Mutex<ProcChild>) -> MutexGuard<'_, ProcChild> {
     entry.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
 /// A new, empty argv buffer; `0` once every handle has been handed out.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_proc_args_new() -> i64 {
     ARGS.create()
 }
+
 /// Appends the SPUR `String` `arg` (no NUL bytes) to argv buffer `args`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_proc_args_push(args: i64, arg: i64) -> i32 {
     let Some(arg) = read_spur_str(arg).filter(|a| !a.contains('\0')) else { return ERR_INVALID_ARG };
     ARGS.push(args, arg)
 }
+
 /// Frees argv buffer `args`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_proc_args_free(args: i64) -> i32 {
     ARGS.free(args)
 }
+
 // @sace-calls read_name
 /// A `Command` for the SPUR `String` `program` with the arguments of argv buffer `args` (`0`: none).
 pub(crate) fn proc_command(program: i64, args: i64) -> Result<Command, i32> {
@@ -89,6 +100,7 @@ pub(crate) fn proc_command(program: i64, args: i64) -> Result<Command, i32> {
     cmd.args(words);
     Ok(cmd)
 }
+
 // @sace-calls proc_command
 // @sace-calls new
 // @sace-calls io_status

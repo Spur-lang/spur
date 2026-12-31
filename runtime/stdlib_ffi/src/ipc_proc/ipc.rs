@@ -63,46 +63,55 @@ mod imp {
 pub extern "C" fn spur_std_ipc_unix_bind(path: i64, out: Option<&mut i64>) -> i32 {
     imp::unix_bind(path, out)
 }
+
 /// Accepts one connection, waiting at most `timeout_ms` (`<= 0`: until one arrives).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_accept(listener: i64, timeout_ms: i64, out: Option<&mut i64>) -> i32 {
     imp::unix_accept(listener, timeout_ms, out)
 }
+
 /// Closes a listener; its socket file disappears once no `accept` is still using it.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_listener_close(listener: i64) -> i32 {
     imp::unix_listener_close(listener)
 }
+
 /// Connects to the listener at the SPUR `String` `path`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_connect(path: i64, out: Option<&mut i64>) -> i32 {
     imp::unix_connect(path, out)
 }
+
 /// Sets the read and write timeouts of a stream (`<= 0`: block forever).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_set_timeout(stream: i64, read_ms: i64, write_ms: i64) -> i32 {
     imp::unix_set_timeout(stream, read_ms, write_ms)
 }
+
 /// Reads at most `max_bytes` into a fresh SPUR `Bytes` (empty at end of stream).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_read(stream: i64, max_bytes: i64, out: Option<&mut i64>) -> i32 {
     imp::unix_read(stream, max_bytes, out)
 }
+
 /// Writes every byte of the SPUR `Bytes` `data`, storing the written count in `out_written`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_write(stream: i64, data: i64, out_written: Option<&mut i64>) -> i32 {
     imp::unix_write(stream, data, out_written)
 }
+
 /// Half-closes a stream (`Shutdown::Write`): the peer reads end of stream, replies still flow.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_shutdown_write(stream: i64) -> i32 {
     imp::unix_shutdown_write(stream)
 }
+
 /// Closes a stream, shutting down both directions first to wake blocked readers.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_unix_stream_close(stream: i64) -> i32 {
     imp::unix_stream_close(stream)
 }
+
 /// Live `UnixListener` plus `UnixStream` handles (for zero-leak assertions).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_ipc_open_count() -> i64 {

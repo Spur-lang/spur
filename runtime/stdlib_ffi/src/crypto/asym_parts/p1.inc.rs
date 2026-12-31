@@ -6,6 +6,7 @@
 pub extern "C" fn spur_std_crypto_kem_keygen(alg: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_secret(out, Kem::from_id(alg).and_then(|alg| random_vec(kem_secret_len(alg))))
 }
+
 // @sace-calls secret_arg
 // @sace-calls kem_public_key
 // @sace-calls deliver_bytes
@@ -14,6 +15,7 @@ pub extern "C" fn spur_std_crypto_kem_keygen(alg: i64, out: Option<&mut i64>) ->
 pub extern "C" fn spur_std_crypto_kem_public_key(alg: i64, secret: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_bytes(out, Kem::from_id(alg).and_then(|alg| provider().kem_public_key(alg, &secret_arg(secret)?)))
 }
+
 // @sace-calls kem_coins_len
 // @sace-calls random_vec
 // @sace-calls deliver_secret
@@ -22,6 +24,7 @@ pub extern "C" fn spur_std_crypto_kem_public_key(alg: i64, secret: i64, out: Opt
 pub extern "C" fn spur_std_crypto_kem_coins(alg: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_secret(out, Kem::from_id(alg).and_then(|alg| random_vec(kem_coins_len(alg))))
 }
+
 // @sace-calls secret_arg
 // @sace-calls bytes_arg
 // @sace-calls kem_encapsulate
@@ -31,6 +34,7 @@ fn encapsulate(alg: i64, public: i64, coins: i64) -> Res<(Vec<u8>, Zeroizing<Vec
     let coins = secret_arg(coins)?;
     provider().kem_encapsulate(alg, &bytes_arg(public)?, &coins)
 }
+
 // @sace-calls encapsulate
 // @sace-calls deliver_bytes
 /// The KEM ciphertext for `coins` encapsulated to `public`.
@@ -38,6 +42,7 @@ fn encapsulate(alg: i64, public: i64, coins: i64) -> Res<(Vec<u8>, Zeroizing<Vec
 pub extern "C" fn spur_std_crypto_kem_encap_ciphertext(alg: i64, public: i64, coins: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_bytes(out, encapsulate(alg, public, coins).map(|(ct, _)| ct))
 }
+
 // @sace-calls encapsulate
 // @sace-calls deliver_secret
 /// The shared secret for `coins` encapsulated to `public`.
@@ -45,6 +50,7 @@ pub extern "C" fn spur_std_crypto_kem_encap_ciphertext(alg: i64, public: i64, co
 pub extern "C" fn spur_std_crypto_kem_encap_secret(alg: i64, public: i64, coins: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_secret(out, encapsulate(alg, public, coins).map(|(_, ss)| ss))
 }
+
 // @sace-calls secret_arg
 // @sace-calls bytes_arg
 // @sace-calls kem_decapsulate
@@ -58,6 +64,7 @@ pub extern "C" fn spur_std_crypto_kem_decapsulate(alg: i64, secret: i64, ciphert
     });
     ffi_helpers::deliver_secret(out, res)
 }
+
 // @sace-calls sig_seed_len
 // @sace-calls random_vec
 // @sace-calls sig_secret_from_seed
@@ -71,6 +78,7 @@ pub extern "C" fn spur_std_crypto_sig_keygen(alg: i64, out: Option<&mut i64>) ->
     });
     ffi_helpers::deliver_secret(out, res)
 }
+
 // @sace-calls secret_arg
 // @sace-calls sig_public_key
 // @sace-calls deliver_bytes
@@ -79,6 +87,7 @@ pub extern "C" fn spur_std_crypto_sig_keygen(alg: i64, out: Option<&mut i64>) ->
 pub extern "C" fn spur_std_crypto_sig_public_key(alg: i64, secret: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_bytes(out, Sig::from_id(alg).and_then(|alg| provider().sig_public_key(alg, &secret_arg(secret)?)))
 }
+
 // @sace-calls random_vec
 // @sace-calls signed_transcript
 // @sace-calls sign

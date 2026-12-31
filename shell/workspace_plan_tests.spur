@@ -1,0 +1,128 @@
+namespace shell.workspace_plan_tests
+  use types::mir
+
+  use types::span
+
+  use shell::cli_args
+
+  use shell::workspace_plan
+
+  use util::text
+
+  private function samplePackageManifest() returns String effects [alloc]
+  do
+    var text = "[package]\n"
+    text = text + "name = \"csv_to_sqlite\"\n"
+    text = text + "entry = \"app::main\"\n"
+    text = text + "sources = [\"src/main.spur\", \"package.spur\"]\n\n"
+    text = text + "[overrides]\n"
+    text = text + "csv = \"vendor/csv\"\n"
+    return text
+  end
+
+  private function sampleLockfile() returns String effects [alloc]
+  do
+    var text = "version = 1\n\n"
+    text = text + "[[package]]\n"
+    text = text + "name = \"csv\"\n"
+    text = text + "namespace = \"spur.csv\"\n"
+    text = text + "version = \"0.1.0\"\n"
+    text = text + "source = \"registry+https://packages.spur-lang.org\"\n"
+    text = text + "sha256 = \"aaaa\"\n"
+    text = text + "vendor_path = \"vendor/csv\"\n\n"
+    text = text + "[[package]]\n"
+    text = text + "name = \"sqlite\"\n"
+    text = text + "namespace = \"spur.sqlite\"\n"
+    text = text + "version = \"0.1.0\"\n"
+    text = text + "source = \"path+vendor/sqlite\"\n"
+    text = text + "sha256 = \"bbbb\"\n"
+    text = text + "native_archive = \"native/{triple}/libspur_sqlite_ffi.a\"\n"
+    text = text + "extra_link_flags = [\"-lsqlite3\", \"-framework\", \"Security\"]\n"
+    return text
+  end
+
+  test "metadata-only WorkspaceFilePlan resolves paths, origins, native libs, entry and testTargetCount" effects [alloc]
+  do
+    let request = shell::workspace_plan::WorkspacePlanRequest("workspace/package.spur", "workspace", listNew(), "", "arm64-apple-macosx14.0.0", true)
+    let inputs = shell::workspace_plan::WorkspaceTextInputs("workspace/package.spur", "workspace", samplePackageManifest(), Some(sampleLockfile()))
+    var packageSources: List<String> = listNew()
+    listPush(edit packageSources, "workspace/vendor/csv/src/csv.spur")
+    listPush(edit packageSources, "workspace/vendor/sqlite/src/conn.spur")
+    listPush(edit packageSources, "workspace/vendor/sqlite/package.spur")
+    let plan = match shell::workspace_plan::resolveWorkspacePlanFromTexts(request, inputs, packageSources)
+      case Err(reason)
+        assertEq(reason, "")
+        shell::workspace_plan::WorkspaceFilePlan("", "", listNew(), listNew(), listNew(), "", 0)
+      case Ok(resolved)
+        resolved
+    end
+    assertEq(plan.manifestPath, "workspace/package.spur")
+    assertEq(plan.entryName, "app::main")
+    assertEq(plan.testTargetCount, 1)
+    assertEq(listLength(plan.sourcePaths), 3)
+    assertEq(listGet(plan.sourcePaths, 0), "workspace/src/main.spur")
+    assertEq(listGet(plan.sourcePaths, 1), "workspace/vendor/csv/src/csv.spur")
+    assertEq(listGet(plan.sourcePaths, 2), "workspace/vendor/sqlite/src/conn.spur")
+    assertEq(listLength(plan.sourceOrigins), 3)
+    for index in 0..3
+      assert(listGet(plan.sourceOrigins, index) == OriginUser)
+    end
+    assertEq(listLength(plan.nativeLibraries), 1)
+    let sqliteLibrary = listGet(plan.nativeLibraries, 0)
+    assertEq(sqliteLibrary.namespacePrefix, "spur::sqlite::")
+    assertEq(sqliteLibrary.archivePath, "workspace/vendor/sqlite/native/arm64-apple-macosx14.0.0/libspur_sqlite_ffi.a")
+    assertEq(joinText(sqliteLibrary.extraLinkFlags, " "), "-lsqlite3 -framework Security")
+    var command = defaultCommand()
+    command.kind = CommandTest
+    command.parity.manifestPath = "workspace/package.spur"
+    shell::workspace_plan::applyWorkspacePlanToCommand(edit command, plan)
+    assertEq(command.parity.workspaceManifestPath, "workspace/package.spur")
+    assertEq(command.parity.manifestPath, "")
+    assertEq(command.entryName, "app::main")
+    assertEq(command.testTargetCount, 1)
+    assertEq(listLength(command.parity.packageNativeLibs), 1)
+  end
+
+  test "reachable package extern includes archive and extra link flags" effects [alloc]
+  do
+    let sqliteLibrary = PackageNativeLibrary("spur.sqlite", "/opt/spur/libspur_sqlite_ffi.a", words("-lsqlite3 -framework Security"))
+    let csvLibrary = PackageNativeLibrary("spur::csv::", "/opt/spur/libspur_csv_ffi.a", words("-lcsv"))
+    var declared: List<PackageNativeLibrary> = listNew()
+    listPush(edit declared, sqliteLibrary)
+    listPush(edit declared, csvLibrary)
+    let sqliteExtern = MirExtern("spur::sqlite::spur_sqlite_open", MirNil, MirTypeUnit, false)
+    let externs: MirSeq<MirExtern> = MirCons(own(sqliteExtern), own(MirNil))
+    let sidecarText = shell::workspace_plan::formatEmittedExterns(externs)
+    assertEq(sidecarText, "spur::sqlite::spur_sqlite_open\n")
+    let matchedFromMir = shell::workspace_plan::matchReachablePackageNativeLibs(shell::workspace_plan::externNamesFromMir(externs), declared)
+    assertEq(listLength(matchedFromMir), 1)
+    assertEq(listGet(matchedFromMir, 0).archivePath, "/opt/spur/libspur_sqlite_ffi.a")
+    let matchedFromSidecar = shell::workspace_plan::matchReachablePackageNativeLibs(splitText(sidecarText, "\n"), declared)
+    assertEq(listLength(matchedFromSidecar), 1)
+    let linkLine = joinText(shell::workspace_plan::assembleTestLinkCommand(shell::workspace_plan::TestLinkCommandInputs("arm64-apple-macosx14.0.0", words("test.o"), "", matchedFromSidecar, listNew(), "run_tests")), " ")
+    assert(containsText(linkLine, "/opt/spur/libspur_sqlite_ffi.a"))
+    assert(containsText(linkLine, "-lsqlite3"))
+    assert(containsText(linkLine, "-framework Security"))
+    assert(not containsText(linkLine, "libspur_csv_ffi.a"))
+    assert(not containsText(linkLine, "-lcsv"))
+  end
+
+  test "unreachable package extern omits archive and extra link flags completely" effects [alloc]
+  do
+    let sqliteLibrary = PackageNativeLibrary("spur::sqlite::", "/opt/spur/libspur_sqlite_ffi.a", words("-lsqlite3 -framework Security"))
+    var declared: List<PackageNativeLibrary> = listNew()
+    listPush(edit declared, sqliteLibrary)
+    let unrelatedExtern = MirExtern("spur::csv::spur_csv_parse", MirNil, MirTypeUnit, false)
+    let externs: MirSeq<MirExtern> = MirCons(own(unrelatedExtern), own(MirNil))
+    let sidecarText = shell::workspace_plan::formatEmittedExterns(externs)
+    assertEq(sidecarText, "spur::csv::spur_csv_parse\n")
+    assertEq(listLength(shell::workspace_plan::matchReachablePackageNativeLibs(shell::workspace_plan::externNamesFromMir(MirNil), declared)), 0)
+    let matched = shell::workspace_plan::matchReachablePackageNativeLibs(splitText(sidecarText, "\n"), declared)
+    assertEq(listLength(matched), 0)
+    let linkLine = joinText(shell::workspace_plan::assembleTestLinkCommand(shell::workspace_plan::TestLinkCommandInputs("arm64-apple-macosx14.0.0", words("test.o"), "", matched, listNew(), "run_tests")), " ")
+    assertEq(linkLine, "clang -pthread -Wl,-dead_strip test.o -lm -ldl -o run_tests")
+    assert(not containsText(linkLine, "libspur_sqlite_ffi.a"))
+    assert(not containsText(linkLine, "-lsqlite3"))
+    assert(not containsText(linkLine, "Security"))
+  end
+end

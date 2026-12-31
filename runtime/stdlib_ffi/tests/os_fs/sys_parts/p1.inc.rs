@@ -44,6 +44,7 @@ fn flock_exclusive_blocks_try_lock_until_released() {
     }
     assert_eq!(spur_std_fs_open_lock_count(), base);
 }
+
 /// Polls the shutdown flag for up to 10 s.
 fn wait_for_shutdown_flag() -> bool {
     let start = Instant::now();
@@ -55,6 +56,7 @@ fn wait_for_shutdown_flag() -> bool {
     }
     false
 }
+
 // @sace-calls spur_std_os_install_shutdown_handler
 // @sace-calls spur_std_os_shutdown_requested
 // @sace-calls spur_std_os_request_shutdown_for_test
@@ -78,6 +80,7 @@ fn sigterm_and_sigint_only_raise_the_shutdown_flag() {
     assert_eq!(spur_std_os_shutdown_requested(), 1);
     assert_eq!(spur_std_os_reset_shutdown_for_test(), 0);
 }
+
 // @sace-calls spur_std_os_arg_count
 // @sace-calls spur_std_os_arg_at
 // @sace-calls spur_std_os_env_get

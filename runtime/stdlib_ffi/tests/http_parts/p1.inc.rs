@@ -1,9 +1,12 @@
 /// `PostQuantumStrict`.
 const STRICT: i64 = 0;
+
 /// `HybridPreferred`.
 const HYBRID: i64 = 1;
+
 /// Classical `X25519`-only server (interop testing).
 const CLASSICAL: i64 = 2;
+
 // @sace-calls link_runtime
 /// Serializes the tests: handle counts are process-wide.
 fn serial() -> MutexGuard<'static, ()> {
@@ -11,21 +14,25 @@ fn serial() -> MutexGuard<'static, ()> {
     common::link_runtime();
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
 // @sace-calls spur_str
 /// A SPUR `String` handle on the real runtime.
 fn text(s: &str) -> i64 {
     common::spur_str(s)
 }
+
 // @sace-calls spur_bytes
 /// A SPUR `Bytes` handle on the real runtime.
 fn spur_bytes(data: &[u8]) -> i64 {
     common::spur_bytes(data)
 }
+
 // @sace-calls call_out
 /// Runs an FFI call with an out-param: `(status, value)`.
 fn call(f: impl FnOnce(Option<&mut i64>) -> i32) -> (i32, i64) {
     common::call_out(f)
 }
+
 // @sace-calls text
 /// A header-list handle holding `pairs` (`0` for none).
 fn header_list(pairs: &[(&str, &str)]) -> i64 {
@@ -38,6 +45,7 @@ fn header_list(pairs: &[(&str, &str)]) -> i64 {
     }
     list
 }
+
 /// A message read back through every getter (the handle is closed).
 #[derive(Debug, Default)]
 struct Message {
@@ -51,17 +59,20 @@ struct Message {
     group: String,
     cipher: String,
 }
+
 impl Message {
     /// The first value of header `name` (case-insensitive).
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
+
 fn get_text(f: impl FnOnce(Option<&mut i64>) -> i32) -> String {
     let (status, h) = call(f);
     assert_eq!(status, ERR_OK);
     read_spur_str(h).expect("string result")
 }
+
 // @sace-calls get_text
 // @sace-calls call
 /// Reads message `msg` through the getters and closes it.
@@ -91,6 +102,7 @@ fn read_message(msg: i64) -> Message {
     assert_eq!(spur_std_http_msg_close(msg), ERR_OK);
     out
 }
+
 /// One client request.
 struct Req<'a> {
     method: &'a str,

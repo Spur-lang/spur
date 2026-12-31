@@ -10,12 +10,14 @@ pub enum Framing {
     /// Everything until the peer closes (responses only).
     UntilClose,
 }
+
 /// A `Content-Length` / chunk-size number: 1 to `max_digits` digits in `radix`.
 fn wire_number(text: &[u8], radix: u32, max_digits: usize) -> Result<u64, i32> {
     let ok = !text.is_empty() && text.len() <= max_digits && text.iter().all(|b| char::from(*b).is_digit(radix));
     let text = std::str::from_utf8(text).ok().filter(|_| ok).ok_or(handles::ERR_HTTP_PROTOCOL)?;
     u64::from_str_radix(text, radix).map_err(|_| handles::ERR_HTTP_PROTOCOL)
 }
+
 // @sace-calls wire_number
 /// The framing the headers declare, if any.
 fn wire_header_framing(headers: &[(String, String)]) -> Result<Option<Framing>, i32> {
@@ -43,6 +45,7 @@ fn wire_header_framing(headers: &[(String, String)]) -> Result<Option<Framing>, 
         (None, None) => Ok(None),
     }
 }
+
 // @sace-calls wire_header_framing
 /// The body framing of a response to a `HEAD` request (`head_request`) or another method.
 ///
@@ -54,6 +57,7 @@ pub fn response_framing(head_request: bool, status: u16, headers: &[(String, Str
     }
     Ok(wire_header_framing(headers)?.unwrap_or(Framing::UntilClose))
 }
+
 // @sace-calls wire_header_framing
 /// The body framing of a request (no body without a length or chunked coding).
 ///
@@ -66,6 +70,7 @@ pub fn request_framing(headers: &[(String, String)]) -> Result<Framing, i32> {
         None => Ok(Framing::Empty),
     }
 }
+
 // @sace-calls read_line
 // @sace-calls wire_number
 // @sace-calls take_into

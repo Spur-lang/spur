@@ -33,6 +33,7 @@ impl<T> ListTable<T> {
         self.table.live_count()
     }
 }
+
 impl<T: Clone> ListTable<T> {
     /// A clone of list `h` (`0` means the empty list).
     ///

@@ -4,12 +4,14 @@ do
   return 0
 end
 ";
+
 const RAW_HOOK: &str = "function poisonDirSync() returns Int effects [io]
 do
   let _ = stdlib::fs::spur_std_fs_fail_next_dir_sync_for_test()
   return 0
 end
 ";
+
 const RAW_OPEN: &str = "function rawOpen(p: String) returns Int effects [io]
 do
   return match stdlib::fs::spur_std_fs_file_open(p, 1)
@@ -20,6 +22,7 @@ do
   end
 end
 ";
+
 // @sace-calls os_fs_spur
 // @sace-calls with_app
 // @sace-calls run_spur
@@ -39,6 +42,7 @@ fn durable_handles_are_linear_and_commit_needs_a_sync() {
         assert!(text.contains(want), "{tag}: expected `{want}` in:\n{text}");
     }
 }
+
 const EXIT: &str ="function exitSeven() returns Int effects [io]
 do
   let _ = stdlib::os::stdoutWrite(\"bye\\n\")
@@ -46,6 +50,7 @@ do
   return 0
 end
 ";
+
 // @sace-calls os_fs_spur
 // @sace-calls with_app
 // @sace-calls run_spur
@@ -58,6 +63,7 @@ fn exit_sets_the_process_status_after_flushing() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("bye\n"), "{text}");
     assert!(!text.contains("exitSeven([]) ="), "exit never returns: {text}");
 }
+
 const ECHO: &str = "function echoLines() returns Int effects [io, alloc]
 do
   var count = 0
@@ -80,6 +86,7 @@ do
   return count
 end
 ";
+
 // @sace-calls os_fs_spur
 // @sace-calls with_app
 // @sace-calls run_spur

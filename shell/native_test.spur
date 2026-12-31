@@ -44,7 +44,12 @@ namespace shell.native_entry
     let folder = runtimeSpurFolder(executablePath)
     let runtime = integerText(nativeSourceHash(asStrSlice(folder)))
     let library = stampOf(hostedLibrary(executablePath))
-    return session.target.triple + " " + session.target.compiler + " " + runtime + " " + library + " " + verifyModeText(symbolVerifyMode(session.build))
+    var base = session.target.triple + " " + session.target.compiler + " " + runtime + " " + library + " " + verifyModeText(symbolVerifyMode(session.build))
+    for index in 0..listLength(session.build.packageNativeLibs)
+      let archive = listGet(session.build.packageNativeLibs, index).archivePath
+      base = base + " " + archive + ":" + stampOf(archive)
+    end
+    return base
   end
 
   -- What the build steps share. `failure` says why a step stopped the build. It
@@ -59,6 +64,7 @@ namespace shell.native_entry
     verifyExplicit: Bool
     noCache: Bool
     fileOrigins: List<SourceOrigin>
+    packageNativeLibs: List<PackageNativeLibrary>
   end
 
   -- Runs commands side by side. The first that fails ends the build.
@@ -124,6 +130,7 @@ namespace shell.native_entry
     let shardFolder = joinPath(build.folder, "shards")
     let child = nativeEmitFork(asStrSlice(shardFolder))
     if child == 0
+      let _ = posixSetEnvironment("SPUR_EMIT_SHARDS_DIR", shardFolder, true)
       nativeEmitExit(nativeEmitWithLogicalPaths(command, logicalPaths))
     end
     let status = nativeEmitWait(child)
@@ -166,49 +173,22 @@ namespace shell.native_entry
   -- Sections that no test reaches are dropped, along with whatever they call.
   private function linkTests(edit build: TestBuild, objects: List<String>) returns String effects [alloc, ffi]
   do
-    let isDarwin = containsText(build.triple, "darwin") or containsText(build.triple, "macos")
     let library = if build.usesHost
       hostedLibrary(build.executablePath)
     else
       ""
     end
-    var command = if isDarwin
-      words("clang -pthread -Wl,-dead_strip")
-    else
-      words("clang -pthread -fuse-ld=lld -Wl,--gc-sections")
+    let command = buildTestLinkCommand(edit build, objects, library)
+    if listLength(command) == 0
+      return ""
     end
-    for index in 0..listLength(objects)
-      listPush(edit command, listGet(objects, index))
-    end
-    if library != ""
-      listPush(edit command, library)
-    end
-    let program = joinPath(build.folder, "run_tests")
-    listPush(edit command, "-lm")
-    listPush(edit command, "-ldl")
-    if library != ""
-      let frameworks = hostedFrameworks(build.triple)
-      for index in 0..listLength(frameworks)
-        listPush(edit command, listGet(frameworks, index))
-      end
-    end
-    let firstShardPath = joinPath(build.folder, "shards/shard_0000.ll")
-    let firstShard = nativeReadFile(asStrSlice(firstShardPath))
-    if firstShard != 0
-      let graphicsFlags = llvmHeaderGraphicsFlags(build.triple, nativeText(firstShard))
-      for index in 0..listLength(graphicsFlags)
-        listPush(edit command, listGet(graphicsFlags, index))
-      end
-    end
-    listPush(edit command, "-o")
-    listPush(edit command, program)
     if not runBuildStep(edit build, oneCommand(command))
       if build.usesHost and library == ""
         build.failure = build.failure + "\n" + missingHostedLibrary()
       end
       return ""
     end
-    return program
+    return joinPath(build.folder, "run_tests")
   end
 
   -- The path of the finished test program, or an empty text.
@@ -377,7 +357,7 @@ namespace shell.native_entry
     if scratch == 0
       return shellLine("cannot make a scratch folder", 1)
     end
-    var build = TestBuild(nativeText(scratch), executablePath, hostTriple(), false, "", command.verifyMode, command.verifyExplicit, command.skipProofCache, listClone(command.inputOrigins))
+    var build = TestBuild(nativeText(scratch), executablePath, hostTriple(), false, "", command.verifyMode, command.verifyExplicit, command.skipProofCache, listClone(command.inputOrigins), listClone(command.parity.packageNativeLibs))
     let outcome = buildAndRunTests(edit build, plan, files)
     let _ = nativeScratchClose()
     match outcome

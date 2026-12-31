@@ -50,7 +50,7 @@ list_sources() {
             [[ -n $listing ]] || die "no SPUR sources under $folder/"
             printf '%s\n' "$listing"
         done
-        for folder in stdlib/args stdlib/toml stdlib/compress stdlib/archive stdlib/path packages/spur-web packages/spur-mobile; do
+        for folder in stdlib/args stdlib/path; do
             [[ -d $folder ]] || die "missing $folder/"
             listing=$(find "$folder" -type f -name '*.spur' ! -name '*_tests.spur' -print)
             [[ -n $listing ]] || die "no SPUR sources under $folder/"

@@ -7,6 +7,7 @@
 pub fn staged_abort(h: i64) -> Result<(), i32> {
     take_staged(h)?.abort().map_err(|e| io_status(&e))
 }
+
 // @sace-calls live_fs_count
 /// The number of open staged writes (for zero-leak assertions).
 #[must_use]

@@ -13,6 +13,7 @@ unsafe fn view_text(ptr: *const u8, len: i64) -> Option<String> {
     let view = unsafe { std::slice::from_raw_parts(ptr, len) };
     String::from_utf8(view.to_vec()).ok()
 }
+
 // @sace-calls view_text
 // @sace-calls log_write_text
 /// `stdlib::log` sink for SPUR `extern function spur_std_log_write(level: Int, line: StrSlice)`:
@@ -27,6 +28,7 @@ pub unsafe extern "C" fn spur_std_log_write(level: i64, line_ptr: *const u8, lin
     let line = unsafe { view_text(line_ptr, line_len) };
     i64::from(line.map_or(ERR_INVALID_ARG, |text| log_write_text(level, &text)))
 }
+
 /// Turns this thread's log capture on (`enabled != 0`, starting from an empty buffer) or off
 /// (dropping anything not taken). Returns the previous state (`1` on, `0` off).
 #[unsafe(no_mangle)]
@@ -35,17 +37,20 @@ pub extern "C" fn spur_std_log_set_capture(enabled: i64) -> i64 {
     let prev = CAPTURE.with_borrow_mut(|cap| std::mem::replace(cap, next));
     i64::from(prev.is_some())
 }
+
 /// Takes the text captured on this thread so far (empty when capture is off) and clears the
 /// buffer; capture stays as it was.
 #[must_use]
 pub fn take_captured_text() -> String {
     CAPTURE.with_borrow_mut(|cap| cap.as_mut().map(std::mem::take).unwrap_or_default())
 }
+
 /// Byte length of the text captured on this thread (`0` when capture is off).
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_log_captured_len() -> i64 {
     CAPTURE.with_borrow(|cap| cap.as_ref().map_or(0, |buf| i64::try_from(buf.len()).unwrap_or(i64::MAX)))
 }
+
 /// Byte `index` of the captured text, or `-1` when `index` is out of range. SPUR rebuilds the
 /// text with these reads, so returning it needs no runtime string allocation from this crate.
 #[unsafe(no_mangle)]
@@ -56,6 +61,7 @@ pub extern "C" fn spur_std_log_captured_byte(index: i64) -> i64 {
         byte.map_or(-1, i64::from)
     })
 }
+
 // @sace-calls take_captured_text
 /// Clears the captured text (capture stays on or off); returns the number of bytes dropped.
 #[unsafe(no_mangle)]

@@ -3,49 +3,59 @@
 fn text(s: &str) -> i64 {
     common::spur_str(s)
 }
+
 // @sace-calls spur_bytes
 /// A SPUR `Bytes` handle on the real runtime.
 fn spur_bytes(data: &[u8]) -> i64 {
     common::spur_bytes(data)
 }
+
 /// Serializes the tests: handle counts and child-process scans are process-wide.
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     common::link_runtime();
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
 // @sace-calls new
 /// A fresh private directory for socket files, removed on drop.
 fn sock_dir(tag: &str) -> common::TempDir {
     common::TempDir::new(tag)
 }
+
 fn path_handle(path: &Path) -> i64 {
     text(path.to_str().expect("UTF-8 temp path"))
 }
+
 // @sace-calls call_out
 /// Runs an FFI call with an out-param: `(status, value)`.
 fn call(f: impl FnOnce(Option<&mut i64>) -> i32) -> (i32, i64) {
     common::call_out(f)
 }
+
 fn bind(path: &Path) -> i64 {
     let (status, h) = call(|o| spur_std_ipc_unix_bind(path_handle(path), o));
     assert_eq!(status, ERR_OK, "bind {}", path.display());
     h
 }
+
 fn connect(path: &Path) -> i64 {
     let (status, h) = call(|o| spur_std_ipc_unix_connect(path_handle(path), o));
     assert_eq!(status, ERR_OK, "connect {}", path.display());
     h
 }
+
 fn write_all(stream: i64, data: &[u8]) {
     let (status, written) = call(|o| spur_std_ipc_unix_write(stream, spur_bytes(data), o));
     assert_eq!((status, written), (ERR_OK, i64::try_from(data.len()).expect("len")));
 }
+
 /// One `spur_std_ipc_unix_read`: `(bytes handle, status)`.
 fn read(stream: i64, max: i64) -> (i64, i32) {
     let (status, h) = call(|o| spur_std_ipc_unix_read(stream, max, o));
     (h, status)
 }
+
 /// Reads until end of stream.
 fn read_to_end(stream: i64) -> Vec<u8> {
     let mut all = Vec::new();
@@ -59,6 +69,7 @@ fn read_to_end(stream: i64) -> Vec<u8> {
         all.extend_from_slice(&chunk);
     }
 }
+
 /// Direct children of this process (pid, state), zombies included: from `/proc`, or from `ps` on
 /// hosts without one, such as macOS.
 fn child_processes() -> Vec<(u32, char)> {
@@ -76,6 +87,7 @@ fn child_processes() -> Vec<(u32, char)> {
         })
         .collect()
 }
+
 /// The `ps` probe is itself a child of this process, so it is left out of its own listing.
 fn children_from_ps(parent: &str) -> Vec<(u32, char)> {
     let probe = Command::new("ps").args(["-axo", "pid=,ppid=,stat="]).stdout(Stdio::piped()).spawn().expect("spawn ps");
@@ -91,9 +103,11 @@ fn children_from_ps(parent: &str) -> Vec<(u32, char)> {
     };
     table.lines().filter_map(row).collect()
 }
+
 fn assert_no_children() {
     assert_eq!(child_processes(), Vec::new(), "no child may survive or stay a zombie");
 }
+
 fn args(list: &[&str]) -> i64 {
     let h = spur_std_proc_args_new();
     assert!(h > 0);

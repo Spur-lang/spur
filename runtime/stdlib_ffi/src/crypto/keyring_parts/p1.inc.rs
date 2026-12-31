@@ -8,6 +8,7 @@ pub enum KeyStatus {
     /// Neither; the key bytes are gone.
     Revoked,
 }
+
 impl KeyStatus {
     /// The stable code (`0` active, `1` retired, `2` revoked).
     #[must_use]
@@ -19,11 +20,13 @@ impl KeyStatus {
         }
     }
 }
+
 /// One versioned key.
 struct RingKey {
     status: KeyStatus,
     key: Zeroizing<Vec<u8>>,
 }
+
 /// A key ring: its policy, AEAD algorithm and keys by id.
 pub struct KeyRingState {
     policy: Policy,
@@ -31,8 +34,10 @@ pub struct KeyRingState {
     keys: BTreeMap<u64, RingKey>,
     active: Option<u64>,
 }
+
 /// Every open key ring.
 static RINGS: HandleTable<KeyRingState> = HandleTable::new();
+
 // @sace-calls len
 /// The number of open key rings.
 pub(crate) fn ring_count() -> i64 {

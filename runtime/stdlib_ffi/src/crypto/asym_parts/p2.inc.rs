@@ -17,6 +17,7 @@ pub fn verify_envelope(alg: i64, public: &[u8], version: u32, alg_id: u32, key_i
     let transcript = signed_transcript(version, alg_id, key_id, context, payload);
     provider().verify(alg, public, &transcript, SIGNED_FIPS_CONTEXT, signature)
 }
+
 // @sace-calls secret_arg
 // @sace-calls bytes_arg
 // @sace-calls sign_envelope
@@ -27,11 +28,13 @@ pub extern "C" fn spur_std_crypto_sign_envelope(alg: i64, secret: i64, key_id: u
     let res = secret_arg(secret).and_then(|secret| sign_envelope(alg, &secret, key_id, &bytes_arg(payload)?, &bytes_arg(context)?));
     ffi_helpers::deliver_bytes(out, res)
 }
+
 // @sace-calls bytes_arg
 /// The public bytes of four `Bytes` handles.
 fn four_args(a: i64, b: i64, c: i64, d: i64) -> Res<[Vec<u8>; 4]> {
     Ok([bytes_arg(a)?, bytes_arg(b)?, bytes_arg(c)?, bytes_arg(d)?])
 }
+
 // @sace-calls four_args
 // @sace-calls verify_envelope
 // @sace-calls crypto_status

@@ -1,0 +1,379 @@
+namespace tools.spur_pkg.toml_manifest
+  use util::text
+
+  use util::toml
+
+  -- `package.spur` (and legacy `spur.toml`) manifest model, parser, and serializer.
+  -- Supports both TOML `package.spur` tables (`[package]`, `[dependencies]`, `[overrides]`,
+  -- `[[native_libs]]`) and Spur directive syntax (`package`, `require`, `override <ns> path "<dir>"`).
+  record ManifestDependency
+    name: String
+    namespacePrefix: String
+    versionRange: String
+    gitUrl: String
+    localPath: String
+    isDevelopment: Bool
+  end
+
+  record ManifestOverride
+    namespacePrefix: String
+    localPath: String
+  end
+
+  record ManifestNativeLibrary
+    namespacePrefix: String
+    archivePath: String
+    linkFlags: List<String>
+  end
+
+  record PackageManifest
+    name: String
+    version: String
+    namespacePrefix: String
+    edition: String
+    description: String
+    dependencies: List<ManifestDependency>
+    overrides: List<ManifestOverride>
+    nativeLibraries: List<ManifestNativeLibrary>
+  end
+
+  private record DependencyFieldQuery
+    tableId: Int
+    fieldName: String
+    dependencyName: String
+  end
+
+  function normalizePackageNamespace(raw: String) returns String effects [alloc]
+  do
+    let trimmed = trimManifestWhitespace(raw)
+    if trimmed == ""
+      return ""
+    end
+    return joinText(splitText(trimmed, "::"), ".")
+  end
+
+  function defaultPackageManifest(name: String, version: String) returns PackageManifest effects [alloc]
+  do
+    return PackageManifest(name, version, normalizePackageNamespace(name), "2026", "", listNew(), listNew(), listNew())
+  end
+
+  function trimManifestWhitespace(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var startOffset = 0
+    while startOffset < total
+      let byte = byteAt(text, startOffset)
+      if byte == 32 or byte == 9 or byte == 13 or byte == 10
+        startOffset = startOffset + 1
+      else
+        break
+      end
+    end
+    var endOffset = total
+    while endOffset > startOffset
+      let byte = byteAt(text, endOffset - 1)
+      if byte == 32 or byte == 9 or byte == 13 or byte == 10
+        endOffset = endOffset - 1
+      else
+        break
+      end
+    end
+    return stringSlice(text, startOffset, endOffset)
+  end
+
+  private function orderTableKeys(items: List<String>) returns List<String> effects [alloc]
+  do
+    let order = sortIndicesByText(items)
+    var sorted: List<String> = listNew()
+    for index in 0..listLength(order)
+      listPush(edit sorted, listGet(items, listGet(order, index)))
+    end
+    return sorted
+  end
+
+  private function readManifestDependencyField(document: TomlDocument, query: DependencyFieldQuery) returns Result<String, String>
+    effects [alloc]
+  do
+    match tomlGet(document, query.tableId, query.fieldName)
+      case None
+        return Ok("")
+      case Some(fieldId)
+        match tomlNodeString(document, fieldId)
+          case Some(text)
+            if text == ""
+              return Err("dependency `" + query.dependencyName + "` field `" + query.fieldName + "` cannot be empty")
+            end
+            return Ok(text)
+          case None
+            return Err("dependency `" + query.dependencyName + "` field `" + query.fieldName + "` must be a string")
+        end
+    end
+  end
+
+  private function decodeManifestDependency(
+    document: TomlDocument,
+    name: String,
+    valueId: Int
+  ) returns Result<ManifestDependency, String>
+    effects [alloc]
+  do
+    let defaultNamespace = normalizePackageNamespace(name)
+    match tomlNodeKind(document, valueId)
+      case Some(TomlString)
+        let versionRange = unwrapOr(tomlNodeString(document, valueId), "")
+        if versionRange == ""
+          return Err("dependency `" + name + "` version requirement cannot be empty")
+        end
+        return Ok(ManifestDependency(name, defaultNamespace, versionRange, "", "", false))
+      case Some(TomlTable)
+        let versionRange = try readManifestDependencyField(document, DependencyFieldQuery(valueId, "version", name))
+        let gitUrl = try readManifestDependencyField(document, DependencyFieldQuery(valueId, "git", name))
+        let localPath = try readManifestDependencyField(document, DependencyFieldQuery(valueId, "path", name))
+        let explicitNamespace = try readManifestDependencyField(document, DependencyFieldQuery(valueId, "namespace", name))
+        let resolvedNamespace = if explicitNamespace != ""
+          normalizePackageNamespace(explicitNamespace)
+        else
+          defaultNamespace
+        end
+        if versionRange == "" and gitUrl == "" and localPath == ""
+          return Err("dependency `" + name + "` must specify `version`, `git`, or `path`")
+        end
+        return Ok(ManifestDependency(name, resolvedNamespace, versionRange, gitUrl, localPath, false))
+      else
+        return Err("dependency `" + name + "` must be a version string or table")
+    end
+  end
+
+  private function decodeDependencyTable(
+    document: TomlDocument,
+    tableId: Int,
+    isDevelopment: Bool
+  ) returns Result<List<ManifestDependency>, String>
+    effects [alloc]
+  do
+    var result: List<ManifestDependency> = listNew()
+    let keys = orderTableKeys(tomlNodeKeys(document, tableId))
+    for index in 0..listLength(keys)
+      let name = listGet(keys, index)
+      match tomlGet(document, tableId, name)
+        case None
+        case Some(valueId)
+          var parsed = try decodeManifestDependency(document, name, valueId)
+          parsed.isDevelopment = isDevelopment
+          listPush(edit result, parsed)
+      end
+    end
+    return Ok(result)
+  end
+
+  private function readDependencySection(
+    document: TomlDocument,
+    sectionName: String,
+    isDevelopment: Bool
+  ) returns Result<List<ManifestDependency>, String>
+    effects [alloc]
+  do
+    let rootId = tomlRoot(document)
+    match tomlGet(document, rootId, sectionName)
+      case None
+        return Ok(listNew())
+      case Some(sectionId)
+        match tomlNodeKind(document, sectionId)
+          case Some(TomlTable)
+            return decodeDependencyTable(document, sectionId, isDevelopment)
+          else
+            return Err("package.spur `[" + sectionName + "]` must be a table")
+        end
+    end
+  end
+
+  private function loadManifestOverrides(document: TomlDocument) returns Result<List<ManifestOverride>, String> effects [alloc]
+  do
+    let rootId = tomlRoot(document)
+    let sectionId = match tomlGet(document, rootId, "overrides")
+      case None
+        return Ok(listNew())
+      case Some(found)
+        found
+    end
+    match tomlNodeKind(document, sectionId)
+      case Some(TomlTable)
+      else
+        return Err("package.spur `[overrides]` must be a table")
+    end
+    var overrides: List<ManifestOverride> = listNew()
+    let keys = orderTableKeys(tomlNodeKeys(document, sectionId))
+    for index in 0..listLength(keys)
+      let key = listGet(keys, index)
+      let normalized = normalizePackageNamespace(key)
+      let valueId = match tomlGet(document, sectionId, key)
+        case Some(found)
+          found
+        case None
+          continue
+      end
+      let overridePath = match tomlNodeKind(document, valueId)
+        case Some(TomlString)
+          unwrapOr(tomlNodeString(document, valueId), "")
+        case Some(TomlTable)
+          unwrapOr(tomlGetString(document, valueId, "path"), "")
+        else
+          ""
+      end
+      if normalized == "" or overridePath == ""
+        return Err("override `" + key + "` must specify a non-empty local path")
+      end
+      listPush(edit overrides, ManifestOverride(normalized, overridePath))
+    end
+    return Ok(overrides)
+  end
+
+  private function parseNativeLibraryTable(document: TomlDocument, tableId: Int) returns Result<ManifestNativeLibrary, String>
+    effects [alloc]
+  do
+    let rawNamespace = unwrapOr(tomlGetString(document, tableId, "namespace"), "")
+    let archivePath = unwrapOr(tomlGetString(document, tableId, "archive"), "")
+    if rawNamespace == "" or archivePath == ""
+      return Err("native_libs entry requires non-empty `namespace` and `archive`")
+    end
+    var flags: List<String> = listNew()
+    match tomlGetArray(document, tableId, "link_flags")
+      case None
+      case Some(items)
+        for index in 0..listLength(items)
+          match tomlNodeString(document, listGet(items, index))
+            case Some(flagText)
+              listPush(edit flags, flagText)
+            case None
+              return Err("native_libs `link_flags` entries must be strings")
+          end
+        end
+    end
+    return Ok(ManifestNativeLibrary(normalizePackageNamespace(rawNamespace), archivePath, flags))
+  end
+
+  private function loadManifestNativeLibraries(
+    document: TomlDocument,
+    containerId: Int
+  ) returns Result<List<ManifestNativeLibrary>, String>
+    effects [alloc]
+  do
+    var libraries: List<ManifestNativeLibrary> = listNew()
+    match tomlGetArray(document, containerId, "native_libs")
+      case None
+      case Some(items)
+        for index in 0..listLength(items)
+          listPush(edit libraries, try parseNativeLibraryTable(document, listGet(items, index)))
+        end
+    end
+    return Ok(libraries)
+  end
+
+  function parsePackageManifest(manifestText: String) returns Result<PackageManifest, String> effects [alloc]
+  do
+    if isDirectiveManifestText(manifestText)
+      return parseDirectiveManifest(manifestText)
+    end
+    var tomlLines: List<String> = listNew()
+    let inlineOverrides = try extractInlineOverrideLines(manifestText, edit tomlLines)
+    let tomlSource = joinText(tomlLines, "\n")
+    let document = match tomlParse(tomlSource)
+      case Err(problem)
+        return Err("package.spur parse error at line " + integerText(problem.line) + ": " + problem.message)
+      case Ok(parsed)
+        parsed
+    end
+    let rootId = tomlRoot(document)
+    let packageTableId = match tomlGetTable(document, rootId, "package")
+      case Some(found)
+        found
+      case None
+        rootId
+    end
+    let name = match tomlGetString(document, packageTableId, "name")
+      case Some(found)
+        found
+      case None
+        return Err("package.spur missing package name")
+    end
+    let version = unwrapOr(tomlGetString(document, packageTableId, "version"), "0.1.0")
+    let rawNamespace = unwrapOr(tomlGetString(document, packageTableId, "namespace"), name)
+    let edition = unwrapOr(tomlGetString(document, packageTableId, "edition"), "2026")
+    let description = unwrapOr(tomlGetString(document, packageTableId, "description"), "")
+    var dependencies: List<ManifestDependency> = listNew()
+    let normal = try readDependencySection(document, "dependencies", false)
+    for index in 0..listLength(normal)
+      listPush(edit dependencies, listGet(normal, index))
+    end
+    let development = try readDependencySection(document, "dev-dependencies", true)
+    for index in 0..listLength(development)
+      listPush(edit dependencies, listGet(development, index))
+    end
+    var overrides = try loadManifestOverrides(document)
+    for index in 0..listLength(inlineOverrides)
+      overrides = upsertOverrideList(overrides, listGet(inlineOverrides, index))
+    end
+    var nativeLibraries = try loadManifestNativeLibraries(document, rootId)
+    if packageTableId != rootId
+      let nestedLibraries = try loadManifestNativeLibraries(document, packageTableId)
+      for index in 0..listLength(nestedLibraries)
+        listPush(edit nativeLibraries, listGet(nestedLibraries, index))
+      end
+    end
+    return Ok(PackageManifest(name, version, normalizePackageNamespace(rawNamespace), edition, description, dependencies, overrides, nativeLibraries))
+  end
+
+  function upsertOverrideList(overrides: List<ManifestOverride>, entry: ManifestOverride) returns List<ManifestOverride>
+    effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(entry.namespacePrefix)
+    var updated: List<ManifestOverride> = listNew()
+    var replaced = false
+    for index in 0..listLength(overrides)
+      let existing = listGet(overrides, index)
+      if normalizePackageNamespace(existing.namespacePrefix) == normalized
+        listPush(edit updated, ManifestOverride(normalized, entry.localPath))
+        replaced = true
+      else
+        listPush(edit updated, existing)
+      end
+    end
+    if not replaced
+      listPush(edit updated, ManifestOverride(normalized, entry.localPath))
+    end
+    return updated
+  end
+
+  function findManifestOverride(manifest: PackageManifest, target: String) returns Option<ManifestOverride>
+    effects [alloc]
+  do
+    let normalized = normalizePackageNamespace(target)
+    for index in 0..listLength(manifest.overrides)
+      let entry = listGet(manifest.overrides, index)
+      if normalizePackageNamespace(entry.namespacePrefix) == normalized
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  function withManifestDependency(manifest: PackageManifest, dependency: ManifestDependency) returns PackageManifest
+    effects [alloc]
+  do
+    var updated: List<ManifestDependency> = listNew()
+    var replaced = false
+    for index in 0..listLength(manifest.dependencies)
+      let existing = listGet(manifest.dependencies, index)
+      if existing.name == dependency.name
+        listPush(edit updated, dependency)
+        replaced = true
+      else
+        listPush(edit updated, existing)
+      end
+    end
+    if not replaced
+      listPush(edit updated, dependency)
+    end
+    return PackageManifest(manifest.name, manifest.version, manifest.namespacePrefix, manifest.edition, manifest.description, updated, manifest.overrides, manifest.nativeLibraries)
+  end
+end

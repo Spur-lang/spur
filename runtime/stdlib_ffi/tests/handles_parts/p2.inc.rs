@@ -40,6 +40,7 @@ fn concurrent_inserts_reads_and_removes_are_consistent() {
     }
     assert_eq!(table.insert(-1), THREADS * PER_THREAD + 1, "handles stay dense and monotonic");
 }
+
 // @sace-calls error_name
 #[test]
 fn error_codes_are_stable_and_named() {
@@ -56,6 +57,7 @@ fn error_codes_are_stable_and_named() {
     assert_eq!(error_name(ERR_HTTP_TLS), "http_tls");
     assert_eq!(error_name(99), "unknown");
 }
+
 // @sace-calls spur_std_version
 // @sace-calls link_runtime
 #[test]
@@ -63,6 +65,7 @@ fn std_version_is_current() {
     common::link_runtime();
     assert_eq!(spur_std_version(), 10105);
 }
+
 fn collect_spur_std_externs(dir: &std::path::Path, out: &mut BTreeSet<String>) {
     for entry in std::fs::read_dir(dir).expect("read stdlib dir").filter_map(Result::ok) {
         let path = entry.path();
@@ -81,6 +84,7 @@ fn collect_spur_std_externs(dir: &std::path::Path, out: &mut BTreeSet<String>) {
         }
     }
 }
+
 fn collect_rust_spur_std_exports(dir: &std::path::Path, out: &mut BTreeSet<String>) {
     for entry in std::fs::read_dir(dir).expect("read src dir").filter_map(Result::ok) {
         let path = entry.path();
@@ -99,6 +103,7 @@ fn collect_rust_spur_std_exports(dir: &std::path::Path, out: &mut BTreeSet<Strin
         }
     }
 }
+
 // @sace-calls collect_spur_std_externs
 // @sace-calls collect_rust_spur_std_exports
 // @sace-calls stdlib_root

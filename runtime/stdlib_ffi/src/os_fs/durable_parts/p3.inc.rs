@@ -28,6 +28,7 @@ pub fn read_exact_at(h: i64, offset: i64, len: i64) -> Result<Vec<u8>, i32> {
         Err(e) => Err(io_status(&e)),
     }
 }
+
 // @sace-calls file_of
 // @sace-calls non_negative
 // @sace-calls end_of
@@ -43,6 +44,7 @@ pub fn write_all_at(h: i64, offset: i64, data: &[u8]) -> Result<(), i32> {
     let _gate = of.gate.lock().unwrap_or_else(PoisonError::into_inner);
     file_write_all_at(&of.file, data, offset).map_err(|e| io_status(&e))
 }
+
 // @sace-calls file_of
 // @sace-calls end_of
 // @sace-calls spur_len
@@ -59,6 +61,7 @@ pub fn append_all(h: i64, data: &[u8]) -> Result<i64, i32> {
     file_write_all_at(&of.file, data, start).map_err(|e| io_status(&e))?;
     spur_len(start)
 }
+
 // @sace-calls file_of
 // @sace-calls non_negative
 /// Truncates (or zero-extends) file `h` to `len` bytes.
@@ -72,6 +75,7 @@ pub fn truncate(h: i64, len: i64) -> Result<(), i32> {
     let _gate = of.gate.lock().unwrap_or_else(PoisonError::into_inner);
     of.file.set_len(len).map_err(|e| io_status(&e))
 }
+
 // @sace-calls file_of
 // @sace-calls spur_len
 /// The current length of file `h`.
@@ -82,6 +86,7 @@ pub fn truncate(h: i64, len: i64) -> Result<(), i32> {
 pub fn file_len(h: i64) -> Result<i64, i32> {
     spur_len(file_of(h)?.file.metadata().map_err(|e| io_status(&e))?.len())
 }
+
 // @sace-calls file_of
 // @sace-calls sync_file
 /// Syncs file `h` with `strength` (see [`sync_file`]).
@@ -92,6 +97,7 @@ pub fn file_len(h: i64) -> Result<i64, i32> {
 pub fn sync_handle(h: i64, strength: SyncStrength) -> Result<Achieved, i32> {
     sync_file(&file_of(h)?.file, strength).map_err(|e| io_status(&e))
 }
+
 // @sace-calls open_dir_file
 // @sace-calls insert_fs
 /// Opens directory `path` and returns its handle.

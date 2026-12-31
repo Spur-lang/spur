@@ -20,9 +20,11 @@ impl SignatureVerificationAlgorithm for RsaPkcs1Verify {
         }
     }
 }
+
 /// RSA-PSS (MGF1 with the same hash, salt length = hash length) with SHA-256 or SHA-384.
 #[derive(Debug)]
 pub struct RsaPssVerify(pub ShaKind);
+
 impl SignatureVerificationAlgorithm for RsaPssVerify {
     // @sace-calls rsa_decode_pkcs1
     // @sace-calls rsa_pss_verify_key
@@ -48,22 +50,31 @@ impl SignatureVerificationAlgorithm for RsaPssVerify {
         }
     }
 }
+
 /// Ed25519.
 pub static ED25519: &dyn SignatureVerificationAlgorithm = &Ed25519Verify;
+
 /// ECDSA P-256 / SHA-256.
 pub static ECDSA_P256_SHA256: &dyn SignatureVerificationAlgorithm = &EcdsaP256Verify;
+
 /// ECDSA P-384 / SHA-384.
 pub static ECDSA_P384_SHA384: &dyn SignatureVerificationAlgorithm = &EcdsaP384Verify;
+
 /// RSA PKCS#1 v1.5 / SHA-256.
 pub static RSA_PKCS1_SHA256: &dyn SignatureVerificationAlgorithm = &RsaPkcs1Verify(ShaKind::Sha256);
+
 /// RSA PKCS#1 v1.5 / SHA-384.
 pub static RSA_PKCS1_SHA384: &dyn SignatureVerificationAlgorithm = &RsaPkcs1Verify(ShaKind::Sha384);
+
 /// RSA PKCS#1 v1.5 / SHA-512.
 pub static RSA_PKCS1_SHA512: &dyn SignatureVerificationAlgorithm = &RsaPkcs1Verify(ShaKind::Sha512);
+
 /// RSA-PSS / SHA-256.
 pub static RSA_PSS_SHA256: &dyn SignatureVerificationAlgorithm = &RsaPssVerify(ShaKind::Sha256);
+
 /// RSA-PSS / SHA-384.
 pub static RSA_PSS_SHA384: &dyn SignatureVerificationAlgorithm = &RsaPssVerify(ShaKind::Sha384);
+
 /// Every algorithm for certificate chains and TLS `CertificateVerify`.
 pub static SUPPORTED_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[

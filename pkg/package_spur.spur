@@ -1,0 +1,225 @@
+namespace pkg.package_spur
+  use util::text
+
+  use pkg::unsafe_policy
+
+  record SpurNativeLib
+    namespacePrefix: String
+    archivePath: String
+    linkFlags: List<String>
+  end
+
+  record SpurDependency
+    name: String
+    namespacePrefix: String
+    versionRange: String
+    localPath: String
+    gitUrl: String
+    gitRev: String
+  end
+
+  record SpurManifest
+    name: String
+    version: String
+    sources: List<String>
+    dependencies: List<SpurDependency>
+    nativeLibs: List<SpurNativeLib>
+    unsafePolicy: UnsafePolicy
+  end
+
+  record SpurDependencyEffects
+    namespacePrefix: String
+    effectsList: List<String>
+  end
+
+  record SpurManifestDetails
+    manifest: SpurManifest
+    entryPoint: String
+    packageNamespace: String
+    dependencyEffects: List<SpurDependencyEffects>
+  end
+
+  record PackageParseState
+    name: String
+    version: String
+    entryPoint: String
+    packageNamespace: String
+    sources: List<String>
+    dependencies: List<SpurDependency>
+    nativeLibs: List<SpurNativeLib>
+    unsafeMode: UnsafeDefault
+    allowedNamespaces: List<String>
+    dependencyEffects: List<SpurDependencyEffects>
+  end
+
+  function isPackageSpurPath(path: String) returns Bool
+  do
+    let total = stringLength(path)
+    if total < 12
+      return false
+    end
+    let start = total - 12
+    if start > 0
+      let separator = byteAt(path, start - 1)
+      if separator != 47 and separator != 92
+        return false
+      end
+    end
+    return matchAt(path, start, "package.spur")
+  end
+
+  function canonicalNamespacePrefix(raw: String) returns String effects [alloc]
+  do
+    var cleaned = trimHorizontal(raw)
+    while endsWith(cleaned, "::")
+      cleaned = stringSlice(cleaned, 0, stringLength(cleaned) - 2)
+    end
+    while endsWith(cleaned, ".")
+      cleaned = stringSlice(cleaned, 0, stringLength(cleaned) - 1)
+    end
+    return normalizeNamespaceKey(cleaned)
+  end
+
+  function dependencyLeafName(namespacePrefix: String) returns String effects [alloc]
+  do
+    let parts = splitText(namespacePrefix, ".")
+    let count = listLength(parts)
+    if count == 0
+      return namespacePrefix
+    end
+    return listGet(parts, count - 1)
+  end
+
+  function emptyPackageParseState() returns PackageParseState effects [alloc]
+  do
+    return PackageParseState("", "", "", "", listNew(), listNew(), listNew(), UnsafeForbid, listNew(), listNew())
+  end
+
+  function finalizePackageParseState(state: PackageParseState) returns SpurManifestDetails effects [alloc]
+  do
+    let policy = UnsafePolicy(state.unsafeMode, state.allowedNamespaces)
+    let manifest = SpurManifest(state.name, state.version, state.sources, state.dependencies, state.nativeLibs, policy)
+    return SpurManifestDetails(manifest, state.entryPoint, state.packageNamespace, state.dependencyEffects)
+  end
+
+  function stripSpurManifestComment(line: String) returns String effects [alloc]
+  do
+    var inQuotes = false
+    var escaped = false
+    let limit = stringLength(line)
+    var index = 0
+    while index < limit
+      let byteValue = byteAt(line, index)
+      if escaped
+        escaped = false
+        index = index + 1
+        continue
+      end
+      if byteValue == 92 and inQuotes
+        escaped = true
+        index = index + 1
+        continue
+      end
+      if byteValue == 34
+        inQuotes = not inQuotes
+        index = index + 1
+        continue
+      end
+      if not inQuotes and byteValue == 45 and index + 1 < limit and byteAt(line, index + 1) == 45
+        return trimHorizontal(stringSlice(line, 0, index))
+      end
+      index = index + 1
+    end
+    return trimHorizontal(line)
+  end
+
+  function upsertDependencyEffects(edit state: PackageParseState, namespacePrefix: String, effectsList: List<String>)
+    effects [alloc]
+  do
+    if listLength(effectsList) == 0
+      return
+    end
+    for index in 0..listLength(state.dependencyEffects)
+      if listGet(state.dependencyEffects, index).namespacePrefix == namespacePrefix
+        listSet(edit state.dependencyEffects, index, SpurDependencyEffects(namespacePrefix, effectsList))
+        return
+      end
+    end
+    listPush(edit state.dependencyEffects, SpurDependencyEffects(namespacePrefix, effectsList))
+  end
+
+  function applyDependencyOverride(edit state: PackageParseState, namespacePrefix: String, localPath: String)
+    effects [alloc]
+  do
+    let leaf = dependencyLeafName(namespacePrefix)
+    for index in 0..listLength(state.dependencies)
+      var current = listGet(state.dependencies, index)
+      if current.namespacePrefix == namespacePrefix or current.name == leaf
+        current.localPath = localPath
+        if current.namespacePrefix == ""
+          current.namespacePrefix = namespacePrefix
+        end
+        listSet(edit state.dependencies, index, current)
+        return
+      end
+    end
+    listPush(edit state.dependencies, SpurDependency(leaf, namespacePrefix, "", localPath, "", ""))
+  end
+
+  function appendAllowedUnsafeNamespaces(
+    edit state: PackageParseState,
+    rawItems: List<String>,
+    contextLabel: String
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    for index in 0..listLength(rawItems)
+      let normalized = canonicalNamespacePrefix(listGet(rawItems, index))
+      if normalized == ""
+        return Err(contextLabel + ": empty namespace in allow_unsafe")
+      end
+      if not listHas(state.allowedNamespaces, normalized)
+        listPush(edit state.allowedNamespaces, normalized)
+      end
+    end
+    return Ok(0)
+  end
+
+  function parseUnsafeModeLabel(modeText: String, contextLabel: String) returns Result<UnsafeDefault, String>
+    effects [alloc]
+  do
+    if modeText == "forbid"
+      return Ok(UnsafeForbid)
+    end
+    if modeText == "none"
+      return Ok(UnsafeNone)
+    end
+    return Err(contextLabel + ": invalid unsafe default `" + modeText + "` (expected \"forbid\" or \"none\")")
+  end
+
+  function parsePackageSpurDetails(source: String) returns Result<SpurManifestDetails, String> effects [alloc]
+  do
+    let lines = splitText(source, "\n")
+    for index in 0..listLength(lines)
+      let cleaned = stripSpurManifestComment(listGet(lines, index))
+      if cleaned == "" or startsWith(cleaned, "#")
+        continue
+      end
+      if startsWith(cleaned, "package ") or cleaned == "package"
+        return parsePackageSpurBlock(lines)
+      end
+      return parsePackageSpurDeclarative(source)
+    end
+    return Err("package.spur is empty")
+  end
+
+  function parsePackageSpur(source: String) returns Result<SpurManifest, String> effects [alloc]
+  do
+    return match parsePackageSpurDetails(source)
+      case Err(message)
+        Err(message)
+      case Ok(details)
+        Ok(details.manifest)
+    end
+  end
+end

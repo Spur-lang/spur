@@ -1,7 +1,9 @@
 /// Ed25519 / P-256 secret key length.
 pub const COMPAT_SECRET_LEN: usize = 32;
+
 /// Smallest accepted RSA modulus in bits.
 pub const MIN_RSA_BITS: usize = 2048;
+
 /// Admits a compat call only under `HybridPreferred`.
 ///
 /// # Errors
@@ -13,6 +15,7 @@ pub fn compat_allowed(policy: i64) -> Res<()> {
         Policy::PostQuantumStrict => Err(ERR_POLICY),
     }
 }
+
 /// The 32-byte array of a compat secret key.
 fn secret32(secret: &[u8]) -> Res<Zeroizing<[u8; COMPAT_SECRET_LEN]>> {
     let mut out = Zeroizing::new([0_u8; COMPAT_SECRET_LEN]);
@@ -22,15 +25,18 @@ fn secret32(secret: &[u8]) -> Res<Zeroizing<[u8; COMPAT_SECRET_LEN]>> {
     out.copy_from_slice(secret);
     Ok(out)
 }
+
 // @sace-calls secret32
 /// An Ed25519 signing key.
 fn ed25519_key(secret: &[u8]) -> Res<ed25519_dalek::SigningKey> {
     Ok(ed25519_dalek::SigningKey::from_bytes(&*secret32(secret)?))
 }
+
 /// A P-256 secret scalar.
 fn p256_key(secret: &[u8]) -> Res<p256::SecretKey> {
     p256::SecretKey::from_slice(secret).map_err(|_| ERR_INVALID_KEY)
 }
+
 // @sace-calls compat_allowed
 // @sace-calls random_vec
 // @sace-calls deliver_secret
@@ -39,6 +45,7 @@ fn p256_key(secret: &[u8]) -> Res<p256::SecretKey> {
 pub extern "C" fn spur_std_crypto_compat_ed25519_keygen(policy: i64, out: Option<&mut i64>) -> i32 {
     ffi_helpers::deliver_secret(out, compat_allowed(policy).and_then(|()| random_vec(COMPAT_SECRET_LEN)))
 }
+
 // @sace-calls compat_allowed
 // @sace-calls secret_arg
 // @sace-calls ed25519_key
@@ -49,6 +56,7 @@ pub extern "C" fn spur_std_crypto_compat_ed25519_public_key(policy: i64, secret:
     let res = compat_allowed(policy).and_then(|()| Ok(ed25519_key(&secret_arg(secret)?)?.verifying_key().to_bytes().to_vec()));
     ffi_helpers::deliver_bytes(out, res)
 }
+
 // @sace-calls compat_allowed
 // @sace-calls secret_arg
 // @sace-calls ed25519_key
@@ -63,6 +71,7 @@ pub extern "C" fn spur_std_crypto_compat_ed25519_sign(policy: i64, secret: i64, 
     });
     ffi_helpers::deliver_bytes(out, res)
 }
+
 /// Strict Ed25519 verification (shared with TLS X.509 / `CertificateVerify`).
 ///
 /// # Errors
@@ -74,6 +83,7 @@ pub fn ed25519_verify(public: &[u8], message: &[u8], signature: &[u8]) -> Res<()
     let sig = ed25519_dalek::Signature::from_slice(signature).map_err(|_| ERR_CRYPTO)?;
     key.verify_strict(message, &sig).map_err(|_| ERR_CRYPTO)
 }
+
 // @sace-calls compat_allowed
 // @sace-calls bytes_arg
 // @sace-calls ed25519_verify
@@ -83,6 +93,7 @@ pub fn ed25519_verify(public: &[u8], message: &[u8], signature: &[u8]) -> Res<()
 pub extern "C" fn spur_std_crypto_compat_ed25519_verify(policy: i64, public: i64, message: i64, signature: i64) -> i32 {
     ffi_helpers::status(compat_allowed(policy).and_then(|()| ed25519_verify(&bytes_arg(public)?, &bytes_arg(message)?, &bytes_arg(signature)?)))
 }
+
 // @sace-calls compat_allowed
 // @sace-calls random_vec
 // @sace-calls p256_key

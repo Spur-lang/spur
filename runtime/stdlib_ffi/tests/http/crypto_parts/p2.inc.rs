@@ -22,6 +22,7 @@ fn in_memory_configs(suite: SupportedCipherSuite, policy: TlsPolicy, p256: bool)
         .expect("server cert");
     (Arc::new(client), Arc::new(server))
 }
+
 /// Moves TLS records both ways until both sides are quiet.
 fn pump(client: &mut ClientConnection, server: &mut ServerConnection) {
     for _ in 0..64 {
@@ -48,6 +49,7 @@ fn pump(client: &mut ClientConnection, server: &mut ServerConnection) {
         }
     }
 }
+
 // @sace-calls in_memory_configs
 // @sace-calls pump
 #[test]
@@ -85,6 +87,7 @@ fn every_suite_and_policy_completes_a_handshake_and_carries_data() {
         }
     }
 }
+
 // @sace-calls stdlib_root
 #[test]
 fn spur_http_tests_embed_exact_rust_pem_fixtures() {

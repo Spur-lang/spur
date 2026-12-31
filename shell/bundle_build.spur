@@ -9,8 +9,6 @@ namespace shell.bundle_build
 
   use stdlib::path
 
-  use pkg::manifest_web
-
   use backends::caps
 
   use backends::wasm::encode
@@ -45,12 +43,6 @@ namespace shell.bundle_build
 
   use ir::pipeline
 
-  use packages::spur_web::bundler
-
-  use packages::spur_mobile::manifest
-
-  use packages::spur_mobile::bundler
-
   use shell::cli_args
 
   use shell::emit_parity
@@ -63,7 +55,8 @@ namespace shell.bundle_build
 
   use shell::outcome
 
-  -- Unified bundle planner for `spur build --target web|ios|android`.
+  -- Unified artifact planner for `spur build --target web|ios|android`.
+  -- Full host shells and app-store wrappers live in the external `spur-gfx` / `spur-ui` packages.
   record BundleArtifact
     outputPath: String
     textContent: String
@@ -78,22 +71,11 @@ namespace shell.bundle_build
     reportLines: List<String>
   end
 
-  private function bytesToOctets(data: Bytes) returns List<UInt8> effects [alloc]
-  do
-    var octets: List<UInt8> = listNew()
-    for index in 0..bytesLength(data)
-      listPush(edit octets, bytesGet(data, index))
-    end
-    return octets
-  end
-
-  private function octetsToHex(octets: List<UInt8>) returns String effects [alloc]
-  do
-    var buffer = bytesNew()
-    for index in 0..listLength(octets)
-      bytesPush(edit buffer, listGet(octets, index))
-    end
-    return bytesHex(buffer)
+  private record EmittedShaderArtifact
+    shaderName: String
+    stageName: String
+    wgslText: String
+    glslText: String
   end
 
   private function resolveAppName(command: ShellCommand, projectName: String) returns String effects [alloc]
@@ -163,15 +145,15 @@ namespace shell.bundle_build
     return entries
   end
 
-  private function shaderStageForDescriptor(stage: GpuStageKind) returns WebShaderStage
+  private function shaderStageName(stage: GpuStageKind) returns String
   do
     return match stage
       case GpuCompute(_, _, _)
-        WebStageCompute
+        "compute"
       case GpuVertex
-        WebStageVertex
+        "vertex"
       case GpuFragment
-        WebStageFragment
+        "fragment"
     end
   end
 
@@ -197,16 +179,16 @@ namespace shell.bundle_build
     edit archive: SourceArchive,
     gpuEntries: List<String>,
     context: BundleFactsContext
-  ) returns Result<List<WebShaderAsset>, String>
+  ) returns Result<List<EmittedShaderArtifact>, String>
     effects [alloc]
   do
-    var shaders: List<WebShaderAsset> = listNew()
+    var shaders: List<EmittedShaderArtifact> = listNew()
     var usedNames: List<String> = listNew()
     for index in 0..listLength(gpuEntries)
       let entryName = listGet(gpuEntries, index)
       let emitted = try emitEntryWebShaderWithFacts(edit archive.checked.program, entryName, context)
-      let stage = shaderStageForDescriptor(emitted.descriptor.stage)
-      listPush(edit shaders, WebShaderAsset(uniqueShaderName(edit usedNames, emitted.descriptor.name), stage, emitted.wgslText, emitted.glslText))
+      let stage = shaderStageName(emitted.descriptor.stage)
+      listPush(edit shaders, EmittedShaderArtifact(uniqueShaderName(edit usedNames, emitted.descriptor.name), stage, emitted.wgslText, emitted.glslText))
     end
     return Ok(shaders)
   end
@@ -228,48 +210,29 @@ namespace shell.bundle_build
     let wasmResult = try lowerBundleWasmWithReport(edit archive.checked.program, hostEntries, factsContext)
     let wasmModule = wasmResult.moduleValue
     let wasmOptions = wasmOptionsForCommand(archive.checked.program.index, command)
-    let wasmOctets = bytesToOctets(try emitWasmBytesWithOptions(wasmModule, wasmOptions))
+    let wasmBytes = try emitWasmBytesWithOptions(wasmModule, wasmOptions)
     let gpuEntries = collectBundleEntries(archive.checked.program.index, true)
     let shaders = try emitWebShaders(edit archive, gpuEntries, factsContext)
-    let chunkSource = if listLength(command.inputPaths) > 0
-      listGet(command.inputPaths, 0)
-    else
-      "main.spur"
-    end
-    var chunks: List<WebChunk> = listNew()
-    let chunkPages = if command.parity.wasmMemoryPages > 0
-      Some(wasmOptions.memoryPages as UInt32)
-    else
-      None
-    end
-    listPush(edit chunks, WebChunk(name: sanitizeBundleSegment(appName), source: chunkSource, entries: listNew(), memoryPages: chunkPages))
-    let config = WebConfig(Some(appName), None, chunks, listNew(), None, listNew(), None, None, listNew(), false)
-    let request = WebBundleRequest(config, wasmOctets, shaders, "", "")
-    let built = match buildWebBundle(outputFolder, request)
-      case Err(problem)
-        return Err(problem.message)
-      case Ok(output)
-        output
-    end
+    let moduleStem = sanitizeBundleSegment(appName)
+    let wasmFileName = moduleStem + ".wasm"
     var artifacts: List<BundleArtifact> = listNew()
-    for index in 0..listLength(built.files)
-      let file = listGet(built.files, index)
-      let hexDigits = if file.isBinary
-        octetsToHex(file.binaryOctets)
-      else
-        ""
+    listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, wasmFileName), "", bytesHex(wasmBytes), true))
+    var shaderEntries: List<String> = listNew()
+    for index in 0..listLength(shaders)
+      let shader = listGet(shaders, index)
+      let wgslRelative = "shaders/" + shader.shaderName + ".wgsl"
+      listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, wgslRelative), shader.wgslText, "", false))
+      if shader.glslText != ""
+        let glslRelative = "shaders/" + shader.shaderName + ".glsl"
+        listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, glslRelative), shader.glslText, "", false))
       end
-      listPush(edit artifacts, BundleArtifact(file.relativePath, file.contentText, hexDigits, file.isBinary))
+      listPush(edit shaderEntries, "{\"name\":\"" + shader.shaderName + "\",\"stage\":\"" + shader.stageName + "\",\"wgsl\":\"" + wgslRelative + "\"}")
     end
-    let runtimePath = webRuntimeScriptPath(config)
-    let runtimeDtsPath = if endsWith(runtimePath, ".mjs")
-      stringSlice(runtimePath, 0, stringLength(runtimePath) - 4) + ".d.mts"
-    else
-      runtimePath + ".d.ts"
-    end
+    let manifestJson = "{\"app\":\"" + moduleStem + "\",\"wasm\":\"" + wasmFileName + "\",\"shaders\":[" + joinText(shaderEntries, ",") + "]}\n"
+    listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, "spur-web.manifest.json"), manifestJson, "", false))
     let webDts = try backends::wasm::wasm_dts::emitWasmTypeScriptDeclarationsFor(wasmModule, backends::wasm::wasm_dts::WasmLoaderWeb)
-    listPush(edit artifacts, BundleArtifact(pathJoin(built.outputDirectory, runtimeDtsPath), webDts, "", false))
-    return Ok(BundlePlan("web", built.outputDirectory, artifacts, wasmResult.reportLines))
+    listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, "spur_web_runtime.d.mts"), webDts, "", false))
+    return Ok(BundlePlan("web", outputFolder, artifacts, wasmResult.reportLines))
   end
 
   private function buildMobilePlan(
@@ -281,46 +244,31 @@ namespace shell.bundle_build
   do
     let factsContext = try verifyBundleFacts(command, archive.checked.program)
     let outputFolder = resolveBundleOutputFolder(command)
-    var config = defaultMobileAppConfig(appName, "org.spurlang." + sanitizeBundleSegment(appName))
-    var mslShaders: List<MobileMslShader> = listNew()
-    var spirvShaders: List<MobileSpirvShader> = listNew()
+    let moduleStem = sanitizeBundleSegment(appName)
     let gpuEntries = collectBundleEntries(archive.checked.program.index, true)
-    if listLength(gpuEntries) > 0
-      if command.targetName == "ios"
-        listPush(edit mslShaders, MobileMslShader(
-          name: "app",
-          sourceText: try emitMobileMslWithFacts(edit archive.checked.program, gpuEntries, factsContext),
-        ))
-      else
-        listPush(edit spirvShaders, MobileSpirvShader(
-          name: "app",
-          binaryOctets: bytesToOctets(try emitMobileSpirvWithFacts(edit archive.checked.program, gpuEntries, factsContext)),
-        ))
-      end
-    end
-    config.mslShaders = mslShaders
-    config.spirvShaders = spirvShaders
-    config.usesGpu = listLength(mslShaders) > 0 or listLength(spirvShaders) > 0
-    let mobileResult = if command.targetName == "ios"
-      buildIosBundle(config)
-    else
-      buildAndroidBundle(config)
-    end
-    let mobileFiles = match mobileResult
-      case Err(problem)
-        return Err(problem.message)
-      case Ok(files)
-        files
-    end
     var artifacts: List<BundleArtifact> = listNew()
-    for index in 0..listLength(mobileFiles)
-      let file = listGet(mobileFiles, index)
-      let hexDigits = if file.isBinary
-        octetsToHex(file.binaryOctets)
-      else
-        ""
+    if command.targetName == "ios"
+      if listLength(gpuEntries) > 0
+        let mslText = try emitMobileMslWithFacts(edit archive.checked.program, gpuEntries, factsContext)
+        listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, "ios/shaders/app.metal"), mslText, "", false))
       end
-      listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, file.path), file.content, hexDigits, file.isBinary))
+      let manifest = "{\"app\":\"" + moduleStem + "\",\"target\":\"ios\",\"usesGpu\":" + (if listLength(gpuEntries) > 0
+        "true"
+      else
+        "false"
+      end) + "}\n"
+      listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, "ios/spur-ios.manifest.json"), manifest, "", false))
+    else
+      if listLength(gpuEntries) > 0
+        let spirvBytes = try emitMobileSpirvWithFacts(edit archive.checked.program, gpuEntries, factsContext)
+        listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, "android/app/src/main/assets/shaders/app.spv"), "", bytesHex(spirvBytes), true))
+      end
+      let manifest = "{\"app\":\"" + moduleStem + "\",\"target\":\"android\",\"usesGpu\":" + (if listLength(gpuEntries) > 0
+        "true"
+      else
+        "false"
+      end) + "}\n"
+      listPush(edit artifacts, BundleArtifact(pathJoin(outputFolder, "android/spur-android.manifest.json"), manifest, "", false))
     end
     return Ok(BundlePlan(command.targetName, outputFolder, artifacts, listNew()))
   end

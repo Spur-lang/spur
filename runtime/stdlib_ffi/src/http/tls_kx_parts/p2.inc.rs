@@ -43,12 +43,14 @@ impl SupportedKxGroup for X25519MlKem768Group {
         version == ProtocolVersion::TLSv1_3
     }
 }
+
 /// A started `X25519MLKEM768` exchange (client side); both seeds zeroize on drop.
 struct ActiveHybrid {
     mlkem_seed: Zeroizing<[u8; MLKEM_SEED_LEN]>,
     x25519: Zeroizing<[u8; pq::X25519_LEN]>,
     share: Vec<u8>,
 }
+
 impl ActiveKeyExchange for ActiveHybrid {
     // @sace-calls kx_invalid_share
     // @sace-calls kx_x25519_shared

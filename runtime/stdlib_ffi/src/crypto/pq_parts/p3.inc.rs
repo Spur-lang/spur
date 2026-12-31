@@ -12,6 +12,7 @@ pub fn pq_kem_encapsulate(alg: Kem, public: &[u8], coins: &[u8]) -> Res<(Vec<u8>
         Kem::X25519MlKem768 => hybrid_encapsulate(public, coins),
     }
 }
+
 // @sace-calls mlkem_decapsulate
 // @sace-calls hybrid_decapsulate
 /// Decapsulation (see [`CryptoProvider::kem_decapsulate`]).
@@ -26,6 +27,7 @@ pub fn pq_kem_decapsulate(alg: Kem, secret: &[u8], ciphertext: &[u8]) -> Res<Zer
         Kem::X25519MlKem768 => hybrid_decapsulate(secret, ciphertext),
     }
 }
+
 // @sace-calls fixed
 /// The X25519 public key of `secret`.
 ///
@@ -39,6 +41,7 @@ pub fn pq_x25519_public(secret: &[u8]) -> Res<[u8; X25519_LEN]> {
     sk.0.zeroize();
     pk
 }
+
 // @sace-calls fixed
 /// X25519 Diffie-Hellman; an all-zero shared secret (low-order peer point) is `ERR_CRYPTO`.
 ///
@@ -59,6 +62,7 @@ pub fn pq_x25519_shared(secret: &[u8], public: &[u8]) -> Res<Zeroizing<[u8; X255
     }
     Ok(out)
 }
+
 /// The signature secret key for `seed` (ML-DSA: the seed itself; SLH-DSA: the 64-byte key).
 ///
 /// # Errors
@@ -76,6 +80,7 @@ pub fn pq_sig_secret(alg: Sig, seed: &[u8]) -> Res<Zeroizing<Vec<u8>>> {
         }
     }
 }
+
 // @sace-calls fixed
 /// The verification key of signature secret key `secret`.
 ///
@@ -93,6 +98,7 @@ pub fn pq_sig_public(alg: Sig, secret: &[u8]) -> Res<Vec<u8>> {
         }
     }
 }
+
 // @sace-calls fixed
 /// A hedged FIPS 204 / 205 signature over `message` with context string `context`.
 ///

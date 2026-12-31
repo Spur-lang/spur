@@ -1,0 +1,158 @@
+namespace tools.spur_pkg.lock_verify_tests
+  use util::text
+
+  use tools::spur_pkg::cli
+
+  use tools::spur_pkg::lockfile
+
+  use tools::spur_pkg::registry
+
+  use tools::spur_pkg::toml_manifest
+
+  test "tools.spur_pkg.lock_verify rejects path-vs-registry source mismatch symmetrically" effects [alloc]
+  do
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let localLocked = LockedPackage("foo", "foo", "1.2.0", SourcePath("deps/foo"), digest, "", "", listNew(), "", listNew())
+    let registryRequest = ManifestDependency("foo", "foo", "^1.0.0", "", "", false)
+    match verifyDependencyMatchesLockedWithBase(DependencyCompatibilityQuery(registryRequest, ".", defaultRegistryUrl()), localLocked)
+      case Err(message)
+        assert(containsText(message, "path vs registry"))
+      case Ok(_)
+        assert(false)
+    end
+    let registryLocked = LockedPackage("foo", "foo", "1.2.0", SourceRegistry(defaultRegistryUrl()), digest, "", "", listNew(), "", listNew())
+    let pathRequest = ManifestDependency("foo", "foo", "^1.0.0", "", "deps/foo", false)
+    match verifyDependencyMatchesLockedWithBase(DependencyCompatibilityQuery(pathRequest, ".", defaultRegistryUrl()), registryLocked)
+      case Err(message)
+        assert(containsText(message, "registry vs path"))
+      case Ok(_)
+        assert(false)
+    end
+    let otherRegistryLocked = LockedPackage("foo", "foo", "1.2.0", SourceRegistry("https://other.example"), digest, "", "", listNew(), "", listNew())
+    match verifyDependencyMatchesLockedWithBase(DependencyCompatibilityQuery(registryRequest, ".", defaultRegistryUrl()), otherRegistryLocked)
+      case Err(message)
+        assert(containsText(message, "conflicting registry URLs"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "tools.spur_pkg.registry solves diamond constraints with deterministic MVS and rejects conflicting majors" effects [alloc]
+  do
+    let indexJson = "{\"name\":\"shared\",\"namespace\":\"spur.shared\",\"versions\":[{\"version\":\"1.0.0\",\"sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"yanked\":false,\"dependencies\":{}},{\"version\":\"1.2.0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"yanked\":false,\"dependencies\":{}},{\"version\":\"1.5.0\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"yanked\":false,\"dependencies\":{}},{\"version\":\"2.0.0\",\"sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"yanked\":false,\"dependencies\":{}}]}"
+    let parsedIndex = match parseRegistryIndexJson(indexJson)
+      case Ok(found)
+        found
+      case Err(_)
+        assert(false)
+        RegistryIndexRecord("", "", listNew())
+    end
+    assertEq(parsedIndex.namespacePrefix, "spur.shared")
+    var ranges: List<String> = listNew()
+    listPush(edit ranges, "^1.0.0")
+    listPush(edit ranges, "^1.2.0")
+    match resolveRegistryVersionConstraintsMvs(parsedIndex, ranges)
+      case Ok(chosen)
+        assertEq(chosen.version, "1.2.0")
+      case Err(_)
+        assert(false)
+    end
+    var conflictingMajors: List<String> = listNew()
+    listPush(edit conflictingMajors, "^1.0.0")
+    listPush(edit conflictingMajors, "^2.0.0")
+    match resolveRegistryVersionConstraintsMvs(parsedIndex, conflictingMajors)
+      case Err(_)
+        assert(true)
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "tools.spur_pkg.lock_verify enforces strictly 1 version per namespace" effects [alloc]
+  do
+    let digestA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let digestB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    var collisionLock = newEmptyLockfile()
+    listPush(edit collisionLock.packages, LockedPackage("csv-one", "spur.csv", "1.0.0", SourceRegistry(defaultRegistryUrl()), digestA, "", "", listNew(), "", listNew()))
+    listPush(edit collisionLock.packages, LockedPackage("csv-two", "spur.csv", "2.0.0", SourceRegistry(defaultRegistryUrl()), digestB, "", "", listNew(), "", listNew()))
+    match verifyUniqueNamespaces(collisionLock.packages)
+      case Err(message)
+        assert(containsText(message, "namespace collision"))
+        assert(containsText(message, "spur.csv"))
+      case Ok(_)
+        assert(false)
+    end
+  end
+
+  test "tools.spur_pkg.lock_verify detects lockfile cycles and reconciles local manifest transitive edges" effects [alloc]
+  do
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    var cyclicLock = newEmptyLockfile()
+    var alphaEdges: List<String> = listNew()
+    listPush(edit alphaEdges, "beta")
+    var betaEdges: List<String> = listNew()
+    listPush(edit betaEdges, "alpha")
+    listPush(edit cyclicLock.packages, LockedPackage("alpha", "alpha", "1.0.0", SourceRegistry(defaultRegistryUrl()), digest, "", "", listNew(), "", alphaEdges))
+    listPush(edit cyclicLock.packages, LockedPackage("beta", "beta", "1.0.0", SourceRegistry(defaultRegistryUrl()), digest, "", "", listNew(), "", betaEdges))
+    var cyclicManifest = defaultPackageManifest("app", "0.1.0")
+    cyclicManifest = withManifestDependency(cyclicManifest, ManifestDependency("alpha", "alpha", "^1.0.0", "", "", false))
+    match validateLockfileAgainstManifest(cyclicManifest, cyclicLock)
+      case Err(message)
+        assert(containsText(message, "cycle"))
+      case Ok(_)
+        assert(false)
+    end
+    let localLocked = LockedPackage("foo", "foo", "1.2.0", SourcePath("deps/foo"), digest, "", "", listNew(), "", listNew())
+    var localManifest = defaultPackageManifest("foo", "1.2.0")
+    localManifest = withManifestDependency(localManifest, ManifestDependency("bar", "bar", "^1.0.0", "", "", false))
+    var localLock = newEmptyLockfile()
+    listPush(edit localLock.packages, localLocked)
+    match verifyLocalManifestDependencies(localLocked, localManifest, localLock)
+      case Err(message)
+        assert(containsText(message, "bar"))
+      case Ok(_)
+        assert(false)
+    end
+    var fooEdges: List<String> = listNew()
+    listPush(edit fooEdges, "bar")
+    let syncedFoo = LockedPackage("foo", "foo", "1.2.0", SourcePath("deps/foo"), digest, "", "", listNew(), "", fooEdges)
+    let lockedBar = LockedPackage("bar", "bar", "1.3.0", SourceRegistry(defaultRegistryUrl()), digest, "", "", listNew(), "", listNew())
+    var syncedLock = newEmptyLockfile()
+    listPush(edit syncedLock.packages, syncedFoo)
+    listPush(edit syncedLock.packages, lockedBar)
+    match verifyLocalManifestDependencies(syncedFoo, localManifest, syncedLock)
+      case Ok(_)
+        assert(true)
+      case Err(_)
+        assert(false)
+    end
+  end
+
+  test "tools.spur_pkg.lockfile preserves unsafe hashes only for unchanged package digests" effects [alloc]
+  do
+    let digestA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let digestB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let digestBNew = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let hashA = "1111111111111111111111111111111111111111111111111111111111111111"
+    let hashB = "2222222222222222222222222222222222222222222222222222222222222222"
+    var previousLock = newEmptyLockfile()
+    listPush(edit previousLock.packages, LockedPackage("csv", "spur.csv", "1.0.0", SourceRegistry(defaultRegistryUrl()), digestA, "", "", listNew(), "", listNew()))
+    listPush(edit previousLock.packages, LockedPackage("sqlite", "spur.sqlite", "1.0.0", SourceRegistry(defaultRegistryUrl()), digestB, "", "", listNew(), "", listNew()))
+    listPush(edit previousLock.unsafeHashes, UnsafeHashEntry("spur.csv", hashA))
+    listPush(edit previousLock.unsafeHashes, UnsafeHashEntry("spur.sqlite", hashB))
+    let existingText = encodeSpurLockfile(previousLock)
+    var updatedPackages: List<LockedPackage> = listNew()
+    listPush(edit updatedPackages, LockedPackage("csv", "spur.csv", "1.0.0", SourceRegistry(defaultRegistryUrl()), digestA, "", "", listNew(), "", listNew()))
+    listPush(edit updatedPackages, LockedPackage("sqlite", "spur.sqlite", "1.1.0", SourceRegistry(defaultRegistryUrl()), digestBNew, "", "", listNew(), "", listNew()))
+    let rendered = match rewriteLockfilePackages(Some(existingText), updatedPackages)
+      case Ok(text)
+        text
+      case Err(_)
+        assert(false)
+        ""
+    end
+    assert(containsText(rendered, "spur.csv"))
+    assert(containsText(rendered, hashA))
+    assert(not containsText(rendered, hashB))
+  end
+end

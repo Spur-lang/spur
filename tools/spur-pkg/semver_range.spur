@@ -1,0 +1,183 @@
+namespace tools.spur_pkg.semver
+  use util::text
+
+  -- SemVer range parsing, matching, deterministic MVS minimal solver,
+  -- and highest-compatible selector (for outdated checks).
+  private function parsePartialVersion(rawText: String) returns Result<SemverVersion, String> effects [alloc]
+  do
+    let cleaned = trimSemverWhitespace(rawText)
+    let parts = splitText(cleaned, ".")
+    if listLength(parts) == 1
+      return Ok(SemverVersion(try parseSemverNumericSegment(listGet(parts, 0)), 0, 0, "", ""))
+    end
+    if listLength(parts) == 2
+      return Ok(SemverVersion(try parseSemverNumericSegment(listGet(parts, 0)), try parseSemverNumericSegment(listGet(parts, 1)), 0, "", ""))
+    end
+    return parseSemver(cleaned)
+  end
+
+  private function parseSingleComparator(rawToken: String) returns Result<SemverComparator, String> effects [alloc]
+  do
+    let token = trimSemverWhitespace(rawToken)
+    if token == "" or token == "*"
+      return Ok(SemverComparator(ConstraintWildcard, SemverVersion(0, 0, 0, "", "")))
+    end
+    let length = stringLength(token)
+    if startsWith(token, ">=")
+      return Ok(SemverComparator(ConstraintGreaterEqual, try parsePartialVersion(stringSlice(token, 2, length))))
+    end
+    if startsWith(token, "<=")
+      return Ok(SemverComparator(ConstraintLessEqual, try parsePartialVersion(stringSlice(token, 2, length))))
+    end
+    if startsWith(token, ">")
+      return Ok(SemverComparator(ConstraintGreater, try parsePartialVersion(stringSlice(token, 1, length))))
+    end
+    if startsWith(token, "<")
+      return Ok(SemverComparator(ConstraintLess, try parsePartialVersion(stringSlice(token, 1, length))))
+    end
+    if startsWith(token, "^")
+      return Ok(SemverComparator(ConstraintCaret, try parsePartialVersion(stringSlice(token, 1, length))))
+    end
+    if startsWith(token, "~")
+      return Ok(SemverComparator(ConstraintTilde, try parsePartialVersion(stringSlice(token, 1, length))))
+    end
+    if startsWith(token, "=")
+      return Ok(SemverComparator(ConstraintExact, try parseSemver(stringSlice(token, 1, length))))
+    end
+    return Ok(SemverComparator(ConstraintExact, try parseSemver(token)))
+  end
+
+  function parseSemverRange(rawRange: String) returns Result<SemverRange, String> effects [alloc]
+  do
+    let cleaned = trimSemverWhitespace(rawRange)
+    if cleaned == ""
+      return Err("empty SemVer range")
+    end
+    let segments = splitText(cleaned, ",")
+    var comparators: List<SemverComparator> = listNew()
+    for index in 0..listLength(segments)
+      let segment = trimSemverWhitespace(listGet(segments, index))
+      if segment == ""
+        return Err("empty clause in SemVer range: " + rawRange)
+      end
+      listPush(edit comparators, try parseSingleComparator(segment))
+    end
+    return Ok(SemverRange(comparators))
+  end
+
+  function semverMatchesComparator(version: SemverVersion, comparator: SemverComparator) returns Bool effects [alloc]
+  do
+    let order = compareSemver(version, comparator.version)
+    let base = comparator.version
+    match comparator.kind
+      case ConstraintWildcard
+        return true
+      case ConstraintExact
+        return order == 0
+      case ConstraintGreaterEqual
+        return order >= 0
+      case ConstraintGreater
+        return order > 0
+      case ConstraintLessEqual
+        return order <= 0
+      case ConstraintLess
+        return order < 0
+      case ConstraintCaret
+        let upper = if base.major > 0
+          SemverVersion(base.major + 1, 0, 0, "", "")
+        else if base.minor > 0
+          SemverVersion(0, base.minor + 1, 0, "", "")
+        else
+          SemverVersion(0, 0, base.patch + 1, "", "")
+        end
+        return order >= 0 and compareSemver(version, upper) < 0
+      case ConstraintTilde
+        return order >= 0 and compareSemver(version, SemverVersion(base.major, base.minor + 1, 0, "", "")) < 0
+    end
+  end
+
+  function semverMatchesRange(version: SemverVersion, range: SemverRange) returns Bool effects [alloc]
+  do
+    if version.prerelease != ""
+      var prereleaseAllowed = false
+      for index in 0..listLength(range.comparators)
+        let target = listGet(range.comparators, index).version
+        if target.prerelease != "" and target.major == version.major and target.minor == version.minor and target.patch == version.patch
+          prereleaseAllowed = true
+          break
+        end
+      end
+      if not prereleaseAllowed
+        return false
+      end
+    end
+    for index in 0..listLength(range.comparators)
+      if not semverMatchesComparator(version, listGet(range.comparators, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  private function solveVersionConstraintsOrdered(
+    candidates: List<SemverVersion>,
+    ranges: List<SemverRange>,
+    pickMinimal: Bool
+  ) returns Option<SemverVersion>
+    effects [alloc]
+  do
+    var best: Option<SemverVersion> = None
+    for index in 0..listLength(candidates)
+      let candidate = listGet(candidates, index)
+      var satisfiesAll = true
+      for rangeIndex in 0..listLength(ranges)
+        if not semverMatchesRange(candidate, listGet(ranges, rangeIndex))
+          satisfiesAll = false
+          break
+        end
+      end
+      if satisfiesAll
+        match best
+          case None
+            best = Some(candidate)
+          case Some(currentBest)
+            let order = compareSemver(candidate, currentBest)
+            if pickMinimal and order < 0 or not pickMinimal and order > 0
+              best = Some(candidate)
+            end
+        end
+      end
+    end
+    return best
+  end
+
+  function selectMinimalCompatible(candidates: List<SemverVersion>, range: SemverRange) returns Option<SemverVersion>
+    effects [alloc]
+  do
+    return solveVersionConstraintsOrdered(candidates, [range], true)
+  end
+
+  function solveVersionConstraintsMvs(
+    candidates: List<SemverVersion>,
+    ranges: List<SemverRange>
+  ) returns Option<SemverVersion>
+    effects [alloc]
+  do
+    return solveVersionConstraintsOrdered(candidates, ranges, true)
+  end
+
+  function selectHighestCompatible(candidates: List<SemverVersion>, range: SemverRange) returns Option<SemverVersion>
+    effects [alloc]
+  do
+    return solveVersionConstraintsOrdered(candidates, [range], false)
+  end
+
+  function solveVersionConstraintsHighest(
+    candidates: List<SemverVersion>,
+    ranges: List<SemverRange>
+  ) returns Option<SemverVersion>
+    effects [alloc]
+  do
+    return solveVersionConstraintsOrdered(candidates, ranges, false)
+  end
+end

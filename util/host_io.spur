@@ -1,0 +1,145 @@
+namespace util.host_io
+  use util::text
+
+  -- Minimal host filesystem and subprocess bridge shared by compiler stages
+  -- (e.g. `prove::property_regression` and `pkg::manifest_discovery`).
+  extern function nativeReadFile(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeWriteFile(path: StrSlice, content: StrSlice) returns Int effects [ffi]
+
+  extern function nativeTextLength(handle: Int) returns Int effects [ffi]
+
+  extern function nativeTextWord(handle: Int, offset: Int) returns UInt64 effects [ffi]
+
+  extern function nativeTextDrop(handle: Int) effects [ffi]
+
+  extern function nativeFileStamp(path: StrSlice) returns Int effects [ffi]
+
+  extern function nativeCommandQueue(words: StrSlice, folder: StrSlice, milliseconds: Int) returns Int effects [ffi]
+
+  extern function nativeCommandRun(megabytes: Int) effects [ffi]
+
+  extern function nativeCommandStatus(index: Int) returns Int effects [ffi]
+
+  extern function nativeCommandDetail(index: Int) returns Int effects [ffi]
+
+  extern function nativeCommandStream(index: Int, channel: Int) returns Int effects [ffi]
+
+  extern function nativeCommandClear() effects [ffi]
+
+  record HostProcessOutcome
+    exitCode: Option<Int>
+    timedOut: Bool
+    standardOutput: String
+    standardError: String
+  end
+
+  function decodeHostText(handle: Int) returns String effects [alloc, ffi]
+  do
+    var buffer = bytesNew()
+    let total = nativeTextLength(handle)
+    var offset = 0
+    while offset < total
+      var word = nativeTextWord(handle, offset)
+      let limit = min(total, offset + 8)
+      while offset < limit
+        bytesPush(edit buffer, (word & 255) as UInt8)
+        word = word >> 8
+        offset = offset + 1
+      end
+    end
+    nativeTextDrop(handle)
+    return bytesToString(buffer)
+  end
+
+  function hostFileExists(path: String) returns Bool effects [ffi]
+  do
+    return nativeFileStamp(asStrSlice(path)) != 0
+  end
+
+  function hostReadTextFile(path: String) returns Option<String> effects [alloc, ffi]
+  do
+    let handle = nativeReadFile(asStrSlice(path))
+    if handle == 0
+      return None
+    end
+    return Some(decodeHostText(handle))
+  end
+
+  private function processExitCode(status: Int, detail: Int) returns Option<Int>
+  do
+    if status == 0
+      return Some(detail)
+    end
+    if status == 3
+      return None
+    end
+    return Some(128 + detail)
+  end
+
+  private function readProcessStream(channel: Int) returns String effects [alloc, ffi]
+  do
+    let handle = nativeCommandStream(0, channel)
+    if handle == 0
+      return ""
+    end
+    return decodeHostText(handle)
+  end
+
+  private function parentFolderOf(path: String) returns String effects [alloc]
+  do
+    var lastSlash = -1
+    for index in 0..stringLength(path)
+      let byteValue = byteAt(path, index)
+      if byteValue == 47 or byteValue == 92
+        lastSlash = index
+      end
+    end
+    if lastSlash <= 0
+      return ""
+    end
+    return stringSlice(path, 0, lastSlash)
+  end
+
+  function hostRunProcess(commandWords: List<String>, timeoutSeconds: Int) returns HostProcessOutcome effects [alloc, ffi]
+  do
+    nativeCommandClear()
+    var marker = bytesNew()
+    bytesPush(edit marker, 0)
+    let terminator = bytesToString(marker)
+    let encoded = joinText(commandWords, terminator) + terminator
+    let emptyFolder = ""
+    let _ = nativeCommandQueue(asStrSlice(encoded), asStrSlice(emptyFolder), timeoutSeconds * 1000)
+    nativeCommandRun(0)
+    let status = nativeCommandStatus(0)
+    let detail = nativeCommandDetail(0)
+    let output = readProcessStream(0)
+    let errors = readProcessStream(1)
+    nativeCommandClear()
+    return HostProcessOutcome(processExitCode(status, detail), status == 2, output, errors)
+  end
+
+  function hostEnsureFolder(folderPath: String) returns Bool effects [alloc, ffi]
+  do
+    if folderPath == "" or folderPath == "." or folderPath == "/"
+      return true
+    end
+    var command: List<String> = listNew()
+    listPush(edit command, "mkdir")
+    listPush(edit command, "-p")
+    listPush(edit command, folderPath)
+    let outcome = hostRunProcess(command, 10)
+    return outcome.exitCode == Some(0)
+  end
+
+  function hostWriteTextFile(path: String, content: String) returns Bool effects [alloc, ffi]
+  do
+    let parent = parentFolderOf(path)
+    if parent != "" and parent != "."
+      if not hostEnsureFolder(parent)
+        return false
+      end
+    end
+    return nativeWriteFile(asStrSlice(path), asStrSlice(content)) != 0
+  end
+end

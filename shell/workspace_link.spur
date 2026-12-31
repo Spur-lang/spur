@@ -1,0 +1,137 @@
+namespace shell.native_entry
+  use types::mir
+
+  use shell::cli_args
+
+  use shell::standard_library
+
+  use shell::workspace_plan
+
+  use util::text
+
+  private function usePackageNativeLibs(edit session: SymbolSession, externs: MirSeq<MirExtern>) returns Bool effects [alloc, ffi]
+  do
+    session.packageArchives = listNew()
+    session.packageLinkFlags = listNew()
+    if session.build.noRuntime or listLength(session.build.packageNativeLibs) == 0
+      return true
+    end
+    let matched = reachablePackageNativeLibsForMir(externs, session.build.packageNativeLibs)
+    for index in 0..listLength(matched)
+      let library = listGet(matched, index)
+      let archivePath = library.archivePath
+      if nativeFileStamp(asStrSlice(archivePath)) == 0
+        session.report.failure = "missing package native library archive: " + archivePath + " (required by " + library.namespacePrefix + ")"
+        return false
+      end
+      listPush(edit session.packageArchives, archivePath)
+      for flagIndex in 0..listLength(library.extraLinkFlags)
+        let flag = listGet(library.extraLinkFlags, flagIndex)
+        if flag != "" and not listHas(session.packageLinkFlags, flag)
+          listPush(edit session.packageLinkFlags, flag)
+        end
+      end
+    end
+    return true
+  end
+
+  private function resolveTestPackageNativeLibs(edit build: TestBuild) returns Option<List<PackageNativeLibrary>>
+    effects [alloc, ffi]
+  do
+    if listLength(build.packageNativeLibs) == 0
+      return Some(listNew())
+    end
+    let sidecarPath = joinPath(build.folder, "shards/externs.txt")
+    let handle = nativeReadFile(asStrSlice(sidecarPath))
+    var reachableExterns: List<String> = listNew()
+    if handle != 0
+      reachableExterns = textLines(nativeText(handle))
+    end
+    let matched = reachablePackageNativeLibs(reachableExterns, build.packageNativeLibs)
+    for index in 0..listLength(matched)
+      let library = listGet(matched, index)
+      let archivePath = library.archivePath
+      if nativeFileStamp(asStrSlice(archivePath)) == 0
+        build.failure = "missing package native library archive: " + archivePath + " (required by " + library.namespacePrefix + ")"
+        return None
+      end
+    end
+    return Some(matched)
+  end
+
+  -- Builds the native test link command, attaching ONLY post-lowering reachable package archives and flags.
+  function buildTestLinkCommand(edit build: TestBuild, objects: List<String>, library: String) returns List<String>
+    effects [alloc, ffi]
+  do
+    let packageLibraries = match resolveTestPackageNativeLibs(edit build)
+      case None
+        return listNew()
+      case Some(found)
+        found
+    end
+    let firstShardPath = joinPath(build.folder, "shards/shard_0000.ll")
+    let firstShard = nativeReadFile(asStrSlice(firstShardPath))
+    var graphicsFlags: List<String> = listNew()
+    if firstShard != 0
+      graphicsFlags = llvmHeaderGraphicsFlags(build.triple, nativeText(firstShard))
+    end
+    let program = joinPath(build.folder, "run_tests")
+    return shell::workspace_plan::assembleTestLinkCommand(shell::workspace_plan::TestLinkCommandInputs(build.triple, objects, library, packageLibraries, graphicsFlags, program))
+  end
+
+  private function appendPackageArchives(session: SymbolSession, edit paths: List<String>) effects [alloc]
+  do
+    for position in 0..listLength(session.packageArchives)
+      listPush(edit paths, listGet(session.packageArchives, position))
+    end
+  end
+
+  private function appendPackageLinkFlags(session: SymbolSession, edit command: List<String>) effects [alloc]
+  do
+    for position in 0..listLength(session.packageLinkFlags)
+      listPush(edit command, listGet(session.packageLinkFlags, position))
+    end
+  end
+
+  private function appendPackageLinkDigest(session: SymbolSession, edit parts: List<String>) effects [alloc, ffi]
+  do
+    for position in 0..listLength(session.packageArchives)
+      let archive = listGet(session.packageArchives, position)
+      listPush(edit parts, "package-archive:" + archive + " " + stampOf(archive))
+    end
+    if listLength(session.packageLinkFlags) > 0
+      listPush(edit parts, "package-link:" + joinText(session.packageLinkFlags, " "))
+    end
+  end
+
+  private function encodePackageNativeLibs(libraries: List<PackageNativeLibrary>) returns String effects [alloc]
+  do
+    var buffer = bytesFromString(cacheFrame(integerText(listLength(libraries))))
+    for index in 0..listLength(libraries)
+      let library = listGet(libraries, index)
+      bytesAppend(edit buffer, bytesFromString(cacheFrame(library.namespacePrefix) + cacheFrame(library.archivePath)))
+      bytesAppend(edit buffer, bytesFromString(encodeTextList(library.extraLinkFlags)))
+    end
+    return bytesToString(buffer)
+  end
+
+  private function decodePackageNativeLibs(text: String, edit cursor: Int) returns List<PackageNativeLibrary> effects [alloc]
+  do
+    let count = parseFrameInteger(readCacheFrame(text, edit cursor))
+    var libraries: List<PackageNativeLibrary> = listNew()
+    if count < 0
+      cursor = -1
+      return libraries
+    end
+    for _ in 0..count
+      let namespacePrefix = readCacheFrame(text, edit cursor)
+      let archivePath = readCacheFrame(text, edit cursor)
+      let extraLinkFlags = decodeTextList(text, edit cursor)
+      if cursor < 0
+        return libraries
+      end
+      listPush(edit libraries, PackageNativeLibrary(namespacePrefix, archivePath, extraLinkFlags))
+    end
+    return libraries
+  end
+end

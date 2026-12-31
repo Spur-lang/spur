@@ -17,12 +17,14 @@ pub extern "C" fn spur_std_fs_walk_open(root: i64, max_depth: i64, out: Option<&
         Err(code) => code,
     }
 }
+
 // @sace-calls with
 /// The number of entries of walk `h`; `-1` for an unknown or closed handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_fs_walk_len(h: i64) -> i64 {
     WALKS.with(h, |found| i64::try_from(found.len()).unwrap_or(i64::MAX)).unwrap_or(-1)
 }
+
 // @sace-calls with
 // @sace-calls put_str
 /// Entry `idx` of walk `h` through `out` (`ERR_INVALID_HANDLE` / `ERR_INVALID_ARG`).
@@ -37,12 +39,14 @@ pub extern "C" fn spur_std_fs_walk_get(h: i64, idx: i64, out: Option<&mut i64>) 
         None => ERR_INVALID_HANDLE,
     }
 }
+
 // @sace-calls remove
 /// Closes walk `h`; a stale or double close is `ERR_INVALID_HANDLE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn spur_std_fs_walk_close(h: i64) -> i32 {
     WALKS.remove(h).map_or(ERR_INVALID_HANDLE, |_| ERR_OK)
 }
+
 // @sace-calls len
 /// The number of open walk handles (for leak assertions).
 #[unsafe(no_mangle)]

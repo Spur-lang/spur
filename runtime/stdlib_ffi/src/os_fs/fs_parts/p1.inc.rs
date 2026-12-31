@@ -1,11 +1,15 @@
 /// Per-process sequence number of atomic-write temp files.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Open directory walks: the sorted relative paths of each.
 static WALKS: HandleTable<Vec<String>> = HandleTable::new();
+
 /// Temp-name attempts before an atomic write gives up (stale names from a crashed process).
 const TMP_ATTEMPTS: u32 = 64;
+
 /// Most entries one walk may list.
 pub const MAX_WALK_ENTRIES: usize = 1 << 20;
+
 /// Sets `file`'s permission bits to `mode`, removing temp file `tmp` on failure.
 #[cfg(unix)]
 fn widen_temp(tmp: &Path, file: &File, mode: u32) -> io::Result<()> {
@@ -13,6 +17,7 @@ fn widen_temp(tmp: &Path, file: &File, mode: u32) -> io::Result<()> {
         let _ = fs::remove_file(tmp);
     })
 }
+
 // @sace-calls widen_temp
 /// Creates a fresh temp file in `dir` with `O_CREAT | O_EXCL` (never reuses an existing file).
 ///
@@ -44,6 +49,7 @@ pub(crate) fn create_temp(dir: &Path, keep: Option<u32>) -> io::Result<(PathBuf,
     }
     Err(last)
 }
+
 // @sace-calls write_atomic_durable
 /// Atomically replaces (or creates) `dest` with `data`, synced as `SyncStrength::PowerLoss`.
 ///
@@ -54,6 +60,7 @@ pub(crate) fn create_temp(dir: &Path, keep: Option<u32>) -> io::Result<(PathBuf,
 pub fn write_atomic(dest: &Path, data: &[u8]) -> io::Result<()> {
     write_atomic_durable(dest, data, SyncStrength::PowerLoss).map(drop)
 }
+
 // @sace-calls io_status
 /// Every entry under directory `root` down to `max_depth` levels (`1` = its direct children),
 /// as `/`-joined paths relative to `root`, sorted bytewise.
@@ -90,6 +97,7 @@ pub fn walk_sorted(root: &Path, max_depth: usize) -> Result<Vec<String>, i32> {
     found.sort_unstable();
     Ok(found)
 }
+
 // @sace-calls spur_path
 // @sace-calls io_status
 // @sace-calls put_bytes
