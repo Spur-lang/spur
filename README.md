@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo/spur-apollo-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo/spur-apollo-banner-light.svg" />
+    <img alt="Spur — Prove it once. Run it everywhere." src="./assets/logo/spur-apollo-banner-dark.svg" width="704" />
+  </picture>
+</p>
+
 # Spur — *Prove it once. Run it everywhere.*
 
 ![Status: 0.x Stage 1](https://img.shields.io/badge/status-0.x%20Stage%201-blue)
@@ -149,6 +157,7 @@ spur test --native --stdlib=stdlib                            # core stdlib test
 ## Further Reading & Field Guides
 
 - **Packages & Lockfiles:** [`docs/PACKAGES.md`](./docs/PACKAGES.md) · [`docs/INSTALL.md`](./docs/INSTALL.md) · [`docs/STDLIB.md`](./docs/STDLIB.md)
+- **Brand & Design System:** [`docs/BRAND.md`](./docs/BRAND.md) · [`docs/DESIGN_SYSTEM.md`](./docs/DESIGN_SYSTEM.md)
 - **Coming from Another Language:** [`RUST_BRAIN.md`](./docs/RUST_BRAIN.md) · [`C_BRAIN.md`](./docs/C_BRAIN.md) · [`GO_BRAIN.md`](./docs/GO_BRAIN.md) · [`PYTHON_BRAIN.md`](./docs/PYTHON_BRAIN.md) · [`TS_BRAIN.md`](./docs/TS_BRAIN.md) · [`THINKING_IN_SPUR.md`](./docs/THINKING_IN_SPUR.md)
 - **AI Agents & Spec:** [`llms.txt`](./llms.txt) · [`docs/SPUR_AI_SPEC.md`](./docs/SPUR_AI_SPEC.md) · [`docs/SPUR_STDLIB_INDEX.md`](./docs/SPUR_STDLIB_INDEX.md)
 - **Benchmarks, Backends & Verification:** [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) · [`docs/BACKEND_MATRIX.md`](./docs/BACKEND_MATRIX.md) · [`docs/AUDIT_GUIDE.md`](./docs/AUDIT_GUIDE.md) · [`docs/ROADMAP.md`](./docs/ROADMAP.md)

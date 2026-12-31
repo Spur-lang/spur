@@ -93,10 +93,11 @@ out = [
     "<meta name='viewport' content='width=device-width,initial-scale=1'>",
     f"<title>{html.escape(title)} — Spur Docs</title>",
     "<link rel='icon' href='../assets/favicon.svg' type='image/svg+xml'>",
-    "<link rel='stylesheet' href='../styles.css'></head><body>",
+    "<script>(function(){try{var t=localStorage.getItem('spur-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>",
+    "<link rel='stylesheet' href='../tokens.css'><link rel='stylesheet' href='../styles.css'></head><body>",
     "<header class='site-header'><div class='container nav-row'>",
-    "<a class='brand' href='../'><img class='brand-logo' src='../assets/spur-logo.svg' alt='' width='28' height='28'><span>SPUR DOCS</span></a>",
-    "<nav><a href='../'>Home</a><a href='index.html'>Stdlib API</a><a href='packages.html'>Packages</a><a href='backend-matrix.html'>Backend Matrix</a></nav>",
+    "<a class='brand' href='../' aria-label='Spur home'><img class='brand-lockup brand-lockup-dark' src='../assets/spur-lockup-dark.svg' alt='Spur' height='28'><img class='brand-lockup brand-lockup-light' src='../assets/spur-lockup-light.svg' alt='Spur' height='28'></a>",
+    "<nav class='nav-desktop'><a href='../'>Home</a><a href='index.html'>Stdlib API</a><a href='packages.html'>Packages</a><a href='backend-matrix.html'>Backend Matrix</a></nav>",
     "</div></header><main class='section'><div class='container'>",
 ]
 def inline_fmt(s):
@@ -122,7 +123,7 @@ for line in lines:
         if all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
             continue
         if not in_table:
-            out.append("<div class='table-wrap'><table><thead><tr>" + "".join(f"<th>{inline_fmt(c)}</th>" for c in cells) + "</tr></thead><tbody>")
+            out.append("<div class='table-scroll table-wrap'><table><thead><tr>" + "".join(f"<th>{inline_fmt(c)}</th>" for c in cells) + "</tr></thead><tbody>")
             in_table = True
         else:
             out.append("<tr>" + "".join(f"<td>{inline_fmt(c)}</td>" for c in cells) + "</tr>")
@@ -149,10 +150,13 @@ if [[ "$docgen_ok" -eq 0 && -f "$DIST_DIR/docs/packages.html" ]]; then
   cp "$DIST_DIR/docs/packages.html" "$DIST_DIR/docs/index.html"
 fi
 
-# 4. Copy static site files, assets, installers, and GitHub Pages metadata
+# 4. Copy static site files, Apollo tokens, assets, installers, and GitHub Pages metadata
 for file in index.html styles.css spur_app.css spur_site_host.mjs install.sh install.ps1; do
   cp "$SITE_DIR/$file" "$DIST_DIR/$file"
 done
+if [[ -f "$SITE_DIR/tokens.css" ]]; then
+  cp "$SITE_DIR/tokens.css" "$DIST_DIR/tokens.css"
+fi
 cp -R "$SITE_DIR/assets/." "$DIST_DIR/assets/"
 printf 'spur-lang.org\n' > "$DIST_DIR/CNAME"
 : > "$DIST_DIR/.nojekyll"

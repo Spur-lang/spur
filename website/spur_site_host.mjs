@@ -20,8 +20,7 @@ async function loadSpurWasm(url, env) {
     const sizeClone = lengthHeader > 0 ? null : response.clone();
     try {
       const { instance } = await WebAssembly.instantiateStreaming(response, { env });
-      const byteLength = sizeClone ? (await sizeClone.arrayBuffer()).byteLength : lengthHeader;
-      return { instance, byteLength };
+      return { instance, byteLength: sizeClone ? (await sizeClone.arrayBuffer()).byteLength : lengthHeader };
     } catch {
       const buf = sizeClone ? await sizeClone.arrayBuffer() : await (await fetch(url)).arrayBuffer();
       const { instance } = await WebAssembly.instantiate(buf, { env });
@@ -36,35 +35,38 @@ async function loadSpurWasm(url, env) {
 async function copyText(text, button) {
   if (!text) return;
   try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-    }
-    if (button) {
-      const original = button.textContent;
-      button.textContent = "Copied";
-      setTimeout(() => { if (button.isConnected) button.textContent = original; }, 1400);
-    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") await navigator.clipboard.writeText(text);
+    if (button) { const orig = button.textContent; button.textContent = "Copied"; setTimeout(() => { if (button.isConnected) button.textContent = orig; }, 1400); }
   } catch { /* ignore clipboard denial */ }
 }
 
+function initChromeControls(doc) {
+  const root = doc.documentElement, themeBtn = doc.getElementById("theme-toggle"), meta = doc.querySelector('meta[name="theme-color"]');
+  const applyTheme = (theme, persist) => {
+    root.dataset.theme = theme;
+    if (meta) meta.setAttribute("content", theme === "light" ? "#F8F7F4" : "#171B20");
+    if (themeBtn) themeBtn.setAttribute("aria-pressed", String(theme === "light"));
+    if (persist) { try { localStorage.setItem("spur-theme", theme); } catch { /* ignore */ } }
+  };
+  applyTheme(root.dataset.theme === "light" ? "light" : "dark", false);
+  if (themeBtn) themeBtn.addEventListener("click", () => applyTheme(root.dataset.theme === "light" ? "dark" : "light", true));
+  const navBtn = doc.getElementById("nav-toggle"), drawer = doc.getElementById("mobile-nav-drawer");
+  if (!navBtn || !drawer) return;
+  const setDrawer = (open) => { navBtn.setAttribute("aria-expanded", String(open)); navBtn.setAttribute("aria-label", open ? "Close navigation menu" : "Open navigation menu"); drawer.hidden = !open; };
+  navBtn.addEventListener("click", () => setDrawer(drawer.hidden));
+  drawer.addEventListener("click", (e) => { if (e.target && e.target.closest && e.target.closest("a")) setDrawer(false); });
+  doc.addEventListener("keydown", (e) => { if (e.key === "Escape" && !drawer.hidden) { setDrawer(false); navBtn.focus(); } });
+  if (typeof window !== "undefined") window.addEventListener("resize", () => { if (window.innerWidth >= 860 && !drawer.hidden) setDrawer(false); });
+}
+
 export async function bootSpurSite(options = {}) {
-  const url = options.wasmUrl || WASM_URL;
-  const doc = options.document || document;
-  const mounts = {
-    badge: doc.getElementById("spur-wasm-badge-mount"),
-    proof: doc.getElementById("spur-proof-mount"),
-    target: doc.getElementById("spur-target-mount"),
-    pkg: doc.getElementById("spur-package-mount"),
-  };
+  const url = options.wasmUrl || WASM_URL, doc = options.document || document;
+  const mounts = { badge: doc.getElementById("spur-wasm-badge-mount"), proof: doc.getElementById("spur-proof-mount"), target: doc.getElementById("spur-target-mount"), pkg: doc.getElementById("spur-package-mount") };
   let raw = null;
-  const env = {
-    print_text: (s, n) => raw && console.log(decoder.decode(new Uint8Array(raw.memory.buffer, s, n))),
-    print_int: (v) => console.log(String(v)),
-  };
+  const env = { print_text: (s, n) => raw && console.log(decoder.decode(new Uint8Array(raw.memory.buffer, s, n))), print_int: (v) => console.log(String(v)) };
   const { instance, byteLength } = await loadSpurWasm(url, env);
   raw = instance.exports;
   let state = raw["website::app::createSiteState"](BigInt(byteLength));
-
   const renderAll = () => {
     if (mounts.badge) mounts.badge.innerHTML = readSpurString(raw, raw["website::app::renderWasmLiveBadge"](state));
     if (mounts.proof) mounts.proof.innerHTML = readSpurString(raw, raw["website::app::renderProofWalkthrough"](state));
@@ -91,19 +93,14 @@ export async function bootSpurSite(options = {}) {
     if (kind === "commands") return readSpurString(raw, raw["website::app::packageCommandsCopyText"](raw["website::app::currentPackageIndex"](state)));
     return "";
   };
-
   doc.addEventListener("click", (event) => {
     const el = event.target && typeof event.target.closest === "function" ? event.target : null;
     if (!el) return;
     const actionBtn = el.closest("[data-spur-action]");
-    if (actionBtn && !actionBtn.hasAttribute("disabled")) {
-      handleAction(actionBtn.getAttribute("data-spur-action"), actionBtn.getAttribute("data-spur-index"));
-      return;
-    }
+    if (actionBtn && !actionBtn.hasAttribute("disabled")) { handleAction(actionBtn.getAttribute("data-spur-action"), actionBtn.getAttribute("data-spur-index")); return; }
     const copyBtn = el.closest("[data-spur-copy]");
     if (copyBtn) void copyText(readCopyPayload(copyBtn.getAttribute("data-spur-copy")), copyBtn);
   });
-
   renderAll();
   return { raw, byteLength, getState: () => state, liveBlocks: () => (raw.spur_live_blocks ? raw.spur_live_blocks() : 0n), handleAction, readCopyPayload };
 }
@@ -113,7 +110,7 @@ if (typeof document !== "undefined") {
     const el = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-copy]") : null;
     if (el) void copyText(el.getAttribute("data-copy"), el);
   });
-  const start = () => bootSpurSite().catch((err) => console.warn("Spur WASM UI fallback active:", err));
+  const start = () => { initChromeControls(document); bootSpurSite().catch((err) => console.warn("Spur WASM UI fallback active:", err)); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();
 }
