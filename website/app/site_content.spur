@@ -1,0 +1,200 @@
+namespace website.app
+  private function proofStepWriteContract() returns ProofStepView effects [alloc]
+  do
+    let code = "unit Cents: Int\n\nfunction addDeposit(balance: Cents, amount: Cents) returns Cents\n  requires balance >= 0 Cents and balance <= 100000000 Cents\n  requires amount > 0 Cents and amount <= 100000000 Cents\n  ensures result == balance + amount and result > balance\ndo\n  return balance + amount\nend"
+    let output = "$ spur check ledger.spur\nOK (0 errors, 1 verified signature)\n\nContract obligations queued:\n  [1] balance + amount overflow freedom (Int64)\n  [2] ensures result == balance + amount\n  [3] ensures result > balance"
+    return ProofStepView("1. Write Contract", "State domain units and invariants directly on the function", "Contract Checked", "info", "Nominal units (`Cents`) prevent mixing currencies, while `requires` and `ensures` travel with the function into every backend and prover.", "ledger.spur", code, "spur check", output)
+  end
+
+  private function proofStepPlantedBug() returns ProofStepView effects [alloc]
+  do
+    let code = "function addDeposit(balance: Cents, amount: Cents) returns Cents\n  requires balance >= 0 Cents and balance <= 100000000 Cents\n  requires amount > 0 Cents and amount <= 100000000 Cents\n  ensures result == balance + amount and result > balance\ndo\n  return balance - amount  -- planted bug: wrong sign\nend"
+    let output = "$ spur prove ledger.spur\nFAIL addDeposit (postcondition violated)\n  solver: Z3 SMT-LIB2\n  counterexample:\n    balance = 0 Cents\n    amount  = 1 Cents\n    result  = -1 Cents\n  violated: result == balance + amount and result > balance"
+    return ProofStepView("2. Planted Bug -> Counterexample", "Catch logic and overflow bugs before running a single binary", "Counterexample Found", "danger", "When a bug violates a postcondition or overflows checked arithmetic, `spur prove` reports concrete inputs that break the invariant.", "ledger.spur (buggy)", code, "spur prove", output)
+  end
+
+  private function proofStepProvedFix() returns ProofStepView effects [alloc]
+  do
+    let code = "function addDeposit(balance: Cents, amount: Cents) returns Cents\n  requires balance >= 0 Cents and balance <= 100000000 Cents\n  requires amount > 0 Cents and amount <= 100000000 Cents\n  ensures result == balance + amount and result > balance\ndo\n  return balance + amount\nend\n\ntest \"addDeposit preserves invariant\" effects none\ndo\n  assertEq(addDeposit(1000 Cents, 250 Cents), 1250 Cents)\nend"
+    let output = "$ spur prove ledger.spur\nPROVED addDeposit (Tier 0 intervals + Z3 SMT-LIB2)\n  overflow check: discharged\n  ensures clause: discharged\n\n$ spur test ledger.spur\nPASS addDeposit preserves invariant (native)"
+    return ProofStepView("3. Proved Fix", "Discharge arithmetic and contract obligations, then run native tests", "Proved + Tested", "success", "Tier 0 intervals, Z3 SMT, and optional Lean 4 (`--lean`) discharge obligations cleanly so proved checks can be elided safely in release builds.", "ledger.spur (fixed)", code, "spur prove + test", output)
+  end
+
+  private function proofStepMultiTarget() returns ProofStepView effects [alloc]
+  do
+    let code = "$ spur build --release ledger.spur -o ledger\n$ spur build --target wasm --dts ledger.spur -o ledger.wasm\n$ spur emit c11 --freestanding --header -o ledger.c ledger.spur\n$ spur emit wgsl shader.spur -o shader.wgsl"
+    let output = "Artifacts emitted from one Spur codebase:\n  native:  ./ledger (LLVM native + pure-Spur runtime)\n  wasm:    ledger.wasm + ledger.wasm.mjs + ledger.wasm.d.mts (0 JSPI)\n  c11:     ledger.c + ledger.h (zero-heap, zero-libc freestanding)\n  gpu:     shader.wgsl (plus spirv, msl, glsl --es300, hlsl, cuda)"
+    return ProofStepView("4. Native + WASM + C11 + GPU Outputs", "Compile the same verified Spur code to every target you ship", "Multi-Target Ready", "accent", "Shared MIR lowering and explicit target capabilities ensure unsupported features produce clean diagnostics rather than silent miscompiles.", "Build & Emit CLI", code, "Emitted Artifacts", output)
+  end
+
+  private function proofStepView(stepIndex: Int) returns ProofStepView effects [alloc]
+  do
+    let bounded = clampIndex(stepIndex, proofStepCount())
+    if bounded == 0
+      return proofStepWriteContract()
+    end
+    if bounded == 1
+      return proofStepPlantedBug()
+    end
+    if bounded == 2
+      return proofStepProvedFix()
+    end
+    return proofStepMultiTarget()
+  end
+
+  private function targetLlvmNative() returns TargetView effects [alloc]
+  do
+    var rows: List<CapabilityRow> = listNew()
+    listPush(edit rows, CapabilityRow("CoW + Collections", "Full", "success", "O(1) CoW, Map<String>, Set, Queue, Pool, Own<T>, Shared<T>"))
+    listPush(edit rows, CapabilityRow("Fibers + Channels", "Full", "success", "Stackful M:N fibers with kqueue, epoll, and IOCP reactors"))
+    listPush(edit rows, CapabilityRow("Checked Arith + Contracts", "Full", "success", "Secret<T> trap-path zeroization and proved check elision"))
+    listPush(edit rows, CapabilityRow("DWARF -g Debug Info", "Full", "success", "Source locations, uwtable, trap sites, dsymutil on macOS"))
+    listPush(edit rows, CapabilityRow("GPU Stages", "Simulated / Driver FFI", "info", "Dispatched via Metal 3, Vulkan 1.3, Dawn WebGPU, or CUDA FFI"))
+    let commands = "spur build --release app.spur -o app\nspur test --native app.spur\nspur emit llvm app.spur -o app.ll"
+    return TargetView("LLVM Native", "LLVM Native + 100% Pure-Spur Runtime", "backends/llvm/ + runtime/spur/", "Self-hosted native codegen compiling Spur to a byte-identical fixed point (spur3 == spur4) on Linux x86_64 and macOS arm64.", commands, "Stage 1 audited against docs/BACKEND_MATRIX.md; zero C or assembly required in runtime/spur/.", rows)
+  end
+
+  private function targetWebAssembly() returns TargetView effects [alloc]
+  do
+    var rows: List<CapabilityRow> = listNew()
+    listPush(edit rows, CapabilityRow("CoW Containers", "Partial", "info", "O(1) CoW for List, Map<scalar>, Map<String>, Bytes, records"))
+    listPush(edit rows, CapabilityRow("Checked Arith + Contracts", "Full", "success", "Trap codes surfaced via spur_trap_code(); zero silent UB"))
+    listPush(edit rows, CapabilityRow("TypeScript .d.mts + Loader", "Full", "success", "Generates .wasm.mjs + strict .wasm.d.mts (tsc --strict verified)"))
+    listPush(edit rows, CapabilityRow("Fibers + GPU Stages", "Simulated / Driver FFI", "info", "Optional JSPI fiber bridge; zero JSPI when concurrency is unused"))
+    listPush(edit rows, CapabilityRow("Set / Queue / Pool / Shared", "Unsupported", "muted", "Rejected cleanly at emit time with KindUnsupported diagnostic"))
+    let commands = "spur build --target wasm --dts website/app/*.spur -o spur_site.wasm\nspur emit wasm --dts website/app/*.spur -o spur_site.wasm\nspur build --target wasi app.spur -o app.wasi.wasm"
+    return TargetView("WebAssembly", "Tiny WebAssembly + WASI Preview 2 + .d.mts", "backends/wasm/", "Direct WebAssembly 1.0 emission with minimal linear-memory allocator, zero JSPI overhead for UI/compute modules, and WASI P2 / WIT support.", commands, "This page's interactive tabs, manifests, and live counter run directly from Spur-compiled WASM.", rows)
+  end
+
+  private function targetFreestandingC11() returns TargetView effects [alloc]
+  do
+    var rows: List<CapabilityRow> = listNew()
+    listPush(edit rows, CapabilityRow("Hosted C11 CoW + Own", "Partial", "info", "Hosted mode supports List, Map<String>, Bytes, and Own<T>"))
+    listPush(edit rows, CapabilityRow("Freestanding Embedded C11", "Full", "success", "Zero-heap, zero-libc (<stdbool.h>, <stddef.h>, <stdint.h> only)"))
+    listPush(edit rows, CapabilityRow("Fault Modes + Headers", "Full", "success", "--fault=abort|flag, --header, --abi=native|c for C/C++20 integration"))
+    listPush(edit rows, CapabilityRow("Bare-Metal LLVM Targets", "Partial", "info", "Cortex-M4, RISC-V 32, and RISC-V 64 via --no-runtime presets"))
+    listPush(edit rows, CapabilityRow("Extended Collections + Fibers", "Unsupported", "muted", "Set, Queue, Pool, Shared, and fibers emit explicit diagnostics"))
+    let commands = "spur emit c11 --freestanding --header --fault=flag app.spur -o app.c\nspur build --target cortex-m4 --no-runtime app.spur -o app.o\nspur emit st plc_loop.spur -o plc_loop.st"
+    return TargetView("Freestanding C11", "Freestanding C11, Bare-Metal LLVM & PLC ST", "backends/text/c11_embedded.spur", "Zero-heap, zero-libc C11 emission with 8 KiB embedded stack budget, ISR-safe fault flags, and matching C/C++20 headers.", commands, "Freestanding mode permits only pure (`effects none`) and hardware (`effects [hw]`) code.", rows)
+  end
+
+  private function targetGpuShaders() returns TargetView effects [alloc]
+  do
+    var rows: List<CapabilityRow> = listNew()
+    listPush(edit rows, CapabilityRow("WGSL & GLSL (ESSL 300)", "Full", "success", "Compute/vertex/fragment stages, textures, full checked arith"))
+    listPush(edit rows, CapabilityRow("SPIR-V 1.6 & Apple MSL 3.1", "Full", "success", "Full stages + ray query, mesh shaders, cooperative matrices"))
+    listPush(edit rows, CapabilityRow("HLSL DX12 (SM 6.6)", "Full", "success", "Compute/vertex/fragment, Wave ops, DXR 1.1, Mesh shaders"))
+    listPush(edit rows, CapabilityRow("CUDA C (sm_80+)", "Partial", "info", "Compute kernels + Tensor Core WMMA; graphics stages rejected"))
+    listPush(edit rows, CapabilityRow("Heap / Fibers / Secret<T>", "Unsupported", "muted", "Zero-heap effects none only; rejected with target diagnostics"))
+    let commands = "spur emit wgsl shader.spur -o shader.wgsl\nspur emit spirv shader.spur -o shader.spv\nspur emit msl shader.spur -o shader.metal\nspur emit glsl --es300 shader.spur -o shader.glsl"
+    return TargetView("GPU Shaders", "5 Hardware GPU Backends + GLSL + Deterministic GPU-VM", "backends/devices/{wgsl,glsl,spirv,msl,hlsl,cuda}_*.spur", "Write zero-heap `@gpu` compute, vertex, and fragment shaders once with bounds guards and `$unchecked` elision, validated against spirv-val and Metal 3.", commands, "Checked arithmetic is Full on WGSL/GLSL and Partial on SPIR-V/MSL/HLSL/CUDA per docs/BACKEND_MATRIX.md.", rows)
+  end
+
+  private function targetFormalBackends() returns TargetView effects [alloc]
+  do
+    var rows: List<CapabilityRow> = listNew()
+    listPush(edit rows, CapabilityRow("Tier 0 Interval Prover", "Full", "success", "Fast bounds, overflow, shifts, and bounded loop verification"))
+    listPush(edit rows, CapabilityRow("Z3 SMT-LIB2 (`smt2`)", "Full", "success", "Bit-accurate arithmetic, Decimal128, ensures, counterexamples"))
+    listPush(edit rows, CapabilityRow("Lean 4 (`--lean`)", "Full", "success", "17 kernels proved (1,815 obligations, 0 sorry) + 44 Memory theorems"))
+    listPush(edit rows, CapabilityRow("Quint (`--mbt` + `--replay`)", "Full", "success", "6 stateful lifecycles (cow, pool, mvs, fiber_mem, conc, sched)"))
+    listPush(edit rows, CapabilityRow("Whole-Compiler Proof", "Unsupported", "muted", "Frontend, codegen, and runtime are tested, not formally proved"))
+    let commands = "spur prove app.spur\nspur prove --lean kernels/cow.spur\nspur emit smt app.spur -o app.smt2\nspur emit quint --mbt kernels/pool.spur -o pool.qnt"
+    return TargetView("Formal Backends", "Tier 0 + Z3 SMT + Lean 4 + Quint Model Checking", "prove/ + backends/formal/ + kernels/", "Layered formal verification built directly into the compiler CLI with automatic HMAC proof caching and multi-trace replay.", commands, "Honest 0.x scope: 17 pure kernels and Memory<item> are proved in Lean 4; the end-to-end compiler is tested.", rows)
+  end
+
+  private function targetView(targetIndex: Int) returns TargetView effects [alloc]
+  do
+    let bounded = clampIndex(targetIndex, targetCount())
+    if bounded == 0
+      return targetLlvmNative()
+    end
+    if bounded == 1
+      return targetWebAssembly()
+    end
+    if bounded == 2
+      return targetFreestandingC11()
+    end
+    if bounded == 3
+      return targetGpuShaders()
+    end
+    return targetFormalBackends()
+  end
+
+  private function packageSpurPackages() returns PackageView effects [alloc]
+  do
+    var spaces: List<String> = listNew()
+    listPush(edit spaces, "spur::csv")
+    listPush(edit spaces, "spur::sqlite")
+    listPush(edit spaces, "spur::toml")
+    listPush(edit spaces, "spur::compress")
+    listPush(edit spaces, "spur::archive")
+    listPush(edit spaces, "spur::http2")
+    listPush(edit spaces, "spur::ws")
+    listPush(edit spaces, "spur::dns")
+    listPush(edit spaces, "spur::tls_pq")
+    listPush(edit spaces, "spur::audio")
+    let manifest = "package billing_cli \"0.1.0\"\n  entry app::main\n  sources [\"src\"]\n  use spur::csv \"0.1.0\"\n  use spur::sqlite \"0.1.0\" effects [alloc, fs, ffi]\n  native_lib spur::sqlite \"native/{triple}/libspur_sqlite_ffi.a\"\n  allow_unsafe [spur::sqlite]\nend"
+    let commands = "spur pkg update                 # deterministic MVS resolve -> spur.lock\nspur pkg install                # frozen install into ~/.cache/spur/pkg/<sha256>/\nspur check --audit --write-lock # pin [unsafe_hashes] for spur::sqlite\nspur pkg fork spur::csv         # fork locally into ./forks/spur.csv"
+    return PackageView("spur-packages", "https://github.com/Spur-lang/spur-packages", "8 pure (0 unsafe) + 2 scoped FFI", "Ten official first-party libraries covering CSV, TOML, compression, archives, HTTP/2, WebSockets, DNS, post-quantum TLS 1.3, SQLite, and audio.", spaces, "package.spur", manifest, "spur pkg workflow", commands)
+  end
+
+  private function packageSpurGfx() returns PackageView effects [alloc]
+  do
+    var spaces: List<String> = listNew()
+    listPush(edit spaces, "spur::gfx")
+    listPush(edit spaces, "spur::platform::metal")
+    listPush(edit spaces, "spur::platform::vulkan")
+    listPush(edit spaces, "packages::spur_web")
+    let manifest = "package my_game \"0.1.0\"\n  entry app::main\n  sources [\"src\"]\n  use spur::gfx \"0.1.0\" effects [alloc, fs, ffi, hw, io]\n  allow_unsafe [spur::gfx, spur::platform]\nend"
+    let commands = "spur pkg update                 # resolves spur::gfx + transitive spur::compress\nspur pkg install                # frozen install from spur.lock\nspur check --audit --write-lock # pin [unsafe_hashes] for platform FFI\nspur pkg fork spur::gfx         # patch shaders or browser bindings locally"
+    return PackageView("spur-gfx", "https://github.com/Spur-lang/spur-gfx", "Metal 3 + Vulkan 1.3 + zero-JSPI spur-web", "Unified 2D/3D PBR GPU engine, live Apple Metal 3 / Vulkan 1.3 / WebGPU windowing, and zero-dependency browser runtime.", spaces, "package.spur", manifest, "spur pkg workflow", commands)
+  end
+
+  private function packageSpurUi() returns PackageView effects [alloc]
+  do
+    var spaces: List<String> = listNew()
+    listPush(edit spaces, "spur::ui::router")
+    listPush(edit spaces, "packages::spur_mobile")
+    let manifest = "package my_app \"0.1.0\"\n  entry app::main\n  sources [\"src\"]\n  use spur::ui \"0.1.0\"\nend"
+    let commands = "spur pkg update                 # resolve spur::ui (+ spur::gfx) -> spur.lock\nspur pkg install                # frozen install into ~/.cache/spur/pkg/<sha256>/\nspur pkg fork spur::ui          # optional local fork + override in package.spur\nspur pkg vendor                 # materialize ./vendor/ for air-gapped builds"
+    return PackageView("spur-ui", "https://github.com/Spur-lang/spur-ui", "100% pure Spur (0 unsafe)", "Cross-platform Web / Desktop / Mobile UI router with Copy-on-Write history plus deterministic iOS (Metal 3) and Android (Vulkan 1.3) bundlers.", spaces, "package.spur", manifest, "spur pkg workflow", commands)
+  end
+
+  private function packageSpurAi() returns PackageView effects [alloc]
+  do
+    var spaces: List<String> = listNew()
+    listPush(edit spaces, "spur::ai")
+    listPush(edit spaces, "spur::tensor")
+    let manifest = "package my_agent \"0.1.0\"\n  entry app::main\n  sources [\"src\"]\n  use spur::ai \"0.1.0\"\n  use spur::tensor \"0.1.0\"\nend"
+    let commands = "spur pkg update                 # resolve spur::ai & spur::tensor -> spur.lock\nspur pkg install                # zero node_modules/, global SHA-256 cache\nspur pkg fork spur::ai          # customize providers, MCP, or quant kernels\nspur pkg outdated               # check compatible and breaking releases"
+    return PackageView("spur-ai", "https://github.com/Spur-lang/spur-ai", "100% pure Spur (0 unsafe)", "Pure-Spur LLM SDK (OpenAI, Anthropic, MCP, SSE, BPE, GGUF, Q4_0/Q8_0) and strided n-dimensional tensor compute & reverse-mode autograd.", spaces, "package.spur", manifest, "spur pkg workflow", commands)
+  end
+
+  private function packageSpurBootstrap() returns PackageView effects [alloc]
+  do
+    var spaces: List<String> = listNew()
+    listPush(edit spaces, "Stage-0 Rust seed")
+    listPush(edit spaces, "spur3 == spur4")
+    let manifest = "-- Cold bootstrap builds Spur from source without a prebuilt spur3 binary.\n-- Accepts both .spur and historical .sal files via sal-cli.\n\ngit clone https://github.com/Spur-lang/spur-bootstrap.git\ncd spur-bootstrap && cargo build --release -p sal-cli"
+    let commands = "git clone https://github.com/Spur-lang/spur.git && cd spur\nbash tests/bootstrap/bootstrap.sh --seed /path/to/spur3\n# Verifies byte-identical self-host fixed point: sha256(build/spur3) == sha256(build/spur4)\ninstall -Dm755 build/spur3 ~/.local/bin/spur3 && ln -sf spur3 ~/.local/bin/spur"
+    return PackageView("spur-bootstrap", "https://github.com/Spur-lang/spur-bootstrap", "Frozen Stage-0 Rust seed", "Reproducible source-only cold bootstrap compiler (`sal-cli`) used to build Stage-1 `spur3` and verify byte-identical self-hosting.", spaces, "Cold Bootstrap Source", manifest, "Fixed-Point Verification", commands)
+  end
+
+  private function packageView(packageIndex: Int) returns PackageView effects [alloc]
+  do
+    let bounded = clampIndex(packageIndex, packageCount())
+    if bounded == 0
+      return packageSpurPackages()
+    end
+    if bounded == 1
+      return packageSpurGfx()
+    end
+    if bounded == 2
+      return packageSpurUi()
+    end
+    if bounded == 3
+      return packageSpurAi()
+    end
+    return packageSpurBootstrap()
+  end
+end
