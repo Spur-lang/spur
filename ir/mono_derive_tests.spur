@@ -1,0 +1,331 @@
+namespace ir.mono_derive_tests
+  use types::mir
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use backends::caps
+
+  use util::text
+
+  choice LargeUnitKind
+    Kind0
+    Kind1
+    Kind2
+    Kind3
+    Kind4
+    Kind5
+    Kind6
+    Kind7
+    Kind8
+    Kind9
+    Kind10
+    Kind11
+    Kind12
+    Kind13
+    Kind14
+    Kind15
+    Kind16
+    Kind17
+    Kind18
+    Kind19
+    Kind20
+    Kind21
+    Kind22
+    Kind23
+    Kind24
+    Kind25
+    Kind26
+    Kind27
+    Kind28
+    Kind29
+  end
+
+  choice NestedFlag
+    FlagDisabled
+    FlagEnabled
+    FlagValue(code: Int)
+  end
+
+  choice MixedPayload
+    UnitAlpha
+    UnitBeta
+    LabeledPair(first: Int, label: String)
+    UnitGamma
+    Wrapped(nested: NestedFlag, count: Int)
+    UnitDelta
+  end
+
+  private function countMatchArmsInBlock(body: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirMatch(_, arms)
+              total = total + countMatchArmsInArms(arms)
+            case MirIf(_, thenBody, elseBody)
+              total = total + countMatchArmsInBlock(thenBody) + countMatchArmsInBlock(elseBody)
+            case MirWhile(_, inner)
+              total = total + countMatchArmsInBlock(inner)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countMatchArmsInBlock(inner)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countMatchArmsInArms(arms: MirSeq<MirArm>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + 1 + countMatchArmsInBlock(unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countFunctionsNamed(functions: MirSeq<MirFunction>, target: String) returns Int effects [alloc]
+  do
+    var count = 0
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).name == target
+            count = count + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return count
+  end
+
+  private function findFunctionNamed(functions: MirSeq<MirFunction>, target: String) returns MirFunction effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == target
+            return item
+          end
+          cursor = unbox(tail)
+      end
+    end
+    assert(false)
+    return MirFunction("", MirNil, MirTypeUnit, kernels::effect::effectNone(), MirNil, None, mirOriginUser())
+  end
+
+  private function lowerAndVerifyAllTargets(source: String) returns MirModule effects [alloc]
+  do
+    var targetList: List<TargetId> = listNew()
+    listPush(edit targetList, TargetLlvm)
+    listPush(edit targetList, TargetVm)
+    listPush(edit targetList, TargetWasm)
+    listPush(edit targetList, TargetC11)
+    var saved = MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    for index in 0..listLength(targetList)
+      let target = listGet(targetList, index)
+      var program = checkFlatSource(source)
+      assertEq(listLength(program.diagnostics), 0)
+      var entries: List<String> = listNew()
+      listPush(edit entries, "entry")
+      let request = LowerRequest(entries, emitterCapabilitiesFor(target), ExecutableMir)
+      let lowered = lowerFlatCheckedProgram(edit program, take request)
+      assertEq(joinText(lowered.errors, "; "), "")
+      let report = verifyMirModule(lowered.module, StageLowered, emitterCapabilitiesFor(target))
+      assertEq(listLength(report.errors), 0)
+      if index == 0
+        saved = lowered.module
+      end
+    end
+    return saved
+  end
+
+  private function unitKindAt(index: Int) returns LargeUnitKind
+  do
+    return match index
+      case 0
+        Kind0
+      case 1
+        Kind1
+      case 2
+        Kind2
+      case 3
+        Kind3
+      case 4
+        Kind4
+      case 5
+        Kind5
+      case 6
+        Kind6
+      case 7
+        Kind7
+      case 8
+        Kind8
+      case 9
+        Kind9
+      case 10
+        Kind10
+      case 11
+        Kind11
+      case 12
+        Kind12
+      case 13
+        Kind13
+      case 14
+        Kind14
+      case 15
+        Kind15
+      case 16
+        Kind16
+      case 17
+        Kind17
+      case 18
+        Kind18
+      case 19
+        Kind19
+      case 20
+        Kind20
+      case 21
+        Kind21
+      case 22
+        Kind22
+      case 23
+        Kind23
+      case 24
+        Kind24
+      case 25
+        Kind25
+      case 26
+        Kind26
+      case 27
+        Kind27
+      case 28
+        Kind28
+      else
+        Kind29
+    end
+  end
+
+  test "ir.mono_derive emits O(N) tag helper and zero nested matches for 30-variant unit choice" effects [alloc]
+  do
+    var source = "choice BigKind\n"
+    for index in 0..30
+      source = source + "  Item" + integerText(index) + "\n"
+    end
+    source = source + "end\n"
+    source = source + "function entry(left: BigKind, right: BigKind) returns Bool\n"
+    source = source + "do\n"
+    source = source + "  let ordered = left < right\n"
+    source = source + "  return left == right or ordered\n"
+    source = source + "end\n"
+    let moduleValue = lowerAndVerifyAllTargets(source)
+    assertEq(countFunctionsNamed(moduleValue.functions, "__spur_tag_BigKind"), 1)
+    assertEq(countFunctionsNamed(moduleValue.functions, "__spur_eq_BigKind"), 1)
+    assertEq(countFunctionsNamed(moduleValue.functions, "__spur_cmp_BigKind"), 1)
+    let tagHelper = findFunctionNamed(moduleValue.functions, "__spur_tag_BigKind")
+    let equalHelper = findFunctionNamed(moduleValue.functions, "__spur_eq_BigKind")
+    let orderHelper = findFunctionNamed(moduleValue.functions, "__spur_cmp_BigKind")
+    assertEq(countMatchArmsInBlock(tagHelper.body), 30)
+    assertEq(countMatchArmsInBlock(equalHelper.body), 0)
+    assertEq(countMatchArmsInBlock(orderHelper.body), 0)
+  end
+
+  test "ir.mono_derive emits linear match arms for mixed unit and multi-field payload choices" effects [alloc]
+  do
+    var source = "choice Inner\n  Low\n  Mid(code: Int)\n  High\nend\n"
+    source = source + "choice Mixed\n"
+    source = source + "  Alpha\n  Beta\n  Pair(code: Int, label: String)\n  Gamma\n  Wrap(inner: Inner, count: Int)\n  Delta\n"
+    source = source + "end\n"
+    source = source + "function entry(left: Mixed, right: Mixed) returns Bool\n"
+    source = source + "do\n"
+    source = source + "  let ordered = left < right\n"
+    source = source + "  return left == right or ordered\n"
+    source = source + "end\n"
+    let moduleValue = lowerAndVerifyAllTargets(source)
+    let outerTag = findFunctionNamed(moduleValue.functions, "__spur_tag_Mixed")
+    let outerEqual = findFunctionNamed(moduleValue.functions, "__spur_eq_Mixed")
+    let outerOrder = findFunctionNamed(moduleValue.functions, "__spur_cmp_Mixed")
+    let innerTag = findFunctionNamed(moduleValue.functions, "__spur_tag_Inner")
+    let innerEqual = findFunctionNamed(moduleValue.functions, "__spur_eq_Inner")
+    assertEq(countMatchArmsInBlock(outerTag.body), 6)
+    assertEq(countMatchArmsInBlock(outerEqual.body), 10)
+    assertEq(countMatchArmsInBlock(outerOrder.body), 10)
+    assertEq(countMatchArmsInBlock(innerTag.body), 3)
+    assertEq(countMatchArmsInBlock(innerEqual.body), 5)
+  end
+
+  test "ir.mono_derive 30-variant unit choice preserves exact equality and ordering truth table" effects [alloc]
+  do
+    for leftIndex in 0..30
+      let left = unitKindAt(leftIndex)
+      for rightIndex in 0..30
+        let right = unitKindAt(rightIndex)
+        assertEq(left == right, leftIndex == rightIndex)
+        assertEq(left != right, leftIndex != rightIndex)
+        assertEq(left < right, leftIndex < rightIndex)
+        assertEq(left > right, leftIndex > rightIndex)
+      end
+    end
+  end
+
+  test "ir.mono_derive mixed unit multi-field payload and nested choices preserve exact semantics" effects [alloc]
+  do
+    let alpha: MixedPayload = UnitAlpha
+    let beta: MixedPayload = UnitBeta
+    let pairOne: MixedPayload = LabeledPair(10, "ok")
+    let pairSame: MixedPayload = LabeledPair(10, "ok")
+    let pairDiffFirst: MixedPayload = LabeledPair(11, "ok")
+    let pairDiffLabel: MixedPayload = LabeledPair(10, "no")
+    let wrapOne: MixedPayload = Wrapped(FlagValue(7), 2)
+    let wrapSame: MixedPayload = Wrapped(FlagValue(7), 2)
+    let wrapDiffNested: MixedPayload = Wrapped(FlagValue(8), 2)
+    let wrapDiffTag: MixedPayload = Wrapped(FlagEnabled, 2)
+    let wrapDiffCount: MixedPayload = Wrapped(FlagValue(7), 3)
+    assert(alpha == UnitAlpha)
+    assert(alpha != beta)
+    assert(alpha != pairOne)
+    assert(pairOne == pairSame)
+    assert(pairOne != pairDiffFirst)
+    assert(pairOne != pairDiffLabel)
+    assert(pairOne != wrapOne)
+    assert(wrapOne == wrapSame)
+    assert(wrapOne != wrapDiffNested)
+    assert(wrapOne != wrapDiffTag)
+    assert(wrapOne != wrapDiffCount)
+    assert(alpha < beta)
+    assert(beta < pairOne)
+    assert(pairOne < pairDiffFirst)
+    assert(pairDiffLabel < pairOne)
+    assert(wrapDiffTag < wrapOne)
+    assert(wrapOne < wrapDiffNested)
+    assert(wrapOne < wrapDiffCount)
+  end
+end

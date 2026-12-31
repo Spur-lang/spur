@@ -59,6 +59,41 @@ namespace prove.source
     return messages
   end
 
+  -- FIR feature-subset exclusions (`listPush`, `str_concat`, nested `edit`, `Map`,
+  -- `Float`, etc.) already omit only the unlowerable function from `FirModule.functions`
+  -- in `ir::fir_lower::lowerDeclarations`. Unproved effectful contracts and malformed-MIR
+  -- errors remain fatal so fail-closed callers reject the module.
+  private function isSkippableFirLoweringError(message: String) returns Bool
+  do
+    return util::text::startsWith(message, "unsupported ") or util::text::endsWith(message, " needs state threading")
+  end
+
+  -- Returns all FIR lowering errors that must fail closed whole-module rather than
+  -- skipping only the affected unlowerable function.
+  function fatalFirLoweringErrors(errors: List<String>) returns List<String> effects [alloc]
+  do
+    var fatal: List<String> = listNew()
+    for index in 0..listLength(errors)
+      let message = listGet(errors, index)
+      if not isSkippableFirLoweringError(message)
+        listPush(edit fatal, message)
+      end
+    end
+    return fatal
+  end
+
+  private function skippableFirLoweringErrors(errors: List<String>) returns List<String> effects [alloc]
+  do
+    var skipped: List<String> = listNew()
+    for index in 0..listLength(errors)
+      let message = listGet(errors, index)
+      if isSkippableFirLoweringError(message)
+        listPush(edit skipped, message)
+      end
+    end
+    return skipped
+  end
+
   private function hasProofContract(proofs: MirSeq<ProofInput>, functionName: String) returns Bool effects [alloc]
   do
     var cursor = proofs
@@ -131,6 +166,24 @@ namespace prove.source
     return updatedLowered
   end
 
+  private function finishPrunedProofSources(sources: List<String>, lowered: LoweredProgram) returns ProofSource effects [alloc]
+  do
+    let loaded = proofSourceOf(lowered, listNew())
+    if listLength(loaded.errors) > 0
+      return loaded
+    end
+    var skipped = listClone(loaded.skipped)
+    let refined = applySourceRefinementsChecked(loaded.module, sources)
+    for index in 0..listLength(refined.skipped)
+      listPush(edit skipped, listGet(refined.skipped, index))
+    end
+    let withContracts = applyFunctionContractsChecked(refined.moduleValue, sources)
+    for index in 0..listLength(withContracts.skipped)
+      listPush(edit skipped, listGet(withContracts.skipped, index))
+    end
+    return ProofSource(withContracts.moduleValue, loaded.errors, skipped)
+  end
+
   private function stripContractFreeGpuFromSources(sources: List<String>, lowered: LoweredProgram) returns LoweredProgram
     effects [alloc]
   do
@@ -146,8 +199,10 @@ namespace prove.source
   end
 
   -- Shared lazy FIR builder for checked programs (used by `release_elision` and proof consumers).
-  -- Normalizes closures, verifies proof MIR, lowers canonical FIR, rejects `fir.errors` when
-  -- `failClosedOnErrors` is set, and attaches parameter/field/variant/cast refinements.
+  -- Normalizes closures, verifies proof MIR, lowers canonical FIR, fails closed on fatal
+  -- `fir.errors` (such as unproved effectful contracts or malformed MIR) and skipped refinements
+  -- when `failClosedOnErrors` is set, while skipping per-function FIR-subset exclusions
+  -- (whose functions are already omitted from `fir.module.functions`).
   function prepareFirFromChecked(edit program: CheckedFlatProgram, request: CheckedFirRequest) returns PreparedFir
     effects [alloc]
   do
@@ -163,14 +218,19 @@ namespace prove.source
       return PreparedFir(emptyPreparedModule(), prefixPrepareMessages("MIR verification failed: ", rejected), listNew())
     end
     let fir = prepareCanonicalFir(normalized)
-    if request.failClosedOnErrors and listLength(fir.errors) > 0
-      return PreparedFir(emptyPreparedModule(), fir.errors, listNew())
+    let fatalErrors = fatalFirLoweringErrors(fir.errors)
+    if request.failClosedOnErrors and listLength(fatalErrors) > 0
+      return PreparedFir(emptyPreparedModule(), fatalErrors, listNew())
     end
     let refined = applyCheckedRefinements(fir.module, program)
     if request.failClosedOnErrors and listLength(refined.skipped) > 0
       return PreparedFir(emptyPreparedModule(), refined.skipped, refined.skipped)
     end
-    return PreparedFir(refined.moduleValue, listNew(), refined.skipped)
+    var skipped = skippableFirLoweringErrors(fir.errors)
+    for index in 0..listLength(refined.skipped)
+      listPush(edit skipped, listGet(refined.skipped, index))
+    end
+    return PreparedFir(refined.moduleValue, listNew(), skipped)
   end
 
   private function finishPreparedSources(
@@ -195,6 +255,19 @@ namespace prove.source
       listPush(edit skipped, listGet(withContracts.skipped, index))
     end
     return ProofSource(withContracts.moduleValue, loaded.errors, skipped)
+  end
+
+  -- Entry-pruned proof FIR builder: preserves whole-program proof behavior when `entries` is empty,
+  -- and lowers only the `--entry` reachable MIR subset when `entries` is non-empty.
+  function prepareProofFirFromSourcesWithEntries(sources: List<String>, entries: List<String>) returns ProofSource
+    effects [alloc]
+  do
+    if listLength(entries) == 0
+      return prepareProofFirFromSources(sources)
+    end
+    let program = lowerCarrierProgramWithEntries(sources, entries)
+    let hostLowered = stripContractFreeGpuFromSources(sources, program.lowered)
+    return finishPrunedProofSources(sources, hostLowered)
   end
 
   -- Shared lazy FIR builder for source-level proof entrypoints (excludes contract-free GPU

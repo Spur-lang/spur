@@ -1,0 +1,135 @@
+namespace ir.verify_ownership
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::verify_state
+
+  -- Loop pre-scan preservation predicate for the direct-ownership verifier.
+  -- Returns true iff evaluating `value` cannot alias, escape, or drop `name`.
+
+  private function expressionsPreserveLoopUnique(name: String, values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          return true
+        case MirCons(head, tail)
+          if not expressionPreservesLoopUnique(name, unbox(head))
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function fieldsPreserveLoopUnique(name: String, fields: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return true
+        case MirCons(head, tail)
+          if not expressionPreservesLoopUnique(name, unbox(head).value)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function callArgumentsPreserveLoopUnique(name: String, arguments: MirSeq<MirArgument>) returns Bool effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          return true
+        case MirCons(head, tail)
+          let preserved = match unbox(head)
+            case MirArgumentValue(operand)
+              expressionPreservesLoopUnique(name, operand)
+            case MirArgumentPlace(place)
+              storageRoot(place).name != name
+          end
+          if not preserved
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  function expressionPreservesLoopUnique(name: String, value: MirExpression) returns Bool effects [alloc]
+  do
+    if not ir::cow_lower::expressionMentionsLocal(name, value)
+      return true
+    end
+    return match value.kind
+      case MirExpressionField(base, _)
+        expressionPreservesLoopUnique(name, unbox(base))
+      case MirExpressionArrayLiteral(elements)
+        expressionsPreserveLoopUnique(name, elements)
+      case MirExpressionUnary(_, operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionPreservesLoopUnique(name, unbox(left)) and expressionPreservesLoopUnique(name, unbox(right))
+      case MirExpressionCast(operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionRotate(_, operand, count)
+        expressionPreservesLoopUnique(name, unbox(operand)) and expressionPreservesLoopUnique(name, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionWrapping(_, left, right)
+        expressionPreservesLoopUnique(name, unbox(left)) and expressionPreservesLoopUnique(name, unbox(right))
+      case MirExpressionFloatMath(_, arguments)
+        expressionsPreserveLoopUnique(name, arguments)
+      case MirExpressionRecord(_, fields)
+        fieldsPreserveLoopUnique(name, fields)
+      case MirExpressionVariant(_, _, fields)
+        fieldsPreserveLoopUnique(name, fields)
+      case MirExpressionArrayGet(array, index)
+        expressionPreservesLoopUnique(name, unbox(array)) and expressionPreservesLoopUnique(name, unbox(index))
+      case MirExpressionView(operator, arguments)
+        match arguments
+          case MirCons(first, tail)
+            let receiverName = readOnlyViewReceiverLocal(operator, unbox(first))
+            if receiverName != ""
+              expressionsPreserveLoopUnique(name, unbox(tail)) and (receiverName == name or expressionPreservesLoopUnique(name, unbox(first)))
+            else
+              expressionsPreserveLoopUnique(name, arguments)
+            end
+          case MirNil
+            true
+        end
+      case MirExpressionCall(_, arguments)
+        callArgumentsPreserveLoopUnique(name, arguments)
+      case MirExpressionRuntime(symbol, arguments, _)
+        let effect = ir::ownership_plan::classifyRuntimeOwnership(symbol)
+        let preserves = ir::ownership_plan::isNonEscapingReadQueryRuntime(symbol) or effect.mutationKind == ir::ownership_plan::MutationCowDetach or effect.mutationKind == ir::ownership_plan::MutationUniqueInPlace or ir::ownership_plan::isOwnershipIntrinsic(symbol)
+        if not preserves
+          expressionsPreserveLoopUnique(name, arguments)
+        else
+          match arguments
+            case MirCons(first, tail)
+              expressionsPreserveLoopUnique(name, unbox(tail)) and (unbox(first).kind == MirExpressionLocal(name) or expressionPreservesLoopUnique(name, unbox(first)))
+            case MirNil
+              true
+          end
+        end
+      case MirExpressionOwnNew(operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionUnbox(operand, _)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      case MirExpressionDeepClone(operand)
+        expressionPreservesLoopUnique(name, unbox(operand))
+      else
+        false
+    end
+  end
+end

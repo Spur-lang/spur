@@ -225,63 +225,32 @@ namespace ir.mono_derive
 
   function foldChoice(edit state: DeriveState, operation: Derivation, input: ChoiceInput) effects [alloc]
   do
-    let outer = state.reverse
-    var cursor = input.variants
-    var reverse: MirSeq<MirArm> = MirNil
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let variant = unbox(head)
-          state.reverse = MirNil
-          if operation == Hashing
-            let tag = MirExpression(MirExpressionInteger(variant.tag as Int128), MirTypeInteger(MirInt64))
-            foldScalar(edit state, operation, StructuralPair(tag, tag))
-            foldFields(edit state, operation, MemberInput(variant.fields, true, input.pair))
-            let arm = MirArm(casePattern(variant, "second"), orderedMir(state.reverse))
-            reverse = MirCons(own(arm), own(reverse))
-          else
-            var others = input.variants
-            var nested: MirSeq<MirArm> = MirNil
-            while true
-              match others
-                case MirNil
-                  break
-                case MirCons(otherBox, rest)
-                  let other = unbox(otherBox)
-                  state.reverse = MirNil
-                  if other.tag == variant.tag
-                    foldFields(edit state, operation, MemberInput(variant.fields, true, input.pair))
-                  else if operation == Equality
-                    emitFold(edit state, MirReturn(Some(MirExpression(MirExpressionBool(false), MirTypeBool))))
-                  else
-                    let order = if variant.tag < other.tag
-                      -1
-                    else
-                      1
-                    end
-                    emitFold(edit state, MirReturn(Some(derivedConstant(order as Int128))))
-                  end
-                  let arm = MirArm(casePattern(other, "second"), orderedMir(state.reverse))
-                  nested = MirCons(own(arm), own(nested))
-                  others = unbox(rest)
-              end
-            end
-            let dispatch = MirMatch(input.pair.right, orderedMir(nested))
-            let arm = MirArm(casePattern(variant, "first"), MirCons(own(dispatch), own(MirNil)))
-            reverse = MirCons(own(arm), own(reverse))
-          end
-          cursor = unbox(tail)
-      end
+    if operation == Hashing
+      foldChoiceHash(edit state, input)
+      return
     end
-    state.reverse = outer
-    let subject = if operation == Hashing
-      input.pair.right
+    let leftTag = derivedTagCall(edit state, input.variants, input.pair.left)
+    let rightTag = derivedTagCall(edit state, input.variants, input.pair.right)
+    if operation == Equality
+      let failed = MirExpression(MirExpressionBool(false), MirTypeBool)
+      let mismatch = comparison(MirOperatorNotEqual, StructuralPair(leftTag, rightTag))
+      emitFold(edit state, MirIf(mismatch, returnOne(failed), MirNil))
     else
-      input.pair.left
+      state.serial = state.serial + 1
+      let leftName = "leftTag$" + integerText(state.serial)
+      emitFold(edit state, MirLet(leftName, leftTag.valueType, leftTag))
+      state.serial = state.serial + 1
+      let rightName = "rightTag$" + integerText(state.serial)
+      emitFold(edit state, MirLet(rightName, rightTag.valueType, rightTag))
+      let leftLocal = MirExpression(MirExpressionLocal(leftName), leftTag.valueType)
+      let rightLocal = MirExpression(MirExpressionLocal(rightName), rightTag.valueType)
+      let tagPair = StructuralPair(leftLocal, rightLocal)
+      emitFold(edit state, MirIf(comparison(MirOperatorLess, tagPair), returnOne(derivedConstant(-1)), MirNil))
+      emitFold(edit state, MirIf(comparison(MirOperatorGreater, tagPair), returnOne(derivedConstant(1)), MirNil))
     end
-    emitFold(edit state, MirMatch(subject, orderedMir(reverse)))
+    if hasChoicePayload(input.variants)
+      foldChoicePayload(edit state, operation, input)
+    end
   end
 
   record ChoiceInput

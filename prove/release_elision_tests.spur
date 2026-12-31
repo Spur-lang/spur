@@ -268,4 +268,100 @@ namespace prove.release_elision_tests
     assertEq(listGet(counts, 0), 1)
     assertEq(listGet(counts, 1), 1)
   end
+
+  private function countFunctionTraps(moduleValue: MirModule, functionName: String, targetCode: TrapCode) returns Int
+    effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == functionName
+            return countBlockTraps(routine.body, targetCode)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return 0
+  end
+
+  private function hasFactForFunction(sites: MirSeq<ProvedSite>, functionName: String) returns Bool effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head).functionName == functionName
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  test "mixed module: pure provable functions elide while listPush, str_concat, and edit siblings are skipped" effects [alloc]
+  do
+    let source = "function safeRead(memory: Memory<Int64>, index: Int64) returns Int64\n" + "  requires index >= 0 and index < memory.capacity\n" + "do\n" + "  return memoryRead(memory, index)\n" + "end\n" + "function safePlus(value: Int64) returns Int64\n" + "  requires value >= 0 and value <= 10\n" + "  ensures result >= 1 and result <= 11\n" + "do\n" + "  return value + 1\n" + "end\n" + "function appendItem(value: Int64) returns Int64 effects [alloc]\n" + "  ensures result >= 0\n" + "do\n" + "  var items: List<Int64> = listNew()\n" + "  listPush(edit items, value)\n" + "  return listLength(items)\n" + "end\n" + "function joinLabels(first: String, second: String) returns String effects [alloc]\n" + "do\n" + "  return first + second\n" + "end\n" + "function bumpCounter(edit counter: Int64) returns Int64\n" + "do\n" + "  counter = counter + 1\n" + "  return counter\n" + "end\n" + "function nestedEditRead(start: Int64, memory: Memory<Int64>, index: Int64) returns Int64\n" + "do\n" + "  var current = start\n" + "  let total = bumpCounter(edit current) + bumpCounter(edit current)\n" + "  return total + memoryRead(memory, index)\n" + "end\n"
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetLlvm)
+    let entries: List<String> = listNew()
+    let lowerRequest = LowerRequest(listClone(entries), target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    assertEq(countFunctionTraps(lowered.module, "safeRead", Bounds), 1)
+    assertEq(countFunctionTraps(lowered.module, "safePlus", Contract), 2)
+    assertEq(countFunctionTraps(lowered.module, "appendItem", Contract), 1)
+    assertEq(countFunctionTraps(lowered.module, "nestedEditRead", Bounds), 1)
+
+    let factsRequest = ReleaseElisionRequest(listClone(entries), target, lowered.module)
+    let facts = proveReleaseFacts(edit program, take factsRequest)
+    assert(hasFactForFunction(facts.sites, "safeRead"))
+    assert(hasFactForFunction(facts.sites, "safePlus"))
+    assert(not hasFactForFunction(facts.sites, "appendItem"))
+    assert(not hasFactForFunction(facts.sites, "joinLabels"))
+    assert(not hasFactForFunction(facts.sites, "nestedEditRead"))
+
+    let elideRequest = ReleaseElisionRequest(entries, target, lowered.module)
+    let elided = elideReleaseModule(edit program, take elideRequest)
+    assertEq(countFunctionTraps(elided, "safeRead", Bounds), 0)
+    assertEq(countFunctionTraps(elided, "safePlus", Contract), 1)
+    assertEq(countFunctionTraps(elided, "appendItem", Contract), 1)
+    assertEq(countFunctionTraps(elided, "nestedEditRead", Bounds), 1)
+  end
+
+  test "mixed module fail-closed: invalid contracts and calls to unlowered siblings never elide" effects [alloc]
+  do
+    let source = "function pushAndClaim(value: Int64) returns Int64 effects [alloc]\n" + "  ensures result == 0\n" + "do\n" + "  var items: List<Int64> = listNew()\n" + "  listPush(edit items, value)\n" + "  return value\n" + "end\n" + "function concatText(first: String, second: String) returns String effects [alloc]\n" + "do\n" + "  return first + second\n" + "end\n" + "function clobberSpot(edit spot: Int64) effects [alloc]\n" + "do\n" + "  var items: List<Int64> = listNew()\n" + "  listPush(edit items, spot)\n" + "  spot = -1\n" + "end\n" + "function brokenEnsures(value: Int64) returns Int64\n" + "  ensures result > 0\n" + "do\n" + "  return value - 10\n" + "end\n" + "function callUnloweredReturn(memory: Memory<Int64>, raw: Int64) returns Int64 effects [alloc]\n" + "  requires memory.capacity > 0\n" + "do\n" + "  let spot = pushAndClaim(raw)\n" + "  return memoryRead(memory, spot)\n" + "end\n" + "function callUnloweredEdit(memory: Memory<Int64>, index: Int64) returns Int64 effects [alloc]\n" + "  requires index >= 0 and index < memory.capacity\n" + "do\n" + "  var spot = index\n" + "  clobberSpot(edit spot)\n" + "  return memoryRead(memory, spot)\n" + "end\n"
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetLlvm)
+    let entries: List<String> = listNew()
+    let lowerRequest = LowerRequest(listClone(entries), target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let beforeContracts = countModuleTraps(lowered.module, Contract)
+    let beforeBounds = countModuleTraps(lowered.module, Bounds)
+    assert(beforeContracts >= 2)
+    assertEq(beforeBounds, 2)
+
+    let factsRequest = ReleaseElisionRequest(listClone(entries), target, lowered.module)
+    let facts = proveReleaseFacts(edit program, take factsRequest)
+    match facts.sites
+      case MirNil
+      case MirCons(_, _)
+        assert(false)
+    end
+
+    let elideRequest = ReleaseElisionRequest(entries, target, lowered.module)
+    let elided = elideReleaseModule(edit program, take elideRequest)
+    assertEq(countModuleTraps(elided, Contract), beforeContracts)
+    assertEq(countModuleTraps(elided, Bounds), beforeBounds)
+  end
 end

@@ -13,6 +13,8 @@ namespace shell.facts_build
 
   use frontend::flat_check::driver
 
+  use frontend::flat_check::table
+
   use ir::flat_lower
 
   use ir::lower_request
@@ -22,6 +24,8 @@ namespace shell.facts_build
   use ir::verify_raw
 
   use shell::cli_args
+
+  use shell::emit_parity
 
   use shell::fs_io
 
@@ -59,9 +63,42 @@ namespace shell.facts_build
     return VerifiedBuildFacts(false, SignedFactsBundle("", emptyBinding, listNew(), ""), false, "", "", "", emptyConfig, defaultThinningOptions())
   end
 
-  function factsBindingConfigForCommand(command: ShellCommand) returns prove::facts_bridge::FactsBindingConfig
+  function canonicalEntryKey(entries: List<String>) returns String effects [alloc]
   do
-    return prove::facts_bridge::FactsBindingConfig("0.1.0", command.entryName, command.strictImports, command.freestandingMode, command.noRuntime)
+    if listLength(entries) == 0
+      return ""
+    end
+    var sorted = listClone(entries)
+    sortArchivePaths(edit sorted)
+    return joinText(sorted, ",")
+  end
+
+  function factsBindingConfigForEntries(
+    command: ShellCommand,
+    entryKey: String
+  ) returns prove::facts_bridge::FactsBindingConfig
+  do
+    return prove::facts_bridge::FactsBindingConfig("0.1.0", entryKey, command.strictImports, command.freestandingMode, command.noRuntime)
+  end
+
+  function factsBindingConfigForProgram(
+    command: ShellCommand,
+    index: FlatIndex
+  ) returns Result<prove::facts_bridge::FactsBindingConfig, String>
+    effects [alloc]
+  do
+    let requested = allRequestedEntries(command)
+    if listLength(requested) == 0
+      return Ok(factsBindingConfigForEntries(command, ""))
+    end
+    let resolved = try resolveRequestedEntries(index, requested)
+    return Ok(factsBindingConfigForEntries(command, canonicalEntryKey(resolved)))
+  end
+
+  function factsBindingConfigForCommand(command: ShellCommand) returns prove::facts_bridge::FactsBindingConfig
+    effects [alloc]
+  do
+    return factsBindingConfigForEntries(command, canonicalEntryKey(allRequestedEntries(command)))
   end
 
   function applyFactsDigestToCompiler(compiler: String, facts: VerifiedBuildFacts) returns String effects [alloc]
@@ -94,7 +131,12 @@ namespace shell.facts_build
     if listLength(problems) > 0
       return Err(shellDiagnostics(files, problems, command.outputJson))
     end
-    let bindingConfig = factsBindingConfigForCommand(command)
+    let bindingConfig = match factsBindingConfigForProgram(command, archive.checked.program.index)
+      case Err(reason)
+        return Err(shellFailure(reason, command.outputJson))
+      case Ok(configuration)
+        configuration
+    end
     let verifyRequest = prove::facts_bridge::FactsVerifyRequest(archive.checked.program, command.factsPayload, command.factsSecret, bindingConfig)
     return match prove::facts_bridge::verifyFactsBundleForProgram(verifyRequest)
       case Err(reason)
@@ -137,15 +179,20 @@ namespace shell.facts_build
       case Ok(bundle)
         bundle
     end
-    var entries: List<String> = listNew()
+    var requestedEntries: List<String> = listNew()
     if request.entryName != ""
-      listPush(edit entries, request.entryName)
+      listPush(edit requestedEntries, request.entryName)
     end
     for index in 0..listLength(request.extraEntryNames)
       let candidate = listGet(request.extraEntryNames, index)
-      if candidate != "" and not listHas(entries, candidate)
-        listPush(edit entries, candidate)
+      if candidate != "" and not listHas(requestedEntries, candidate)
+        listPush(edit requestedEntries, candidate)
       end
+    end
+    let entries = if listLength(requestedEntries) > 0
+      try resolveRequestedEntries(program.index, requestedEntries)
+    else
+      requestedEntries
     end
     let targetCapabilities = capabilitiesForTriple(TargetLlvm, request.targetTriple)
     let lowerRequest = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)

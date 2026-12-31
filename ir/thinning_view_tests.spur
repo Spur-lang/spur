@@ -1,0 +1,333 @@
+namespace ir.thinning_view_tests
+  use types::mir
+
+  use types::span
+
+  use kernels::effect
+
+  use kernels::mir_verify
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::ownership_plan
+
+  use ir::pipeline
+
+  use ir::thinning_pass
+
+  use ir::thinning_stack
+
+  use ir::thinning_stack_size
+
+  use ir::verify
+
+  use ir::verify_state
+
+  private function viewWordType() returns MirType
+  do
+    return MirTypeInteger(MirInt64)
+  end
+
+  private function viewNumber(value: Int) returns MirExpression effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionInteger(value as Int128), viewWordType())
+  end
+
+  private function viewLocal(name: String, valueType: MirType) returns MirExpression effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionLocal(name), valueType)
+  end
+
+  private function oneSeq<item>(value: item) returns MirSeq<item> effects [alloc]
+  do
+    return MirCons(own(value), own(MirNil))
+  end
+
+  private function pairSeq<item>(first: item, second: item) returns MirSeq<item> effects [alloc]
+  do
+    return MirCons(own(first), own(oneSeq(second)))
+  end
+
+  private function lowerStrictForTarget(source: String, target: TargetCapabilities) returns MirModule effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    for index in 0..listLength(program.diagnostics)
+      assertEq(listGet(program.diagnostics, index).message, "")
+    end
+    let request = PipelineRequest(listNew(), target, noProvedFacts())
+    return match lowerFlatMir(edit program, take request)
+      case MirReady(module)
+        module
+      case MirFailed(_, _)
+        assert(false)
+        MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
+    end
+  end
+
+  private function expressionCountSymbol(value: MirExpression, needle: String) returns Int effects [alloc]
+  do
+    return match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        (if symbol == needle
+          1
+        else
+          0
+        end) + expressionsCountSymbol(arguments, needle)
+      case MirExpressionUnary(_, operand)
+        expressionCountSymbol(unbox(operand), needle)
+      case MirExpressionBinary(_, left, right)
+        expressionCountSymbol(unbox(left), needle) + expressionCountSymbol(unbox(right), needle)
+      case MirExpressionWrapping(_, left, right)
+        expressionCountSymbol(unbox(left), needle) + expressionCountSymbol(unbox(right), needle)
+      case MirExpressionView(_, arguments)
+        expressionsCountSymbol(arguments, needle)
+      else
+        0
+    end
+  end
+
+  private function expressionsCountSymbol(values: MirSeq<MirExpression>, needle: String) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = values
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          total = total + expressionCountSymbol(unbox(head), needle)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function blockCountSymbol(body: MirSeq<MirStatement>, needle: String) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          total = total + (match unbox(head)
+            case MirLet(_, _, value)
+              expressionCountSymbol(value, needle)
+            case MirAssign(_, value)
+              expressionCountSymbol(value, needle)
+            case MirExpressionStatement(value)
+              expressionCountSymbol(value, needle)
+            case MirReturn(Some(value))
+              expressionCountSymbol(value, needle)
+            case MirIf(condition, thenBody, elseBody)
+              expressionCountSymbol(condition, needle) + blockCountSymbol(thenBody, needle) + blockCountSymbol(elseBody, needle)
+            case MirWhile(condition, nested)
+              expressionCountSymbol(condition, needle) + blockCountSymbol(nested, needle)
+            case MirForRange(_, _, startValue, endValue, nested)
+              expressionCountSymbol(startValue, needle) + expressionCountSymbol(endValue, needle) + blockCountSymbol(nested, needle)
+            else
+              0
+          end)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function moduleCountSymbol(moduleValue: MirModule, needle: String) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          total = total + blockCountSymbol(unbox(head).body, needle)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function hasErrorCode(report: MirVerifyReport, expected: MirCheckError) returns Bool
+  do
+    for index in 0..listLength(report.errors)
+      if listGet(report.errors, index).error == expected
+        return true
+      end
+    end
+    return false
+  end
+
+  test "positive: listLength and scalar listGet preserve exclusive CoW elision on LLVM and WASM" effects [alloc]
+  do
+    let source = "function main() returns Int effects [alloc]\ndo\n  var xs: List<Int> = listNew()\n  listPush(edit xs, 1)\n  let n = listLength(xs)\n  listPush(edit xs, n)\n  return listGet(xs, 0) + listGet(xs, 1)\nend\n"
+    let llvmModule = lowerStrictForTarget(source, capabilitiesFor(TargetLlvm))
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_list_push_unique"), 2)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_list_push"), 0)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_list_retain"), 0)
+    let llvmThinned = applyThinningForTarget(llvmModule, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetLlvm), 0))
+    assert(llvmThinned.verified)
+    assertEq(listLength(verifyMirModule(llvmThinned.moduleValue, StageChecked, capabilitiesFor(TargetLlvm)).errors), 0)
+
+    let wasmModule = lowerStrictForTarget(source, capabilitiesFor(TargetWasm))
+    assertEq(moduleCountSymbol(wasmModule, "spur_runtime_list_retain"), 0)
+    let wasmThinned = applyThinningForTarget(wasmModule, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(wasmThinned.verified)
+    assertEq(wasmThinned.report.exclusiveCowElisions, 2)
+    assertEq(moduleCountSymbol(wasmThinned.moduleValue, "spur_runtime_list_push_unique"), 2)
+    assertEq(moduleCountSymbol(wasmThinned.moduleValue, "spur_runtime_list_push"), 0)
+    assertEq(listLength(verifyMirModule(wasmThinned.moduleValue, StageChecked, capabilitiesFor(TargetWasm)).errors), 0)
+  end
+
+  test "positive: read-only queries across List<String>, Map, Set, and Queue preserve exclusive CoW on LLVM and WASM" effects [alloc]
+  do
+    let source = "function main() returns Int effects [alloc]\ndo\n  var wordsList: List<String> = listNew()\n  listPush(edit wordsList, \"alpha\")\n  let listCount = listLength(wordsList)\n  let firstWord = listGet(wordsList, 0)\n  let _ = listSet(edit wordsList, 0, firstWord)\n  listPush(edit wordsList, \"beta\")\n  var table: Map<String, Int> = mapNew()\n  mapSet(edit table, \"k\", listCount)\n  let hasKey = mapHas(table, \"k\")\n  let mapCount = mapLength(table)\n  let gotValue = mapGet(table, \"k\")\n  let firstKey = mapKeyAt(table, 0)\n  let firstVal = mapValAt(table, 0)\n  let _ = mapRemove(edit table, firstKey)\n  var tags: Set<String> = setNew()\n  let _ = setInsert(edit tags, \"tag\")\n  let setCount = setLength(tags)\n  let hasTag = setContains(tags, \"tag\")\n  let firstTag = setGetAt(tags, 0)\n  let _ = setRemove(edit tags, firstTag)\n  var pending: Queue<Int> = queueNew()\n  let _ = queuePush(edit pending, gotValue + firstVal)\n  let queueCount = queueLength(pending)\n  let front = queuePeek(pending)\n  let _ = queuePush(edit pending, front)\n  let popped = queuePop(edit pending)\n  if hasKey and hasTag\n    return mapCount + setCount + queueCount + popped\n  end\n  return 0\nend\n"
+    let llvmModule = lowerStrictForTarget(source, capabilitiesFor(TargetLlvm))
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_list_push_unique"), 2)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_list_set_unique"), 1)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_map_set_unique"), 1)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_map_remove_unique"), 1)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_set_insert_unique"), 1)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_set_remove_unique"), 1)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_queue_push_unique"), 2)
+    assertEq(moduleCountSymbol(llvmModule, "spur_runtime_queue_pop_unique"), 1)
+
+    let wasmModule = lowerStrictForTarget(source, capabilitiesFor(TargetWasm))
+    let wasmThinned = applyThinningForTarget(wasmModule, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(wasmThinned.verified)
+    assertEq(wasmThinned.report.exclusiveCowElisions, 10)
+    assertEq(listLength(verifyMirModule(wasmThinned.moduleValue, StageChecked, capabilitiesFor(TargetWasm)).errors), 0)
+  end
+
+  test "positive: non-escaping MirViewSliceLength and MirViewSliceGet over ephemeral MirViewAsSlice allow exclusive CoW" effects [alloc]
+  do
+    let listType = MirTypeContainer("List", oneSeq(viewWordType()))
+    let sliceType = MirTypeSlice(own(viewWordType()))
+    let listLocal = viewLocal("xs", listType)
+    let ephemeralSlice = mirExpressionOf(MirExpressionView(MirViewAsSlice, oneSeq(listLocal)), sliceType)
+    let viewLength = mirExpressionOf(MirExpressionView(MirViewSliceLength, oneSeq(ephemeralSlice)), viewWordType())
+    let viewGet = mirExpressionOf(MirExpressionView(MirViewSliceGet, pairSeq(ephemeralSlice, viewNumber(0))), viewWordType())
+    let loopCondition = mirExpressionOf(MirExpressionBinary(MirOperatorLess, own(viewLength), own(viewNumber(4))), MirTypeBool)
+    let loopPush = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("spur_runtime_list_push", pairSeq(listLocal, viewNumber(1)), false), MirTypeUnit))
+    let afterPush = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("spur_runtime_list_push", pairSeq(listLocal, viewLocal("first", viewWordType())), false), MirTypeUnit))
+    let saveLength = MirLet("finalLength", viewWordType(), viewLength)
+    let dropList = MirDrop(PlaceLocal("xs", listType))
+    let body = MirCons(own(MirLet("xs", listType, mirExpressionOf(MirExpressionRuntime("spur_runtime_list_new", MirNil, false), listType))), own(MirCons(own(MirWhile(loopCondition, oneSeq(loopPush))), own(MirCons(own(MirLet("first", viewWordType(), viewGet)), own(MirCons(own(afterPush), own(MirCons(own(saveLength), own(MirCons(own(dropList), own(oneSeq(MirReturn(Some(viewLocal("finalLength", viewWordType()))))))))))))))))
+    let routine = MirFunction("viewQueryCow", MirNil, viewWordType(), effectSingle(EffectAllocate), body, Some(dummySpan()), mirOriginUser())
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, oneSeq(routine), listNew())
+
+    let llvmThinned = applyThinningForTarget(moduleValue, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetLlvm), 0))
+    assert(llvmThinned.verified)
+    assertEq(llvmThinned.report.exclusiveCowElisions, 2)
+    assertEq(listLength(verifyMirModule(llvmThinned.moduleValue, StageChecked, capabilitiesFor(TargetLlvm)).errors), 0)
+
+    let wasmThinned = applyThinningForTarget(moduleValue, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(wasmThinned.verified)
+    assertEq(wasmThinned.report.exclusiveCowElisions, 2)
+    assertEq(listLength(verifyMirModule(wasmThinned.moduleValue, StageElided, capabilitiesFor(TargetWasm)).errors), 0)
+    assertEq(listLength(verifyMirModule(wasmThinned.moduleValue, StageChecked, emitterCapabilitiesFor(TargetWasm)).errors), 0)
+  end
+
+  test "negative: returned list, record-stored list, copied alias, and helper call still reject exclusive CoW fail-closed" effects [alloc]
+  do
+    let returnedSource = "function makeList() returns List<Int> effects [alloc]\ndo\n  var xs: List<Int> = listNew()\n  listPush(edit xs, 1)\n  let n = listLength(xs)\n  listPush(edit xs, n)\n  return xs\nend\n"
+    let returnedWasm = lowerStrictForTarget(returnedSource, capabilitiesFor(TargetWasm))
+    let returnedThinned = applyThinningForTarget(returnedWasm, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(returnedThinned.verified)
+    assertEq(returnedThinned.report.exclusiveCowElisions, 0)
+
+    let recordSource = "record Bag\n  items: List<Int>\nend\nfunction main() returns Int effects [alloc]\ndo\n  var xs: List<Int> = listNew()\n  listPush(edit xs, 1)\n  let bag = Bag(xs)\n  listPush(edit xs, 2)\n  return listLength(bag.items) + listLength(xs)\nend\n"
+    let recordLlvm = lowerStrictForTarget(recordSource, capabilitiesFor(TargetLlvm))
+    assertEq(moduleCountSymbol(recordLlvm, "spur_runtime_list_push_unique"), 0)
+    let recordWasm = lowerStrictForTarget(recordSource, capabilitiesFor(TargetWasm))
+    let recordThinned = applyThinningForTarget(recordWasm, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(recordThinned.verified)
+    assertEq(recordThinned.report.exclusiveCowElisions, 0)
+
+    let aliasSource = "function main() returns Int effects [alloc]\ndo\n  var xs: List<Int> = listNew()\n  listPush(edit xs, 1)\n  let alias = xs\n  listPush(edit xs, 2)\n  return listLength(alias) + listLength(xs)\nend\n"
+    let aliasLlvm = lowerStrictForTarget(aliasSource, capabilitiesFor(TargetLlvm))
+    assertEq(moduleCountSymbol(aliasLlvm, "spur_runtime_list_push_unique"), 0)
+    let aliasWasm = lowerStrictForTarget(aliasSource, capabilitiesFor(TargetWasm))
+    let aliasThinned = applyThinningForTarget(aliasWasm, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(aliasThinned.verified)
+    assertEq(aliasThinned.report.exclusiveCowElisions, 0)
+
+    let helperSource = "function peekCount(items: List<Int>) returns Int\ndo\n  return listLength(items)\nend\nfunction main() returns Int effects [alloc]\ndo\n  var xs: List<Int> = listNew()\n  listPush(edit xs, 1)\n  let count = peekCount(xs)\n  listPush(edit xs, count)\n  return listLength(xs)\nend\n"
+    let helperLlvm = lowerStrictForTarget(helperSource, capabilitiesFor(TargetLlvm))
+    assertEq(moduleCountSymbol(helperLlvm, "spur_runtime_list_push_unique"), 0)
+    let helperWasm = lowerStrictForTarget(helperSource, capabilitiesFor(TargetWasm))
+    let helperThinned = applyThinningForTarget(helperWasm, ThinningTargetRequest(listNew(), defaultThinningOptions(), capabilitiesFor(TargetWasm), 0))
+    assert(helperThinned.verified)
+    assertEq(helperThinned.report.exclusiveCowElisions, 0)
+  end
+
+  test "negative: escaping MirViewAsSlice, self-aliasing view index, and raw pointer queries fail closed in scan and verifier" effects [alloc]
+  do
+    assert(not isNonEscapingReadQueryRuntime("spur_runtime_list_slot"))
+    assert(not isNonEscapingReadQueryRuntime("spur_runtime_bytes_data"))
+    assert(not isNonEscapingReadQueryRuntime("spur_runtime_str_data"))
+    assert(not isNonEscapingReadQueryRuntime("spur_runtime_own_data"))
+    assert(not isNonEscapingReadQueryRuntime("spur_runtime_list_clone"))
+    assert(not isNonEscapingReadQueryRuntime("spur_runtime_list_retain"))
+    assert(not safeExclusiveReceiverSymbol("spur_runtime_list_slot"))
+    assert(not safeExclusiveReceiverSymbol("spur_runtime_bytes_data"))
+    assert(not safeExclusiveReceiverSymbol("spur_runtime_list_clone"))
+    assert(not safeExclusiveReceiverSymbol("spur_runtime_list_retain"))
+
+    let listType = MirTypeContainer("List", oneSeq(viewWordType()))
+    let sliceType = MirTypeSlice(own(viewWordType()))
+    let listLocal = viewLocal("xs", listType)
+    let createList = MirLet("xs", listType, mirExpressionOf(MirExpressionRuntime("spur_runtime_list_new", MirNil, false), listType))
+    let bindSlice = MirLet("view", sliceType, mirExpressionOf(MirExpressionView(MirViewAsSlice, oneSeq(listLocal)), sliceType))
+    let pushCall = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("spur_runtime_list_push", pairSeq(listLocal, viewNumber(7)), false), MirTypeUnit))
+    let uniquePush = MirExpressionStatement(mirExpressionOf(MirExpressionRuntime("spur_runtime_list_push_unique", pairSeq(listLocal, viewNumber(7)), true), MirTypeUnit))
+    let sliceCount = mirExpressionOf(MirExpressionView(MirViewSliceLength, oneSeq(viewLocal("view", sliceType))), viewWordType())
+
+    let escapedBody = MirCons(own(createList), own(MirCons(own(bindSlice), own(MirCons(own(pushCall), own(oneSeq(MirReturn(Some(sliceCount)))))))))
+    let escapedModule = MirModule(MirNil, MirNil, MirNil, oneSeq(MirFunction("escapedSlice", MirNil, viewWordType(), effectSingle(EffectAllocate), escapedBody, Some(dummySpan()), mirOriginUser())), listNew())
+    assertEq(thinStackAndCow(escapedModule, StackThinRequest(false, true)).exclusiveCowElisions, 0)
+
+    let forgedEscapedBody = MirCons(own(createList), own(MirCons(own(bindSlice), own(MirCons(own(uniquePush), own(oneSeq(MirReturn(Some(sliceCount)))))))))
+    let forgedEscaped = MirModule(MirNil, MirNil, MirNil, oneSeq(MirFunction("forgedEscapedSlice", MirNil, viewWordType(), effectSingle(EffectAllocate), forgedEscapedBody, Some(dummySpan()), mirOriginUser())), listNew())
+    assert(hasErrorCode(verifyMirModule(forgedEscaped, StageElided, capabilitiesFor(TargetLlvm)), ErrorInvalidDetachPlace))
+
+    let rawSlot = MirLet("slot", viewWordType(), mirExpressionOf(MirExpressionRuntime("spur_runtime_list_slot", pairSeq(listLocal, viewNumber(0)), false), viewWordType()))
+    let rawSlotBody = MirCons(own(createList), own(MirCons(own(rawSlot), own(MirCons(own(pushCall), own(oneSeq(MirReturn(Some(viewLocal("slot", viewWordType()))))))))))
+    let rawSlotModule = MirModule(MirNil, MirNil, MirNil, oneSeq(MirFunction("rawSlotRead", MirNil, viewWordType(), effectSingle(EffectAllocate), rawSlotBody, Some(dummySpan()), mirOriginUser())), listNew())
+    assertEq(thinStackAndCow(rawSlotModule, StackThinRequest(false, true)).exclusiveCowElisions, 0)
+
+    let forgedRawBody = MirCons(own(createList), own(MirCons(own(rawSlot), own(MirCons(own(uniquePush), own(oneSeq(MirReturn(Some(viewLocal("slot", viewWordType()))))))))))
+    let forgedRaw = MirModule(MirNil, MirNil, MirNil, oneSeq(MirFunction("forgedRawSlot", MirNil, viewWordType(), effectSingle(EffectAllocate), forgedRawBody, Some(dummySpan()), mirOriginUser())), listNew())
+    assert(hasErrorCode(verifyMirModule(forgedRaw, StageElided, capabilitiesFor(TargetLlvm)), ErrorInvalidDetachPlace))
+
+    let helperExtern = MirExtern("leakList", oneSeq(MirParameter("items", listType, MirModeRead)), viewWordType(), false)
+    let leakCall = mirExpressionOf(MirExpressionCall("leakList", oneSeq(MirArgumentValue(listLocal))), viewWordType())
+    let ephemeralSlice = mirExpressionOf(MirExpressionView(MirViewAsSlice, oneSeq(listLocal)), sliceType)
+    let poisonedGet = mirExpressionOf(MirExpressionView(MirViewSliceGet, pairSeq(ephemeralSlice, leakCall)), viewWordType())
+    let poisonedBody = MirCons(own(createList), own(MirCons(own(MirLet("element", viewWordType(), poisonedGet)), own(MirCons(own(pushCall), own(oneSeq(MirReturn(Some(viewLocal("element", viewWordType()))))))))))
+    let poisonedModule = MirModule(MirNil, MirNil, oneSeq(helperExtern), oneSeq(MirFunction("poisonedViewIndex", MirNil, viewWordType(), effectSingle(EffectAllocate), poisonedBody, Some(dummySpan()), mirOriginUser())), listNew())
+    assertEq(thinStackAndCow(poisonedModule, StackThinRequest(false, true)).exclusiveCowElisions, 0)
+
+    let forgedPoisonedBody = MirCons(own(createList), own(MirCons(own(MirLet("element", viewWordType(), poisonedGet)), own(MirCons(own(uniquePush), own(oneSeq(MirReturn(Some(viewLocal("element", viewWordType()))))))))))
+    let forgedPoisoned = MirModule(MirNil, MirNil, oneSeq(helperExtern), oneSeq(MirFunction("forgedPoisonedViewIndex", MirNil, viewWordType(), effectSingle(EffectAllocate), forgedPoisonedBody, Some(dummySpan()), mirOriginUser())), listNew())
+    assert(hasErrorCode(verifyMirModule(forgedPoisoned, StageElided, capabilitiesFor(TargetLlvm)), ErrorInvalidDetachPlace))
+  end
+
+  test "positive: loop field projection and record wrappers over read-only container queries verify with direct CoW" effects [alloc]
+  do
+    let loopSource = "record Entry\n  mode: Int\nend\nfunction bump(n: Int) returns Int\ndo\n  return n + 1\nend\nfunction buildEntries() returns List<Entry> effects [alloc]\ndo\n  var items: List<Entry> = listNew()\n  for i in 0..4\n    listPush(edit items, Entry(i))\n    if i > 0 and listGet(items, i - 1).mode < i\n      let count = bump(listLength(items))\n      listSet(edit items, i, Entry(count))\n    end\n  end\n  return items\nend\n"
+    let llvmModule = lowerStrictForTarget(loopSource, capabilitiesFor(TargetLlvm))
+    assertEq(listLength(verifyMirModule(llvmModule, StageChecked, capabilitiesFor(TargetLlvm)).errors), 0)
+    assert(moduleCountSymbol(llvmModule, "spur_runtime_list_push_unique") >= 1)
+    assert(moduleCountSymbol(llvmModule, "spur_runtime_list_set_unique") >= 1)
+  end
+end

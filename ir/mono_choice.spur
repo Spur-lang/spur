@@ -1,0 +1,131 @@
+namespace ir.mono_derive
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::mono_layout
+
+  use kernels::effect
+
+  -- Linear-size derived choice helpers: tag extraction + single-pass payload matching.
+  private function mismatchReturn(operation: Derivation) returns MirSeq<MirStatement> effects [alloc]
+  do
+    if operation == Equality
+      return returnOne(MirExpression(MirExpressionBool(false), MirTypeBool))
+    end
+    return returnOne(derivedConstant(0))
+  end
+
+  function hasChoicePayload(variants: MirSeq<MirVariantDeclaration>) returns Bool effects [alloc]
+  do
+    var cursor = variants
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          match unbox(head).fields
+            case MirNil
+              cursor = unbox(tail)
+            case MirCons(_, _)
+              return true
+          end
+      end
+    end
+    return false
+  end
+
+  function derivedTagCall(
+    edit state: DeriveState,
+    variants: MirSeq<MirVariantDeclaration>,
+    value: MirExpression
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let name = "__spur_tag_" + aggregateKey(value.valueType)
+    let word = MirTypeInteger(MirInt32)
+    if rememberLowerName(edit state.seen, name)
+      let parameter = MirParameter("value", value.valueType, MirModeRead)
+      let subject = MirExpression(MirExpressionLocal(parameter.name), parameter.valueType)
+      var cursor = variants
+      var reverse: MirSeq<MirArm> = MirNil
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            let variant = unbox(head)
+            let tagValue = MirExpression(MirExpressionInteger(variant.tag as Int128), word)
+            let arm = MirArm(MirPatternVariant(variant.name, variant.tag, MirNil), returnOne(tagValue))
+            reverse = MirCons(own(arm), own(reverse))
+            cursor = unbox(tail)
+        end
+      end
+      let body: MirSeq<MirStatement> = match reverse
+        case MirNil
+          returnOne(MirExpression(MirExpressionInteger(0), word))
+        else
+          MirCons(own(MirMatch(subject, orderedMir(reverse))), own(MirNil))
+      end
+      let helper = MirFunction(name, MirCons(own(parameter), own(MirNil)), word, effectNone(), body, None, mirOriginUser())
+      state.functions = MirCons(own(helper), own(state.functions))
+    end
+    let argument: MirSeq<MirArgument> = MirCons(own(MirArgumentValue(value)), own(MirNil))
+    return MirExpression(MirExpressionCall(name, argument), word)
+  end
+
+  function foldChoiceHash(edit state: DeriveState, input: ChoiceInput) effects [alloc]
+  do
+    let outer = state.reverse
+    var cursor = input.variants
+    var reverse: MirSeq<MirArm> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          state.reverse = MirNil
+          let tag = MirExpression(MirExpressionInteger(variant.tag as Int128), MirTypeInteger(MirInt64))
+          foldScalar(edit state, Hashing, StructuralPair(tag, tag))
+          foldFields(edit state, Hashing, MemberInput(variant.fields, true, input.pair))
+          let arm = MirArm(casePattern(variant, "second"), orderedMir(state.reverse))
+          reverse = MirCons(own(arm), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    state.reverse = outer
+    emitFold(edit state, MirMatch(input.pair.right, orderedMir(reverse)))
+  end
+
+  function foldChoicePayload(edit state: DeriveState, operation: Derivation, input: ChoiceInput) effects [alloc]
+  do
+    let outer = state.reverse
+    var cursor = input.variants
+    var reverse: MirSeq<MirArm> = MirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let variant = unbox(head)
+          let arm = match variant.fields
+            case MirNil
+              MirArm(MirPatternVariant(variant.name, variant.tag, MirNil), MirNil)
+            case MirCons(_, _)
+              state.reverse = MirNil
+              foldFields(edit state, operation, MemberInput(variant.fields, true, input.pair))
+              let same = MirArm(casePattern(variant, "second"), orderedMir(state.reverse))
+              let fallback = MirArm(MirPatternWildcard, mismatchReturn(operation))
+              let nested: MirSeq<MirArm> = MirCons(own(same), own(MirCons(own(fallback), own(MirNil))))
+              let dispatch = MirMatch(input.pair.right, nested)
+              MirArm(casePattern(variant, "first"), MirCons(own(dispatch), own(MirNil)))
+          end
+          reverse = MirCons(own(arm), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    state.reverse = outer
+    emitFold(edit state, MirMatch(input.pair.left, orderedMir(reverse)))
+  end
+end

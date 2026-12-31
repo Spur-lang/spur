@@ -19,13 +19,23 @@ namespace shell.prove_cli
 
   use shell::cli_args
 
+  use shell::emit_parity
+
   use shell::emit_targets
+
+  use shell::facts_build
 
   use shell::target_registry
 
   use shell::fs_io
 
   use shell::outcome
+
+  record ProvableProgram
+    sources: List<String>
+    entries: List<String>
+    bindingEntryKey: String
+  end
 
   record ProveCommandResult
     outcome: ShellOutcome
@@ -48,11 +58,11 @@ namespace shell.prove_cli
     if command.targetTriple != ""
       return "prove does not take --triple"
     end
-    if command.entryName != ""
-      return "prove does not take --entry"
-    end
     if command.targetName != "" and not optionsForTarget(command.targetName).allowProve
       return "prove only emits --target " + advertisedProveTargets()
+    end
+    if command.targetName != "" and command.entryName != ""
+      return "--entry does not apply to formal targets"
     end
     if listLength(command.inputPaths) == 0
       return "missing source path"
@@ -60,19 +70,28 @@ namespace shell.prove_cli
     return ""
   end
 
-  -- The texts of the checked program to prove, or what the command reports instead.
-  function provableSources(command: ShellCommand, files: List<SourceFile>) returns Result<List<String>, ShellOutcome>
+  -- Checked program sources and resolved `--entry` roots to prove, or what the command reports instead.
+  function provableProgram(command: ShellCommand, files: List<SourceFile>) returns Result<ProvableProgram, ShellOutcome>
     effects [alloc]
   do
     let refusal = proveRefusal(command)
     if refusal != ""
       return Err(shellLine(refusal, 2))
     end
-    let archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, false))
+    let archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, command.strictImports))
     if listLength(archiveProblems(archive)) > 0
       return Err(shellDiagnostics(files, archiveProblems(archive), command.outputJson))
     end
-    return Ok(archive.checked.sources)
+    let requested = allRequestedEntries(command)
+    if listLength(requested) == 0
+      return Ok(ProvableProgram(archive.checked.sources, listNew(), ""))
+    end
+    return match resolveRequestedEntries(archive.checked.program.index, requested)
+      case Err(reason)
+        Err(shellLine(reason, 1))
+      case Ok(resolved)
+        Ok(ProvableProgram(archive.checked.sources, resolved, canonicalEntryKey(resolved)))
+    end
   end
 
   -- Loads `spur.proofs` (or `--proofs PATH`) from `files` when present.
@@ -206,20 +225,20 @@ namespace shell.prove_cli
       case Ok(doc)
         doc
     end
-    return match provableSources(command, files)
+    return match provableProgram(command, files)
       case Err(outcome)
         ProveCommandResult(outcome, "", "")
-      case Ok(sources)
-        let dependenciesHash = proofsDependenciesHash(sources)
+      case Ok(prepared)
+        let dependenciesHash = proofsDependenciesHash(prepared.sources)
         var options = defaultProveOptions("")
         options.savedProofs = loadedProofs
         options.proofDependenciesHash = dependenciesHash
-        let report = proveLoaded(loadProofSources(sources), options)
-        let outcome = proveOutcome(report, sources, command)
+        let report = proveLoaded(loadProofSourcesWithEntries(prepared.sources, prepared.entries), options)
+        let outcome = proveOutcome(report, prepared.sources, command)
         var factsText = ""
         if command.emitFactsPath != "" and isAccepted(report)
-          let bindingConfig = prove::facts_bridge::FactsBindingConfig("0.1.0", command.entryName, command.strictImports, command.freestandingMode, command.noRuntime)
-          match prove::facts_bridge::exportSignedFactsFromProve(prove::facts_bridge::FactsExportRequest(sources, report, command.factsSecret, bindingConfig))
+          let bindingConfig = factsBindingConfigForEntries(command, prepared.bindingEntryKey)
+          match prove::facts_bridge::exportSignedFactsFromProve(prove::facts_bridge::FactsExportRequest(prepared.sources, report, command.factsSecret, bindingConfig))
             case Ok(renderedFacts)
               factsText = renderedFacts
             case Err(message)
