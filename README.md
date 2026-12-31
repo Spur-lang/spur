@@ -3,18 +3,20 @@
 ![Status: 0.x Stage 1](https://img.shields.io/badge/status-0.x%20Stage%201-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
-**[Spur](https://spur-lang.org)** ([`Spur-lang/spur`](https://github.com/Spur-lang/spur)) is a self-hosted systems language compiling one verified codebase to **native LLVM**, **tiny WebAssembly (1 KB+)**, **freestanding C11**, and **GPU shaders (SPIR-V, WGSL, Metal 3 MSL, WebGL2)** — with built-in **Tier 0 + Z3 + Lean 4 + Quint** proofs, **value / Copy-on-Write semantics** (`read` / `edit` / `take`), declared `effects [...]`, linear `must` types, `Secret<T>` isolation, **no garbage collector**, and **no lifetime annotations**.
+**Spur** ([`Spur-lang/spur`](https://github.com/Spur-lang/spur) · [docs](./docs/ARCHITECTURE.md) · [spur-lang.org](https://spur-lang.org)) is a self-hosted systems language compiling one verified codebase to **native LLVM**, **tiny WebAssembly (1 KB+)**, **freestanding C11**, and **GPU shaders (SPIR-V, WGSL, Metal 3 MSL, WebGL2)** — with built-in **Tier 0 + Z3 + Lean 4 + Quint** proofs, **value / Copy-on-Write semantics** (`read` / `edit` / `take`), declared `effects [...]`, linear `must` types, `Secret<T>` isolation, **no garbage collector**, and **no lifetime annotations**.
 
-> **Honest `0.x` status:** `spur` (`spur3`) compiles itself to a byte-identical fixed point on Linux `x86_64` and macOS `arm64` with a 100% pure-Spur runtime (`runtime/spur/`). Formal proofs cover 17 pure kernels (1,815 Lean 4 obligations, 0 `sorry`) and 44 `Memory<item>` theorems; the compiler end-to-end is tested, not verified.
+> **Honest `0.x` status:** `spur` (`spur3`) compiles itself to a byte-identical fixed point on Linux `x86_64` and macOS `arm64` on a **pure-Spur core runtime** (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor, `time`, `log`, `os`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` read/stat/mkdir/remove/flock/walk) paired with **audited Rust crypto, minimal `rustls` PQ TLS, and 26 durable `fs` power-loss-sync primitives** (`runtime/stdlib_ffi/`). Formal proofs cover 17+ pure kernels (1,815+ Lean 4 obligations, 0 `sorry`) and `Memory<item>` soundness theorems; the compiler end-to-end is tested, not verified.
 
 ## Quickstart
 
 ### Install a Release Binary
 
-Installs `spur` and `spur3` (two names for the same compiler) into `~/.local/bin` (see [`docs/INSTALL.md`](./docs/INSTALL.md)):
+Installs `spur` and `spur3` (two names for the same compiler) into `~/.local/bin` (see [`docs/INSTALL.md`](./docs/INSTALL.md) or [GitHub Releases](https://github.com/Spur-lang/spur/releases)):
 
 ```bash
 curl -fsSL https://spur-lang.org/install.sh | sh
+# Or install directly from GitHub Releases:
+curl -fsSL https://github.com/Spur-lang/spur/releases/latest/download/install.sh | sh
 spur --version
 ```
 
@@ -72,7 +74,7 @@ See **[`docs/PACKAGES.md`](./docs/PACKAGES.md)** for the full `package.spur`, `s
 
 ## 60-Second Proof-to-Native Example
 
-Save as `ledger.spur`:
+Save as `ledger.spur` (or run [`examples/sixty_second_demo/run_demo.sh`](./examples/sixty_second_demo/run_demo.sh)):
 
 ```spur
 unit Cents: Int
@@ -109,7 +111,7 @@ spur test ledger.spur                               # runs executable tests & la
 spur build --release ledger.spur -o ledger && ./ledger
 spur build --target wasm ledger.spur -o ledger.wasm # 1 KB+ WASM (zero heap runtime if unused)
 spur emit c11 --freestanding --header -o ledger.c ledger.spur
-spur emit wgsl shader.spur -o shader.wgsl           # also: spirv, msl, glsl --es300, st
+spur emit wgsl shader.spur -o shader.wgsl           # also: spirv, msl, glsl --es300
 ```
 
 ## 6-Repo Spur Ecosystem
@@ -118,12 +120,12 @@ Core `spur` ships a lean 26-subsystem standard library (`stdlib/`). Domain packa
 
 | Repository | Scope | Key Namespaces |
 | --- | --- | --- |
-| [**`Spur-lang/spur`**](https://github.com/Spur-lang/spur) | Self-hosted compiler (`spur` / `spur3`), `spur-pkg`, lean core stdlib, pure-Spur runtime, proofs | `stdlib::*`, `tools::spur_pkg` |
+| [**`Spur-lang/spur`**](https://github.com/Spur-lang/spur) | Self-hosted compiler (`spur` / `spur3`), `spur-pkg`, lean core stdlib, pure-Spur core runtime + audited Rust crypto, PQ TLS, and 26 durable `fs` sync primitives, proofs | `stdlib::*`, `tools::spur_pkg` |
 | [**`Spur-lang/spur-packages`**](https://github.com/Spur-lang/spur-packages) | 10 official first-party packages (CSV, SQLite, TOML, compression, archives, HTTP/2, WS, DNS, PQ-TLS, audio) | `spur::csv`, `spur::sqlite`, `spur::toml`, `spur::compress`, `spur::archive`, `spur::http2`, `spur::ws`, `spur::dns`, `spur::tls_pq`, `spur::audio` |
 | [**`Spur-lang/spur-gfx`**](https://github.com/Spur-lang/spur-gfx) | 2D/3D GPU engine, live Metal 3 / Vulkan 1.3 / WebGPU bindings, zero-JSPI `spur-web` browser runtime | `spur::gfx`, `spur::platform::*`, `packages::spur_web` |
 | [**`Spur-lang/spur-ui`**](https://github.com/Spur-lang/spur-ui) | Cross-platform Web / Desktop / Mobile UI router and deterministic iOS/Android `spur-mobile` bundlers | `spur::ui::router`, `packages::spur_mobile` |
 | [**`Spur-lang/spur-ai`**](https://github.com/Spur-lang/spur-ai) | Pure-Spur LLM SDK (OpenAI, Anthropic, MCP, SSE, BPE, GGUF, quant) & tensor autograd/compute | `spur::ai`, `spur::tensor` |
-| [**`Spur-lang/spur-bootstrap`**](https://github.com/Spur-lang/spur-bootstrap) | Frozen Stage-0 Rust seed compiler for reproducible source-only cold bootstrap (accepts `.spur` & `.sal`) | Stage-0 bootstrap only |
+| [**`Spur-lang/spur-bootstrap`**](https://github.com/Spur-lang/spur-bootstrap) | Frozen Stage-0 Rust seed compiler for reproducible source-only cold bootstrap | Stage-0 bootstrap only |
 
 **API Docs (`docgen/`):** Generate human or compact AI-index API documentation from any Spur module tree using the built-in `docgen/` tool:
 
@@ -133,13 +135,13 @@ spur doc --ai-index --exclude-tests -o docs stdlib
 
 ## What Is Proved vs. What Is Tested
 
-- **Formally proved in Lean 4:** 17 pure compiler kernels (1,815 obligations, 0 `sorry`) in `kernels/` and 44 `Memory<item>` soundness/erasure theorems in `proofs/MemoryModel/`. Six Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) validate state transitions via trace replay.
-- **Tested, not end-to-end proved:** Frontend, MIR lowering, native/WASM/C11/GPU backends, pure-Spur runtime (ASan/UBSan/LSan/TSan), and byte-identical fixed-point self-hosting are covered by differential parity, oracle, and sanitizer suites.
+- **Formally proved in Lean 4:** Pure compiler and runtime decision kernels (1,815+ obligations, 0 `sorry`) in `kernels/` and `Memory<item>` soundness/erasure theorems in `proofs/MemoryModel/`. Six Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) validate state transitions via trace replay.
+- **Tested, not end-to-end proved:** Frontend, MIR lowering, native/WASM/C11/GPU backends, pure-Spur core runtime (`runtime/spur/`, ASan/UBSan/LSan/TSan), audited Rust crypto, PQ TLS, and 26 durable `fs` sync primitives (`runtime/stdlib_ffi/`), and byte-identical fixed-point self-hosting are covered by differential parity, oracle, and sanitizer suites.
 
 ## Running the Tests
 
 ```bash
-bash tests/ci/run_runtime_sanitizers.sh                       # pure-SPUR runtime under ASan/UBSan/LSan/TSan
+bash tests/ci/run_runtime_sanitizers.sh                       # pure-Spur core runtime under ASan/UBSan/LSan/TSan
 bash tests/oracle/run_oracle.sh --mode run --compiler ./build/spur3
 spur test --native --stdlib=stdlib                            # core stdlib tests & laws
 ```

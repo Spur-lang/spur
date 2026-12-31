@@ -4,6 +4,24 @@ namespace runtime.spur.runtime_core_io
 
   extern function write(descriptor: Int32, buffer: UInt64, count: UInt64) returns Int64 effects [ffi]
 
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function realloc(address: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  private thread_local var logCaptureActive: UInt64 = 0
+
+  private thread_local var logCaptureData: UInt64 = 0
+
+  private thread_local var logCaptureLength: UInt64 = 0
+
+  private thread_local var logCaptureCapacity: UInt64 = 0
+
   extern function fflush(stream: UInt64) returns Int32 effects [ffi]
 
   extern function spur_fn_runtime_3a_3aspur_3a_3acontainers_5fabi_3a_3acontainersStringEqualsFast(
@@ -249,6 +267,146 @@ namespace runtime.spur.runtime_core_io
         return
       end
       runtime_core_mark_private(block)
+    end
+  end
+
+  private function logAppendCapture(lineAddress: UInt64, lineLength: UInt64, newlineFlag: UInt8) returns Int64 effects [ffi, hw]
+  do
+    return unsafe do
+      let currentLength = logCaptureLength
+      let needed = wrappingAdd(wrappingAdd(currentLength, lineLength), newlineFlag as UInt64)
+      var capacity = logCaptureCapacity
+      var buffer = logCaptureData
+      if needed > capacity
+        if capacity == 0 as UInt64
+          capacity = 256 as UInt64
+        end
+        while capacity < needed
+          capacity = wrappingMul(capacity, 2 as UInt64)
+        end
+        let grown = realloc(buffer, capacity)
+        if grown == 0 as UInt64
+          return 3 as Int64
+        end
+        buffer = grown
+        logCaptureData = buffer
+        logCaptureCapacity = capacity
+      end
+      if lineLength > 0 as UInt64
+        let _ = memcpy(wrappingAdd(buffer, currentLength), lineAddress, lineLength)
+      end
+      if newlineFlag != 0 as UInt8
+        ptrWrite<UInt8>(wrappingAdd(buffer, wrappingAdd(currentLength, lineLength)), 10 as UInt8)
+      end
+      logCaptureLength = needed
+      0 as Int64
+    end
+  end
+
+  private function logWriteStderr(lineAddress: UInt64, lineLength: UInt64, newlineFlag: UInt8) returns Int64 effects [ffi, hw]
+  do
+    let totalLength = wrappingAdd(lineLength, newlineFlag as UInt64)
+    let buffer = malloc(totalLength)
+    if buffer == 0 as UInt64
+      return 3 as Int64
+    end
+    if lineLength > 0 as UInt64
+      let _ = memcpy(buffer, lineAddress, lineLength)
+    end
+    if newlineFlag != 0 as UInt8
+      unsafe do
+        ptrWrite<UInt8>(wrappingAdd(buffer, lineLength), 10 as UInt8)
+      end
+    end
+    var writtenTotal: UInt64 = 0 as UInt64
+    var status: Int64 = 0 as Int64
+    while writtenTotal < totalLength
+      let chunk = write(2 as Int32, wrappingAdd(buffer, writtenTotal), wrappingSub(totalLength, writtenTotal))
+      if chunk > 0 as Int64
+        writtenTotal = wrappingAdd(writtenTotal, chunk as UInt64)
+      else if chunk < 0 as Int64 and targetOs() != "windows" and spur_os_errno() == 4 as Int32
+      else
+        status = 3 as Int64
+        break
+      end
+    end
+    free(buffer)
+    return status
+  end
+
+  export "spur_os_log_write" function osLogWrite(level: Int64, lineAddress: UInt64, lineLength: Int64) returns Int64 effects [ffi, hw]
+  do
+    if level < 0 as Int64 or level > 4 as Int64 or lineLength < 0 as Int64
+      return 2 as Int64
+    end
+    let count = lineLength as UInt64
+    if count > 0 as UInt64 and lineAddress == 0 as UInt64
+      return 2 as Int64
+    end
+    return unsafe do
+      var newlineFlag: UInt8 = 0 as UInt8
+      if count == 0 as UInt64 or ptrRead<UInt8>(wrappingAdd(lineAddress, wrappingSub(count, 1 as UInt64))) != 10 as UInt8
+        newlineFlag = 1 as UInt8
+      end
+      if logCaptureActive != 0 as UInt64
+        logAppendCapture(lineAddress, count, newlineFlag)
+      else
+        logWriteStderr(lineAddress, count, newlineFlag)
+      end
+    end
+  end
+
+  export "spur_os_log_set_capture" function osLogSetCapture(enabled: Int64) returns Int64 effects [ffi, hw]
+  do
+    return unsafe do
+      let previous = logCaptureActive
+      if logCaptureData != 0 as UInt64
+        free(logCaptureData)
+      end
+      logCaptureData = 0 as UInt64
+      logCaptureLength = 0 as UInt64
+      logCaptureCapacity = 0 as UInt64
+      logCaptureActive = if enabled != 0 as Int64
+        1 as UInt64
+      else
+        0 as UInt64
+      end
+      previous as Int64
+    end
+  end
+
+  export "spur_os_log_captured_length" function osLogCapturedLength() returns Int64 effects [hw]
+  do
+    return unsafe do
+      if logCaptureActive == 0 as UInt64
+        0 as Int64
+      else
+        logCaptureLength as Int64
+      end
+    end
+  end
+
+  export "spur_os_log_captured_byte" function osLogCapturedByte(index: Int64) returns Int64 effects [hw]
+  do
+    return unsafe do
+      if logCaptureActive == 0 as UInt64 or index < 0 as Int64 or index as UInt64 >= logCaptureLength or logCaptureData == 0 as UInt64
+        -1 as Int64
+      else
+        ptrRead<UInt8>(wrappingAdd(logCaptureData, index as UInt64)) as Int64
+      end
+    end
+  end
+
+  export "spur_os_log_clear_captured" function osLogClearCaptured() returns Int64 effects [hw]
+  do
+    return unsafe do
+      if logCaptureActive == 0 as UInt64
+        0 as Int64
+      else
+        let dropped = logCaptureLength as Int64
+        logCaptureLength = 0 as UInt64
+        dropped
+      end
     end
   end
 end

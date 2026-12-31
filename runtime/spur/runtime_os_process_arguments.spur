@@ -1,0 +1,276 @@
+namespace runtime.spur.runtime_os_process_arguments
+  -- Pure-SPUR `stdlib::proc` argv builder and capture handle accessors. Zero traps, zero `spur_literals`.
+
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function realloc(address: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function strlen(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_table_insert(tableIndex: Int32, payload: UInt64) returns Int64 effects [ffi]
+
+  extern function spur_os_table_op(tableIndex: Int32, handleIdentifier: Int64, mode: Int32) returns UInt64 effects [ffi]
+
+  extern function spur_os_copy_text(textHandle: Int64, allowEmpty: Int32, lengthSlot: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_bytes_from_slice(sourceAddress: UInt64, length: Int64) returns Int64 effects [ffi]
+
+  export "spur_std_proc_args_new" function standardProcArgsNew() returns Int64 effects [ffi, hw]
+  do
+    let blockAddress = calloc(1 as UInt64, 24 as UInt64)
+    if blockAddress == 0 as UInt64
+      return 0 as Int64
+    end
+    let handleIdentifier = spur_os_table_insert(0 as Int32, blockAddress)
+    if handleIdentifier == 0 as Int64
+      free(blockAddress)
+    end
+    return handleIdentifier
+  end
+
+  export "spur_std_proc_args_push" function standardProcArgsPush(argumentsHandle: Int64, itemHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let textCopy = spur_os_copy_text(itemHandle, 1 as Int32, 0 as UInt64)
+    if textCopy == 0 as UInt64
+      return 2 as Int32
+    end
+    let blockAddress = spur_os_table_op(0 as Int32, argumentsHandle, 0 as Int32)
+    if blockAddress == 0 as UInt64
+      free(textCopy)
+      return 1 as Int32
+    end
+    var itemsAddress = unsafe do
+      ptrRead<UInt64>(blockAddress)
+    end
+    let countValue = unsafe do
+      ptrRead<UInt64>(wrappingAdd(blockAddress, 8 as UInt64))
+    end
+    var capacityValue = unsafe do
+      ptrRead<UInt64>(wrappingAdd(blockAddress, 16 as UInt64))
+    end
+    if countValue >= 65536 as UInt64
+      free(textCopy)
+      return 11 as Int32
+    end
+    if countValue >= capacityValue
+      var nextCapacity: UInt64 = 8 as UInt64
+      if capacityValue != 0 as UInt64
+        nextCapacity = wrappingAdd(capacityValue, capacityValue)
+      end
+      let grown = realloc(itemsAddress, wrappingMul(nextCapacity, 8 as UInt64))
+      if grown == 0 as UInt64
+        free(textCopy)
+        return 11 as Int32
+      end
+      itemsAddress = grown
+      capacityValue = nextCapacity
+      unsafe do
+        ptrWrite(blockAddress, itemsAddress)
+        ptrWrite(wrappingAdd(blockAddress, 16 as UInt64), capacityValue)
+      end
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(itemsAddress, wrappingMul(countValue, 8 as UInt64)), textCopy)
+      ptrWrite(wrappingAdd(blockAddress, 8 as UInt64), wrappingAdd(countValue, 1 as UInt64))
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_proc_args_free" function standardProcArgsFree(argumentsHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let blockAddress = spur_os_table_op(0 as Int32, argumentsHandle, 1 as Int32)
+    if blockAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    let itemsAddress = unsafe do
+      ptrRead<UInt64>(blockAddress)
+    end
+    let countValue = unsafe do
+      ptrRead<UInt64>(wrappingAdd(blockAddress, 8 as UInt64))
+    end
+    var itemIndex: UInt64 = 0 as UInt64
+    while itemIndex < countValue
+      let textAddress = unsafe do
+        ptrRead<UInt64>(wrappingAdd(itemsAddress, wrappingMul(itemIndex, 8 as UInt64)))
+      end
+      if textAddress != 0 as UInt64
+        free(textAddress)
+      end
+      itemIndex = wrappingAdd(itemIndex, 1 as UInt64)
+    end
+    if itemsAddress != 0 as UInt64
+      free(itemsAddress)
+    end
+    free(blockAddress)
+    return 0 as Int32
+  end
+
+  export "spur_os_proc_free_argv" function osProcessFreeArgv(wordsAddress: UInt64) effects [ffi, hw]
+  do
+    if wordsAddress == 0 as UInt64
+      return
+    end
+    var wordIndex: UInt64 = 0 as UInt64
+    var scanning = true
+    while scanning
+      let wordAddress = unsafe do
+        ptrRead<UInt64>(wrappingAdd(wordsAddress, wrappingMul(wordIndex, 8 as UInt64)))
+      end
+      if wordAddress == 0 as UInt64
+        scanning = false
+      else
+        free(wordAddress)
+        wordIndex = wrappingAdd(wordIndex, 1 as UInt64)
+      end
+    end
+    free(wordsAddress)
+  end
+
+  export "spur_os_proc_build_argv" function osProcessBuildArgv(programHandle: Int64, argumentsHandle: Int64, statusSlot: UInt64) returns UInt64
+    effects [ffi, hw]
+  do
+    let programCopy = spur_os_copy_text(programHandle, 0 as Int32, 0 as UInt64)
+    if programCopy == 0 as UInt64
+      unsafe do
+        ptrWrite(statusSlot, 2 as Int32)
+      end
+      return 0 as UInt64
+    end
+    var itemsAddress: UInt64 = 0 as UInt64
+    var extraCount: UInt64 = 0 as UInt64
+    if argumentsHandle != 0 as Int64
+      let blockAddress = spur_os_table_op(0 as Int32, argumentsHandle, 0 as Int32)
+      if blockAddress == 0 as UInt64
+        free(programCopy)
+        unsafe do
+          ptrWrite(statusSlot, 1 as Int32)
+        end
+        return 0 as UInt64
+      end
+      itemsAddress = unsafe do
+        ptrRead<UInt64>(blockAddress)
+      end
+      extraCount = unsafe do
+        ptrRead<UInt64>(wrappingAdd(blockAddress, 8 as UInt64))
+      end
+    end
+    let wordsAddress = calloc(wrappingAdd(extraCount, 2 as UInt64), 8 as UInt64)
+    if wordsAddress == 0 as UInt64
+      free(programCopy)
+      unsafe do
+        ptrWrite(statusSlot, 11 as Int32)
+      end
+      return 0 as UInt64
+    end
+    unsafe do
+      ptrWrite(wordsAddress, programCopy)
+    end
+    var itemIndex: UInt64 = 0 as UInt64
+    while itemIndex < extraCount
+      let sourceText = unsafe do
+        ptrRead<UInt64>(wrappingAdd(itemsAddress, wrappingMul(itemIndex, 8 as UInt64)))
+      end
+      let byteLength = wrappingAdd(strlen(sourceText), 1 as UInt64)
+      let duplicated = malloc(byteLength)
+      if duplicated == 0 as UInt64
+        osProcessFreeArgv(wordsAddress)
+        unsafe do
+          ptrWrite(statusSlot, 11 as Int32)
+        end
+        return 0 as UInt64
+      end
+      let _ = memcpy(duplicated, sourceText, byteLength)
+      unsafe do
+        ptrWrite(wrappingAdd(wordsAddress, wrappingMul(wrappingAdd(itemIndex, 1 as UInt64), 8 as UInt64)), duplicated)
+      end
+      itemIndex = wrappingAdd(itemIndex, 1 as UInt64)
+    end
+    unsafe do
+      ptrWrite(statusSlot, 0 as Int32)
+    end
+    return wordsAddress
+  end
+
+  private function captureStreamBytes(captureHandle: Int64, outputSlot: UInt64, streamOffset: UInt64) returns Int32
+    effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    let recordAddress = spur_os_table_op(2 as Int32, captureHandle, 0 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    let dataAddress = unsafe do
+      ptrRead<UInt64>(wrappingAdd(recordAddress, streamOffset))
+    end
+    let byteLength = unsafe do
+      ptrRead<UInt64>(wrappingAdd(recordAddress, wrappingAdd(streamOffset, 8 as UInt64)))
+    end
+    unsafe do
+      ptrWrite(outputSlot, spur_os_bytes_from_slice(dataAddress, byteLength as Int64))
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_proc_cap_exit" function standardProcCaptureExit(captureHandle: Int64, outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    let recordAddress = spur_os_table_op(2 as Int32, captureHandle, 0 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    unsafe do
+      ptrWrite(outputSlot, ptrRead<Int64>(recordAddress))
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_proc_cap_stdout" function standardProcCaptureStdout(captureHandle: Int64, outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    return captureStreamBytes(captureHandle, outputSlot, 8 as UInt64)
+  end
+
+  export "spur_std_proc_cap_stderr" function standardProcCaptureStderr(captureHandle: Int64, outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    return captureStreamBytes(captureHandle, outputSlot, 24 as UInt64)
+  end
+
+  export "spur_std_proc_cap_close" function standardProcCaptureClose(captureHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let recordAddress = spur_os_table_op(2 as Int32, captureHandle, 1 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    let outData = unsafe do
+      ptrRead<UInt64>(wrappingAdd(recordAddress, 8 as UInt64))
+    end
+    let errorData = unsafe do
+      ptrRead<UInt64>(wrappingAdd(recordAddress, 24 as UInt64))
+    end
+    if outData != 0 as UInt64
+      free(outData)
+    end
+    if errorData != 0 as UInt64
+      free(errorData)
+    end
+    free(recordAddress)
+    return 0 as Int32
+  end
+
+  export "spur_std_proc_open_count" function standardProcOpenCount() returns Int64 effects [ffi]
+  do
+    let argumentCount = spur_os_table_op(0 as Int32, 0 as Int64, 2 as Int32) as Int64
+    let childCount = spur_os_table_op(1 as Int32, 0 as Int64, 2 as Int32) as Int64
+    let captureCount = spur_os_table_op(2 as Int32, 0 as Int64, 2 as Int32) as Int64
+    return wrappingAdd(wrappingAdd(argumentCount, childCount), captureCount)
+  end
+end

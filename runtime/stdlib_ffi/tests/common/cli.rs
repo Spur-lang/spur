@@ -51,7 +51,7 @@ fn spur3(bin: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .arg(format!("--stdlib={}", stdlib_root().display()))
-        .env("SPUR_RUNTIME", Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+        .env("SPUR_RUNTIME", Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap_or_else(|| Path::new("..")));
     command
 }
 

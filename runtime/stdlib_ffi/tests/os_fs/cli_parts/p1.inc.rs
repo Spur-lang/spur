@@ -24,7 +24,7 @@ const RELEASE: &str = "function releaseLock(p: String) returns Int effects [io]
 do
   match stdlib::fs::lockFile(p, stdlib::fs::LockMode::Exclusive)
     case Ok(lock)
-      let _ = stdlib::fs::unlock(take lock)
+      ignoreResult(stdlib::fs::unlock(take lock))
       return 1
     case Err(_)
       return 0
@@ -80,7 +80,7 @@ function replace(p: String, edit d: stdlib::fs::Dir) returns Int effects [alloc,
 do
   let r = stdlib::fs::stageWrite(p)
   var s = unwrapStaged(take r)
-  let _ = stdlib::fs::stagedWriteAll(edit s, bytesFromString(\"x\"))
+  ignoreResult(stdlib::fs::stagedWriteAll(edit s, bytesFromString(\"x\")))
   match stdlib::fs::syncStaged(take s, stdlib::fs::SyncStrength::PowerLoss)
     case Ok(synced)
       return finish(take synced, edit d)
@@ -91,7 +91,7 @@ end
 
 function closeIt(take f: stdlib::fs::File) returns Int effects [io]
 do
-  let _ = stdlib::fs::close(take f)
+  ignoreResult(stdlib::fs::close(take f))
   return 1
 end
 ";

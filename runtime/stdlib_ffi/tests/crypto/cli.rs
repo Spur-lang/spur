@@ -28,7 +28,7 @@ do
     case Err(_)
       -1
   end
-  let closed = stdlib::crypto::keyringClose(take ring)
+  ignoreResult(stdlib::crypto::keyringClose(take ring))
   return id * 100 + stdlib::crypto::cryptoOpenCount()
 end
 ";
@@ -62,11 +62,11 @@ do
 end
 ";
 
-const NONCE_TWICE: &str = "function sealTwice(key: Secret<Bytes>, nonce: stdlib::crypto::EphemeralNonce) returns Int effects [alloc]
+const NONCE_TWICE: &str = "function sealTwice(key: Secret<Bytes>, take nonce: stdlib::crypto::EphemeralNonce) returns Int effects [alloc]
 do
   let input = stdlib::crypto::AeadSealInput(algorithm: stdlib::crypto::ChaCha20Poly1305, plaintext: bytesNew(), associatedData: bytesNew())
-  let first = stdlib::crypto::aeadSeal(key, take nonce, input)
-  let second = stdlib::crypto::aeadSeal(key, take nonce, input)
+  ignoreResult(stdlib::crypto::aeadSeal(key, take nonce, input))
+  ignoreResult(stdlib::crypto::aeadSeal(key, take nonce, input))
   return 1
 end
 ";
@@ -91,7 +91,7 @@ end
 
 const KEY_TO_FS: &str = "function saveKey(key: Secret<Bytes>) returns Int effects [alloc, io]
 do
-  let r = stdlib::fs::writeFileAtomic(\"/tmp/spur_w3a_key.bin\", key)
+  ignoreResult(stdlib::fs::writeFileAtomic(\"/tmp/spur_w3a_key.bin\", key))
   return 0
 end
 ";

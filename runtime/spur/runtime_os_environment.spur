@@ -1,0 +1,382 @@
+namespace runtime.spur.runtime_os_environment
+  -- Pure-SPUR working directory, environment variables, and stdout write primitives (POSIX + Win32).
+  -- Zero traps, zero `spur_literals` entries, zero unresolved cross-OS link symbols.
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function getcwd(bufferAddress: UInt64, capacity: UInt64) returns UInt64 effects [ffi]
+
+  extern function chdir(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function getenv(nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function setenv(nameAddress: UInt64, valueAddress: UInt64, overwrite: Int32) returns Int32 effects [ffi]
+
+  extern function unsetenv(nameAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function write(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
+
+  extern function GetCurrentDirectoryA(bufferLength: UInt32, bufferAddress: UInt64) returns UInt32 effects [ffi]
+
+  extern function SetCurrentDirectoryA(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function GetEnvironmentVariableA(nameAddress: UInt64, bufferAddress: UInt64, capacity: UInt32) returns UInt32
+    effects [ffi]
+
+  extern function SetEnvironmentVariableA(nameAddress: UInt64, valueAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function GetStdHandle(standardDevice: UInt32) returns UInt64 effects [ffi]
+
+  extern function WriteFile(
+    fileHandle: UInt64,
+    bufferAddress: UInt64,
+    bytesToWrite: UInt32,
+    bytesWrittenAddress: UInt64,
+    overlappedAddress: UInt64
+  ) returns Int32
+    effects [ffi]
+
+  extern function GetLastError() returns UInt32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_view_string(handle: Int64, viewSlot: UInt64) returns Bool effects [ffi]
+
+  extern function spur_os_str_from_utf8(sourceAddress: UInt64, length: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_record_error(code: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_record_os_error() returns Int64 effects [ffi]
+
+  extern function spur_os_zero_length(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_copy_path_buffer(textHandle: Int64, allowEmpty: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_signed_bits(value: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_unsigned_signed(bits: UInt64) returns Int64 effects [ffi]
+
+  private function environmentWidenWord(value: UInt32) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function environmentWidenSigned(value: UInt32) returns Int64
+  do
+    return value as Int64
+  end
+
+  private function environmentClampChunk(remaining: UInt64) returns UInt32
+  do
+    if remaining > 1073741824 as UInt64
+      return 1073741824 as UInt32
+    end
+    let bounded = remaining & 2147483647 as UInt64
+    if bounded <= 2147483647 as UInt64
+      return bounded as UInt32
+    end
+    return 0 as UInt32
+  end
+
+  private function bufferHasByte(textAddress: UInt64, needle: UInt8) returns Bool effects [hw]
+  do
+    var index: UInt64 = 0 as UInt64
+    while true
+      let byteValue = unsafe do
+        ptrRead<UInt8>(wrappingAdd(textAddress, index))
+      end
+      if byteValue == 0 as UInt8
+        return false
+      end
+      if byteValue == needle
+        return true
+      end
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+    return false
+  end
+
+  private function copyValidEnvName(nameHandle: Int64) returns UInt64 effects [ffi, hw]
+  do
+    let nameBuffer = spur_os_copy_path_buffer(nameHandle, 0 as Int64)
+    if nameBuffer == 0 as UInt64
+      return 0 as UInt64
+    end
+    if bufferHasByte(nameBuffer, 61 as UInt8)
+      free(nameBuffer)
+      let _ = spur_os_record_error(2 as Int64)
+      return 0 as UInt64
+    end
+    return nameBuffer
+  end
+
+  private function platformGetCwd() returns Int64 effects [ffi, hw]
+  default
+    var capacity: UInt64 = 1024 as UInt64
+    while capacity <= 65536 as UInt64
+      let buffer = calloc(1 as UInt64, capacity)
+      if buffer == 0 as UInt64
+        let _ = spur_os_record_error(11 as Int64)
+        return 0 as Int64
+      end
+      if getcwd(buffer, capacity) != 0 as UInt64
+        let length = spur_os_zero_length(buffer)
+        let _ = spur_os_record_error(0 as Int64)
+        let answer = spur_os_str_from_utf8(buffer, spur_os_unsigned_signed(length))
+        free(buffer)
+        return answer
+      end
+      let code = spur_os_errno()
+      free(buffer)
+      if code != 34 as Int32
+        let _ = spur_os_record_os_error()
+        return 0 as Int64
+      end
+      capacity = wrappingMul(capacity, 2 as UInt64)
+    end
+    let _ = spur_os_record_error(11 as Int64)
+    return 0 as Int64
+  target(windows)
+    var capacity: UInt32 = 1024 as UInt32
+    var attempts: UInt32 = 0 as UInt32
+    while attempts < 2 as UInt32
+      let buffer = calloc(1 as UInt64, environmentWidenWord(capacity))
+      if buffer == 0 as UInt64
+        let _ = spur_os_record_error(11 as Int64)
+        return 0 as Int64
+      end
+      let written = GetCurrentDirectoryA(capacity, buffer)
+      if written == 0 as UInt32
+        let _ = spur_os_record_os_error()
+        free(buffer)
+        return 0 as Int64
+      end
+      if written < capacity
+        let _ = spur_os_record_error(0 as Int64)
+        let answer = spur_os_str_from_utf8(buffer, environmentWidenSigned(written))
+        free(buffer)
+        return answer
+      end
+      free(buffer)
+      capacity = wrappingAdd(written, 1 as UInt32)
+      attempts = wrappingAdd(attempts, 1 as UInt32)
+    end
+    let _ = spur_os_record_error(11 as Int64)
+    return 0 as Int64
+  end
+
+  private function platformChdir(pathAddress: UInt64) returns Int64 effects [ffi]
+  default
+    if chdir(pathAddress) == 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  target(windows)
+    if SetCurrentDirectoryA(pathAddress) != 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  end
+
+  private function platformGetEnv(nameAddress: UInt64) returns Int64 effects [ffi, hw]
+  default
+    let valueAddress = getenv(nameAddress)
+    if valueAddress == 0 as UInt64
+      let _ = spur_os_record_error(4 as Int64)
+      return 0 as Int64
+    end
+    let length = spur_os_zero_length(valueAddress)
+    let _ = spur_os_record_error(0 as Int64)
+    return spur_os_str_from_utf8(valueAddress, spur_os_unsigned_signed(length))
+  target(windows)
+    var capacity: UInt32 = 1024 as UInt32
+    var attempts: UInt32 = 0 as UInt32
+    while attempts < 2 as UInt32
+      let buffer = calloc(1 as UInt64, environmentWidenWord(capacity))
+      if buffer == 0 as UInt64
+        let _ = spur_os_record_error(11 as Int64)
+        return 0 as Int64
+      end
+      let count = GetEnvironmentVariableA(nameAddress, buffer, capacity)
+      if count == 0 as UInt32
+        let winError = GetLastError()
+        if winError == 203 as UInt32
+          let _ = spur_os_record_error(4 as Int64)
+          free(buffer)
+          return 0 as Int64
+        end
+        if winError == 0 as UInt32
+          let _ = spur_os_record_error(0 as Int64)
+          let emptyHandle = spur_os_str_from_utf8(buffer, 0 as Int64)
+          free(buffer)
+          return emptyHandle
+        end
+        let _ = spur_os_record_os_error()
+        free(buffer)
+        return 0 as Int64
+      end
+      if count < capacity
+        let _ = spur_os_record_error(0 as Int64)
+        let answer = spur_os_str_from_utf8(buffer, environmentWidenSigned(count))
+        free(buffer)
+        return answer
+      end
+      free(buffer)
+      capacity = count
+      attempts = wrappingAdd(attempts, 1 as UInt32)
+    end
+    let _ = spur_os_record_error(11 as Int64)
+    return 0 as Int64
+  end
+
+  private function platformSetEnv(nameAddress: UInt64, valueAddress: UInt64) returns Int64 effects [ffi]
+  default
+    if setenv(nameAddress, valueAddress, 1 as Int32) == 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  target(windows)
+    if SetEnvironmentVariableA(nameAddress, valueAddress) != 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  end
+
+  private function platformUnsetEnv(nameAddress: UInt64) returns Int64 effects [ffi]
+  default
+    if unsetenv(nameAddress) == 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  target(windows)
+    if SetEnvironmentVariableA(nameAddress, 0 as UInt64) != 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  end
+
+  private function platformStdoutWrite(dataAddress: UInt64, length: UInt64) returns Int64 effects [ffi, hw]
+  default
+    var written: UInt64 = 0 as UInt64
+    while written < length
+      let remaining = wrappingSub(length, written)
+      let count = write(1 as Int32, wrappingAdd(dataAddress, written), remaining)
+      if count < 0 as Int64
+        if spur_os_errno() != 4 as Int32
+          return spur_os_record_os_error()
+        end
+      else if count == 0 as Int64
+        return spur_os_record_error(7 as Int64)
+      else
+        written = wrappingAdd(written, spur_os_signed_bits(count))
+      end
+    end
+    return spur_os_record_error(0 as Int64)
+  target(windows)
+    let outputHandle = GetStdHandle(4294967285 as UInt32)
+    if outputHandle == 0 as UInt64 or outputHandle == wrappingSub(0 as UInt64, 1 as UInt64)
+      return spur_os_record_os_error()
+    end
+    let countSlot = calloc(1 as UInt64, 8 as UInt64)
+    if countSlot == 0 as UInt64
+      return spur_os_record_error(11 as Int64)
+    end
+    var written: UInt64 = 0 as UInt64
+    while written < length
+      let remaining = wrappingSub(length, written)
+      let chunk = environmentClampChunk(remaining)
+      if WriteFile(outputHandle, wrappingAdd(dataAddress, written), chunk, countSlot, 0 as UInt64) == 0 as Int32
+        let status = spur_os_record_os_error()
+        free(countSlot)
+        return status
+      end
+      let transferred = environmentWidenWord(unsafe do
+        ptrRead<UInt32>(countSlot)
+      end)
+      if transferred == 0 as UInt64
+        free(countSlot)
+        return spur_os_record_error(7 as Int64)
+      end
+      written = wrappingAdd(written, transferred)
+    end
+    free(countSlot)
+    return spur_os_record_error(0 as Int64)
+  end
+
+  export "spur_runtime_os_getcwd" function osEnvironmentGetCwd() returns Int64 effects [ffi, hw]
+  do
+    return platformGetCwd()
+  end
+
+  export "spur_runtime_os_chdir" function osEnvironmentChdir(pathHandle: Int64) returns Int64 effects [ffi]
+  do
+    let pathBuffer = spur_os_copy_path_buffer(pathHandle, 0 as Int64)
+    if pathBuffer == 0 as UInt64
+      return 2 as Int64
+    end
+    let status = platformChdir(pathBuffer)
+    free(pathBuffer)
+    return status
+  end
+
+  export "spur_runtime_os_getenv" function osEnvironmentGet(nameHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    let nameBuffer = copyValidEnvName(nameHandle)
+    if nameBuffer == 0 as UInt64
+      return 0 as Int64
+    end
+    let answer = platformGetEnv(nameBuffer)
+    free(nameBuffer)
+    return answer
+  end
+
+  export "spur_runtime_os_setenv" function osEnvironmentSet(nameHandle: Int64, valueHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    let nameBuffer = copyValidEnvName(nameHandle)
+    if nameBuffer == 0 as UInt64
+      return 2 as Int64
+    end
+    let valueBuffer = spur_os_copy_path_buffer(valueHandle, 1 as Int64)
+    if valueBuffer == 0 as UInt64
+      free(nameBuffer)
+      return 2 as Int64
+    end
+    let status = platformSetEnv(nameBuffer, valueBuffer)
+    free(valueBuffer)
+    free(nameBuffer)
+    return status
+  end
+
+  export "spur_runtime_os_unsetenv" function osEnvironmentUnset(nameHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    let nameBuffer = copyValidEnvName(nameHandle)
+    if nameBuffer == 0 as UInt64
+      return 2 as Int64
+    end
+    let status = platformUnsetEnv(nameBuffer)
+    free(nameBuffer)
+    return status
+  end
+
+  export "spur_runtime_os_stdout_write" function osEnvironmentStdoutWrite(textHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    let view = calloc(1 as UInt64, 24 as UInt64)
+    if view == 0 as UInt64
+      return spur_os_record_error(11 as Int64)
+    end
+    if not spur_os_view_string(textHandle, view)
+      free(view)
+      return spur_os_record_error(2 as Int64)
+    end
+    let dataAddress = unsafe do
+      ptrRead<UInt64>(view)
+    end
+    let length = unsafe do
+      ptrRead<UInt64>(wrappingAdd(view, 8 as UInt64))
+    end
+    free(view)
+    return platformStdoutWrite(dataAddress, length)
+  end
+end

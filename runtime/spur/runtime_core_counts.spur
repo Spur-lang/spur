@@ -19,6 +19,26 @@ namespace runtime.spur.runtime_core_counts
 
   extern function free(address: UInt64) effects [ffi]
 
+  extern function strlen(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function mkdir(pathAddress: UInt64, mode: Int32) returns Int32 effects [ffi]
+
+  extern function unlink(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_copy_path_cstr(handle: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_stat_mode_size(
+    pathAddress: UInt64,
+    followLinks: Int32,
+    modeSlot: UInt64,
+    sizeSlot: UInt64
+  ) returns Int32
+    effects [ffi]
+
   extern function dlsym(handle: UInt64, symbol: UInt64) returns UInt64 effects [ffi]
 
   extern function spur_os_default_dl_handle() returns UInt64 effects [ffi]
@@ -304,5 +324,79 @@ namespace runtime.spur.runtime_core_counts
       let slot = functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fcore_5fstate_3a_3akeyEpoch)
       let _ = atomicFetchAdd<UInt64>(slot, 1 as UInt64, Relaxed)
     end
+  end
+
+  private function isExistingDirectory(pathAddress: UInt64) returns Bool effects [ffi, hw]
+  do
+    let modeSlot = calloc(1 as UInt64, 8 as UInt64)
+    if modeSlot == 0 as UInt64
+      return false
+    end
+    let status = spur_os_stat_mode_size(pathAddress, 1 as Int32, modeSlot, 0 as UInt64)
+    let mode = unsafe do
+      ptrRead<UInt64>(modeSlot)
+    end
+    free(modeSlot)
+    return status == 0 as Int32 and mode & 61440 as UInt64 == 16384 as UInt64
+  end
+
+  export "spur_std_fs_mkdir_all" function standardFsMkdirAll(pathHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let pathAddress = spur_os_copy_path_cstr(pathHandle)
+    if pathAddress == 0 as UInt64
+      return 2 as Int32
+    end
+    let length = strlen(pathAddress)
+    var cursor: UInt64 = 1 as UInt64
+    while cursor < length
+      if (unsafe do
+        ptrRead<UInt8>(wrappingAdd(pathAddress, cursor))
+      end) == 47 as UInt8
+        unsafe do
+          ptrWrite(wrappingAdd(pathAddress, cursor), 0 as UInt8)
+        end
+        if mkdir(pathAddress, 511 as Int32) != 0 as Int32
+          let errorCode = spur_os_errno()
+          if errorCode != 17 as Int32 or not isExistingDirectory(pathAddress)
+            free(pathAddress)
+            return if errorCode == 17 as Int32
+              4 as Int32
+            else
+              spur_os_errno_to_std_status(errorCode)
+            end
+          end
+        end
+        unsafe do
+          ptrWrite(wrappingAdd(pathAddress, cursor), 47 as UInt8)
+        end
+      end
+      cursor = wrappingAdd(cursor, 1 as UInt64)
+    end
+    var result: Int32 = 0 as Int32
+    if mkdir(pathAddress, 511 as Int32) != 0 as Int32
+      let errorCode = spur_os_errno()
+      if errorCode != 17 as Int32
+        result = spur_os_errno_to_std_status(errorCode)
+      else if not isExistingDirectory(pathAddress)
+        result = 3 as Int32
+      end
+    end
+    free(pathAddress)
+    return result
+  end
+
+  export "spur_std_fs_remove_file" function standardFsRemoveFile(pathHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let pathAddress = spur_os_copy_path_cstr(pathHandle)
+    if pathAddress == 0 as UInt64
+      return 2 as Int32
+    end
+    let resultCode = unlink(pathAddress)
+    let errorCode = spur_os_errno()
+    free(pathAddress)
+    if resultCode == 0 as Int32
+      return 0 as Int32
+    end
+    return spur_os_errno_to_std_status(errorCode)
   end
 end

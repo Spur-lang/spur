@@ -161,30 +161,17 @@ namespace shell.native_entry
     return discovered
   end
 
-  private function nativeReadSourceList(paths: List<String>) returns Option<List<SourceFile>> effects [alloc, ffi]
-  do
-    var loaded: List<SourceFile> = listNew()
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
-        return None
-      end
-      listPush(edit loaded, SourceFile(path, nativeText(handle)))
-    end
-    return Some(loaded)
-  end
-
   private function nativePruneStandardLibrary(command: ShellCommand, discovered: List<String>) returns List<String>
     effects [alloc, ffi]
   do
     if command.kind == CommandProve or listLength(command.inputPaths) == 0
       return discovered
     end
-    match nativeReadSourceList(command.inputPaths)
-      case None
+    let explicitPlan = shell::workspace_plan::WorkspaceFilePlan("", "", command.inputPaths, listNew(), listNew(), "", 0)
+    match loadWorkspaceSources(explicitPlan)
+      case Err(_)
         return discovered
-      case Some(explicitFiles)
+      case Ok(explicitFiles)
         match standardLibraryUserRoots(explicitFiles)
           case None
             return discovered
@@ -192,10 +179,11 @@ namespace shell.native_entry
             if listLength(roots) == 0
               return listNew()
             end
-            match nativeReadSourceList(discovered)
-              case None
+            let discoveredPlan = shell::workspace_plan::WorkspaceFilePlan("", "", discovered, listNew(), listNew(), "", 0)
+            match loadWorkspaceSources(discoveredPlan)
+              case Err(_)
                 return discovered
-              case Some(discoveredFiles)
+              case Ok(discoveredFiles)
                 return pruneStandardLibraryWithRoots(roots, discoveredFiles)
             end
         end
@@ -207,7 +195,9 @@ namespace shell.native_entry
   private function nativeMergeStandardLibrary(edit command: ShellCommand, discovered: List<String>) effects [alloc, ffi]
   do
     let explicitCount = listLength(command.inputPaths)
+    let preserveOrigins = listLength(command.inputOrigins) > 0
     var merged: List<String> = listNew()
+    var mergedOrigins: List<types::span::SourceOrigin> = listNew()
     var seen = newTextIndex()
     var stamps: List<Int> = listNew()
     var candidates = listClone(command.inputPaths)
@@ -223,6 +213,15 @@ namespace shell.native_entry
         listPush(edit merged, path)
         if index < explicitCount
           mergedExplicitCount = mergedExplicitCount + 1
+          if preserveOrigins
+            if index < listLength(command.inputOrigins)
+              listPush(edit mergedOrigins, listGet(command.inputOrigins, index))
+            else
+              listPush(edit mergedOrigins, types::span::OriginUser)
+            end
+          end
+        else if preserveOrigins
+          listPush(edit mergedOrigins, types::span::OriginStdlib)
         end
         if stamp != 0
           listPush(edit stamps, stamp)
@@ -231,6 +230,9 @@ namespace shell.native_entry
     end
     if command.kind == CommandTest and command.testTargetCount == 0 and mergedExplicitCount > 0
       command.testTargetCount = mergedExplicitCount
+    end
+    if preserveOrigins
+      command.inputOrigins = mergedOrigins
     end
     command.inputPaths = merged
     command.includeStandardLibrary = false

@@ -84,14 +84,6 @@ namespace backends.devices.gpu_intrinsics
     end
   end
 
-  private function baseGpuSymbol(symbol: String) returns String effects [alloc]
-  do
-    if endsWith(symbol, "$unchecked")
-      return stringSlice(symbol, 0, stringLength(symbol) - 10)
-    end
-    return symbol
-  end
-
   private function storageAccessText(writer: DeviceWriter, bindingName: String, indexText: String) returns String effects [alloc]
   do
     if writer.language == LanguageGlsl
@@ -118,21 +110,20 @@ namespace backends.devices.gpu_intrinsics
   do
     match value.kind
       case MirExpressionRuntime(symbol, arguments, _)
-        let unchecked = endsWith(symbol, "$unchecked")
-        let baseSymbol = baseGpuSymbol(symbol)
+        let accessMetadata = backends::devices::gpu_layout_emit::gpuDecodeAccessSymbol(symbol)
         match arguments
           case MirCons(first, rest)
             match unbox(rest)
               case MirCons(second, _)
                 let bindingName = bindingFromExpression(edit writer, unbox(first))
                 let indexText = deviceExpression(edit writer, unbox(second))
-                let isWorkgroup = baseSymbol == "$gpu.workgroup_read_at"
+                let isWorkgroup = accessMetadata.isWorkgroup
                 let accessText = if isWorkgroup
                   bindingName + "[" + indexText + "]"
                 else
                   storageAccessText(writer, bindingName, indexText)
                 end
-                if unchecked
+                if accessMetadata.unchecked
                   return accessText
                 end
                 if writer.shaderMode
@@ -221,8 +212,11 @@ namespace backends.devices.gpu_intrinsics
         if builtinText != ""
           return builtinText
         end
-        let baseSymbol = baseGpuSymbol(symbol)
-        if baseSymbol == "$gpu.uniform_read"
+        if symbol == "$gpu.texture_sample" or symbol == "$gpu.texture_sample_level"
+          return emitTextureSample(edit writer, symbol, arguments)
+        end
+        let access = backends::devices::gpu_layout_emit::gpuDecodeAccessSymbol(symbol)
+        if access.isUniform
           match arguments
             case MirCons(head, _)
               let bindingName = bindingFromExpression(edit writer, unbox(head))
@@ -234,10 +228,7 @@ namespace backends.devices.gpu_intrinsics
               return deviceFailure(edit writer, "uniformRead without argument")
           end
         end
-        if baseSymbol == "$gpu.texture_sample" or baseSymbol == "$gpu.texture_sample_level"
-          return emitTextureSample(edit writer, baseSymbol, arguments)
-        end
-        if baseSymbol == "$gpu.storage_read_at" or baseSymbol == "$gpu.storage_read_write_at" or baseSymbol == "$gpu.workgroup_read_at"
+        if access.isValid and not access.isWrite
           return emitBufferRead(edit writer, value)
         end
         return deviceFailure(edit writer, "GPU intrinsic " + symbol)
@@ -248,8 +239,7 @@ namespace backends.devices.gpu_intrinsics
 
   private function emitBufferWrite(edit writer: DeviceWriter, symbol: String, arguments: MirSeq<MirExpression>) effects [alloc]
   do
-    let unchecked = endsWith(symbol, "$unchecked")
-    let baseSymbol = baseGpuSymbol(symbol)
+    let accessMetadata = backends::devices::gpu_layout_emit::gpuDecodeAccessSymbol(symbol)
     match arguments
       case MirCons(first, tailOne)
         match unbox(tailOne)
@@ -259,19 +249,19 @@ namespace backends.devices.gpu_intrinsics
                 let bindingName = bindingFromExpression(edit writer, unbox(first))
                 let indexText = deviceExpression(edit writer, unbox(second))
                 let writtenText = deviceExpression(edit writer, unbox(third))
-                let target = if baseSymbol == "$gpu.storage_write_at"
-                  storageAccessText(writer, bindingName, indexText)
-                else
+                let target = if accessMetadata.isWorkgroup
                   bindingName + "[" + indexText + "]"
+                else
+                  storageAccessText(writer, bindingName, indexText)
                 end
-                if not unchecked
-                  if baseSymbol == "$gpu.storage_write_at"
-                    checkStorageBounds(edit writer, bindingName, indexText)
-                  else
+                if not accessMetadata.unchecked
+                  if accessMetadata.isWorkgroup
                     checkWorkgroupBounds(edit writer, indexText)
+                  else
+                    checkStorageBounds(edit writer, bindingName, indexText)
                   end
                 end
-                if writer.shaderMode and (not unchecked or writer.mayFault or listLength(writer.faulting) > 0)
+                if writer.shaderMode and (not accessMetadata.unchecked or writer.mayFault or listLength(writer.faulting) > 0)
                   deviceLine(edit writer, "if (!spur_lane_faulted) { " + target + " = " + writtenText + "; }")
                 else
                   deviceLine(edit writer, target + " = " + writtenText + ";")
@@ -308,8 +298,8 @@ namespace backends.devices.gpu_intrinsics
           end
           return
         end
-        let baseSymbol = baseGpuSymbol(symbol)
-        if baseSymbol == "$gpu.storage_write_at" or baseSymbol == "$gpu.workgroup_write_at"
+        let access = backends::devices::gpu_layout_emit::gpuDecodeAccessSymbol(symbol)
+        if access.isValid and access.isWrite
           emitBufferWrite(edit writer, symbol, arguments)
           return
         end

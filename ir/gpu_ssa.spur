@@ -1,0 +1,326 @@
+namespace ir.gpu_ssa
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::thinning_fuse_scan
+
+  use util::text
+
+  -- Unified MIR-level GPU SSA variable compaction and single-use expression folding pass.
+  -- Eliminates dead pure temporaries and redundant mutable locals before WGSL, MSL, SPIR-V,
+  -- and ESSL 300 emission while respecting WebKit's < 8,192 B local storage budget and
+  -- preserving runtime materialization for wrapping integer arithmetic.
+
+  record GpuSsaReport
+    eliminatedDeadBindings: Int
+    foldedSingleUseBindings: Int
+    propagatedCopies: Int
+    mergedAdjacentBindings: Int
+    remainingImmutableBindings: Int
+    remainingMutableBindings: Int
+    maximumFunctionMutableBytes: Int
+    withinWebkitBudget: Bool
+    functionSummaries: MirSeq<GpuFunctionSsaSummary>
+  end
+
+  record GpuSsaResult
+    moduleValue: MirModule
+    report: GpuSsaReport
+  end
+
+  private function canFoldBinding(state: FoldState, name: String, valueType: MirType) returns Bool effects [alloc]
+  do
+    if not isImmutableScalarLocal(state.scan, name) or isArrayMirType(valueType)
+      return false
+    end
+    return not state.options.foldTemporaryOnly or isGpuCompilerTemporary(name)
+  end
+
+  private function isTrivialCopyValue(state: FoldState, name: String, value: MirExpression) returns Bool effects [alloc]
+  do
+    return match value.kind
+      case MirExpressionLocal(sourceName)
+        sourceName != name and isImmutableScalarLocal(state.scan, sourceName)
+      case MirExpressionBool(_)
+        true
+      case MirExpressionFloat(_)
+        true
+      else
+        false
+    end
+  end
+
+  private function mustKeepMaterialized(state: FoldState, name: String, value: MirExpression) returns Bool effects [alloc]
+  do
+    return state.options.preserveWrappingMaterialization and listHas(state.scan.materializedNames, name) and isConstantIntegerExpression(value)
+  end
+
+  private function compactLetStatement(edit state: FoldState, binding: PendingBinding, edit reverse: MirSeq<MirStatement>)
+    effects [alloc]
+  do
+    let uses = ssaUseCountOf(state.scan, binding.name)
+    let immutable = isImmutableScalarLocal(state.scan, binding.name)
+    if state.options.eliminateDeadPureBindings and immutable and uses == 0 and foldableNodeCost(binding.value, state.scan, false) > 0
+      state.eliminatedDead = state.eliminatedDead + 1
+      return
+    end
+    let updatedValue = substituteGpuExpression(edit state, binding.value)
+    let sameType = updatedValue.valueType == binding.valueType
+    if sameType and canFoldBinding(state, binding.name, binding.valueType) and not mustKeepMaterialized(state, binding.name, updatedValue)
+      if isTrivialCopyValue(state, binding.name, updatedValue)
+        state.copies = MirCons(own(PendingBinding(binding.name, binding.valueType, updatedValue)), own(state.copies))
+        state.propagatedCopies = state.propagatedCopies + 1
+        return
+      end
+      let cost = foldableNodeCost(updatedValue, state.scan, true)
+      if uses == 1 and cost > 0 and cost <= state.options.maximumInlineNodes
+        state.pending = MirCons(own(PendingBinding(binding.name, binding.valueType, updatedValue)), own(state.pending))
+        return
+      end
+      flushPendingBindings(edit state, edit reverse)
+      reverse = MirCons(own(MirLet(binding.name, binding.valueType, updatedValue)), own(reverse))
+      return
+    end
+    if foldableNodeCost(updatedValue, state.scan, true) < 0
+      flushPendingBindings(edit state, edit reverse)
+    end
+    reverse = MirCons(own(MirLet(binding.name, binding.valueType, updatedValue)), own(reverse))
+  end
+
+  private function compactArms(edit state: FoldState, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reverseArms: MirSeq<MirArm> = MirNil
+    var armCursor = arms
+    while true
+      match armCursor
+        case MirNil
+          break
+        case MirCons(armHead, armTail)
+          let arm = unbox(armHead)
+          reverseArms = MirCons(own(MirArm(arm.pattern, compactBlock(edit state, arm.body))), own(reverseArms))
+          armCursor = unbox(armTail)
+      end
+    end
+    return orderedMir(reverseArms)
+  end
+
+  private function compactBlock(edit state: FoldState, statements: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    let savedPending = state.pending
+    let savedCopies = state.copies
+    state.pending = MirNil
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          match statement
+            case MirLet(name, valueType, value)
+              compactLetStatement(edit state, PendingBinding(name, valueType, value), edit reverse)
+            case MirAssign(place, value)
+              let updatedValue = substituteGpuExpression(edit state, value)
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirAssign(place, updatedValue)), own(reverse))
+            case MirArraySet(place, index, value)
+              let updatedIndex = substituteGpuExpression(edit state, index)
+              let updatedValue = substituteGpuExpression(edit state, value)
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirArraySet(place, updatedIndex, updatedValue)), own(reverse))
+            case MirIf(condition, thenBody, elseBody)
+              let updatedCondition = substituteGpuExpression(edit state, condition)
+              flushPendingBindings(edit state, edit reverse)
+              let nextThen = compactBlock(edit state, thenBody)
+              let nextElse = compactBlock(edit state, elseBody)
+              reverse = MirCons(own(MirIf(updatedCondition, nextThen, nextElse)), own(reverse))
+            case MirWhile(condition, body)
+              flushPendingBindings(edit state, edit reverse)
+              let updatedCondition = substituteGpuExpression(edit state, condition)
+              reverse = MirCons(own(MirWhile(updatedCondition, compactBlock(edit state, body))), own(reverse))
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+              let updatedStart = substituteGpuExpression(edit state, rangeStart)
+              let updatedEnd = substituteGpuExpression(edit state, rangeEnd)
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirForRange(loopVariable, valueType, updatedStart, updatedEnd, compactBlock(edit state, body))), own(reverse))
+            case MirMatch(scrutinee, arms)
+              let updatedScrutinee = substituteGpuExpression(edit state, scrutinee)
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirMatch(updatedScrutinee, compactArms(edit state, arms))), own(reverse))
+            case MirReturn(returned)
+              let updatedReturn = match returned
+                case Some(value)
+                  Some(substituteGpuExpression(edit state, value))
+                case None
+                  None
+              end
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirReturn(updatedReturn)), own(reverse))
+            case MirExpressionStatement(expression)
+              let updatedExpression = substituteGpuExpression(edit state, expression)
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirExpressionStatement(updatedExpression)), own(reverse))
+            case MirTrapIf(condition, code, origin)
+              let updatedCondition = substituteGpuExpression(edit state, condition)
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(MirTrapIf(updatedCondition, code, origin)), own(reverse))
+            else
+              flushPendingBindings(edit state, edit reverse)
+              reverse = MirCons(own(statement), own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    flushPendingBindings(edit state, edit reverse)
+    state.pending = savedPending
+    state.copies = savedCopies
+    return mergeAdjacentTemporaries(edit state, orderedMir(reverse))
+  end
+
+  private function mergeAdjacentTemporaries(edit state: FoldState, statements: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let first = unbox(head)
+          let rest = unbox(tail)
+          var merged = false
+          match first
+            case MirLet(name, valueType, value)
+              if canFoldBinding(state, name, valueType) and ssaUseCountOf(state.scan, name) == 1 and not mustKeepMaterialized(state, name, value)
+                match rest
+                  case MirCons(nextHead, nextTail)
+                    match unbox(nextHead)
+                      case MirReturn(maybeReturned)
+                        match maybeReturned
+                          case Some(returned)
+                            if returned.kind == MirExpressionLocal(name) and returned.valueType == valueType
+                              reverse = MirCons(own(MirReturn(Some(value))), own(reverse))
+                              state.mergedAdjacent = state.mergedAdjacent + 1
+                              cursor = unbox(nextTail)
+                              merged = true
+                            end
+                          case None
+                        end
+                      case MirLet(targetName, targetType, targetValue)
+                        if targetValue.kind == MirExpressionLocal(name) and targetType == valueType
+                          reverse = MirCons(own(MirLet(targetName, targetType, value)), own(reverse))
+                          state.mergedAdjacent = state.mergedAdjacent + 1
+                          cursor = unbox(nextTail)
+                          merged = true
+                        end
+                      case MirAssign(place, assignedValue)
+                        if assignedValue.kind == MirExpressionLocal(name) and foldPlaceRoot(place) != name and placeType(place) == valueType
+                          reverse = MirCons(own(MirAssign(place, value)), own(reverse))
+                          state.mergedAdjacent = state.mergedAdjacent + 1
+                          cursor = unbox(nextTail)
+                          merged = true
+                        end
+                      else
+                    end
+                  case MirNil
+                end
+              end
+            else
+          end
+          if not merged
+            reverse = MirCons(own(first), own(reverse))
+            cursor = rest
+          end
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private record CompactedFunction
+    routine: MirFunction
+    eliminatedDead: Int
+    foldedSingleUse: Int
+    propagatedCopies: Int
+    mergedAdjacent: Int
+  end
+
+  private function compactFunctionOnce(routine: MirFunction, options: GpuSsaOptions) returns CompactedFunction effects [alloc]
+  do
+    var current = routine
+    var eliminatedDead = 0
+    var foldedSingleUse = 0
+    var propagatedCopies = 0
+    var mergedAdjacent = 0
+    for pass in 0..4
+      let scan = scanFunctionSsa(current)
+      var state = FoldState(scan, options, MirNil, MirNil, 0, 0, 0, 0)
+      current.body = compactBlock(edit state, current.body)
+      let changes = state.eliminatedDead + state.foldedSingleUse + state.propagatedCopies + state.mergedAdjacent
+      eliminatedDead = eliminatedDead + state.eliminatedDead
+      foldedSingleUse = foldedSingleUse + state.foldedSingleUse
+      propagatedCopies = propagatedCopies + state.propagatedCopies
+      mergedAdjacent = mergedAdjacent + state.mergedAdjacent
+      if changes == 0
+        break
+      end
+    end
+    return CompactedFunction(current, eliminatedDead, foldedSingleUse, propagatedCopies, mergedAdjacent)
+  end
+
+  function compactGpuFunctionSsa(routine: MirFunction, options: GpuSsaOptions) returns MirFunction effects [alloc]
+  do
+    return compactFunctionOnce(routine, options).routine
+  end
+
+  function compactGpuModuleSsaWithReport(program: MirModule, options: GpuSsaOptions) returns GpuSsaResult effects [alloc]
+  do
+    var eliminatedDead = 0
+    var foldedSingleUse = 0
+    var propagatedCopies = 0
+    var mergedAdjacent = 0
+    var remainingImmutable = 0
+    var remainingMutable = 0
+    var maximumBytes = 0
+    var withinBudget = true
+    var reverseSummaries: MirSeq<GpuFunctionSsaSummary> = MirNil
+    var reverseFunctions: MirSeq<MirFunction> = MirNil
+    var cursor = program.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let compacted = compactFunctionOnce(unbox(head), options)
+          eliminatedDead = eliminatedDead + compacted.eliminatedDead
+          foldedSingleUse = foldedSingleUse + compacted.foldedSingleUse
+          propagatedCopies = propagatedCopies + compacted.propagatedCopies
+          mergedAdjacent = mergedAdjacent + compacted.mergedAdjacent
+          let summary = analyzeGpuFunctionSsa(program.records, compacted.routine, options.webkitStorageBudgetBytes)
+          remainingImmutable = remainingImmutable + listLength(summary.immutableLocals)
+          remainingMutable = remainingMutable + listLength(summary.mutableLocals)
+          if summary.estimatedMutableBytes > maximumBytes
+            maximumBytes = summary.estimatedMutableBytes
+          end
+          if not summary.withinWebkitBudget
+            withinBudget = false
+          end
+          reverseSummaries = MirCons(own(summary), own(reverseSummaries))
+          reverseFunctions = MirCons(own(compacted.routine), own(reverseFunctions))
+          cursor = unbox(tail)
+      end
+    end
+    var updatedModule = program
+    updatedModule.functions = orderedMir(reverseFunctions)
+    let report = GpuSsaReport(eliminatedDead, foldedSingleUse, propagatedCopies, mergedAdjacent, remainingImmutable, remainingMutable, maximumBytes, withinBudget, orderedMir(reverseSummaries))
+    return GpuSsaResult(updatedModule, report)
+  end
+
+  function compactGpuModuleSsa(program: MirModule) returns MirModule effects [alloc]
+  do
+    return compactGpuModuleSsaWithReport(program, defaultGpuSsaOptions()).moduleValue
+  end
+end

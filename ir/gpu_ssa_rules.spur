@@ -1,0 +1,308 @@
+namespace ir.gpu_ssa
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::simd_operations
+
+  use util::text
+
+  -- GPU SSA purity, expression-size budget, WebKit storage estimator, and MIR substitution rules.
+
+  record GpuSsaOptions
+    foldTemporaryOnly: Bool
+    eliminateDeadPureBindings: Bool
+    preserveWrappingMaterialization: Bool
+    maximumInlineNodes: Int
+    webkitStorageBudgetBytes: Int
+  end
+
+  record GpuFunctionSsaSummary
+    functionName: String
+    immutableLocals: List<String>
+    mutableLocals: List<String>
+    estimatedMutableBytes: Int
+    withinWebkitBudget: Bool
+  end
+
+  record PendingBinding
+    name: String
+    valueType: MirType
+    value: MirExpression
+  end
+
+  record FoldState
+    scan: FunctionSsaScan
+    options: GpuSsaOptions
+    copies: MirSeq<PendingBinding>
+    pending: MirSeq<PendingBinding>
+    eliminatedDead: Int
+    foldedSingleUse: Int
+    propagatedCopies: Int
+    mergedAdjacent: Int
+  end
+
+  function gpuWebkitStorageBudgetBytes() returns Int
+  do
+    return 8192
+  end
+
+  function defaultGpuSsaOptions() returns GpuSsaOptions
+  do
+    return GpuSsaOptions(true, true, true, 16, gpuWebkitStorageBudgetBytes())
+  end
+
+  function aggressiveGpuSsaOptions() returns GpuSsaOptions
+  do
+    return GpuSsaOptions(false, true, true, 24, gpuWebkitStorageBudgetBytes())
+  end
+
+  private function estimateFieldsBytes(records: MirSeq<MirRecordDeclaration>, fields: MirSeq<MirField>) returns Int
+    effects [alloc]
+  do
+    var total = 0
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          total = total + estimateGpuLocalBytes(records, unbox(head).valueType)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function estimateGpuLocalBytes(records: MirSeq<MirRecordDeclaration>, valueType: MirType) returns Int effects [alloc]
+  do
+    return match valueType
+      case MirTypeUnit
+        0
+      case MirTypeBool
+        4
+      case MirTypeFloat32
+        4
+      case MirTypeFloat64
+        8
+      case MirTypeChoice(_)
+        4
+      case MirTypeInteger(width)
+        let bits = mirIntegerBits(width) as Int
+        if bits <= 32
+          4
+        else
+          bits / 8
+        end
+      case MirTypeArray(element, length)
+        estimateGpuLocalBytes(records, unbox(element)) * length as Int
+      case MirTypeContainer(name, _)
+        if mirGpuRecordKind(valueType) != MirGpuRecordNone
+          0
+        else if isSimdTypeName(name)
+          simdTypeBytes(name)
+        else
+          4
+        end
+      case MirTypeRecord(recordName)
+        match findRecordDeclaration(records, recordName)
+          case Some(declaration)
+            if declaration.size > 0
+              declaration.size as Int
+            else
+              estimateFieldsBytes(records, declaration.fields)
+            end
+          case None
+            16
+        end
+      else
+        8
+    end
+  end
+
+  function analyzeGpuFunctionSsa(
+    records: MirSeq<MirRecordDeclaration>,
+    routine: MirFunction,
+    budgetBytes: Int
+  ) returns GpuFunctionSsaSummary
+    effects [alloc]
+  do
+    let scan = scanFunctionSsa(routine)
+    var immutableLocals: List<String> = listNew()
+    var mutableLocals: List<String> = listNew()
+    var mutableBytes = 0
+    var cursor = scan.declarations
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if not item.isParameter and item.valueType != MirTypeUnit and mirGpuRecordKind(item.valueType) == MirGpuRecordNone
+            if listHas(scan.mutableNames, item.name)
+              insertSortedUnique(edit mutableLocals, item.name)
+              mutableBytes = mutableBytes + estimateGpuLocalBytes(records, item.valueType)
+            else
+              insertSortedUnique(edit immutableLocals, item.name)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return GpuFunctionSsaSummary(routine.name, immutableLocals, mutableLocals, mutableBytes, mutableBytes < budgetBytes)
+  end
+
+  function isConstantIntegerExpression(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(_)
+        true
+      case MirExpressionUnary(_, operand)
+        isConstantIntegerExpression(unbox(operand))
+      case MirExpressionCast(operand)
+        isConstantIntegerExpression(unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        isConstantIntegerExpression(unbox(left)) and isConstantIntegerExpression(unbox(right))
+      case MirExpressionWrapping(_, left, right)
+        isConstantIntegerExpression(unbox(left)) and isConstantIntegerExpression(unbox(right))
+      else
+        false
+    end
+  end
+
+  private function isPureGpuRuntime(symbol: String) returns Bool
+  do
+    if startsWith(symbol, "$simd.") or symbol == "$raw.cast" or symbol == "$raw.castOutOfRange"
+      return true
+    end
+    let builtins = ["$gpu.global_invocation_id", "$gpu.local_invocation_id", "$gpu.workgroup_id", "$gpu.num_workgroups", "$gpu.local_invocation_index", "$gpu.vertex_index", "$gpu.instance_index"]
+    for index in 0..7
+      if symbol == arrayGet(builtins, index)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function addOneCost(cost: Int) returns Int
+  do
+    if cost < 0
+      return -1
+    end
+    return cost + 1
+  end
+
+  private function combinePairCost(leftCost: Int, rightCost: Int) returns Int
+  do
+    if leftCost < 0 or rightCost < 0
+      return -1
+    end
+    return leftCost + rightCost + 1
+  end
+
+  private function foldableSeqCost(items: MirSeq<MirExpression>, scan: FunctionSsaScan, requireImmutable: Bool) returns Int
+    effects [alloc]
+  do
+    var total = 0
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          let cost = foldableNodeCost(unbox(head), scan, requireImmutable)
+          if cost < 0
+            return -1
+          end
+          total = total + cost
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function foldableFieldsCost(
+    fields: MirSeq<MirFieldInitializer>,
+    scan: FunctionSsaScan,
+    requireImmutable: Bool
+  ) returns Int
+    effects [alloc]
+  do
+    var total = 0
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          let cost = foldableNodeCost(unbox(head).value, scan, requireImmutable)
+          if cost < 0
+            return -1
+          end
+          total = total + cost
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function foldableNodeCost(expression: MirExpression, scan: FunctionSsaScan, requireImmutable: Bool) returns Int
+    effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        if requireImmutable and not isImmutableScalarLocal(scan, name)
+          -1
+        else
+          1
+        end
+      case MirExpressionInteger(_)
+        1
+      case MirExpressionFloat(_)
+        1
+      case MirExpressionBool(_)
+        1
+      case MirExpressionString(_)
+        1
+      case MirExpressionDecimalLiteral(_)
+        1
+      case MirExpressionZero
+        1
+      case MirExpressionField(base, _)
+        addOneCost(foldableNodeCost(unbox(base), scan, requireImmutable))
+      case MirExpressionUnary(_, operand)
+        addOneCost(foldableNodeCost(unbox(operand), scan, requireImmutable))
+      case MirExpressionCast(operand)
+        addOneCost(foldableNodeCost(unbox(operand), scan, requireImmutable))
+      case MirExpressionBitCount(_, operand)
+        addOneCost(foldableNodeCost(unbox(operand), scan, requireImmutable))
+      case MirExpressionBinary(operator, left, right)
+        let riskyDivide = (operator == MirOperatorDivide or operator == MirOperatorRemainder) and expression.valueType != MirTypeFloat32 and expression.valueType != MirTypeFloat64
+        if riskyDivide
+          -1
+        else
+          combinePairCost(foldableNodeCost(unbox(left), scan, requireImmutable), foldableNodeCost(unbox(right), scan, requireImmutable))
+        end
+      case MirExpressionWrapping(_, left, right)
+        combinePairCost(foldableNodeCost(unbox(left), scan, requireImmutable), foldableNodeCost(unbox(right), scan, requireImmutable))
+      case MirExpressionRotate(_, value, count)
+        combinePairCost(foldableNodeCost(unbox(value), scan, requireImmutable), foldableNodeCost(unbox(count), scan, requireImmutable))
+      case MirExpressionArrayLiteral(elements)
+        addOneCost(foldableSeqCost(elements, scan, requireImmutable))
+      case MirExpressionFloatMath(_, arguments)
+        addOneCost(foldableSeqCost(arguments, scan, requireImmutable))
+      case MirExpressionRecord(_, fields)
+        addOneCost(foldableFieldsCost(fields, scan, requireImmutable))
+      case MirExpressionVariant(_, _, fields)
+        addOneCost(foldableFieldsCost(fields, scan, requireImmutable))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        if checkError or not isPureGpuRuntime(symbol)
+          -1
+        else
+          addOneCost(foldableSeqCost(arguments, scan, requireImmutable))
+        end
+      else
+        -1
+    end
+  end
+end

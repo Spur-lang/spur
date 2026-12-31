@@ -238,4 +238,133 @@ namespace shell.native_entry
     end
     return Ok(files)
   end
+
+  use types::span
+
+  use pkg::resolve
+
+  -- Strictly metadata-only command source plan: disk paths, canonical logical paths,
+  -- and verified origins. Never preloads `SourceFile.text` buffers.
+  record CommandSourcePlan
+    workspace: shell::workspace_plan::WorkspaceFilePlan
+    logicalPaths: List<String>
+    hasDuplicatePath: Bool
+    hasOriginDelimiter: Bool
+  end
+
+  -- Builds a strictly metadata-only source plan (paths, canonical logical paths, and
+  -- verified origins) for a `ShellCommand` without reading any `SourceFile.text` buffers.
+  function planCommandSources(command: ShellCommand, logicalInputs: List<String>) returns CommandSourcePlan
+    effects [alloc, ffi]
+  do
+    return planCommandSourcesPure(command, logicalInputs, isVerifiedCompilerCheckout())
+  end
+
+  -- On-demand header-source loader backed by `loadWorkspaceSources`, preserving
+  -- deduplicated file identifiers and canonical logical paths.
+  function loadCommandHeaderSources(sourcePlan: CommandSourcePlan) returns Result<List<HeaderSource>, String>
+    effects [alloc, ffi]
+  do
+    let loaded = try loadWorkspaceSources(sourcePlan.workspace)
+    var firstPath = newTextIndex()
+    var files: List<HeaderSource> = listNew()
+    for index in 0..listLength(loaded)
+      let diskPath = listGet(sourcePlan.workspace.sourcePaths, index)
+      let previous = indexFirstText(edit firstPath, diskPath, index)
+      let identifier = if previous < 0
+        index
+      else
+        previous
+      end
+      let logicalPath = listGet(sourcePlan.logicalPaths, index)
+      listPush(edit files, HeaderSource(logicalPath, listGet(loaded, index).text, identifier as UInt32))
+    end
+    return Ok(files)
+  end
+
+  -- On-demand command source loader: builds the metadata-only plan, loads sources via
+  -- `loadWorkspaceSources`, canonicalizes `command.inputPaths`, and records `command.inputOrigins`.
+  function loadCommandWorkspaceSources(edit command: ShellCommand, edit files: List<SourceFile>) returns Bool
+    effects [alloc, ffi, io]
+  do
+    let sourcePlan = planCommandSources(command, listNew())
+    let loaded = match loadWorkspaceSources(sourcePlan.workspace)
+      case Err(message)
+        nativeErrorLine(asStrSlice(message))
+        return false
+      case Ok(readFiles)
+        readFiles
+    end
+    for index in 0..listLength(loaded)
+      let logicalPath = listGet(sourcePlan.logicalPaths, index)
+      listSet(edit command.inputPaths, index, logicalPath)
+      listPush(edit files, SourceFile(logicalPath, listGet(loaded, index).text))
+    end
+    command.inputOrigins = sourcePlan.workspace.sourceOrigins
+    return true
+  end
+
+  -- On-demand source-text loader backed by `loadWorkspaceSources` for policy/coverage passes.
+  function loadWorkspaceSourceTexts(paths: List<String>) returns Option<List<String>> effects [alloc, ffi]
+  do
+    let plan = shell::workspace_plan::WorkspaceFilePlan("", "", paths, listNew(), listNew(), "", 0)
+    return match loadWorkspaceSources(plan)
+      case Err(message)
+        nativeErrorLine(asStrSlice(message))
+        None
+      case Ok(files)
+        var texts: List<String> = listNew()
+        for index in 0..listLength(files)
+          listPush(edit texts, listGet(files, index).text)
+        end
+        Some(texts)
+    end
+  end
+
+  -- Pure metadata-only planner computing disk paths, canonical logical paths, and
+  -- verified origins without reading any `SourceFile.text` buffers or touching FFI.
+  function planCommandSourcesPure(
+    command: ShellCommand,
+    logicalInputs: List<String>,
+    verifiedCheckout: Bool
+  ) returns CommandSourcePlan
+    effects [alloc]
+  do
+    let paths = command.inputPaths
+    let count = listLength(paths)
+    let useExplicitLogical = listLength(logicalInputs) == count
+    var firstPath = newTextIndex()
+    var logicalPaths: List<String> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    var hasDuplicatePath = false
+    var hasOriginDelimiter = false
+    for index in 0..count
+      let diskPath = listGet(paths, index)
+      if indexFirstText(edit firstPath, diskPath, index) >= 0
+        hasDuplicatePath = true
+      end
+      let rawLogical = if useExplicitLogical
+        listGet(logicalInputs, index)
+      else
+        diskPath
+      end
+      let canonicalPath = canonicalCommandLogicalPath(command, rawLogical)
+      if pathContainsOriginDelimiter(diskPath) or pathContainsOriginDelimiter(rawLogical) or pathContainsOriginDelimiter(canonicalPath)
+        hasOriginDelimiter = true
+      end
+      listPush(edit logicalPaths, canonicalPath)
+      if index < listLength(command.inputOrigins)
+        listPush(edit origins, listGet(command.inputOrigins, index))
+      else
+        listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, rawLogical))
+      end
+    end
+    let manifestPath = if command.parity.workspaceManifestPath != ""
+      command.parity.workspaceManifestPath
+    else
+      command.parity.manifestPath
+    end
+    let workspace = shell::workspace_plan::WorkspaceFilePlan(manifestPath, "", listClone(paths), origins, listClone(command.parity.packageNativeLibs), command.entryName, command.testTargetCount)
+    return CommandSourcePlan(workspace, logicalPaths, hasDuplicatePath, hasOriginDelimiter)
+  end
 end

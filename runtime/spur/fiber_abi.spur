@@ -21,6 +21,46 @@ namespace runtime.spur.fiber_abi
 
   extern function spur_fiber_schedule(fiberAddress: UInt64) returns UInt64 effects [ffi]
 
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function strlen(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function opendir(pathAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function readdir(directoryAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function closedir(directoryAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_is_linux() returns UInt32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_join_child_cstr(parentAddress: UInt64, nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_stat_mode_size(
+    pathAddress: UInt64,
+    followLinks: Int32,
+    modeSlot: UInt64,
+    sizeSlot: UInt64
+  ) returns Int32
+    effects [ffi]
+
+  extern function spur_os_walk_list_push(listAddress: UInt64, entryCopy: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_fn_runtime_3a_3aspur_3a_3aglue_5fabi_3a_3aglueUtf8ValidateBytes(
+    source: UInt64,
+    length: UInt64
+  ) returns UInt64
+    effects [ffi]
+
   private function fiberDequeBottomAddress(dequeAddress: UInt64) returns UInt64
   do
     return wrappingAdd(dequeAddress, 64 as UInt64)
@@ -285,5 +325,90 @@ namespace runtime.spur.fiber_abi
       -- Safety: Suspends the yielding fiber back to its worker scheduler loop.
       let _ = spur_fiber_leave(fiberAddress)
     end
+  end
+
+  export "spur_os_walk_collect" function osWalkCollect(
+    dirPath: UInt64,
+    relPrefix: UInt64,
+    depth: Int64,
+    maxDepth: Int64,
+    listAddress: UInt64
+  ) returns Int32
+    effects [ffi, hw]
+  do
+    if depth >= maxDepth
+      return 0 as Int32
+    end
+    let directory = opendir(dirPath)
+    if directory == 0 as UInt64
+      return spur_os_errno_to_std_status(spur_os_errno())
+    end
+    let modeSlot = calloc(1 as UInt64, 8 as UInt64)
+    if modeSlot == 0 as UInt64
+      let _ = closedir(directory)
+      return 11 as Int32
+    end
+    let nameOffset: UInt64 = if spur_os_is_linux() != 0 as UInt32
+      19 as UInt64
+    else
+      21 as UInt64
+    end
+    var failure: Int32 = 0 as Int32
+    while failure == 0 as Int32
+      let entry = readdir(directory)
+      if entry == 0 as UInt64
+        break
+      end
+      let nameAddress = wrappingAdd(entry, nameOffset)
+      let isDot = unsafe do
+        let first = ptrRead<UInt8>(nameAddress)
+        let second = ptrRead<UInt8>(wrappingAdd(nameAddress, 1 as UInt64))
+        first == 46 as UInt8 and (second == 0 as UInt8 or second == 46 as UInt8 and ptrRead<UInt8>(wrappingAdd(nameAddress, 2 as UInt64)) == 0 as UInt8)
+      end
+      if not isDot
+        let nameLength = strlen(nameAddress)
+        if spur_fn_runtime_3a_3aspur_3a_3aglue_5fabi_3a_3aglueUtf8ValidateBytes(nameAddress, nameLength) == 0 as UInt64
+          failure = 2 as Int32
+        else
+          let fullChild = spur_os_join_child_cstr(dirPath, nameAddress)
+          if fullChild == 0 as UInt64
+            failure = 11 as Int32
+          else
+            let statStatus = spur_os_stat_mode_size(fullChild, 0 as Int32, modeSlot, 0 as UInt64)
+            if statStatus != 0 as Int32
+              failure = statStatus
+            else
+              let isDirectory = (unsafe do
+                ptrRead<UInt64>(modeSlot)
+              end) & 61440 as UInt64 == 16384 as UInt64
+              let relPath = if relPrefix == 0 as UInt64
+                let copy = malloc(wrappingAdd(nameLength, 1 as UInt64))
+                if copy != 0 as UInt64
+                  let _ = memcpy(copy, nameAddress, wrappingAdd(nameLength, 1 as UInt64))
+                end
+                copy
+              else
+                spur_os_join_child_cstr(relPrefix, nameAddress)
+              end
+              if relPath == 0 as UInt64
+                failure = 11 as Int32
+              else
+                failure = spur_os_walk_list_push(listAddress, relPath)
+                if failure == 0 as Int32 and isDirectory
+                  let nextDepth = wrappingAdd(depth, 1 as Int64)
+                  if nextDepth < maxDepth
+                    failure = osWalkCollect(fullChild, relPath, nextDepth, maxDepth, listAddress)
+                  end
+                end
+              end
+            end
+            free(fullChild)
+          end
+        end
+      end
+    end
+    free(modeSlot)
+    let _ = closedir(directory)
+    return failure
   end
 end

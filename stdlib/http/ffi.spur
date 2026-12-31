@@ -1,21 +1,6 @@
 namespace stdlib.http
-  extern function spur_std_http_headers_new() returns Int64 effects [io]
-
-  extern function spur_std_http_headers_push(list: Int64, name: String, value: String) returns Int32 effects [io]
-
-  extern function spur_std_http_headers_free(list: Int64) returns Int32 effects [io]
-
-  extern function spur_std_http_msg_status(msg: Int64) returns Result<Int64, Int32> effects [io]
-
-  extern function spur_std_http_msg_method(msg: Int64) returns Result<String, Int32> effects [alloc, io]
-
-  extern function spur_std_http_msg_path(msg: Int64) returns Result<String, Int32> effects [alloc, io]
-
-  extern function spur_std_http_msg_header_count(msg: Int64) returns Result<Int64, Int32> effects [io]
-
-  extern function spur_std_http_msg_header_name(msg: Int64, index: Int64) returns Result<String, Int32> effects [alloc, io]
-
-  extern function spur_std_http_msg_header_value(msg: Int64, index: Int64) returns Result<String, Int32> effects [alloc, io]
+  -- Minimal audited TLS-only primitives backed by `rustls` + `libcrux` in `runtime/stdlib_ffi`,
+  -- plus pure-SPUR URL parsing, bind-address parsing, and RFC 9110 header validation.
 
   extern function spur_std_http_msg_body(msg: Int64) returns Result<Bytes, Int32> effects [alloc, io]
 
@@ -24,8 +9,6 @@ namespace stdlib.http
   extern function spur_std_http_msg_tls_group(msg: Int64) returns Result<String, Int32> effects [alloc, io]
 
   extern function spur_std_http_msg_tls_cipher(msg: Int64) returns Result<String, Int32> effects [alloc, io]
-
-  extern function spur_std_http_msg_close(msg: Int64) returns Int32 effects [io]
 
   extern function spur_std_http_request(
     method: String,
@@ -53,8 +36,6 @@ namespace stdlib.http
 
   extern function spur_std_http_request_finish(pending: Int64) returns Result<Int64, Int32> effects [io, net]
 
-  extern function spur_std_http_server_bind(addr: String) returns Result<Int64, Int32> effects [io, net]
-
   extern function spur_std_http_server_bind_tls(
     addr: String,
     certPem: String,
@@ -69,12 +50,332 @@ namespace stdlib.http
 
   extern function spur_std_http_server_close(server: Int64) returns Int32 effects [io, net]
 
-  extern function spur_std_http_exchange_request(exchange: Int64) returns Result<Int64, Int32> effects [io, net]
-
   extern function spur_std_http_respond(exchange: Int64, status: Int64, headers: Int64, body: Bytes) returns Int32
     effects [io, net]
 
   extern function spur_std_http_exchange_close(exchange: Int64) returns Int32 effects [io, net]
 
   extern function spur_std_http_open_count() returns Int64 effects [io]
+
+  record ParsedUrl
+    tls: Bool
+    host: String
+    port: Int
+    target: String
+    hostHeader: String
+  end
+
+  private record AuthorityParts
+    host: String
+    explicitPort: String
+    hasPort: Bool
+  end
+
+  private function isAsciiAlphaByte(byteValue: Int) returns Bool
+  do
+    return byteValue >= 65 and byteValue <= 90 or byteValue >= 97 and byteValue <= 122
+  end
+
+  private function isAsciiDigitByte(byteValue: Int) returns Bool
+  do
+    return byteValue >= 48 and byteValue <= 57
+  end
+
+  private function isAsciiHexByte(byteValue: Int) returns Bool
+  do
+    return isAsciiDigitByte(byteValue) or byteValue >= 65 and byteValue <= 70 or byteValue >= 97 and byteValue <= 102
+  end
+
+  function isHttpTokenByte(byteValue: Int) returns Bool
+  do
+    if isAsciiAlphaByte(byteValue) or isAsciiDigitByte(byteValue)
+      return true
+    end
+    return byteValue == 33 or byteValue == 35 or byteValue == 36 or byteValue == 37 or byteValue == 38 or byteValue == 39 or byteValue == 42 or byteValue == 43 or byteValue == 45 or byteValue == 46 or byteValue == 94 or byteValue == 95 or byteValue == 96 or byteValue == 124 or byteValue == 126
+  end
+
+  private function isValidHostName(host: String) returns Bool
+  do
+    let total = stringLength(host)
+    if total == 0 or total > 253
+      return false
+    end
+    for index in 0..total
+      let byteValue = stringByteAt(host, index)
+      if not (isAsciiAlphaByte(byteValue) or isAsciiDigitByte(byteValue) or byteValue == 45 or byteValue == 46 or byteValue == 95)
+        return false
+      end
+    end
+    return true
+  end
+
+  private function isValidIpv6Literal(text: String) returns Bool
+  do
+    let total = stringLength(text)
+    if total < 2 or total > 45
+      return false
+    end
+    var colonCount = 0
+    var doubleColonCount = 0
+    var groupDigits = 0
+    for index in 0..total
+      let byteValue = stringByteAt(text, index)
+      if byteValue == 58
+        colonCount = colonCount + 1
+        if index > 0 and stringByteAt(text, index - 1) == 58
+          doubleColonCount = doubleColonCount + 1
+          if doubleColonCount > 1 or index > 1 and stringByteAt(text, index - 2) == 58
+            return false
+          end
+        end
+        groupDigits = 0
+      else if isAsciiHexByte(byteValue)
+        groupDigits = groupDigits + 1
+        if groupDigits > 4
+          return false
+        end
+      else if byteValue == 46
+        groupDigits = 0
+      else
+        return false
+      end
+    end
+    return colonCount >= 2 and colonCount <= 7
+  end
+
+  private function findByteFrom(text: String, needle: Int, start: Int) returns Int
+  do
+    for index in start..stringLength(text)
+      if stringByteAt(text, index) == needle
+        return index
+      end
+    end
+    return -1
+  end
+
+  private function parsePortNumber(text: String, allowZero: Bool) returns Option<Int>
+  do
+    let total = stringLength(text)
+    if total == 0 or total > 5
+      return None
+    end
+    var value = 0
+    for index in 0..total
+      let byteValue = stringByteAt(text, index)
+      if not isAsciiDigitByte(byteValue)
+        return None
+      end
+      value = value * 10 + (byteValue - 48)
+    end
+    if value > 65535 or not allowZero and value == 0
+      return None
+    end
+    return Some(value)
+  end
+
+  private function parseAuthority(authority: String) returns Option<AuthorityParts> effects [alloc]
+  do
+    let total = stringLength(authority)
+    if total == 0 or findByteFrom(authority, 64, 0) >= 0
+      return None
+    end
+    if stringByteAt(authority, 0) == 91
+      let closeBracket = findByteFrom(authority, 93, 1)
+      if closeBracket < 0
+        return None
+      end
+      let inside = stringSlice(authority, 1, closeBracket)
+      if not isValidIpv6Literal(inside)
+        return None
+      end
+      let lowered = stdlib::text::toAsciiLower(inside)
+      if closeBracket + 1 == total
+        return Some(AuthorityParts(host: lowered, explicitPort: "", hasPort: false))
+      end
+      if stringByteAt(authority, closeBracket + 1) != 58
+        return None
+      end
+      return Some(AuthorityParts(host: lowered, explicitPort: stringSlice(authority, closeBracket + 2, total), hasPort: true))
+    end
+    let colon = findByteFrom(authority, 58, 0)
+    if colon < 0
+      if not isValidHostName(authority)
+        return None
+      end
+      return Some(AuthorityParts(host: stdlib::text::toAsciiLower(authority), explicitPort: "", hasPort: false))
+    end
+    let hostPart = stringSlice(authority, 0, colon)
+    if not isValidHostName(hostPart)
+      return None
+    end
+    return Some(AuthorityParts(
+      host: stdlib::text::toAsciiLower(hostPart),
+      explicitPort: stringSlice(authority, colon + 1, total),
+      hasPort: true,
+    ))
+  end
+
+  function parseHttpUrl(url: String) returns Result<ParsedUrl, HttpError> effects [alloc]
+  do
+    let total = stringLength(url)
+    if total > 8192
+      return Err(HttpError::InvalidUrl)
+    end
+    for index in 0..total
+      let byteValue = stringByteAt(url, index)
+      if byteValue < 33 or byteValue > 126
+        return Err(HttpError::InvalidUrl)
+      end
+    end
+    let prefixLength = if total >= 8 and stringEquals(stdlib::text::toAsciiLower(stringSlice(url, 0, 8)), "https://")
+      8
+    else if total >= 7 and stringEquals(stdlib::text::toAsciiLower(stringSlice(url, 0, 7)), "http://")
+      7
+    else
+      return Err(HttpError::InvalidUrl)
+    end
+    let isTls = prefixLength == 8
+    let rest = stringSlice(url, prefixLength, total)
+    var split = stringLength(rest)
+    for index in 0..stringLength(rest)
+      let b = stringByteAt(rest, index)
+      if b == 47 or b == 63 or b == 35
+        split = index
+        break
+      end
+    end
+    let authority = match parseAuthority(stringSlice(rest, 0, split))
+      case Some(parts)
+        parts
+      case None
+        return Err(HttpError::InvalidUrl)
+    end
+    let defaultPort = if isTls
+      443
+    else
+      80
+    end
+    let port = if authority.hasPort
+      match parsePortNumber(authority.explicitPort, false)
+        case Some(parsed)
+          parsed
+        case None
+          return Err(HttpError::InvalidUrl)
+      end
+    else
+      defaultPort
+    end
+    let rawTail = stringSlice(rest, split, stringLength(rest))
+    let hashPos = findByteFrom(rawTail, 35, 0)
+    let cleanTail = if hashPos >= 0
+      stringSlice(rawTail, 0, hashPos)
+    else
+      rawTail
+    end
+    let target = if stringLength(cleanTail) > 0 and stringByteAt(cleanTail, 0) == 47
+      cleanTail
+    else
+      stringConcat("/", cleanTail)
+    end
+    let shownHost = if findByteFrom(authority.host, 58, 0) >= 0
+      stringConcat(stringConcat("[", authority.host), "]")
+    else
+      authority.host
+    end
+    let hostHeader = if port == defaultPort
+      shownHost
+    else
+      stringConcat(stringConcat(shownHost, ":"), stdlib::text::formatInt64(port as Int64))
+    end
+    return Ok(ParsedUrl(tls: isTls, host: authority.host, port: port, target: target, hostHeader: hostHeader))
+  end
+
+  function parseBindAddress(addr: String) returns Result<stdlib::net::NetAddress, HttpError> effects [alloc]
+  do
+    let total = stringLength(addr)
+    if total == 0
+      return Err(HttpError::InvalidArg)
+    end
+    if stringByteAt(addr, 0) == 91
+      let closeBracket = findByteFrom(addr, 93, 1)
+      if closeBracket < 0 or closeBracket + 1 >= total or stringByteAt(addr, closeBracket + 1) != 58
+        return Err(HttpError::InvalidArg)
+      end
+      let host = stringSlice(addr, 1, closeBracket)
+      if not isValidIpv6Literal(host)
+        return Err(HttpError::InvalidArg)
+      end
+      return match parsePortNumber(stringSlice(addr, closeBracket + 2, total), true)
+        case Some(port)
+          Ok(stdlib::net::NetAddress(host: host, port: port))
+        case None
+          Err(HttpError::InvalidArg)
+      end
+    end
+    let colon = findByteFrom(addr, 58, 0)
+    if colon < 0 or findByteFrom(addr, 58, colon + 1) >= 0
+      return Err(HttpError::InvalidArg)
+    end
+    let host = stringSlice(addr, 0, colon)
+    if stringLength(host) > 0 and not isValidHostName(host)
+      return Err(HttpError::InvalidArg)
+    end
+    return match parsePortNumber(stringSlice(addr, colon + 1, total), true)
+      case Some(port)
+        Ok(stdlib::net::NetAddress(host: host, port: port))
+      case None
+        Err(HttpError::InvalidArg)
+    end
+  end
+
+  function isValidMethod(method: String) returns Bool
+  do
+    return stringEquals(method, "GET") or stringEquals(method, "POST") or stringEquals(method, "PUT") or stringEquals(method, "DELETE") or stringEquals(method, "PATCH") or stringEquals(method, "HEAD")
+  end
+
+  function isValidHeaderName(name: String) returns Bool
+  do
+    let total = stringLength(name)
+    if total == 0 or total > 256
+      return false
+    end
+    for index in 0..total
+      if not isHttpTokenByte(stringByteAt(name, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  function isValidHeaderValue(value: String) returns Bool
+  do
+    let total = stringLength(value)
+    if total > 8192
+      return false
+    end
+    for index in 0..total
+      let byteValue = stringByteAt(value, index)
+      if byteValue != 9 and (byteValue < 32 or byteValue == 127)
+        return false
+      end
+    end
+    return true
+  end
+
+  function isReservedHeader(name: String) returns Bool effects [alloc]
+  do
+    let lowered = stdlib::text::toAsciiLower(name)
+    return stringEquals(lowered, "host") or stringEquals(lowered, "content-length") or stringEquals(lowered, "transfer-encoding") or stringEquals(lowered, "connection")
+  end
+
+  function validateUserHeaders(headers: List<Header>) returns Result<Unit, HttpError> effects [alloc]
+  do
+    for index in 0..listLength(headers)
+      let field = listGet(headers, index)
+      if isReservedHeader(field.name) or not isValidHeaderName(field.name) or not isValidHeaderValue(field.value)
+        return Err(HttpError::InvalidArg)
+      end
+    end
+    return Ok()
+  end
 end

@@ -48,63 +48,6 @@ namespace backends.devices.gpu_stage_tests
     end
   end
 
-  private function rewriteRuntimeUnchecked(expression: MirExpression) returns MirExpression effects [alloc]
-  do
-    match expression.kind
-      case MirExpressionRuntime(symbol, arguments, checked)
-        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
-          return mirExpressionOf(MirExpressionRuntime(symbol + "$unchecked", arguments, false), expression.valueType)
-        end
-        return mirExpressionOf(MirExpressionRuntime(symbol, arguments, checked), expression.valueType)
-      else
-        return expression
-    end
-  end
-
-  private function rewriteStatementsUnchecked(statements: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
-  do
-    var reverse: MirSeq<MirStatement> = MirNil
-    var cursor = statements
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let updated = match unbox(head)
-            case MirLet(name, valueType, value)
-              MirLet(name, valueType, rewriteRuntimeUnchecked(value))
-            case MirExpressionStatement(value)
-              MirExpressionStatement(rewriteRuntimeUnchecked(value))
-            else
-              unbox(head)
-          end
-          reverse = MirCons(own(updated), own(reverse))
-          cursor = unbox(tail)
-      end
-    end
-    return orderedMir(reverse)
-  end
-
-  private function markModuleUnchecked(module: MirModule) returns MirModule effects [alloc]
-  do
-    var reverse: MirSeq<MirFunction> = MirNil
-    var cursor = module.functions
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          var updated = unbox(head)
-          updated.body = rewriteStatementsUnchecked(updated.body)
-          reverse = MirCons(own(updated), own(reverse))
-          cursor = unbox(tail)
-      end
-    end
-    var result = module
-    result.functions = orderedMir(reverse)
-    return result
-  end
-
   test "WGSL and GLSL emit compute stage with bindings, builtins, and barriers" effects [alloc]
   do
     let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(params: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(params)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let groupIndex = vec3uGet(workgroupId(), 0)\n" + "  let totalGroups = vec3uGet(numWorkgroups(), 0)\n" + "  let localX = vec3uGet(localInvocationId(), 0)\n" + "  let sample = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sample * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  if groupIndex < totalGroups and localX < 64\n" + "    storageWriteAt(edit output, globalIndex, cached)\n" + "  end\n" + "end\n"
@@ -165,7 +108,7 @@ namespace backends.devices.gpu_stage_tests
     let lowered = lowerFlatCheckedProgram(edit checked, take request)
     assertEq(listLength(lowered.errors), 0)
     let shaders = extractGpuShaders(checked.index, lowered.module)
-    let elided = markModuleUnchecked(lowered.module)
+    let elided = backends::devices::wgsl_unchecked::stripWgslModuleFaults(lowered.module)
     match emitWgslShaders(elided, shaders)
       case Ok(wgslText)
         assert(not containsText(wgslText, "spur_fault"))

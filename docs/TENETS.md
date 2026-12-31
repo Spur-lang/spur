@@ -6,7 +6,7 @@ Read this in two minutes before designing a feature, reviewing a PR, or promptin
 
 Languages die of politeness: one "just this once" keyword, one implicit lookup, one meta-layer at a time until a tiny, fast language turns into C++ or Rust-scale complexity.
 
-SPUR exists to be **fast, small, provable, and joyful** for both humans and AI agents. Every feature added to the core grammar is a tax paid forever by the checker, the optimizers, 14+ backends, SACE, and the Lean/Z3/Quint provers. This document is the guardrail that keeps SPUR sharp as it grows.
+SPUR exists to be **fast, small, provable, and joyful** for both humans and AI agents. Every feature added to the core grammar is a tax paid forever by the checker, the optimizers, every backend family (LLVM, VM, WASM, C11, GPU shaders), and the Lean/Z3/Quint provers. This document is the guardrail that keeps SPUR sharp as it grows.
 
 ## Core Tenets
 
@@ -23,7 +23,7 @@ SPUR exists to be **fast, small, provable, and joyful** for both humans and AI a
    Contracts (`requires`, `ensures`, `law`) and formal proofs are not ceremony. They catch real bugs before code runs, document boundaries cleanly, and let `--elide-proved` delete runtime bounds and overflow traps.
 
 5. **Small core, huge reach.**
-   One tiny, flat MIR feeds 14+ targets (LLVM, Wasm, VM, C, Rust, Swift, Kotlin, JS, ST, WGSL, GLSL, SMT, Lean, Quint). Push power into libraries, compiler optimizations, and tooling—not grammar.
+   One tiny, flat MIR feeds every target (LLVM, VM, WebAssembly/WASI, freestanding & hosted C11, GPU shaders — WGSL, WebGL2 GLSL, SPIR-V, Metal 3 MSL — plus SMT, Lean 4, and Quint). Push power into libraries, compiler optimizations, and tooling—not grammar.
 
 6. **Fast to compile, fast to read, built for humans & AI agents.**
    Deterministic builds, content-addressed caches, symbol-level incrementality, and zero macro or template expansion stalls. What you read on the page is the code the compiler checks and emits.
@@ -73,8 +73,8 @@ Mandatory check for every contributor and AI agent proposing a new language feat
 
 1. **Can a 3-line `record`, `must record`, function, or `stdlib` module already do this?**
    *(If yes, write the library code—not a language feature.)*
-2. **Does it multiply complexity across our 14+ targets, SACE (`spur-sace`), or Lean/Z3/Quint provers?**
-   *(A one-line parser addition that complicates three backends and Lean export is not small.)*
+2. **Does it multiply complexity across our backend targets (LLVM, VM, WASM, C11, GPU) or Lean/Z3/Quint provers?**
+   *(A one-line parser addition that complicates multiple backends and Lean export is not small.)*
 3. **Does it introduce hidden control flow, implicit lookups, or slower compile times?**
    *(If a reader cannot trace what happens locally, or incrementality degrades, reject it.)*
 4. **If it replaces something, are we deleting the old thing in the same wave?**

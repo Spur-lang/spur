@@ -1,4 +1,34 @@
 namespace runtime.spur.glue_abi
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_unlock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function open(pathAddress: UInt64, flags: Int32, mode: Int32) returns Int32 effects [ffi]
+
+  extern function close(descriptor: Int32) returns Int32 effects [ffi]
+
+  extern function dup2(oldDescriptor: Int32, newDescriptor: Int32) returns Int32 effects [ffi]
+
+  extern function write(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
+
+  extern function execvp(fileAddress: UInt64, argumentsAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function _exit(code: Int32) effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_table_state() returns UInt64 effects [ffi]
+
+  extern function spur_os_view_string(handle: Int64, viewSlot: UInt64) returns Bool effects [ffi]
+
   private function shiftRightThirtyTwo(value: UInt64) returns UInt64
   do
     return value >> 32 as UInt32
@@ -200,5 +230,166 @@ namespace runtime.spur.glue_abi
       atomicStore<UInt64>(outAddress, result, Relaxed)
     end
     return 1 as UInt64
+  end
+
+  export "spur_os_table_insert" function osTableInsert(tableIndex: Int32, payload: UInt64) returns Int64 effects [ffi, hw]
+  do
+    let stateAddress = spur_os_table_state()
+    if tableIndex < 0 as Int32 or tableIndex >= 5 as Int32 or payload == 0 as UInt64 or stateAddress == 0 as UInt64
+      return 0 as Int64
+    end
+    let mutexAddress = wrappingAdd(stateAddress, 160 as UInt64)
+    let _ = pthread_mutex_lock(mutexAddress)
+    var tableOffset: UInt64 = 0 as UInt64
+    var tableStep: Int32 = 0 as Int32
+    while tableStep < tableIndex
+      tableOffset = wrappingAdd(tableOffset, 32 as UInt64)
+      tableStep = wrappingAdd(tableStep, 1 as Int32)
+    end
+    let headerAddress = wrappingAdd(stateAddress, tableOffset)
+    var entriesAddress = unsafe do
+      ptrRead<UInt64>(headerAddress)
+    end
+    var capacityCount = unsafe do
+      ptrRead<UInt64>(wrappingAdd(headerAddress, 8 as UInt64))
+    end
+    var chosenSlot = capacityCount
+    var scanIndex: UInt64 = 0 as UInt64
+    while scanIndex < capacityCount and chosenSlot == capacityCount
+      if (unsafe do
+        ptrRead<Int64>(wrappingAdd(entriesAddress, wrappingMul(scanIndex, 16 as UInt64)))
+      end) == 0 as Int64
+        chosenSlot = scanIndex
+      end
+      scanIndex = wrappingAdd(scanIndex, 1 as UInt64)
+    end
+    if chosenSlot == capacityCount
+      var nextCapacity: UInt64 = 16 as UInt64
+      if capacityCount != 0 as UInt64
+        nextCapacity = wrappingAdd(capacityCount, capacityCount)
+      end
+      let grownEntries = if nextCapacity <= 131072 as UInt64
+        calloc(nextCapacity, 16 as UInt64)
+      else
+        0 as UInt64
+      end
+      if grownEntries == 0 as UInt64
+        let _ = pthread_mutex_unlock(mutexAddress)
+        return 0 as Int64
+      end
+      if entriesAddress != 0 as UInt64
+        let _ = memcpy(grownEntries, entriesAddress, wrappingMul(capacityCount, 16 as UInt64))
+        free(entriesAddress)
+      end
+      entriesAddress = grownEntries
+      capacityCount = nextCapacity
+      unsafe do
+        ptrWrite(headerAddress, entriesAddress)
+        ptrWrite(wrappingAdd(headerAddress, 8 as UInt64), capacityCount)
+      end
+    end
+    let handleIdentifier = unsafe do
+      ptrRead<Int64>(wrappingAdd(headerAddress, 24 as UInt64))
+    end
+    let entryAddress = wrappingAdd(entriesAddress, wrappingMul(chosenSlot, 16 as UInt64))
+    let countValue = unsafe do
+      ptrRead<Int64>(wrappingAdd(headerAddress, 16 as UInt64))
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(headerAddress, 24 as UInt64), wrappingAdd(handleIdentifier, 1 as Int64))
+      ptrWrite(entryAddress, handleIdentifier)
+      ptrWrite(wrappingAdd(entryAddress, 8 as UInt64), payload)
+      ptrWrite(wrappingAdd(headerAddress, 16 as UInt64), wrappingAdd(countValue, 1 as Int64))
+    end
+    let _ = pthread_mutex_unlock(mutexAddress)
+    return handleIdentifier
+  end
+
+  export "spur_os_copy_text" function osCopyText(textHandle: Int64, allowEmpty: Int32, lengthSlot: UInt64) returns UInt64 effects [ffi, hw]
+  do
+    let viewSlot = calloc(1 as UInt64, 24 as UInt64)
+    if viewSlot == 0 as UInt64
+      return 0 as UInt64
+    end
+    if not spur_os_view_string(textHandle, viewSlot)
+      free(viewSlot)
+      return 0 as UInt64
+    end
+    let dataAddress = unsafe do
+      ptrRead<UInt64>(viewSlot)
+    end
+    let byteLength = unsafe do
+      ptrRead<UInt64>(wrappingAdd(viewSlot, 8 as UInt64))
+    end
+    var valid = byteLength > 0 as UInt64 or allowEmpty != 0 as Int32
+    var scanIndex: UInt64 = 0 as UInt64
+    while valid and scanIndex < byteLength
+      if (unsafe do
+        ptrRead<UInt8>(wrappingAdd(dataAddress, scanIndex))
+      end) == 0 as UInt8
+        valid = false
+      end
+      scanIndex = wrappingAdd(scanIndex, 1 as UInt64)
+    end
+    var copyAddress: UInt64 = 0 as UInt64
+    if valid
+      copyAddress = malloc(wrappingAdd(byteLength, 1 as UInt64))
+      if copyAddress != 0 as UInt64
+        if byteLength > 0 as UInt64
+          let _ = memcpy(copyAddress, dataAddress, byteLength)
+        end
+        unsafe do
+          ptrWrite(wrappingAdd(copyAddress, byteLength), 0 as UInt8)
+        end
+        if lengthSlot != 0 as UInt64
+          unsafe do
+            ptrWrite(lengthSlot, byteLength)
+          end
+        end
+      end
+    end
+    free(viewSlot)
+    return copyAddress
+  end
+
+  export "spur_os_proc_exec_child" function osProcessExecChild(wordsAddress: UInt64, errorDescriptor: Int32) effects [ffi, hw]
+  do
+    let nullPath = calloc(1 as UInt64, 16 as UInt64)
+    if nullPath != 0 as UInt64
+      unsafe do
+        ptrWrite(nullPath, 7815273878500238383 as UInt64)
+        ptrWrite(wrappingAdd(nullPath, 8 as UInt64), 108 as UInt64)
+      end
+      let nullDescriptor = open(nullPath, 2 as Int32, 0 as Int32)
+      free(nullPath)
+      if nullDescriptor >= 0 as Int32
+        let _ = dup2(nullDescriptor, 0 as Int32)
+        let _ = dup2(nullDescriptor, 1 as Int32)
+        let _ = dup2(nullDescriptor, 2 as Int32)
+        if nullDescriptor > 2 as Int32
+          let _ = close(nullDescriptor)
+        end
+        let program = unsafe do
+          ptrRead<UInt64>(wordsAddress)
+        end
+        let _ = execvp(program, wordsAddress)
+      end
+    end
+    let problem = spur_os_errno()
+    let problemSlot = calloc(1 as UInt64, 4 as UInt64)
+    if problemSlot != 0 as UInt64
+      unsafe do
+        ptrWrite(problemSlot, problem)
+      end
+      var writing = true
+      while writing
+        let wrote = write(errorDescriptor, problemSlot, 4 as UInt64)
+        if wrote >= 0 as Int64 or spur_os_errno() != 4 as Int32
+          writing = false
+        end
+      end
+      free(problemSlot)
+    end
+    _exit(127 as Int32)
   end
 end

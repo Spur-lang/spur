@@ -1,0 +1,415 @@
+namespace runtime.spur.runtime_os_metadata
+  -- Pure-SPUR OS error mapping, bit-preserving integer casts, path buffers, and stat/lstat.
+  -- Zero traps, zero `spur_literals` entries, zero unresolved cross-OS link symbols.
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function uname(bufferAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function stat(pathAddress: UInt64, bufferAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function lstat(pathAddress: UInt64, bufferAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function GetLastError() returns UInt32 effects [ffi]
+
+  extern function GetFileAttributesExA(pathAddress: UInt64, level: Int32, outputAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_view_string(handle: Int64, viewSlot: UInt64) returns Bool effects [ffi]
+
+  private thread_local var lastErrorCode: Int64 = 0
+
+  private global var posixLayoutReady: UInt32 = 0
+
+  private global var posixLayoutKind: UInt32 = 1
+
+  export "spur_os_signed_bits" function signedBits(value: Int64) returns UInt64
+  do
+    if value >= 0 as Int64
+      return value as UInt64
+    end
+    let offset = wrappingSub(value, wrappingSub(-9223372036854775807 as Int64, 1 as Int64))
+    return wrappingAdd(offset as UInt64, 9223372036854775808 as UInt64)
+  end
+
+  export "spur_os_unsigned_signed" function unsignedSigned(bits: UInt64) returns Int64
+  do
+    if bits < 9223372036854775808 as UInt64
+      return bits as Int64
+    end
+    let offset = wrappingSub(bits, 9223372036854775808 as UInt64)
+    return wrappingAdd(wrappingSub(-9223372036854775807 as Int64, 1 as Int64), offset as Int64)
+  end
+
+  private function metadataWidenHalf(value: UInt16) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function metadataWidenWord(value: UInt32) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function windowsDecodePair(high: UInt32, low: UInt32, asUnixTime: Bool) returns Int64
+  do
+    let combined = high as UInt64 << 32 as UInt32 | low as UInt64
+    if not asUnixTime
+      return unsignedSigned(combined)
+    end
+    if combined >= 116444736000000000 as UInt64
+      return unsignedSigned(wrappingSub(combined, 116444736000000000 as UInt64) / 10000000 as UInt64)
+    end
+    return 0 as Int64
+  end
+
+  private function detectPosixLayout() returns UInt32 effects [ffi, hw]
+  do
+    if (unsafe do
+      posixLayoutReady
+    end) != 0 as UInt32
+      return unsafe do
+        posixLayoutKind
+      end
+    end
+    let buffer = calloc(1 as UInt64, 2048 as UInt64)
+    var kind: UInt32 = 1 as UInt32
+    if buffer != 0 as UInt64
+      if uname(buffer) == 0 as Int32
+        unsafe do
+          if ptrRead<UInt8>(buffer) == 68 as UInt8
+            kind = 0 as UInt32
+          else if ptrRead<UInt8>(wrappingAdd(buffer, 260 as UInt64)) == 97 as UInt8
+            kind = 2 as UInt32
+          end
+        end
+      end
+      free(buffer)
+    end
+    unsafe do
+      posixLayoutKind = kind
+      posixLayoutReady = 1 as UInt32
+    end
+    return kind
+  end
+
+  private function mapPosixErrno(code: Int32, isDarwin: Bool) returns Int64
+  do
+    return if code == 0 as Int32
+      0 as Int64
+    else if code == 2 as Int32 or code == 20 as Int32
+      4 as Int64
+    else if code == 1 as Int32 or code == 13 as Int32 or code == 30 as Int32
+      5 as Int64
+    else if code == 9 as Int32
+      1 as Int64
+    else if code == 21 as Int32 or code == 22 as Int32
+      2 as Int64
+    else if code == 32 as Int32
+      7 as Int64
+    else if code == 23 as Int32 or code == 24 as Int32 or code == 27 as Int32
+      11 as Int64
+    else if isDarwin and code == 35 as Int32 or not isDarwin and code == 11 as Int32
+      6 as Int64
+    else if isDarwin and (code == 62 as Int32 or code == 63 as Int32) or not isDarwin and (code == 36 as Int32 or code == 40 as Int32)
+      11 as Int64
+    else
+      3 as Int64
+    end
+  end
+
+  private function mapWindowsError(code: UInt32) returns Int64
+  do
+    return if code == 0 as UInt32
+      0 as Int64
+    else if code == 2 as UInt32 or code == 3 as UInt32 or code == 267 as UInt32
+      4 as Int64
+    else if code == 5 as UInt32 or code == 19 as UInt32
+      5 as Int64
+    else if code == 6 as UInt32
+      1 as Int64
+    else if code == 87 as UInt32
+      2 as Int64
+    else if code == 109 as UInt32
+      7 as Int64
+    else if code == 4 as UInt32 or code == 206 as UInt32 or code == 223 as UInt32 or code == 1921 as UInt32
+      11 as Int64
+    else
+      3 as Int64
+    end
+  end
+
+  private function currentPlatformStatus() returns Int64 effects [ffi, hw]
+  default
+    let isDarwin = detectPosixLayout() == 0 as UInt32
+    return mapPosixErrno(spur_os_errno(), isDarwin)
+  target(windows)
+    return mapWindowsError(GetLastError())
+  end
+
+  export "spur_os_record_error" function recordLastError(code: Int64) returns Int64 effects [hw]
+  do
+    unsafe do
+      lastErrorCode = code
+    end
+    return code
+  end
+
+  export "spur_os_record_os_error" function recordCurrentOsError() returns Int64 effects [ffi, hw]
+  do
+    let mapped = currentPlatformStatus()
+    if mapped == 0 as Int64
+      return recordLastError(3 as Int64)
+    end
+    return recordLastError(mapped)
+  end
+
+  export "spur_os_zero_length" function zeroTerminatedLength(textAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if textAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    var length: UInt64 = 0 as UInt64
+    unsafe do
+      while ptrRead<UInt8>(wrappingAdd(textAddress, length)) != 0 as UInt8
+        length = wrappingAdd(length, 1 as UInt64)
+      end
+    end
+    return length
+  end
+
+  private function containsZeroByte(dataAddress: UInt64, length: UInt64) returns Bool effects [hw]
+  do
+    var index: UInt64 = 0 as UInt64
+    while index < length
+      if (unsafe do
+        ptrRead<UInt8>(wrappingAdd(dataAddress, index))
+      end) == 0 as UInt8
+        return true
+      end
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+    return false
+  end
+
+  export "spur_os_copy_path_buffer" function copyHandleToBuffer(textHandle: Int64, allowEmpty: Int64) returns UInt64 effects [ffi, hw]
+  do
+    let view = calloc(1 as UInt64, 24 as UInt64)
+    if view == 0 as UInt64
+      let _ = recordLastError(11 as Int64)
+      return 0 as UInt64
+    end
+    if not spur_os_view_string(textHandle, view)
+      free(view)
+      let _ = recordLastError(2 as Int64)
+      return 0 as UInt64
+    end
+    var dataAddress: UInt64 = 0 as UInt64
+    var length: UInt64 = 0 as UInt64
+    unsafe do
+      dataAddress = ptrRead<UInt64>(view)
+      length = ptrRead<UInt64>(wrappingAdd(view, 8 as UInt64))
+    end
+    free(view)
+    if allowEmpty == 0 as Int64 and length == 0 as UInt64 or containsZeroByte(dataAddress, length)
+      let _ = recordLastError(2 as Int64)
+      return 0 as UInt64
+    end
+    let buffer = calloc(1 as UInt64, wrappingAdd(length, 1 as UInt64))
+    if buffer == 0 as UInt64
+      let _ = recordLastError(11 as Int64)
+      return 0 as UInt64
+    end
+    if length > 0 as UInt64
+      let _ = memcpy(buffer, dataAddress, length)
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(buffer, length), 0 as UInt8)
+    end
+    return buffer
+  end
+
+  private function modeKindCode(mode: UInt64) returns Int64
+  do
+    let masked = mode & 61440 as UInt64
+    return if masked == 32768 as UInt64
+      1 as Int64
+    else if masked == 16384 as UInt64
+      2 as Int64
+    else if masked == 40960 as UInt64
+      3 as Int64
+    else
+      4 as Int64
+    end
+  end
+
+  private function selectPosixStatField(raw: UInt64, fieldIndex: Int64, layoutKind: UInt32) returns Int64 effects [hw]
+  do
+    let isDarwin = layoutKind == 0 as UInt32
+    var device: UInt64 = 0 as UInt64
+    var mode: UInt64 = 0 as UInt64
+    if isDarwin
+      let rawDevice = unsafe do
+        ptrRead<UInt32>(raw)
+      end
+      let rawMode = unsafe do
+        ptrRead<UInt16>(wrappingAdd(raw, 4 as UInt64))
+      end
+      device = metadataWidenWord(rawDevice)
+      mode = metadataWidenHalf(rawMode)
+    else
+      let modeOffset: UInt64 = if layoutKind == 2 as UInt32
+        16 as UInt64
+      else
+        24 as UInt64
+      end
+      let rawMode = unsafe do
+        ptrRead<UInt32>(wrappingAdd(raw, modeOffset))
+      end
+      device = unsafe do
+        ptrRead<UInt64>(raw)
+      end
+      mode = metadataWidenWord(rawMode)
+    end
+    let sizeOffset: UInt64 = if isDarwin
+      96 as UInt64
+    else
+      48 as UInt64
+    end
+    let timeOffset: UInt64 = if isDarwin
+      48 as UInt64
+    else
+      88 as UInt64
+    end
+    if fieldIndex == 0 as Int64
+      return modeKindCode(mode)
+    else if fieldIndex == 1 as Int64
+      return unsafe do
+        ptrRead<Int64>(wrappingAdd(raw, sizeOffset))
+      end
+    else if fieldIndex == 2 as Int64
+      return unsignedSigned(mode)
+    else if fieldIndex == 3 as Int64
+      return unsafe do
+        ptrRead<Int64>(wrappingAdd(raw, timeOffset))
+      end
+    else if fieldIndex == 4 as Int64
+      return unsignedSigned(device)
+    else if fieldIndex == 5 as Int64
+      return unsignedSigned(unsafe do
+        ptrRead<UInt64>(wrappingAdd(raw, 8 as UInt64))
+      end)
+    end
+    let _ = recordLastError(2 as Int64)
+    return -1 as Int64
+  end
+
+  private function platformStatField(pathAddress: UInt64, fieldIndex: Int64, followLinks: Bool) returns Int64 effects [ffi, hw]
+  default
+    let layoutKind = detectPosixLayout()
+    let raw = calloc(1 as UInt64, 160 as UInt64)
+    if raw == 0 as UInt64
+      let _ = recordLastError(11 as Int64)
+      return -1 as Int64
+    end
+    let status = if followLinks
+      stat(pathAddress, raw)
+    else
+      lstat(pathAddress, raw)
+    end
+    if status != 0 as Int32
+      let _ = recordCurrentOsError()
+      free(raw)
+      return -1 as Int64
+    end
+    let _ = recordLastError(0 as Int64)
+    let answer = selectPosixStatField(raw, fieldIndex, layoutKind)
+    free(raw)
+    return answer
+  target(windows)
+    let raw = calloc(1 as UInt64, 40 as UInt64)
+    if raw == 0 as UInt64
+      let _ = recordLastError(11 as Int64)
+      return -1 as Int64
+    end
+    if GetFileAttributesExA(pathAddress, 0 as Int32, raw) == 0 as Int32
+      let _ = recordCurrentOsError()
+      free(raw)
+      return -1 as Int64
+    end
+    var fileAttributes: UInt32 = 0 as UInt32
+    var writeLow: UInt32 = 0 as UInt32
+    var writeHigh: UInt32 = 0 as UInt32
+    var sizeHigh: UInt32 = 0 as UInt32
+    var sizeLow: UInt32 = 0 as UInt32
+    unsafe do
+      fileAttributes = ptrRead<UInt32>(raw)
+      writeLow = ptrRead<UInt32>(wrappingAdd(raw, 20 as UInt64))
+      writeHigh = ptrRead<UInt32>(wrappingAdd(raw, 24 as UInt64))
+      sizeHigh = ptrRead<UInt32>(wrappingAdd(raw, 28 as UInt64))
+      sizeLow = ptrRead<UInt32>(wrappingAdd(raw, 32 as UInt64))
+    end
+    free(raw)
+    let _ = recordLastError(0 as Int64)
+    let isFolder = fileAttributes & 16 as UInt32 != 0 as UInt32
+    if fieldIndex == 0 as Int64
+      return if not followLinks and fileAttributes & 1024 as UInt32 != 0 as UInt32
+        3 as Int64
+      else if isFolder
+        2 as Int64
+      else
+        1 as Int64
+      end
+    else if fieldIndex == 1 as Int64
+      return windowsDecodePair(sizeHigh, sizeLow, false)
+    else if fieldIndex == 2 as Int64
+      return if isFolder
+        16877 as Int64
+      else if fileAttributes & 1 as UInt32 != 0 as UInt32
+        33060 as Int64
+      else
+        33188 as Int64
+      end
+    else if fieldIndex == 3 as Int64
+      return windowsDecodePair(writeHigh, writeLow, true)
+    else if fieldIndex == 4 as Int64 or fieldIndex == 5 as Int64
+      return 0 as Int64
+    end
+    let _ = recordLastError(2 as Int64)
+    return -1 as Int64
+  end
+
+  export "spur_runtime_os_last_error" function osFilesystemLastError() returns Int64 effects [hw]
+  do
+    return unsafe do
+      lastErrorCode
+    end
+  end
+
+  export "spur_runtime_os_stat" function osFilesystemStat(pathHandle: Int64, fieldIndex: Int64) returns Int64 effects [ffi, hw]
+  do
+    let pathBuffer = copyHandleToBuffer(pathHandle, 0 as Int64)
+    if pathBuffer == 0 as UInt64
+      return -1 as Int64
+    end
+    let answer = platformStatField(pathBuffer, fieldIndex, true)
+    free(pathBuffer)
+    return answer
+  end
+
+  export "spur_runtime_os_lstat" function osFilesystemLstat(pathHandle: Int64, fieldIndex: Int64) returns Int64 effects [ffi, hw]
+  do
+    let pathBuffer = copyHandleToBuffer(pathHandle, 0 as Int64)
+    if pathBuffer == 0 as UInt64
+      return -1 as Int64
+    end
+    let answer = platformStatField(pathBuffer, fieldIndex, false)
+    free(pathBuffer)
+    return answer
+  end
+end

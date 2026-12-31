@@ -3,20 +3,15 @@
 //! (Ed25519, and P-256 signed by RSA and by P-384), and refusals that must fail closed.
 
 use super::fixtures::{CA_ED25519_PEM, CA_RSA_PEM, LEAF_ED25519_KEY, LEAF_ED25519_PEM, LEAF_P256_KEY, LEAF_P256_PEM};
-
 use super::fixtures_p384::{CA_P384_OTHER_PEM, CA_P384_PEM, LEAF_P384_KEY, LEAF_P384_PEM};
-
-use super::{CLASSICAL, HYBRID, Message, Req, STRICT, accept, bind_tls, call, close_server, finish, open_count, respond, serial, start, text};
-
-use spur_stdlib_ffi::handles::{ERR_HTTP_NO_POST_QUANTUM, ERR_HTTP_TLS, ERR_INVALID_ARG, ERR_OK};
-
-use spur_stdlib_ffi::http::server::spur_std_http_server_bind_tls;
-
-use spur_stdlib_ffi::handles;
-
+use super::{
+    CLASSICAL, DialSpec, HYBRID, STRICT, StreamOutcome, accept_tls, bind_tls, call, close_server, dial_finish_and_read,
+    dial_start, dial_sync, open_count, read_chunk, read_tls_meta, serial, text, write_and_close,
+};
+use spur_stdlib_ffi::handles::{self, ERR_HTTP_NO_POST_QUANTUM, ERR_HTTP_TLS, ERR_INVALID_ARG, ERR_OK};
+use spur_stdlib_ffi::http::tls_ffi::spur_std_http_server_bind_tls;
 use std::io::{Read, Write};
-
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 
 include!("tls_parts/p1.inc.rs");
 include!("tls_parts/p2.inc.rs");

@@ -1,0 +1,280 @@
+namespace ir.gpu_ssa_tests
+  use types::mir
+
+  use types::span
+
+  use kernels::effect
+
+  use ir::gpu_fault_strip
+
+  use ir::gpu_ssa
+
+  use ir::mir_util
+
+  use util::text
+
+  private function gpuLocal(name: String, valueType: MirType) returns MirExpression effects [alloc]
+  do
+    return mirExpressionOf(MirExpressionLocal(name), valueType)
+  end
+
+  private function buildKernel(name: String, parameters: MirSeq<MirParameter>, body: MirSeq<MirStatement>) returns MirFunction
+    effects [alloc]
+  do
+    return MirFunction(name, parameters, MirTypeInteger(MirUInt32), effectNone(), body, Some(dummySpan()), mirOriginUser())
+  end
+
+  private function countStatements(statements: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(_, tail)
+          total = total + 1
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function statementAt(statements: MirSeq<MirStatement>, targetIndex: Int) returns Option<MirStatement> effects [alloc]
+  do
+    var index = 0
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          if index == targetIndex
+            return Some(unbox(head))
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function singleFunctionModule(routine: MirFunction, sites: List<TrapSite>) returns MirModule effects [alloc]
+  do
+    return MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), sites)
+  end
+
+  test "ir.gpu_ssa compacts single-assignment temporaries and preserves mutable snapshots" effects [alloc]
+  do
+    let floatType = MirTypeFloat32
+    let firstParameter = MirParameter("left$1", floatType, MirModeRead)
+    let secondParameter = MirParameter("right$2", floatType, MirModeRead)
+    let parameters = MirCons(own(firstParameter), own(MirCons(own(secondParameter), own(MirNil))))
+    let leftLocal = gpuLocal("left$1", floatType)
+    let rightLocal = gpuLocal("right$2", floatType)
+    let squareLeft = mirExpressionOf(MirExpressionBinary(MirOperatorMultiply, own(leftLocal), own(leftLocal)), floatType)
+    let squareRight = mirExpressionOf(MirExpressionBinary(MirOperatorMultiply, own(rightLocal), own(rightLocal)), floatType)
+    let sumSquares = mirExpressionOf(MirExpressionBinary(MirOperatorAdd, own(gpuLocal("$checked.1", floatType)), own(gpuLocal("$checked.2", floatType))), floatType)
+    let body = orderedMir(MirCons(own(MirReturn(Some(gpuLocal("saved$3", floatType)))), own(MirCons(own(MirLet("saved$3", floatType, gpuLocal("$checked.3", floatType))), own(MirCons(own(MirLet("$checked.3", floatType, sumSquares)), own(MirCons(own(MirLet("$checked.2", floatType, squareRight)), own(MirCons(own(MirLet("$checked.1", floatType, squareLeft)), own(MirNil)))))))))))
+    let energyFunction = MirFunction("energy", parameters, floatType, effectNone(), body, Some(dummySpan()), mirOriginUser())
+    let result = compactGpuModuleSsaWithReport(singleFunctionModule(energyFunction, listNew()), defaultGpuSsaOptions())
+    assert(result.report.foldedSingleUseBindings >= 2)
+    assert(result.report.remainingMutableBindings == 0)
+    assertEq(result.report.maximumFunctionMutableBytes, 0)
+    assert(result.report.withinWebkitBudget)
+    match result.moduleValue.functions
+      case MirCons(head, _)
+        assertEq(countStatements(unbox(head).body), 1)
+      case MirNil
+        assert(false)
+    end
+    let aggressive = compactGpuFunctionSsa(energyFunction, aggressiveGpuSsaOptions())
+    assertEq(countStatements(aggressive.body), 1)
+
+    let integerType = MirTypeInteger(MirInt32)
+    let seedParameter = MirParameter("seed$1", integerType, MirModeRead)
+    let counterAdd = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(gpuLocal("counter$2", integerType)), own(mirExpressionOf(MirExpressionInteger(5), integerType))), integerType)
+    let finalSum = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(gpuLocal("before$3", integerType)), own(gpuLocal("counter$2", integerType))), integerType)
+    let snapshotBody = orderedMir(MirCons(own(MirReturn(Some(finalSum))), own(MirCons(own(MirAssign(PlaceLocal("counter$2", integerType), counterAdd)), own(MirCons(own(MirLet("before$3", integerType, gpuLocal("counter$2", integerType))), own(MirCons(own(MirLet("counter$2", integerType, gpuLocal("seed$1", integerType))), own(MirNil)))))))))
+    let snapshotKernel = MirFunction("snapshotOrder", MirCons(own(seedParameter), own(MirNil)), integerType, effectNone(), snapshotBody, Some(dummySpan()), mirOriginUser())
+    let snapshotResult = compactGpuModuleSsaWithReport(singleFunctionModule(snapshotKernel, listNew()), aggressiveGpuSsaOptions())
+    assertEq(snapshotResult.report.remainingMutableBindings, 1)
+    assertEq(snapshotResult.report.maximumFunctionMutableBytes, 4)
+    match snapshotResult.moduleValue.functions
+      case MirCons(head, _)
+        let statements = unbox(head).body
+        assertEq(countStatements(statements), 4)
+        match statementAt(statements, 1)
+          case Some(found)
+            match found
+              case MirLet(name, _, _)
+                assertEq(name, "before$3")
+              else
+                assert(false)
+            end
+          case None
+            assert(false)
+        end
+      case MirNil
+        assert(false)
+    end
+  end
+
+  test "ir.gpu_ssa eliminates dead temporaries cascading after fault stripping" effects [alloc]
+  do
+    let wordType = MirTypeInteger(MirUInt32)
+    let bufferType = MirTypeContainer("StorageReadWrite", MirCons(own(wordType), own(MirNil)))
+    let laneParameter = MirParameter("lane$1", wordType, MirModeRead)
+    let bufferParameter = MirParameter("buffer$2", bufferType, MirModeEdit)
+    let parameters = MirCons(own(laneParameter), own(MirCons(own(bufferParameter), own(MirNil))))
+    let deadMath = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(gpuLocal("lane$1", wordType)), own(mirExpressionOf(MirExpressionInteger(1), wordType))), wordType)
+    let overflowCheck = mirExpressionOf(MirExpressionBinary(MirOperatorGreater, own(gpuLocal("$checked.1", wordType)), own(mirExpressionOf(MirExpressionInteger(1024), wordType))), MirTypeBool)
+    let writeArguments = MirCons(own(gpuLocal("buffer$2", bufferType)), own(MirCons(own(gpuLocal("lane$1", wordType)), own(MirCons(own(gpuLocal("lane$1", wordType)), own(MirNil))))))
+    let writeCall = mirExpressionOf(MirExpressionRuntime("$gpu.storage_write_at", writeArguments, true), MirTypeUnit)
+    let body = orderedMir(MirCons(own(MirReturn(None)), own(MirCons(own(MirExpressionStatement(writeCall)), own(MirCons(own(MirTrapIf(gpuLocal("$checked.2", MirTypeBool), Overflow, "overflow")), own(MirCons(own(MirLet("$checked.2", MirTypeBool, overflowCheck)), own(MirCons(own(MirLet("$checked.1", wordType, deadMath)), own(MirNil)))))))))))
+    let kernel = MirFunction("writeChecked", parameters, MirTypeUnit, effectNone(), body, Some(dummySpan()), mirOriginUser())
+    let stripped = stripGpuModuleFaultsWithReport(singleFunctionModule(kernel, listNew()), gpuNoFaultOptions())
+    assertEq(stripped.report.strippedTraps, 1)
+    assertEq(stripped.report.uncheckedRewrites, 1)
+    assertEq(stripped.report.affectedFunctions, 1)
+    let compacted = compactGpuModuleSsaWithReport(stripped.moduleValue, defaultGpuSsaOptions())
+    assertEq(compacted.report.eliminatedDeadBindings, 2)
+    match compacted.moduleValue.functions
+      case MirCons(head, _)
+        let statements = unbox(head).body
+        assertEq(countStatements(statements), 2)
+        match statementAt(statements, 0)
+          case Some(found)
+            match found
+              case MirExpressionStatement(expression)
+                match expression.kind
+                  case MirExpressionRuntime(symbol, _, checkError)
+                    assertEq(symbol, "$gpu.storage_write_at$unchecked")
+                    assert(not checkError)
+                  else
+                    assert(false)
+                end
+              else
+                assert(false)
+            end
+          case None
+            assert(false)
+        end
+      case MirNil
+        assert(false)
+    end
+  end
+
+  test "ir.gpu_ssa preserves explicit runtime materialization for wrapping arithmetic" effects [alloc]
+  do
+    let wordType = MirTypeInteger(MirUInt32)
+    let maximumLiteral = mirExpressionOf(MirExpressionInteger(4294967295), wordType)
+    let stepLiteral = mirExpressionOf(MirExpressionInteger(1), wordType)
+    let wrappedSum = mirExpressionOf(MirExpressionWrapping(MirWrappingAdd, own(gpuLocal("$checked.1", wordType)), own(gpuLocal("$checked.2", wordType))), wordType)
+    let body = orderedMir(MirCons(own(MirReturn(Some(gpuLocal("$checked.3", wordType)))), own(MirCons(own(MirLet("$checked.3", wordType, wrappedSum)), own(MirCons(own(MirLet("$checked.2", wordType, stepLiteral)), own(MirCons(own(MirLet("$checked.1", wordType, maximumLiteral)), own(MirNil)))))))))
+    let kernel = buildKernel("wrapMaxUInt32", MirNil, body)
+    let compacted = compactGpuModuleSsaWithReport(singleFunctionModule(kernel, listNew()), defaultGpuSsaOptions())
+    assert(compacted.report.foldedSingleUseBindings >= 1)
+    assertEq(compacted.report.remainingImmutableBindings, 2)
+    assertEq(compacted.report.remainingMutableBindings, 0)
+    match compacted.moduleValue.functions
+      case MirCons(head, _)
+        let statements = unbox(head).body
+        assertEq(countStatements(statements), 3)
+        match statementAt(statements, 2)
+          case Some(found)
+            match found
+              case MirReturn(maybeReturned)
+                match maybeReturned
+                  case Some(returned)
+                    match returned.kind
+                      case MirExpressionWrapping(operator, leftBox, rightBox)
+                        assert(operator == MirWrappingAdd)
+                        assert(unbox(leftBox).kind == MirExpressionLocal("$checked.1"))
+                        assert(unbox(rightBox).kind == MirExpressionLocal("$checked.2"))
+                      else
+                        assert(false)
+                    end
+                  case None
+                    assert(false)
+                end
+              else
+                assert(false)
+            end
+          case None
+            assert(false)
+        end
+      case MirNil
+        assert(false)
+    end
+    let plainModule = compactGpuModuleSsa(singleFunctionModule(kernel, listNew()))
+    assertEq(countGpuFaultSites(plainModule), 0)
+  end
+
+  test "ir.gpu_fault_strip elides all faults for no-fault and isolates proved kernels" effects [alloc]
+  do
+    assert(isGpuCheckedBoundsSymbol("$gpu.storage_read_at"))
+    assert(isGpuCheckedBoundsSymbol("$gpu.storage_read_write_at"))
+    assert(isGpuCheckedBoundsSymbol("$gpu.workgroup_read_at"))
+    assert(not isGpuCheckedBoundsSymbol("$gpu.uniform_read"))
+    assertEq(uncheckedGpuBoundsSymbol("$gpu.storage_read_at"), "$gpu.storage_read_at$unchecked")
+    assertEq(uncheckedGpuBoundsSymbol("$gpu.uniform_read"), "$gpu.uniform_read")
+
+    let wordType = MirTypeInteger(MirUInt32)
+    let readCall = mirExpressionOf(MirExpressionRuntime("$gpu.storage_read_at", MirCons(own(mirExpressionOf(MirExpressionInteger(0), wordType)), own(MirNil)), true), wordType)
+    let workgroupCall = mirExpressionOf(MirExpressionRuntime("$gpu.workgroup_read_at", MirCons(own(mirExpressionOf(MirExpressionInteger(0), wordType)), own(MirNil)), true), wordType)
+    let trap = MirTrapIf(mirExpressionOf(MirExpressionBool(false), MirTypeBool), Bounds, "bounds")
+    let kernelBody = orderedMir(MirCons(own(MirReturn(Some(workgroupCall))), own(MirCons(own(MirLet("sample$1", wordType, readCall)), own(MirCons(own(trap), own(MirNil)))))))
+    let provedKernel = buildKernel("provedKernel", MirNil, kernelBody)
+    let unprovedKernel = buildKernel("unprovedKernel", MirNil, kernelBody)
+    let program = MirModule(MirNil, MirNil, MirNil, MirCons(own(provedKernel), own(MirCons(own(unprovedKernel), own(MirNil)))), listNew())
+    assertEq(countGpuFaultSites(program), 6)
+
+    let selective = stripGpuModuleFaultsWithReport(program, gpuProvedKernelOptions(words("provedKernel")))
+    assertEq(selective.report.strippedTraps, 1)
+    assertEq(selective.report.uncheckedRewrites, 2)
+    assertEq(selective.report.affectedFunctions, 1)
+    assertEq(countGpuFaultSites(selective.moduleValue), 3)
+
+    let fullStripped = stripGpuModuleFaults(program)
+    assertEq(countGpuFaultSites(fullStripped), 0)
+    assertEq(listLength(fullStripped.trapSites), 0)
+    let idempotent = stripGpuModuleFaultsWithReport(fullStripped, gpuNoFaultOptions())
+    assertEq(idempotent.report.strippedTraps, 0)
+    assertEq(idempotent.report.uncheckedRewrites, 0)
+
+    let strippedSingle = stripGpuFunctionFaults(unprovedKernel, gpuNoFaultOptions())
+    assertEq(countGpuFaultSitesInFunction(strippedSingle), 0)
+  end
+
+  test "ir.gpu_ssa enforces WebKit 8192 byte local storage budget and dynamic array mutability" effects [alloc]
+  do
+    assertEq(gpuWebkitStorageBudgetBytes(), 8192)
+    assert(isGpuCompilerTemporary("$checked.7"))
+    assert(isGpuCompilerTemporary("saved$3"))
+    assert(not isGpuCompilerTemporary("velocity$1"))
+    assertEq(estimateGpuLocalBytes(MirNil, MirTypeContainer("Vec4f", MirNil)), 16)
+    assertEq(estimateGpuLocalBytes(MirNil, MirTypeContainer("Mat4f", MirNil)), 64)
+    assertEq(estimateGpuLocalBytes(MirNil, MirTypeContainer("StorageRead", MirCons(own(MirTypeFloat32), own(MirNil)))), 0)
+
+    let integerType = MirTypeInteger(MirInt32)
+    let smallArrayType = MirTypeArray(own(integerType), 4)
+    let indexParameter = MirParameter("index$1", integerType, MirModeRead)
+    let arrayParameter = MirParameter("cells$2", smallArrayType, MirModeRead)
+    let smallParameters = MirCons(own(indexParameter), own(MirCons(own(arrayParameter), own(MirNil))))
+    let dynamicRead = mirExpressionOf(MirExpressionArrayGet(own(gpuLocal("table$3", smallArrayType)), own(gpuLocal("index$1", integerType))), integerType)
+    let smallBody = orderedMir(MirCons(own(MirReturn(Some(dynamicRead))), own(MirCons(own(MirLet("table$3", smallArrayType, gpuLocal("cells$2", smallArrayType))), own(MirNil)))))
+    let smallKernel = MirFunction("dynamicLookup", smallParameters, integerType, effectNone(), smallBody, Some(dummySpan()), mirOriginUser())
+    let smallSummary = analyzeGpuFunctionSsa(MirNil, smallKernel, gpuWebkitStorageBudgetBytes())
+    assert(listHas(smallSummary.mutableLocals, "table$3"))
+    assertEq(smallSummary.estimatedMutableBytes, 16)
+    assert(smallSummary.withinWebkitBudget)
+
+    let hugeArrayType = MirTypeArray(own(integerType), 2048)
+    let hugeBody = orderedMir(MirCons(own(MirReturn(None)), own(MirCons(own(MirAssign(PlaceLocal("scratch$1", hugeArrayType), mirExpressionOf(MirExpressionZero, hugeArrayType))), own(MirCons(own(MirLet("scratch$1", hugeArrayType, mirExpressionOf(MirExpressionZero, hugeArrayType))), own(MirNil)))))))
+    let hugeKernel = MirFunction("exceedsWebkit", MirNil, MirTypeUnit, effectNone(), hugeBody, Some(dummySpan()), mirOriginUser())
+    let hugeResult = compactGpuModuleSsaWithReport(singleFunctionModule(hugeKernel, listNew()), defaultGpuSsaOptions())
+    assertEq(hugeResult.report.maximumFunctionMutableBytes, 8192)
+    assert(not hugeResult.report.withinWebkitBudget)
+  end
+end

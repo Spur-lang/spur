@@ -1,5 +1,5 @@
 namespace runtime.spur.runtime_os_start
-  -- Pure-SPUR scheduler worker startup and shutdown (`spur_runtime_sched_init`, `spur_runtime_sched_shutdown`).
+  -- Pure-SPUR scheduler worker startup/shutdown and `stdlib::os` async-signal-safe shutdown flag.
   -- Matches `runtime/c_shim/spur_runtime_start.inc`. Zero traps, zero `spur_literals`.
 
   extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
@@ -11,6 +11,8 @@ namespace runtime.spur.runtime_os_start
   extern function posix_memalign(outputSlot: UInt64, alignment: UInt64, size: UInt64) returns Int32 effects [ffi]
 
   extern function sysconf(name: Int32) returns Int64 effects [ffi]
+
+  extern function sigaction(signalNumber: Int32, actionAddress: UInt64, previousAddress: UInt64) returns Int32 effects [ffi]
 
   extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
 
@@ -38,6 +40,10 @@ namespace runtime.spur.runtime_os_start
 
   extern function spur_os_is_linux() returns UInt32 effects [ffi]
 
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
   extern function spur_os_set_trap(code: Int64) returns Int64 effects [ffi]
 
   extern function spur_os_env_number(nameAddress: UInt64, least: Int64, most: Int64, fallback: Int64) returns Int64 effects [ffi]
@@ -53,6 +59,15 @@ namespace runtime.spur.runtime_os_start
   extern function spur_os_end_trimmer(state: UInt64) effects [ffi]
 
   extern function spur_os_end_timers() effects [ffi]
+
+  extern function spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3afsWalkTableAddress() returns UInt64 effects [ffi]
+
+  global var fsWalkTableAddress: UInt64 = 0
+
+  global var osShutdownRequestedFlag: UInt32 = 0
+
+  extern function spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3aosShutdownRequestedFlag() returns UInt64
+    effects [ffi]
 
   private function endWorkers(state: UInt64) effects [ffi, hw]
   do
@@ -290,5 +305,94 @@ namespace runtime.spur.runtime_os_start
     end
     spur_os_end_timers()
     let _ = pthread_mutex_unlock(changesLock)
+  end
+
+  private function onShutdownSignal(signalNumber: Int32) effects [ffi, hw]
+  do
+    let _ = signalNumber
+    let slot = unsafe do
+      functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3aosShutdownRequestedFlag)
+    end
+    unsafe do
+      atomicStore<UInt32>(slot, 1 as UInt32, Relaxed)
+    end
+  end
+
+  export "spur_std_os_install_shutdown_handler" function standardOsInstallShutdownHandler() returns Int32 effects [ffi, hw]
+  do
+    let action = calloc(1 as UInt64, 160 as UInt64)
+    if action == 0 as UInt64
+      return 11 as Int32
+    end
+    -- @sace-calls onShutdownSignal
+    let handler = unsafe do
+      functionAddress(onShutdownSignal)
+    end
+    if spur_os_is_linux() != 0 as UInt32
+      unsafe do
+        ptrWrite(action, handler)
+        ptrWrite(wrappingAdd(action, 136 as UInt64), 268435456 as Int32)
+      end
+    else
+      unsafe do
+        ptrWrite(action, handler)
+        ptrWrite(wrappingAdd(action, 8 as UInt64), 0 as UInt32)
+        ptrWrite(wrappingAdd(action, 12 as UInt64), 2 as Int32)
+      end
+    end
+    let firstStatus = sigaction(2 as Int32, action, 0 as UInt64)
+    if firstStatus != 0 as Int32
+      let errorCode = spur_os_errno()
+      free(action)
+      return spur_os_errno_to_std_status(errorCode)
+    end
+    let secondStatus = sigaction(15 as Int32, action, 0 as UInt64)
+    if secondStatus != 0 as Int32
+      let errorCode = spur_os_errno()
+      free(action)
+      return spur_os_errno_to_std_status(errorCode)
+    end
+    free(action)
+    return 0 as Int32
+  end
+
+  export "spur_std_os_shutdown_requested" function standardOsShutdownRequested() returns Int64 effects [ffi, hw]
+  do
+    let slot = unsafe do
+      functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3aosShutdownRequestedFlag)
+    end
+    let flag = unsafe do
+      atomicLoad<UInt32>(slot, Relaxed)
+    end
+    return flag as Int64
+  end
+
+  export "spur_std_os_request_shutdown_for_test" function standardOsRequestShutdownForTest() returns Int64 effects [ffi, hw]
+  do
+    let slot = unsafe do
+      functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3aosShutdownRequestedFlag)
+    end
+    unsafe do
+      atomicStore<UInt32>(slot, 1 as UInt32, Relaxed)
+    end
+    return 0 as Int64
+  end
+
+  export "spur_std_os_reset_shutdown_for_test" function standardOsResetShutdownForTest() returns Int64 effects [ffi, hw]
+  do
+    let slot = unsafe do
+      functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3aosShutdownRequestedFlag)
+    end
+    unsafe do
+      atomicStore<UInt32>(slot, 0 as UInt32, Relaxed)
+    end
+    return 0 as Int64
+  end
+
+  export "spur_os_walk_table_slot" function osWalkTableSlot() returns UInt64 effects [ffi, hw]
+  do
+    return unsafe do
+      functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fos_5fstart_3a_3afsWalkTableAddress)
+    end
   end
 end

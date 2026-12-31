@@ -1,0 +1,135 @@
+namespace pkg.effect_sandbox
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::effect_sets
+
+  use pkg::package_spur
+
+  use pkg::resolve
+
+  use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  record DependencyEffectViolation
+    namespaceName: String
+    path: String
+    lineNumber: Int
+    itemName: String
+    allowedBits: Int
+    declaredBits: Int
+    unauthorizedBits: Int
+    message: String
+  end
+
+  private record SandboxNodeCheck
+    namespaceName: String
+    allowedBits: Int
+    node: AstNode
+  end
+
+  private record SandboxUnitContext
+    path: String
+    text: String
+    parser: FlatParser
+  end
+
+  private function sandboxItemName(parser: FlatParser, node: AstNode) returns String effects [alloc]
+  do
+    if nodeTag(node) == tagFunction()
+      return symbolText(parser.lexer.names, leftOf(node))
+    end
+    return "<closure>"
+  end
+
+  private function checkSandboxNode(
+    context: SandboxUnitContext,
+    check: SandboxNodeCheck,
+    edit violations: List<DependencyEffectViolation>
+  )
+    effects [alloc]
+  do
+    let tag = nodeTag(check.node)
+    if tag != tagFunction() and tag != tagLambda()
+      return
+    end
+    let declaredBits = nodeExtra(check.node) & allEffectBits()
+    let unauthorizedBits = missingEffects(declaredBits, check.allowedBits)
+    if unauthorizedBits == 0
+      return
+    end
+    let lineNumber = lineNumberAtOffset(context.text, nodeOffset(check.node))
+    let itemName = sandboxItemName(context.parser, check.node)
+    let message = "dependency capability violation in namespace `" + check.namespaceName + "` (`" + itemName + "` at " + context.path + ":" + integerText(lineNumber) + "): declares effects " + effectsText(declaredBits) + ", exceeding package.spur allowance " + effectsText(check.allowedBits) + "; unauthorized effects " + effectsText(unauthorizedBits)
+    listPush(edit violations, DependencyEffectViolation(check.namespaceName, context.path, lineNumber, itemName, check.allowedBits, declaredBits, unauthorizedBits, message))
+  end
+
+  private function scanUnitDependencyEffects(
+    details: SpurManifestDetails,
+    sourceUnit: SourceUnit,
+    edit violations: List<DependencyEffectViolation>
+  )
+    effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFile(edit parser, sourceUnit.text, 0 as UInt32)
+    let items = scopedItems(parser, syntax)
+    let context = SandboxUnitContext(normalizedRelativePath(sourceUnit.path), sourceUnit.text, parser)
+    var nextId = syntax.firstNode
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      let namespaceName = if item.scope == ""
+        "<root>"
+      else
+        normalizeNamespaceKey(item.scope)
+      end
+      match allowedDependencyEffects(details, namespaceName)
+        case None
+        case Some(allowedBits)
+          for id in nextId..item.node + 1
+            let node = nodeAt(parser.tree, id)
+            checkSandboxNode(context, SandboxNodeCheck(namespaceName, allowedBits, node), edit violations)
+          end
+      end
+      nextId = item.node + 1
+    end
+  end
+
+  -- Validates every dependency module against the `effects [...]` capability grants declared in `package.spur`.
+  function validateDependencyEffects(
+    details: SpurManifestDetails,
+    units: List<SourceUnit>
+  ) returns List<DependencyEffectViolation>
+    effects [alloc]
+  do
+    var violations: List<DependencyEffectViolation> = listNew()
+    if listLength(details.manifest.dependencies) == 0 and listLength(details.dependencyEffects) == 0
+      return violations
+    end
+    for index in 0..listLength(units)
+      scanUnitDependencyEffects(details, listGet(units, index), edit violations)
+    end
+    return violations
+  end
+
+  -- Parses `package.spur` and validates every dependency source against its declared `effects [...]` grants.
+  function validateSandboxedSources(
+    manifestSource: String,
+    units: List<SourceUnit>
+  ) returns Result<List<DependencyEffectViolation>, String>
+    effects [alloc]
+  do
+    let details = try parsePackageSpurDetails(manifestSource)
+    return Ok(validateDependencyEffects(details, units))
+  end
+end

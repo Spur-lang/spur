@@ -39,7 +39,7 @@ The SPUR frontend compiles source files into a typed, effect-checked, MVS-verifi
 ## 3. Effects, `Secret<T>` Flow & GPU Uniformity
 
 - **7 canonical effects (`frontend/flat_check/effect_sets.spur`, `effects_calls.spur`):**
-  - Exact 7-bit capability mask: `alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`.
+  - Exact 9-bit capability mask: `alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc`.
   - Pure functions omit `effects` (`effects none`); callers must declare a superset of every callee's effect mask (including callback effect subtyping via `calls_matching.spur::clampEffects`).
 - **`Secret<T>` information-flow isolation (`frontend/flat_check/secret_flow.spur`, `secret_closures.spur`):**
   - Enforces compile-time flow isolation across expressions, branches, closures, and containers.

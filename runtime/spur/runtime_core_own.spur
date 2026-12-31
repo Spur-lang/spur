@@ -4,6 +4,38 @@ namespace runtime.spur.runtime_core_own
 
   extern function memcpy(destination: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
 
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function realloc(address: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function open(pathAddress: UInt64, flags: Int32, mode: Int32) returns Int32 effects [ffi]
+
+  extern function close(descriptor: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_copy_path_cstr(handle: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_put_utf8_str(outputSlot: UInt64, dataAddress: UInt64, length: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_put_bytes(outputSlot: UInt64, dataAddress: UInt64, length: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_stat_mode_size(
+    pathAddress: UInt64,
+    followLinks: Int32,
+    modeSlot: UInt64,
+    sizeSlot: UInt64
+  ) returns Int32
+    effects [ffi]
+
+  extern function spur_os_read_fd(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
+
   extern function spur_fn_runtime_3a_3aspur_3a_3aslab_5fabi_3a_3aslabCellGroup(byteCount: UInt64) returns UInt64 effects [ffi]
 
   extern function spur_fn_runtime_3a_3aspur_3a_3aslab_5fabi_3a_3aslabSizeClassBytes(classIndex: UInt64) returns UInt64
@@ -280,5 +312,84 @@ namespace runtime.spur.runtime_core_own
       end
       runtime_core_scrub(handle, 4 as UInt64)
     end
+  end
+
+  export "spur_os_read_file_deliver" function osReadFileDeliver(pathHandle: Int64, outputSlot: UInt64, asText: Int32) returns Int32 effects [ffi, hw]
+  do
+    let pathAddress = if outputSlot != 0 as UInt64
+      spur_os_copy_path_cstr(pathHandle)
+    else
+      0 as UInt64
+    end
+    if pathAddress == 0 as UInt64
+      return 2 as Int32
+    end
+    let modeSlot = calloc(1 as UInt64, 8 as UInt64)
+    if modeSlot == 0 as UInt64
+      free(pathAddress)
+      return 11 as Int32
+    end
+    let statStatus = spur_os_stat_mode_size(pathAddress, 1 as Int32, modeSlot, 0 as UInt64)
+    let isDirectory = statStatus == 0 as Int32 and (unsafe do
+      ptrRead<UInt64>(modeSlot)
+    end) & 61440 as UInt64 == 16384 as UInt64
+    free(modeSlot)
+    if statStatus != 0 as Int32 or isDirectory
+      free(pathAddress)
+      return if isDirectory
+        2 as Int32
+      else
+        statStatus
+      end
+    end
+    let descriptor = open(pathAddress, 0 as Int32, 0 as Int32)
+    let openError = spur_os_errno()
+    free(pathAddress)
+    if descriptor < 0 as Int32
+      return spur_os_errno_to_std_status(openError)
+    end
+    var capacity: UInt64 = 4096 as UInt64
+    var buffer = malloc(capacity)
+    var length: UInt64 = 0 as UInt64
+    var failure: Int32 = 0 as Int32
+    if buffer == 0 as UInt64
+      failure = 11 as Int32
+    end
+    while failure == 0 as Int32
+      if wrappingSub(capacity, length) < 4096 as UInt64
+        let nextCapacity = wrappingAdd(capacity, capacity)
+        let grown = realloc(buffer, nextCapacity)
+        if grown == 0 as UInt64
+          failure = 11 as Int32
+          break
+        end
+        buffer = grown
+        capacity = nextCapacity
+      end
+      let got = spur_os_read_fd(descriptor, wrappingAdd(buffer, length), wrappingSub(capacity, length))
+      if got == 0 as Int64
+        break
+      end
+      if got < 0 as Int64
+        let errorCode = spur_os_errno()
+        if errorCode != 4 as Int32
+          failure = spur_os_errno_to_std_status(errorCode)
+        end
+      else
+        length = wrappingAdd(length, got as UInt64)
+      end
+    end
+    let _ = close(descriptor)
+    let status = if failure != 0 as Int32
+      failure
+    else if asText != 0 as Int32
+      spur_os_put_utf8_str(outputSlot, buffer, length)
+    else
+      spur_os_put_bytes(outputSlot, buffer, length)
+    end
+    if buffer != 0 as UInt64
+      free(buffer)
+    end
+    return status
   end
 end

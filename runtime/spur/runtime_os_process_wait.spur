@@ -1,10 +1,26 @@
 namespace runtime.spur.runtime_os_process_wait
-  -- Pure-SPUR child process reaping, timeout kill, and wait status decoding.
-  -- Matches `runtime/c_shim/spur_runtime_command.inc`. Zero traps, zero `spur_literals`.
+  -- Pure-SPUR child process reaping, timeout kill, wait status decoding, and `stdlib::os`
+  -- environment, cwd, stdio, and process exit exports. Zero traps, zero `spur_literals`.
+
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function realloc(address: UInt64, size: UInt64) returns UInt64 effects [ffi]
 
   extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
 
   extern function free(address: UInt64) effects [ffi]
+
+  extern function strlen(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function getenv(nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function getcwd(bufferAddress: UInt64, capacity: UInt64) returns UInt64 effects [ffi]
+
+  extern function write(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
+
+  extern function fflush(streamAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function exit(code: Int32) effects [ffi]
 
   extern function setpgid(processIdentifier: Int32, groupIdentifier: Int32) returns Int32 effects [ffi]
 
@@ -17,6 +33,14 @@ namespace runtime.spur.runtime_os_process_wait
   extern function spur_os_is_linux() returns UInt32 effects [ffi]
 
   extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_put_utf8_str(outputSlot: UInt64, dataAddress: UInt64, length: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_str_view_raw(handle: Int64, lengthSlot: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_copy_path_cstr(handle: Int64) returns UInt64 effects [ffi]
 
   extern function spur_os_read_fd(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
 
@@ -63,10 +87,13 @@ namespace runtime.spur.runtime_os_process_wait
         problem = spur_os_errno()
         reaping = false
       else
+        let noTimeout = unsafe do
+          ptrRead<Int32>(wrappingAdd(launch, 120 as UInt64))
+        end
         let deadline = unsafe do
           ptrRead<Int64>(wrappingAdd(launch, 48 as UInt64))
         end
-        if spur_os_proc_clock_ms() >= deadline
+        if noTimeout == 0 as Int32 and spur_os_proc_clock_ms() >= deadline
           problem = timedOutCode
           reaping = false
         else
@@ -144,5 +171,214 @@ namespace runtime.spur.runtime_os_process_wait
       end
     end
     free(stateSlot)
+  end
+
+  private function writeStringHandleToFd(descriptor: Int32, textHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let lengthSlot = calloc(1 as UInt64, 8 as UInt64)
+    if lengthSlot == 0 as UInt64
+      return 11 as Int32
+    end
+    let dataAddress = spur_os_str_view_raw(textHandle, lengthSlot)
+    let length = unsafe do
+      ptrRead<UInt64>(lengthSlot)
+    end
+    free(lengthSlot)
+    if dataAddress == 0 as UInt64
+      return 2 as Int32
+    end
+    var written: UInt64 = 0 as UInt64
+    while written < length
+      let remaining = wrappingSub(length, written)
+      let wrote = write(descriptor, wrappingAdd(dataAddress, written), remaining)
+      if wrote < 0 as Int64
+        let errorCode = spur_os_errno()
+        if errorCode != 4 as Int32
+          return spur_os_errno_to_std_status(errorCode)
+        end
+      else if wrote == 0 as Int64
+        return 7 as Int32
+      else
+        written = wrappingAdd(written, wrote as UInt64)
+      end
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_os_env_get" function standardOsEnvGet(nameHandle: Int64, outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    let keyAddress = spur_os_copy_path_cstr(nameHandle)
+    if keyAddress == 0 as UInt64
+      return 2 as Int32
+    end
+    var cursor: UInt64 = 0 as UInt64
+    var hasEquals = false
+    var scanning = true
+    while scanning
+      let byteValue = unsafe do
+        ptrRead<UInt8>(wrappingAdd(keyAddress, cursor))
+      end
+      if byteValue == 0 as UInt8
+        scanning = false
+      else if byteValue == 61 as UInt8
+        hasEquals = true
+        scanning = false
+      else
+        cursor = wrappingAdd(cursor, 1 as UInt64)
+      end
+    end
+    if hasEquals
+      free(keyAddress)
+      return 2 as Int32
+    end
+    let valueAddress = getenv(keyAddress)
+    free(keyAddress)
+    if valueAddress == 0 as UInt64
+      return 4 as Int32
+    end
+    return spur_os_put_utf8_str(outputSlot, valueAddress, strlen(valueAddress))
+  end
+
+  export "spur_std_os_cwd" function standardOsCwd(outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    var capacity: UInt64 = 4096 as UInt64
+    while capacity <= 65536 as UInt64
+      let buffer = malloc(capacity)
+      if buffer == 0 as UInt64
+        return 11 as Int32
+      end
+      let got = getcwd(buffer, capacity)
+      if got != 0 as UInt64
+        let status = spur_os_put_utf8_str(outputSlot, buffer, strlen(buffer))
+        free(buffer)
+        return status
+      end
+      let errorCode = spur_os_errno()
+      free(buffer)
+      if errorCode != 34 as Int32
+        return spur_os_errno_to_std_status(errorCode)
+      end
+      capacity = wrappingAdd(capacity, capacity)
+    end
+    return 11 as Int32
+  end
+
+  export "spur_std_os_exit" function standardOsExit(code: Int64) returns Int64 effects [ffi]
+  do
+    let _ = fflush(0 as UInt64)
+    var clamped = code
+    if clamped < -2147483648 as Int64
+      clamped = -2147483648 as Int64
+    else if clamped > 2147483647 as Int64
+      clamped = 2147483647 as Int64
+    end
+    exit(clamped as Int32)
+    return 0 as Int64
+  end
+
+  export "spur_std_os_stdout_write" function standardOsStdoutWrite(textHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    return writeStringHandleToFd(1 as Int32, textHandle)
+  end
+
+  export "spur_std_os_stderr_write" function standardOsStderrWrite(textHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    return writeStringHandleToFd(2 as Int32, textHandle)
+  end
+
+  export "spur_std_os_stdin_read_line" function standardOsStdinReadLine(outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    let byteLimit: UInt64 = 1048576 as UInt64
+    var capacity: UInt64 = 256 as UInt64
+    var buffer = malloc(capacity)
+    let byteSlot = calloc(1 as UInt64, 8 as UInt64)
+    if buffer == 0 as UInt64 or byteSlot == 0 as UInt64
+      if buffer != 0 as UInt64
+        free(buffer)
+      end
+      if byteSlot != 0 as UInt64
+        free(byteSlot)
+      end
+      return 11 as Int32
+    end
+    var length: UInt64 = 0 as UInt64
+    var sawNewline = false
+    var reading = true
+    var readFailure: Int32 = 0 as Int32
+    while reading
+      let got = spur_os_read_fd(0 as Int32, byteSlot, 1 as UInt64)
+      if got < 0 as Int64
+        let errorCode = spur_os_errno()
+        if errorCode != 4 as Int32
+          readFailure = spur_os_errno_to_std_status(errorCode)
+          reading = false
+        end
+      else if got == 0 as Int64
+        reading = false
+      else
+        let octet = unsafe do
+          ptrRead<UInt8>(byteSlot)
+        end
+        if octet == 10 as UInt8
+          sawNewline = true
+          reading = false
+        else
+          if length >= capacity
+            let nextCapacity = wrappingAdd(capacity, capacity)
+            let grown = realloc(buffer, nextCapacity)
+            if grown == 0 as UInt64
+              readFailure = 11 as Int32
+              reading = false
+            else
+              buffer = grown
+              capacity = nextCapacity
+            end
+          end
+          if reading
+            unsafe do
+              ptrWrite(wrappingAdd(buffer, length), octet)
+            end
+            length = wrappingAdd(length, 1 as UInt64)
+            if length > wrappingAdd(byteLimit, 1 as UInt64)
+              readFailure = 11 as Int32
+              reading = false
+            end
+          end
+        end
+      end
+    end
+    free(byteSlot)
+    if readFailure != 0 as Int32
+      free(buffer)
+      return readFailure
+    end
+    if length == 0 as UInt64 and not sawNewline
+      free(buffer)
+      return 7 as Int32
+    end
+    if sawNewline and length > 0 as UInt64
+      let lastIndex = wrappingSub(length, 1 as UInt64)
+      if (unsafe do
+        ptrRead<UInt8>(wrappingAdd(buffer, lastIndex))
+      end) == 13 as UInt8
+        length = lastIndex
+      end
+    end
+    if length > byteLimit
+      free(buffer)
+      return 11 as Int32
+    end
+    let status = spur_os_put_utf8_str(outputSlot, buffer, length)
+    free(buffer)
+    return status
   end
 end

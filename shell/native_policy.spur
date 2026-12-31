@@ -20,50 +20,7 @@ namespace shell.native_entry
   -- Commands that compile, verify, emit, run, or test user SPUR sources must pass the shared `[unsafe]` policy gate.
   function commandRequiresUnsafePolicyGate(command: ShellCommand) returns Bool
   do
-    if listLength(command.inputPaths) == 0
-      return false
-    end
-    return match command.kind
-      case CommandCheck
-        true
-      case CommandProve
-        true
-      case CommandBuild
-        true
-      case CommandEmit
-        true
-      case CommandRun
-        true
-      case CommandTest
-        true
-      case CommandBench
-        true
-      else
-        false
-    end
-  end
-
-  private function readPolicySources(paths: List<String>) returns Option<List<String>> effects [alloc, ffi]
-  do
-    var sources: List<String> = listNew()
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
-        let message = "cannot read " + path
-        nativeErrorLine(asStrSlice(message))
-        return None
-      end
-      listPush(edit sources, nativeText(handle))
-    end
-    return Some(sources)
-  end
-
-  private function printPolicyOutputLines(lines: List<String>) effects [alloc, io]
-  do
-    for index in 0..listLength(lines)
-      printText(listGet(lines, index))
-    end
+    return listLength(command.inputPaths) > 0 and shell::workspace_plan::commandUsesWorkspacePlan(command.kind)
   end
 
   private function printPolicyErrorLines(lines: List<String>) effects [alloc, ffi]
@@ -172,7 +129,7 @@ namespace shell.native_entry
     if not hasWorkspacePolicyFile(configFiles)
       return 0
     end
-    let sources = match readPolicySources(command.inputPaths)
+    let sources = match loadWorkspaceSourceTexts(command.inputPaths)
       case None
         return 1
       case Some(loaded)
@@ -264,7 +221,7 @@ namespace shell.native_entry
   -- Runs `--audit` / `--write-lock` on the native path and reports lockfile writes only after disk persistence succeeds.
   function nativePolicyAuditReport(command: ShellCommand) returns Int effects [alloc, ffi, io]
   do
-    let sources = match readPolicySources(command.inputPaths)
+    let sources = match loadWorkspaceSourceTexts(command.inputPaths)
       case None
         return 1
       case Some(loaded)
@@ -298,7 +255,7 @@ namespace shell.native_entry
         wroteLock = true
       case None
     end
-    printPolicyOutputLines(result.outcome.outputLines)
+    shell::fs_io::emitOutputLines(result.outcome.outputLines)
     if wroteLock
       printText("wrote spur.lock [unsafe_hashes]")
     end
@@ -314,7 +271,7 @@ namespace shell.native_entry
     end
     var files: List<SourceFile> = listNew()
     var verifyCommand = command
-    if not nativeLoadSourcesWithStdlib(edit verifyCommand, edit files)
+    if not loadCommandWorkspaceSources(edit verifyCommand, edit files)
       return 1
     end
     let auditRequested = command.showsAudit or command.writesLock
@@ -330,14 +287,14 @@ namespace shell.native_entry
     verifyCommand.writesLock = false
     let outcome = executeParsedCommand(take verifyCommand, files)
     if outcome.exitCode != 0
-      printPolicyOutputLines(outcome.outputLines)
+      shell::fs_io::emitOutputLines(outcome.outputLines)
       printPolicyErrorLines(outcome.errorLines)
       return outcome.exitCode
     end
     if auditRequested
       return nativePolicyAuditReport(command)
     end
-    printPolicyOutputLines(outcome.outputLines)
+    shell::fs_io::emitOutputLines(outcome.outputLines)
     printPolicyErrorLines(outcome.errorLines)
     return 0
   end
@@ -359,37 +316,11 @@ namespace shell.native_entry
     return -1
   end
 
-  -- Loads command inputs, preserves the 2-file `shard-delta` fast path before appending `spur.toml`/`spur.lock`,
-  -- and returns `0`/`1` when handled or `-1` when normal execution should continue.
-  private function nativeLoadSourcesWithStdlib(edit command: ShellCommand, edit files: List<SourceFile>) returns Bool
-    effects [alloc, ffi, io]
-  do
-    if not nativeLoadAll(edit files, command.inputPaths)
-      return false
-    end
-    let verifiedCheckout = isVerifiedCompilerCheckout()
-    var origins: List<SourceOrigin> = listNew()
-    for index in 0..listLength(command.inputPaths)
-      let diskPath = listGet(command.inputPaths, index)
-      listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, diskPath))
-      let logicalPath = canonicalCommandLogicalPath(command, diskPath)
-      if logicalPath != diskPath
-        listSet(edit command.inputPaths, index, logicalPath)
-        if index < listLength(files)
-          let loaded = listGet(files, index)
-          listSet(edit files, index, SourceFile(logicalPath, loaded.text))
-        end
-      end
-    end
-    command.inputOrigins = origins
-    return true
-  end
-
   function nativeLoadOrEmitShardDelta(edit command: ShellCommand, edit files: List<SourceFile>) returns Int
     effects [alloc, ffi, io]
   do
     let isBuiltinRuntime = allInputsAreBuiltinRuntimeSources(command)
-    if not nativeLoadSourcesWithStdlib(edit command, edit files)
+    if not loadCommandWorkspaceSources(edit command, edit files)
       return 1
     end
     if command.parity.manifestPath != ""

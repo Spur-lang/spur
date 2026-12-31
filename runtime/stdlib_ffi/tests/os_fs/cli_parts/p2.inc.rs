@@ -1,6 +1,6 @@
 const UNSYNCED_COMMIT: &str = "function commitUnsynced(take s: stdlib::fs::StagedWrite, edit d: stdlib::fs::Dir) returns Int effects [io]
 do
-  let _ = stdlib::fs::commitRename(take s, edit d)
+  ignoreResult(stdlib::fs::commitRename(take s, edit d))
   return 0
 end
 ";
@@ -45,7 +45,7 @@ fn durable_handles_are_linear_and_commit_needs_a_sync() {
 
 const EXIT: &str ="function exitSeven() returns Int effects [io]
 do
-  let _ = stdlib::os::stdoutWrite(\"bye\\n\")
+  ignoreResult(stdlib::os::stdoutWrite(\"bye\\n\"))
   stdlib::os::exit(7)
   return 0
 end
@@ -74,7 +74,7 @@ do
         match line
           case Some(text)
             count = count + 1
-            let _ = stdlib::os::stdoutWrite(stringConcat(stringConcat(\"<\", text), \">\"))
+            ignoreResult(stdlib::os::stdoutWrite(stringConcat(stringConcat(\"<\", text), \">\")))
           case None
             done = true
         end

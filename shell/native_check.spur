@@ -42,34 +42,19 @@ namespace shell.native_entry
 
   function acceptsNativeFilesForCommand(command: ShellCommand, strictImports: Bool) returns Bool effects [alloc, ffi]
   do
-    let paths = command.inputPaths
-    var firstPath = newTextIndex()
-    var logicalPaths: List<String> = listNew()
-    var origins: List<SourceOrigin> = listNew()
-    let verifiedCheckout = isVerifiedCompilerCheckout()
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      if indexFirstText(edit firstPath, path, index) >= 0
-        return false
-      end
-      let logicalPath = canonicalCommandLogicalPath(command, path)
-      if pathContainsOriginDelimiter(path) or pathContainsOriginDelimiter(logicalPath)
-        return false
-      end
-      listPush(edit logicalPaths, logicalPath)
-      if index < listLength(command.inputOrigins)
-        listPush(edit origins, listGet(command.inputOrigins, index))
-      else
-        listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, path))
-      end
+    let sourcePlan = planCommandSources(command, listNew())
+    if sourcePlan.hasDuplicatePath or sourcePlan.hasOriginDelimiter
+      return false
     end
+    let paths = sourcePlan.workspace.sourcePaths
+    let origins = sourcePlan.workspace.sourceOrigins
     let batch = nativeBeginCheck(listLength(paths))
     if batch == 0
       return false
     end
     for index in 0..listLength(paths)
       let path = listGet(paths, index)
-      let logicalPath = listGet(logicalPaths, index)
+      let logicalPath = listGet(sourcePlan.logicalPaths, index)
       let tagged = encodeTaggedOriginPath(listGet(origins, index), logicalPath)
       nativeQueuePath(batch, asStrSlice(path), index as UInt32)
       nativeQueueLogicalPath(batch, asStrSlice(tagged))
@@ -111,32 +96,9 @@ namespace shell.native_entry
   function diagnoseNativeFilesForCommand(command: ShellCommand) returns Result<List<Diagnostic>, String>
     effects [alloc, ffi]
   do
-    let paths = command.inputPaths
-    var firstPath = newTextIndex()
-    var files: List<HeaderSource> = listNew()
-    var origins: List<SourceOrigin> = listNew()
-    let verifiedCheckout = isVerifiedCompilerCheckout()
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
-        return Err("cannot read " + path)
-      end
-      let previous = indexFirstText(edit firstPath, path, index)
-      let identifier = if previous < 0
-        index
-      else
-        previous
-      end
-      let logicalPath = canonicalCommandLogicalPath(command, path)
-      listPush(edit files, HeaderSource(logicalPath, nativeText(handle), identifier as UInt32))
-      if index < listLength(command.inputOrigins)
-        listPush(edit origins, listGet(command.inputOrigins, index))
-      else
-        listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, path))
-      end
-    end
-    return Ok(checkFileGraphWithOrigins(files, origins, command.strictImports).program.diagnostics)
+    let sourcePlan = planCommandSources(command, listNew())
+    let files = try loadCommandHeaderSources(sourcePlan)
+    return Ok(checkFileGraphWithOrigins(files, sourcePlan.workspace.sourceOrigins, command.strictImports).program.diagnostics)
   end
 
   function diagnoseNativeFilesWithStdlib(
@@ -233,11 +195,8 @@ namespace shell.native_entry
 
   private function nativeCheckGuarantees(command: ShellCommand) returns Int effects [alloc, ffi]
   do
-    let paths = command.inputPaths
-    var firstPath = newTextIndex()
-    var files: List<HeaderSource> = listNew()
-    var origins: List<SourceOrigin> = listNew()
-    let verifiedCheckout = isVerifiedCompilerCheckout()
+    let sourcePlan = planCommandSources(command, listNew())
+    let paths = sourcePlan.workspace.sourcePaths
     var hasKeyword = false
     for index in 0..listLength(paths)
       let path = listGet(paths, index)
@@ -247,28 +206,22 @@ namespace shell.native_entry
         nativeErrorLine(asStrSlice(message))
         return 1
       end
-      let text = nativeText(handle)
-      if util::text::containsText(text, "guarantees")
+      if util::text::containsText(nativeText(handle), "guarantees")
         hasKeyword = true
-      end
-      let previous = indexFirstText(edit firstPath, path, index)
-      let identifier = if previous < 0
-        index
-      else
-        previous
-      end
-      let logicalPath = canonicalCommandLogicalPath(command, path)
-      listPush(edit files, HeaderSource(logicalPath, text, identifier as UInt32))
-      if index < listLength(command.inputOrigins)
-        listPush(edit origins, listGet(command.inputOrigins, index))
-      else
-        listPush(edit origins, classifySourceOriginPure(command, verifiedCheckout, path))
+        break
       end
     end
     if not hasKeyword
       return 0
     end
-    var ordered = checkFileGraphWithOrigins(files, origins, command.strictImports)
+    let files = match loadCommandHeaderSources(sourcePlan)
+      case Err(message)
+        nativeErrorLine(asStrSlice(message))
+        return 1
+      case Ok(loaded)
+        loaded
+    end
+    var ordered = checkFileGraphWithOrigins(files, sourcePlan.workspace.sourceOrigins, command.strictImports)
     if listLength(ordered.program.diagnostics) > 0
       printCheckErrors(command, ordered.program.diagnostics)
       return 1
@@ -308,7 +261,7 @@ namespace shell.native_entry
     if command.showsAudit or command.writesLock
       return nativePolicyAuditReport(command)
     end
-    if nativeEnforceSpurTomlPolicy(command) != 0
+    if nativePolicyGate(command) != 0
       return 1
     end
     if command.showsCoverage or command.showsDiscarded

@@ -35,7 +35,7 @@ These were measured before copy-on-write, at `af3e690f32bd`, and not since:
 
 ## Fiber Runtime (`624b866b87d6`)
 
-> Historical note: the C runtime measured in this `624b866b87d6` run has since been completely replaced by the 100% pure-SPUR runtime in `runtime/spur/`.
+> Historical note: the C runtime measured in this `624b866b87d6` run has since been replaced by the pure-Spur core runtime (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor; audited Rust crypto/TLS & hosted FFI shims live separately in `runtime/stdlib_ffi/`, being reduced to crypto/TLS-only).
 
 The C runtime alone, measured when it landed and not since the audit fixes that followed. SPUR code adds a box per fiber and per message, and the next section measures that. The Linux host had other load.
 

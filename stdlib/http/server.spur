@@ -1,80 +1,360 @@
 namespace stdlib.http
-  private function wrapServer(r: Result<Int64, Int32>) returns Result<HttpServer, HttpError>
+  record ParsedRequestHead
+    method: String
+    path: String
+    headers: List<Header>
+  end
+
+  record ParsedResponseHead
+    status: Int32
+    headers: List<Header>
+  end
+
+  private function bytesLossyUtf8(raw: Bytes) returns String effects [alloc]
+  do
+    if stdlib::utf8::isValid(raw)
+      return bytesToString(raw)
+    end
+    var clean = bytesNew()
+    for index in 0..bytesLength(raw)
+      let byteValue = bytesGet(raw, index) as Int
+      if byteValue < 128
+        bytesPush(edit clean, byteValue as UInt8)
+      else
+        bytesPush(edit clean, 239 as UInt8)
+        bytesPush(edit clean, 191 as UInt8)
+        bytesPush(edit clean, 189 as UInt8)
+      end
+    end
+    return bytesToString(clean)
+  end
+
+  private function findCrlf(data: Bytes, start: Int) returns Int
+  do
+    let total = bytesLength(data)
+    var index = start
+    while index + 1 < total
+      if bytesGet(data, index) == 13 as UInt8 and bytesGet(data, index + 1) == 10 as UInt8
+        return index
+      end
+      index = index + 1
+    end
+    return -1
+  end
+
+  private function parseHeaderLine(line: Bytes) returns Result<Header, HttpError> effects [alloc]
+  do
+    let total = bytesLength(line)
+    var colon = -1
+    var index = 0
+    while index < total
+      let byteValue = bytesGet(line, index) as Int
+      if byteValue == 58
+        colon = index
+        break
+      end
+      if not isHttpTokenByte(byteValue)
+        return Err(HttpError::ProtocolError)
+      end
+      index = index + 1
+    end
+    if colon <= 0 or colon > 256
+      return Err(HttpError::ProtocolError)
+    end
+    let name = bytesToString(bytesSlice(line, 0, colon))
+    var start = colon + 1
+    while start < total and (bytesGet(line, start) == 32 as UInt8 or bytesGet(line, start) == 9 as UInt8)
+      start = start + 1
+    end
+    var stop = total
+    while stop > start and (bytesGet(line, stop - 1) == 32 as UInt8 or bytesGet(line, stop - 1) == 9 as UInt8)
+      stop = stop - 1
+    end
+    let trimmed = bytesSlice(line, start, stop)
+    for cursor in 0..bytesLength(trimmed)
+      let byteValue = bytesGet(trimmed, cursor) as Int
+      if byteValue != 9 and (byteValue < 32 or byteValue == 127)
+        return Err(HttpError::ProtocolError)
+      end
+    end
+    return Ok(Header(name: name, value: bytesLossyUtf8(trimmed)))
+  end
+
+  private function parseHeaderBlock(head: Bytes, start: Int) returns Result<List<Header>, HttpError> effects [alloc]
+  do
+    let total = bytesLength(head)
+    var headers: List<Header> = listNew()
+    var cursor = start
+    while cursor < total
+      let lineEnd = findCrlf(head, cursor)
+      if lineEnd < 0
+        return Err(HttpError::ProtocolError)
+      end
+      if lineEnd == cursor
+        return Ok(headers)
+      end
+      if listLength(headers) >= 128
+        return Err(HttpError::ProtocolError)
+      end
+      listPush(edit headers, try parseHeaderLine(bytesSlice(head, cursor, lineEnd)))
+      cursor = lineEnd + 2
+    end
+    return Err(HttpError::ProtocolError)
+  end
+
+  private function isHttp1Version(version: String) returns Bool
+  do
+    return stringEquals(version, "HTTP/1.1") or stringEquals(version, "HTTP/1.0")
+  end
+
+  function parseHttpRequestHead(head: Bytes) returns Result<ParsedRequestHead, HttpError> effects [alloc]
+  do
+    let lineEnd = findCrlf(head, 0)
+    if lineEnd <= 0
+      return Err(HttpError::ProtocolError)
+    end
+    let line = bytesSlice(head, 0, lineEnd)
+    let lineLen = bytesLength(line)
+    var firstSpace = -1
+    var secondSpace = -1
+    for index in 0..lineLen
+      let byteValue = bytesGet(line, index) as Int
+      if byteValue == 32
+        if firstSpace < 0
+          firstSpace = index
+        else if secondSpace < 0
+          secondSpace = index
+        else
+          return Err(HttpError::ProtocolError)
+        end
+      else if byteValue < 33 or byteValue > 126
+        return Err(HttpError::ProtocolError)
+      end
+    end
+    if firstSpace <= 0 or secondSpace <= firstSpace + 1 or secondSpace + 1 >= lineLen
+      return Err(HttpError::ProtocolError)
+    end
+    let method = bytesToString(bytesSlice(line, 0, firstSpace))
+    if not isValidHeaderName(method)
+      return Err(HttpError::ProtocolError)
+    end
+    let path = bytesToString(bytesSlice(line, firstSpace + 1, secondSpace))
+    if not isHttp1Version(bytesToString(bytesSlice(line, secondSpace + 1, lineLen)))
+      return Err(HttpError::ProtocolError)
+    end
+    let headers = try parseHeaderBlock(head, lineEnd + 2)
+    return Ok(ParsedRequestHead(method: method, path: path, headers: headers))
+  end
+
+  function parseHttpResponseHead(head: Bytes) returns Result<ParsedResponseHead, HttpError> effects [alloc]
+  do
+    let lineEnd = findCrlf(head, 0)
+    if lineEnd < 12
+      return Err(HttpError::ProtocolError)
+    end
+    let line = bytesSlice(head, 0, lineEnd)
+    let lineLen = bytesLength(line)
+    if not isHttp1Version(bytesToString(bytesSlice(line, 0, 8))) or bytesGet(line, 8) != 32 as UInt8
+      return Err(HttpError::ProtocolError)
+    end
+    let d0 = bytesGet(line, 9) as Int
+    let d1 = bytesGet(line, 10) as Int
+    let d2 = bytesGet(line, 11) as Int
+    if d0 < 48 or d0 > 57 or d1 < 48 or d1 > 57 or d2 < 48 or d2 > 57
+      return Err(HttpError::ProtocolError)
+    end
+    if lineLen > 12 and bytesGet(line, 12) != 32 as UInt8
+      return Err(HttpError::ProtocolError)
+    end
+    for index in 12..lineLen
+      let byteValue = bytesGet(line, index) as Int
+      if byteValue != 9 and (byteValue < 32 or byteValue == 127)
+        return Err(HttpError::ProtocolError)
+      end
+    end
+    let status = ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)) as Int32
+    let headers = try parseHeaderBlock(head, lineEnd + 2)
+    return Ok(ParsedResponseHead(status: status, headers: headers))
+  end
+
+  private function wrapTlsServer(r: Result<Int64, Int32>) returns Result<HttpServer, HttpError>
   do
     match r
       case Ok(h)
-        return Ok(HttpServer(handle: h))
+        return Ok(HttpServer(handle: h, isTls: true))
       case Err(code)
         return Err(httpError(code))
     end
   end
 
-  function serverBind(addr: String) returns Result<HttpServer, HttpError> effects [io, net]
+  function serverBind(addr: String) returns Result<HttpServer, HttpError> effects [alloc, concurrent, io, net]
   do
-    return wrapServer(spur_std_http_server_bind(addr))
+    let netAddr = try parseBindAddress(addr)
+    return match stdlib::net::tcpListen(netAddr)
+      case Ok(listener)
+        let stdlib::net::TcpListener(handle: h) = take listener
+        return Ok(HttpServer(handle: h as Int64, isTls: false))
+      case Err(problem)
+        Err(netErrorToHttp(problem, false))
+    end
   end
 
   function serverBindTls(config: TlsServerConfig) returns Result<HttpServer, HttpError> effects [io, net]
   do
-    return wrapServer(spur_std_http_server_bind_tls(config.address, config.certPem, config.keyPem, policyCode(config.policy)))
+    return wrapTlsServer(spur_std_http_server_bind_tls(config.address, config.certPem, config.keyPem, policyCode(config.policy)))
   end
 
-  function serverPort(edit server: HttpServer) returns Result<Int64, HttpError> effects [io, net]
+  function serverPort(edit server: HttpServer) returns Result<Int64, HttpError> effects [concurrent, io, net]
   do
-    return httpInt(spur_std_http_server_port(server.handle))
+    if server.isTls
+      return httpInt(spur_std_http_server_port(server.handle))
+    end
+    var listener = stdlib::net::TcpListener(handle: server.handle as Int)
+    let outcome = stdlib::net::tcpLocalPort(edit listener)
+    let stdlib::net::TcpListener(handle: _) = take listener
+    return match outcome
+      case Ok(port)
+        Ok(port as Int64)
+      case Err(problem)
+        Err(netErrorToHttp(problem, false))
+    end
   end
 
-  private function openExchange(ex: Int64) returns Result<HttpExchange, HttpError> effects [alloc, io, net]
+  private function sendErrorAndClose(isTls: Bool, connHandle: Int64, status: Int32) effects [alloc, concurrent, io, net]
   do
-    match spur_std_http_exchange_request(ex)
-      case Err(code)
-        spur_std_http_exchange_close(ex)
-        return Err(httpError(code))
-      case Ok(msg)
-        match readRequest(msg)
-          case Ok(r)
-            return Ok(HttpExchange(handle: ex, method: r.method, path: r.path, headers: r.headers, body: r.body, tls: r.tls))
-          case Err(e)
-            spur_std_http_exchange_close(ex)
-            return Err(e)
+    let emptyHeaders: List<Header> = listNew()
+    let wire = serializeHttpResponse(WireResponseSpec(status: status, headers: emptyHeaders, body: bytesNew(), sendBody: true))
+    if isTls
+      let _ = spur_std_http_respond(connHandle, 1, 30000, wire)
+      return
+    end
+    ignoreResult(tcpWriteRaw(connHandle, wire, 30000))
+    tcpCloseRaw(connHandle)
+  end
+
+  private function streamReadRequest(edit stream: HttpStream) returns Result<HttpRequest, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    let tls = if stream.isTls
+      try readTlsStreamInfo(stream.handle)
+    else
+      plainTlsInfo()
+    end
+    let headBytes = match try streamReadHead(edit stream)
+      case Some(head)
+        head
+      case None
+        return Err(HttpError::ProtocolError)
+    end
+    let parsed = try parseHttpRequestHead(headBytes)
+    let framing = try requestFraming(parsed.headers)
+    let body = try streamReadBody(edit stream, framing, 16777216)
+    return Ok(HttpRequest(method: parsed.method, path: parsed.path, headers: parsed.headers, body: body, tls: tls))
+  end
+
+  private function readAcceptedRequest(isTls: Bool, connHandle: Int64) returns Result<HttpExchange, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    var stream = newHttpStream(isTls, connHandle, 30000)
+    match streamReadRequest(edit stream)
+      case Ok(req)
+        return Ok(HttpExchange(
+          handle: connHandle,
+          isTls: isTls,
+          isHead: stringEquals(req.method, "HEAD"),
+          method: req.method,
+          path: req.path,
+          headers: req.headers,
+          body: req.body,
+          tls: req.tls,
+        ))
+      case Err(problem)
+        if problem == HttpError::BodyTooLarge
+          sendErrorAndClose(isTls, connHandle, 413)
+        else if problem == HttpError::ProtocolError
+          sendErrorAndClose(isTls, connHandle, 400)
+        else if isTls
+          let _ = spur_std_http_exchange_close(connHandle)
+        else
+          tcpCloseRaw(connHandle)
         end
+        return Err(problem)
     end
   end
 
   function serverAccept(edit server: HttpServer, timeoutMs: Int64) returns Result<HttpExchange, HttpError>
-    effects [alloc, io, net]
+    effects [alloc, concurrent, io, net]
   do
-    match spur_std_http_server_accept(server.handle, timeoutMs)
-      case Ok(ex)
-        return openExchange(ex)
-      case Err(code)
-        return Err(httpError(code))
+    if server.isTls
+      let connHandle = try httpInt(spur_std_http_server_accept(server.handle, timeoutMs))
+      return readAcceptedRequest(true, connHandle)
+    end
+    let waitMs = if timeoutMs <= 0
+      -1
+    else
+      timeoutMs as Int
+    end
+    var listener = stdlib::net::TcpListener(handle: server.handle as Int)
+    let accepted = stdlib::net::tcpAccept(edit listener, waitMs)
+    let stdlib::net::TcpListener(handle: _) = take listener
+    return match accepted
+      case Ok(stream)
+        let stdlib::net::TcpStream(handle: rawConn) = take stream
+        return readAcceptedRequest(false, rawConn as Int64)
+      case Err(problem)
+        Err(netErrorToHttp(problem, false))
     end
   end
 
-  function respond(take exchange: HttpExchange, reply: HttpReply) returns Result<Unit, HttpError> effects [alloc, io, net]
+  function respond(take exchange: HttpExchange, reply: HttpReply) returns Result<Unit, HttpError>
+    effects [alloc, concurrent, io, net]
   do
-    let HttpExchange(handle: h, method: m, path: p, headers: hs, body: b, tls: t) = take exchange
-    match headerList(reply.headers)
-      case Ok(list)
-        let code = spur_std_http_respond(h, reply.status as Int64, list, reply.body)
-        spur_std_http_headers_free(list)
-        return httpUnit(code)
-      case Err(e)
-        spur_std_http_exchange_close(h)
-        return Err(e)
+    let HttpExchange(handle: h, isTls, isHead, method: m, path: p, headers: hs, body: b, tls: t) = take exchange
+    if reply.status < 200 or reply.status > 599
+      if isTls
+        let _ = spur_std_http_exchange_close(h)
+      else
+        tcpCloseRaw(h)
+      end
+      return Err(HttpError::InvalidArg)
+    end
+    match validateUserHeaders(reply.headers)
+      case Err(problem)
+        if isTls
+          let _ = spur_std_http_exchange_close(h)
+        else
+          tcpCloseRaw(h)
+        end
+        return Err(problem)
+      case Ok(_)
+        let wire = serializeHttpResponse(WireResponseSpec(status: reply.status, headers: reply.headers, body: reply.body, sendBody: not isHead))
+        if isTls
+          return httpUnit(spur_std_http_respond(h, 1, 30000, wire))
+        end
+        let sent = tcpWriteRaw(h, wire, 30000)
+        tcpCloseRaw(h)
+        return sent
     end
   end
 
-  function exchangeClose(take ex: HttpExchange) returns Result<Unit, HttpError> effects [io, net]
+  function exchangeClose(take ex: HttpExchange) returns Result<Unit, HttpError> effects [concurrent, io, net]
   do
-    let HttpExchange(handle: h, method: m, path: p, headers: hs, body: b, tls: t) = take ex
-    return httpUnit(spur_std_http_exchange_close(h))
+    let HttpExchange(handle: h, isTls, isHead, method: m, path: p, headers: hs, body: b, tls: t) = take ex
+    if isTls
+      return httpUnit(spur_std_http_exchange_close(h))
+    end
+    tcpCloseRaw(h)
+    return Ok()
   end
 
-  function serverClose(take server: HttpServer) returns Result<Unit, HttpError> effects [io, net]
+  function serverClose(take server: HttpServer) returns Result<Unit, HttpError> effects [concurrent, io, net]
   do
-    let HttpServer(handle: h) = take server
-    return httpUnit(spur_std_http_server_close(h))
+    let HttpServer(handle: h, isTls) = take server
+    if isTls
+      return httpUnit(spur_std_http_server_close(h))
+    end
+    let listener = stdlib::net::TcpListener(handle: h as Int)
+    stdlib::net::tcpCloseListener(take listener)
+    return Ok()
   end
 end

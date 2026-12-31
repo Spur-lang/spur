@@ -1,0 +1,246 @@
+namespace runtime.spur.runtime_os_filesystem_tests
+  -- Targeted native unit tests for pure-SPUR OS filesystem, metadata, directory,
+  -- environment, and temporary directory primitives.
+
+  use runtime::spur::runtime_os_metadata
+
+  use runtime::spur::runtime_os_filesystem
+
+  use runtime::spur::runtime_os_directory
+
+  use runtime::spur::runtime_os_environment
+
+  use runtime::spur::runtime_os_temporary
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function fwrite(dataAddress: UInt64, elementSize: UInt64, count: UInt64, stream: UInt64) returns UInt64 effects [ffi]
+
+  extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_str_from_utf8(sourceAddress: UInt64, length: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_view_string(handle: Int64, viewSlot: UInt64) returns Bool effects [ffi]
+
+  private function toNullBuffer(text: String) returns UInt64 effects [ffi, hw]
+  do
+    let count = stringLength(text)
+    let address = calloc(1 as UInt64, (count + 1) as UInt64)
+    assert(address != 0 as UInt64)
+    for index in 0..count
+      let byteValue = stringByteAt(text, index) as UInt8
+      unsafe do
+        ptrWrite(wrappingAdd(address, index as UInt64), byteValue)
+      end
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(address, count as UInt64), 0 as UInt8)
+    end
+    return address
+  end
+
+  private function toStringHandle(text: String) returns Int64 effects [ffi, hw]
+  do
+    let count = stringLength(text)
+    let buffer = toNullBuffer(text)
+    let handle = spur_os_str_from_utf8(buffer, count as Int64)
+    free(buffer)
+    return handle
+  end
+
+  private function fromStringHandle(handle: Int64) returns String effects [alloc, ffi, hw]
+  do
+    assert(handle != 0 as Int64)
+    let view = calloc(1 as UInt64, 24 as UInt64)
+    assert(view != 0 as UInt64)
+    assert(spur_os_view_string(handle, view))
+    let dataAddress = unsafe do
+      ptrRead<UInt64>(view)
+    end
+    let byteLength = unsafe do
+      ptrRead<UInt64>(wrappingAdd(view, 8 as UInt64))
+    end
+    var output = bytesNew()
+    var index: UInt64 = 0 as UInt64
+    while index < byteLength
+      let byteValue = unsafe do
+        ptrRead<UInt8>(wrappingAdd(dataAddress, index))
+      end
+      bytesPush(edit output, byteValue)
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+    free(view)
+    return bytesToString(output)
+  end
+
+  private function writeBytesFile(path: String, payload: String) effects [ffi, hw]
+  do
+    let pathBuffer = toNullBuffer(path)
+    let modeBuffer = toNullBuffer("wb")
+    let stream = fopen(pathBuffer, modeBuffer)
+    free(pathBuffer)
+    free(modeBuffer)
+    assert(stream != 0 as UInt64)
+    let payloadBuffer = toNullBuffer(payload)
+    let payloadLength = stringLength(payload) as UInt64
+    let written = fwrite(payloadBuffer, 1 as UInt64, payloadLength, stream)
+    free(payloadBuffer)
+    assertEq(written, payloadLength)
+    assertEq(fclose(stream), 0 as Int32)
+  end
+
+  test "runtime_os filesystem metadata mkdir rename symlink readlink chmod fsync unlink rmdir" effects [alloc, ffi, hw]
+  do
+    let tempBaseHandle = osTemporaryDirectory()
+    let tempBase = fromStringHandle(tempBaseHandle)
+    assert(stringLength(tempBase) > 0)
+
+    let badPrefix = toStringHandle("bad/prefix")
+    assertEq(osMakeTemporaryDirectory(badPrefix), 0 as Int64)
+    assertEq(osFilesystemLastError(), 2 as Int64)
+
+    let rootHandle = osMakeTemporaryDirectory(toStringHandle("spur_os_fs_test"))
+    let rootPath = fromStringHandle(rootHandle)
+    assert(stringLength(rootPath) > stringLength(tempBase))
+    assertEq(osFilesystemStat(rootHandle, 0 as Int64), 2 as Int64)
+    assertEq(osFilesystemLastError(), 0 as Int64)
+
+    let nestedPath = rootPath + "/nested"
+    let nestedHandle = toStringHandle(nestedPath)
+    assertEq(osFilesystemMakeDirectory(nestedHandle, 493 as Int64), 0 as Int64)
+    assertEq(osFilesystemStat(nestedHandle, 0 as Int64), 2 as Int64)
+    assertEq(osFilesystemSyncPath(nestedHandle), 0 as Int64)
+
+    let firstFilePath = nestedPath + "/alpha.txt"
+    let secondFilePath = nestedPath + "/beta.txt"
+    let linkPath = nestedPath + "/beta_link"
+    writeBytesFile(firstFilePath, "hello-spur-fs")
+
+    let firstHandle = toStringHandle(firstFilePath)
+    let secondHandle = toStringHandle(secondFilePath)
+    let linkHandle = toStringHandle(linkPath)
+    assertEq(osFilesystemStat(firstHandle, 0 as Int64), 1 as Int64)
+    assertEq(osFilesystemStat(firstHandle, 1 as Int64), 13 as Int64)
+    assert(osFilesystemStat(firstHandle, 3 as Int64) > 1000000000 as Int64)
+    assertEq(osFilesystemChmod(firstHandle, 384 as Int64), 0 as Int64)
+    assertEq(osFilesystemStat(firstHandle, 2 as Int64) & 511 as Int64, 384 as Int64)
+    assertEq(osFilesystemChmod(firstHandle, 420 as Int64), 0 as Int64)
+    assertEq(osFilesystemSyncPath(firstHandle), 0 as Int64)
+    assertEq(osFilesystemSyncDescriptor(-1 as Int64), 1 as Int64)
+
+    assertEq(osFilesystemRename(firstHandle, secondHandle), 0 as Int64)
+    assertEq(osFilesystemStat(firstHandle, 0 as Int64), -1 as Int64)
+    assertEq(osFilesystemLastError(), 4 as Int64)
+    assertEq(osFilesystemStat(secondHandle, 0 as Int64), 1 as Int64)
+    assertEq(osFilesystemStat(secondHandle, 1 as Int64), 13 as Int64)
+
+    assertEq(osFilesystemSymlink(secondHandle, linkHandle), 0 as Int64)
+    assertEq(osFilesystemLstat(linkHandle, 0 as Int64), 3 as Int64)
+    assertEq(osFilesystemStat(linkHandle, 0 as Int64), 1 as Int64)
+    let targetHandle = osFilesystemReadlink(linkHandle)
+    assertEq(fromStringHandle(targetHandle), secondFilePath)
+
+    assertEq(osFilesystemUnlink(linkHandle), 0 as Int64)
+    assertEq(osFilesystemUnlink(secondHandle), 0 as Int64)
+    assertEq(osFilesystemRemoveDirectory(nestedHandle), 0 as Int64)
+    assertEq(osFilesystemRemoveDirectory(rootHandle), 0 as Int64)
+    assertEq(osFilesystemStat(rootHandle, 0 as Int64), -1 as Int64)
+    assertEq(osFilesystemLastError(), 4 as Int64)
+  end
+
+  test "runtime_os directory iteration skips dots and reports EOF cleanly" effects [alloc, ffi, hw]
+  do
+    let rootHandle = osMakeTemporaryDirectory(toStringHandle("spur_os_dir_test"))
+    let rootPath = fromStringHandle(rootHandle)
+    let fileOne = rootPath + "/one.txt"
+    let fileTwo = rootPath + "/two.txt"
+    let subFolder = rootPath + "/child"
+    writeBytesFile(fileOne, "1")
+    writeBytesFile(fileTwo, "22")
+    assertEq(osFilesystemMakeDirectory(toStringHandle(subFolder), 493 as Int64), 0 as Int64)
+
+    let iteratorHandle = osDirectoryOpen(rootHandle)
+    assert(iteratorHandle != 0 as Int64)
+    var sawOne = false
+    var sawTwo = false
+    var sawChild = false
+    var entryCount = 0
+    while true
+      let nameHandle = osDirectoryRead(iteratorHandle)
+      if nameHandle == 0 as Int64
+        assertEq(osFilesystemLastError(), 0 as Int64)
+        break
+      end
+      let name = fromStringHandle(nameHandle)
+      assert(name != "." and name != "..")
+      if name == "one.txt"
+        sawOne = true
+      else if name == "two.txt"
+        sawTwo = true
+      else if name == "child"
+        sawChild = true
+      end
+      entryCount = entryCount + 1
+    end
+    assertEq(entryCount, 3)
+    assert(sawOne and sawTwo and sawChild)
+    assertEq(osDirectoryClose(iteratorHandle), 0 as Int64)
+    assertEq(osDirectoryClose(0 as Int64), 1 as Int64)
+    assertEq(osDirectoryRead(0 as Int64), 0 as Int64)
+    assertEq(osFilesystemLastError(), 1 as Int64)
+
+    assertEq(osFilesystemUnlink(toStringHandle(fileOne)), 0 as Int64)
+    assertEq(osFilesystemUnlink(toStringHandle(fileTwo)), 0 as Int64)
+    assertEq(osFilesystemRemoveDirectory(toStringHandle(subFolder)), 0 as Int64)
+    assertEq(osFilesystemRemoveDirectory(rootHandle), 0 as Int64)
+  end
+
+  test "runtime_os environment get set unset cwd chdir and stdout write" effects [alloc, ffi, hw]
+  do
+    let keyHandle = toStringHandle("SPUR_PURE_OS_ENV_TEST_KEY")
+    let valueHandle = toStringHandle("pure_spur_value")
+    let emptyHandle = toStringHandle("")
+    let invalidKeyHandle = toStringHandle("BAD=KEY")
+
+    assertEq(osEnvironmentUnset(keyHandle), 0 as Int64)
+    assertEq(osEnvironmentGet(keyHandle), 0 as Int64)
+    assertEq(osFilesystemLastError(), 4 as Int64)
+
+    assertEq(osEnvironmentSet(keyHandle, valueHandle), 0 as Int64)
+    let fetchedHandle = osEnvironmentGet(keyHandle)
+    assertEq(fromStringHandle(fetchedHandle), "pure_spur_value")
+    assertEq(osFilesystemLastError(), 0 as Int64)
+
+    assertEq(osEnvironmentSet(keyHandle, emptyHandle), 0 as Int64)
+    let emptyFetched = osEnvironmentGet(keyHandle)
+    assert(emptyFetched != 0 as Int64)
+    assertEq(fromStringHandle(emptyFetched), "")
+
+    assertEq(osEnvironmentUnset(keyHandle), 0 as Int64)
+    assertEq(osEnvironmentGet(keyHandle), 0 as Int64)
+    assertEq(osFilesystemLastError(), 4 as Int64)
+
+    assertEq(osEnvironmentSet(invalidKeyHandle, valueHandle), 2 as Int64)
+    assertEq(osEnvironmentGet(invalidKeyHandle), 0 as Int64)
+    assertEq(osFilesystemLastError(), 2 as Int64)
+
+    let originalCwdHandle = osEnvironmentGetCwd()
+    let originalCwd = fromStringHandle(originalCwdHandle)
+    assert(stringLength(originalCwd) > 0)
+
+    let sandboxHandle = osMakeTemporaryDirectory(toStringHandle("spur_os_cwd_test"))
+    assertEq(osEnvironmentChdir(sandboxHandle), 0 as Int64)
+    let movedCwd = fromStringHandle(osEnvironmentGetCwd())
+    assert(stringLength(movedCwd) > 0 and movedCwd != originalCwd)
+
+    assertEq(osEnvironmentChdir(originalCwdHandle), 0 as Int64)
+    assertEq(fromStringHandle(osEnvironmentGetCwd()), originalCwd)
+    assertEq(osFilesystemRemoveDirectory(sandboxHandle), 0 as Int64)
+
+    assertEq(osEnvironmentStdoutWrite(emptyHandle), 0 as Int64)
+  end
+end

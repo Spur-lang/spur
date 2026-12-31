@@ -1,133 +1,145 @@
 # SPUR Backend Capability Matrix (`BACKEND_MATRIX.md`)
 
-> **Audit Policy (`0.x` Stage 1 WIP):** Every cell below is audited directly against live `spur` source (`backends/caps.spur`, `backends/llvm/`, `backends/vm/`, `backends/wasm/`, `backends/text/`, `backends/hosts/`, `backends/devices/`, `backends/formal/`, `shell/emit_targets.spur`) and executable parity conformance suites (`tests/parity/conformance/`). Zero extrapolation or roadmap speculation: anything not implemented end-to-end in the live emitter is marked `Partial`, `Simulated / Driver FFI`, or `Explicit Diagnostic / Unsupported`.
-
----
+> **Audit Policy (`0.x` Stage 1):** Every cell below is verified directly against live `spur` source ([`backends/caps.spur`](../backends/caps.spur), [`shell/target_registry.spur`](../shell/target_registry.spur), [`types/targets.spur`](../types/targets.spur), [`shell/emit_targets.spur`](../shell/emit_targets.spur), [`shell/emit_parity.spur`](../shell/emit_parity.spur), and the live emitters in `backends/` and `prove/`). Zero roadmap speculation: anything partial, simulated, or opt-in is marked explicitly, and anything unimplemented fails closed with a diagnostic.
+>
+> **Companion docs:** [`AUDIT_GUIDE.md`](AUDIT_GUIDE.md) · [`backends/BACKENDS_MODEL.md`](../backends/BACKENDS_MODEL.md) · [`prove/VERIFICATION_MODEL.md`](../prove/VERIFICATION_MODEL.md) · [`spec/PROVER_GUIDE.md`](spec/PROVER_GUIDE.md) · [`spec/MIR_ABI.md`](spec/MIR_ABI.md)
 
 ## Legend
 
 | Status | Meaning |
-|---|---|
-| **Full** | Implemented end-to-end in the live backend with unit/parity test coverage |
-| **Partial** | Implemented for a specific documented subset; unsupported subcases emit an explicit diagnostic (see §2) |
-| **Simulated / Driver FFI** | Executed via deterministic VM simulator (`gpu_vm.spur` / `sim_faults.spur`), host driver FFI (`stdlib/gpu/`), or async JSPI host bridge (`backends/wasm/async_fibers.spur`) |
-| **Unsupported** | **Explicit Diagnostic / Unsupported** — rejected cleanly at check or emit time (never silently miscompiled) |
+| --- | --- |
+| **Full** | Implemented end-to-end in the live backend with unit/parity test coverage. |
+| **Partial** | Works for a documented subset; unsupported subcases emit an explicit diagnostic (never silently miscompiled). |
+| **Simulated / Host Bridge** | Runs via deterministic VM simulator (`backends/vm/`) or external JSPI / driver host bridge rather than native runtime primitives. |
+| **Unsupported** | Rejected cleanly at check, lower, or emit time (`unsupportedFeatureDiagnostic` or target validator). |
 
 ---
 
-## 1. Audited Capability Matrix (All 19 Targets)
+## 1. Kept Target Inventory & Retired Targets
 
-### 1.1 CPU / Host Targets
-| Backend | `CoW` | `Map<String>` | `Set` | `Queue` | `Pool` | `Own` | `Shared` | `Fibers / Channels` | `Checked Arith` | `Contracts` | `GPU Stages` | `DWARF -g` |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **LLVM Native** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Simulated / Driver FFI** | **Full** |
-| **VM** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Full** | **Simulated / Driver FFI** | **Full** | **Full** | **Simulated / Driver FFI** | **Partial** |
-| **C11 (Hosted)** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-| **Rust** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-| **Swift** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-| **Kotlin** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-| **JavaScript** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
+Live `spur` defines **11 `TargetId` values** in [`backends/caps.spur`](../backends/caps.spur) and **22 CLI descriptors** (targets, aliases, formal emitters, and build bundles) in [`shell/target_registry.spur`](../shell/target_registry.spur):
 
-### 1.2 Web / Edge / Type Declaration Targets
-| Backend | `CoW` | `Map<String>` | `Set` | `Queue` | `Pool` | `Own` | `Shared` | `Fibers / Channels` | `Checked Arith` | `Contracts` | `GPU Stages` | `DWARF -g` |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **WebAssembly (WASM)** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Simulated / Driver FFI** | **Full** | **Full** | **Simulated / Driver FFI** | **Unsupported** |
-| **WASI P2 + WIT** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-| **TypeScript `.d.ts` / `.d.mts`** | **Partial** | **Full** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
+| Tier | Kept Targets (`TargetId` / CLI names) | Primary Source |
+| --- | --- | --- |
+| **Tier 1 — Full-Featured** | Native LLVM (`llvm`, `native`, plus bare-metal presets `cortex-m4`, `riscv32`, `riscv64` & custom triples); MIR Bytecode VM (`vm`) | `backends/llvm/`, `runtime/spur/`, `backends/vm/` |
+| **Tier 2 — Portable / Embedded** | WebAssembly (`wasm`, core `wasi`, TypeScript decls `ts-dts`/`dts`); Freestanding C11 (`c`/`c11`, `c-header`, `embedded`, opt-in `--heap`) | `backends/wasm/`, `backends/text/c11*.spur` |
+| **Tier 3 — GPU Shaders** | SPIR-V 1.6 (`spirv`), WGSL (`wgsl`), Apple MSL 3.1 (`msl`), WebGL2 ESSL 3.00 (`glsl`) | `backends/devices/` |
+| **Tier 4 — Formal Verification** | Tier 0 symbolic, Z3 / Bitwuzla / Cross SMT (`smt`/`smt2`), Lean 4 (`lean`), Quint (`quint`) | `prove/`, `backends/formal/` |
+| **Build Bundles (`RouteBundle`)** | `web` (`dist/`), `ios` (`dist-ios/`), `android` (`dist-android/`) — `spur build --target` packaging only, not separate IR backends | `shell/bundle_build.spur` |
 
-### 1.3 Embedded Bare-Metal & PLC Targets
-| Backend | `CoW` | `Map<String>` | `Set` | `Queue` | `Pool` | `Own` | `Shared` | `Fibers / Channels` | `Checked Arith` | `Contracts` | `GPU Stages` | `DWARF -g` |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **Embedded Bare-Metal** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Partial** |
-| **Structured Text (PLC)** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Unsupported** | **Unsupported** |
-
-### 1.4 GPU Targets (5 Hardware GPU Backends + GLSL; Deterministic GPU-VM in §2.2)
-| Backend | `CoW` | `Map<String>` | `Set` | `Queue` | `Pool` | `Own` | `Shared` | `Fibers / Channels` | `Checked Arith` | `Contracts` | `GPU Stages` | `DWARF -g` |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **WGSL** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Full** | **Unsupported** |
-| **GLSL** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Full** | **Full** | **Full** | **Unsupported** |
-| **SPIR-V 1.6** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Full** | **Full** | **Unsupported** |
-| **Apple MSL 3.1** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Full** | **Full** | **Unsupported** |
-| **HLSL DX12 (SM 6.6)** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Full** | **Full** | **Unsupported** |
-| **CUDA C (`sm_80+`)** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Partial** | **Full** | **Partial** *(compute + WMMA)* | **Unsupported** |
-
-### 1.5 Formal Verification Targets (Target #19 Group: SMT-LIB2, Lean 4, Quint)
-| Backend | Scope | CLI |
-|---|---|---|
-| **Formal (`smt`/`smt2`, `lean`, `quint`)** | Pure `FIR` specifications, refinement/contract proof obligations, and `--mbt` Quint state machines; see [`spec/PROVER_GUIDE.md`](./spec/PROVER_GUIDE.md) | `spur emit smt\|lean\|quint [--mbt]`, `spur prove [--solver tier0\|auto\|z3\|lean]` |
+> [!IMPORTANT]
+> **Retired / Deleted Targets (Not in `spur`):** `rust`, `swift`, `kotlin`, `js` (`javascript`), `st` (IEC 61131-3 PLC), `hlsl`, `cuda`, `wit`, and WASI Preview 2 `component` have been removed from Stage 1 `spur` (there is no `backends/hosts/` directory). `wasi` remains as core WASM binary emission only, without WIT or Component Model lifting.
 
 ---
 
-## 2. Per-Backend Audit Notes & Exact Source Boundaries
+## 2. Tier 1 — Full-Featured Execution Backends
 
-### CPU / Host Targets (`LLVM Native`, `VM`, `C11`, `Rust`, `Swift`, `Kotlin`, `JavaScript`)
-1. **LLVM Native (`backends/llvm/` + `runtime/spur/`):**
-   - **CLI:** `spur build`, `spur run`, `spur test --native`, `spur emit llvm` (`target(native)`).
-   - **Full support:** O(1) CoW + destructive `match` (`#37`), `Map<String, V>`/`Set<String>` (`runtime_collections_map.spur`), `listPop`, `listTruncate`, IEEE-754 float bit casts, `$"..."` string interpolation, `Set`, `Queue`, `Pool`, `Own<T>` (incl. D6 nesting), `Shared<T>`, `Secret<T>` trap-path volatile `memset` (`ownership.spur`), stackful M:N fibers + kqueue/epoll/IOCP reactor (POSIX + Win64 `switchStack`), LLVM inline container headers (`inline_headers.spur`), and DWARF `-g`/`--debug` (`debug_metadata.spur` / `debug_bundle.spur` with parameter types, clean variable names, statement locations, `uwtable`, `spur_runtime_record_trap_site`, and `dsymutil` on macOS).
-   - **GPU Stages (`Simulated / Driver FFI`):** Host code dispatches shaders via `stdlib/gpu/{ffi_wgpu,vulkan,metal,cuda}/` FFI drivers and the pure-SPUR graphics/media stack: unified 1-draw-call 2D (`stdlib/gfx/draw2d*.spur`, PNG codec, TrueType SDF font atlas, fixed timestep) and 3D PBR (`stdlib/gfx/draw3d*.spur`, GLB v2 loader, directional shadow maps, Cook-Torrance PBR, adaptive `GfxQualityGovernor`, 2D HUD overlay), unified live presentation (`GfxLiveWindow` in `stdlib/gfx/window*.spur`, Apple Silicon `CAMetalLayer`, Vulkan 1.3 swapchain in `stdlib/platform/vulkan_present*.spur`), real Dawn WebGPU 2D/3D (`stdlib/gfx/draw{2d,3d}_webgpu*.spur`), and Metal 3 / Vulkan 1.3 GPU compute frustum culling + hardware `drawIndexedIndirect` (`stdlib/gfx/cull_gpu*.spur`, `stdlib/platform/{metal,vulkan}_indirect*.spur`) across Apple Metal 3 (macOS/iOS), Vulkan 1.3 (Linux/Windows/Android + Lavapipe), Dawn/Browser WebGPU, and Tier-3 pure-SPUR CPU fallback, alongside pure-SPUR WAV/Audio output (`stdlib/audio/{wav,output*.spur}`) and mobile surface handoff (`stdlib/platform/mobile_surfaces.spur`, `packages/spur-mobile/`).
-2. **VM (`backends/vm/`):**
-   - **CLI:** `spur test --vm`, `spur run`, `spur repl`, `spur test --simulate --seed N`.
-   - **Full support:** Value-isolated CoW across `List`/`Map`/`Set`/`Queue`/`Bytes`/`Own` (incl. `Map<String>`/`Set<String>`, `listPop`, `listTruncate`, float bit casts, `$"..."` formatting, & D6 nesting), `Pool` (`pool_ops.spur`), `Shared` (`shared_ops.spur`), linear `Memory<item>` permission sanitizer (`memory_heap.spur`), exact `TrapCode` 1..6 (`TrapReturnFault`).
-   - **Fibers / Channels (`Simulated / Driver FFI`):** Deterministic cooperative scheduler (`scheduler.spur`, `fibers.spur`, `channels.spur`) with virtual clock, deadlock detection, and VOPR fault-injectable `net`/`io` chaos simulation (`sim_faults.spur`). Real OS sockets are not executed on the VM.
-   - **GPU Stages (`Simulated / Driver FFI`):** `backends/vm/gpu_vm.spur` runs `gpu compute` shaders deterministically on CPU with workgroups, barriers, and bounds checks (vertex/fragment rasterization is not simulated).
-   - **DWARF -g (`Partial`):** Carries diagnostic `TrapSite` source locations and VM traces directly without generating DWARF binaries.
-3. **C11 (`backends/text/c11*.spur`):**
-   - **CLI:** `spur emit c` / `spur emit c11` (`target(c)`), `spur emit c-header`.
-   - **Full:** `Map<String, V>` (`spur_runtime_map_new_str`), `listPop`, `listTruncate`, IEEE-754 float bit casts, and `$"..."` string formatting (live conformance-verified).
-   - **CoW (`Partial`):** O(1) CoW (`spur_cow_list`, `spur_cow_map`, `spur_cow_bytes`, `c11_cow_tests.spur`) for `List`, scalar & string-keyed `Map`, and `Bytes`.
-   - **Unsupported:** `c11_runtime.spur::supportedRuntime` explicitly refuses `Set`, `Queue`, `Pool`, `Shared`, fibers/channels, GPU stages, and `-g`. (`Secret<T>` uses `ScrubStackOnly`; `TrapOutFlag` propagates traps.)
-4. **Rust (`backends/text/rust*.spur`):**
-   - **CLI:** `spur emit rust` (`target(rust)`).
-   - **Full:** `Map<String, V>` (`spur_runtime_map_new_str`), `listPop`, `listTruncate`, IEEE-754 float bit casts, and `$"..."` string formatting (live conformance-verified).
-   - **CoW (`Partial`):** O(1) CoW via `RefCell<Rc<...>>` + `Rc::make_mut` (`SpurList`, `SpurMap`, `SpurBytes`, `rust_cow_tests.spur`).
-   - **Unsupported:** `rust_runtime.spur` dispatches `list_new`/`map_new`/`map_new_str`/`bytes_new` and `SpurOwn<T>`; `Set`, `Queue`, `Pool`, `Shared`, fibers/channels, GPU stages, and `-g` emit explicit diagnostics. (`TrapHardware` panics `spur: <message>`.)
-5. **JavaScript, Swift & Kotlin (`backends/hosts/`):**
-   - **CLI:** `spur emit js` (`javascript`) `[--dts]` (writes companion `.d.mts` beside `.mjs` ESM outputs and `.d.ts` beside `.js` outputs), `spur emit swift`, `spur emit kotlin` (`target(js|swift|kotlin)`).
-   - **Full:** `Map<String, V>` (`spur_runtime_map_new_str`), `listPop`, `listTruncate`, IEEE-754 float bit casts (preserving Float32 sNaN bits on JS), and `$"..."` string formatting (all live conformance-verified).
-   - **CoW (`Partial`):** O(1) CoW via `SpurList`/`SpurMap`/`SpurBytes` `clone()`/`spurCopy()` (`hosts_cow_tests.spur`) for `List`, scalar & string-keyed `Map`, `Bytes`, and nested records.
-   - **Extended Collections (`Unsupported`):** `hosts/runtime_calls.spur::runtimeText` explicitly rejects `Set`, `Queue`, `Pool`, `Shared`, and fiber/channel runtime calls.
-   - **Own:** `Full` in Swift (`SpurOwn<T>` reference box); `Partial` in JS and Kotlin (managed references with `own_clone`/`own_make_unique` forwarded).
-   - **Notes:** No `Int128`/`UInt128` on Swift or Kotlin (`hosts/types.spur`, diagnosed via target-named unsupported feature diagnostics); `TrapHardware` raises host exceptions/traps.
+| Backend | `CoW` & Containers | `Own` / `Shared` | `Fibers` / `Channels` | `Checked Arith` & `Contracts` | `Secret<T>` Scrub | `GPU Stages` | `DWARF -g` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **LLVM Native (Hosted)** | **Full** (`List`, `Map`, `Set`, `Queue`, `Pool`, `Bytes`, `Decimal`) | **Full** / **Full** | **Full** (M:N stackful) | **Full** (+ `--elide-proved`) | **Full** (`ScrubFull`) | **Simulated / Host Bridge** (FFI drivers) | **Full** |
+| **LLVM Bare-Metal (`--no-runtime`)** | **Unsupported** (zero heap) | **Unsupported** | **Unsupported** | **Full** (`@llvm.trap()`) | **Full** (stack volatile) | **Unsupported** | **Partial** |
+| **MIR Bytecode VM (`vm`)** | **Full** (`List`, `Map`, `Set`, `Queue`, `Pool`, `Bytes`, `Decimal`) | **Full** / **Full** | **Simulated / Host Bridge** (deterministic) | **Full** (`TrapCode` 1..6) | **Partial** (`ScrubBestEffort`) | **Simulated / Host Bridge** (`compute` only) | **Partial** (source traces) |
 
-### Web / Edge / Type Declaration Targets (`WASM`, `WASI P2 + WIT`, `TypeScript .d.ts / .d.mts`)
-6. **WebAssembly (`backends/wasm/`):**
-   - **CLI:** `spur build --target wasm [--dts]` (writes `.wasm` + ESM loader `.wasm.mjs` exporting `instantiateSpur`, plus matching `.wasm.d.mts` with `--dts`), `spur emit wasm [--dts]` (writes `.wasm` + standalone `.wasm.d.ts` with `--dts`), `spur build --target web` (writes browser bundle with `spur_web_runtime.mjs` exporting `bootSpurWebApp` + matching `spur_web_runtime.d.mts`) (`target(wasm)`).
-   - **Full:** `Map<String, V>` (`spur_runtime_map_new_str`), `listPop`, `listTruncate`, IEEE-754 float bit casts, and `$"..."` string interpolation (all live conformance-verified).
-   - **CoW (`Partial`):** O(1) CoW isolation (`list_cow`/`map_cow`) for `List`, `Map<scalar>`, `Map<String>`, `Bytes`, and nested records (`wasm_cow_tests.spur`).
-   - **Extended Collections (`Unsupported` for `Set`/`Queue`/`Pool`/`Shared`):** `runtime_symbols.spur` & `emit_calls.spur` reject `Set`/`Queue`/`Pool`/`Shared` with `KindUnsupported`.
-   - **Own (`Partial`):** `emit_expr.spur` forwards `Own` handles as linear-memory values; nested `Own<T>` drop-hook tables are Native/VM-only.
-   - **Fibers / GPU (`Simulated / Driver FFI`):** `async_fibers.spur` + `emit_async.spur` lower `scope`/`spawn`/`select`/channels to `spur_fiber_run` + an async JSPI host bridge script (`asyncRuntimeHelperScript`), pairing with `spur-web` (`spur_web_runtime.mjs` exporting `bootSpurWebApp` + auto-emitted `spur_web_runtime.d.mts`, plus `audio_host.mjs` / `stdlib/platform/web_audio.spur` and `stdlib/gfx/draw{2d,3d}_webgpu*.spur` / `stdlib/platform/web_gpu*.spur`) for real Browser & Dawn WebGPU 2D/3D graphics and WebAudio.
-7. **WASI Preview 2 + WIT (`backends/wasm/wasi_p2.spur`, `backends/wasm/wit_emit.spur`):**
-   - **CLI:** `spur emit wit`, `spur emit wasi`, `spur build --target wasi` (writes standalone WASI CLI core `.wasm`), `spur build --target component` (writes core `.wasm` + companion `.wit`) (`target(wasi)`).
-   - **Scope:** WASI CLI (`--target wasi`) supports full SPUR programs (excluding `concurrent`/`hw`/unsupported collections), emitting a zero-JS-glue core `.wasm` importing `wasi_snapshot_preview1::fd_write` / `proc_exit` and exporting `memory`, `cabi_realloc`, module functions, and `_start` runnable directly under `wasmtime run`. WASI Preview 2 component exports (`--target component`) omit `_start`, emit Canonical ABI scalar adapters alongside a companion `.wit` interface (`package spur:<name>@0.1.0;` with reserved WIT package/world identifiers escaped), and support scalar Canonical ABI signatures (cleanly rejecting non-scalar composite `record`/`choice`/`String`/`List`/`Map` component exports until linear-memory lifting/lowering lands); compose into a WASI Preview 2 binary component via `wasm-tools component embed app.wit app.wasm -o embedded.wasm && wasm-tools component new embedded.wasm -o app.component.wasm`. Standalone `spur emit wit` emits full WIT type declarations (`record`, `enum`, `variant`, `option`, `result`, `list`). Validated by `wasm-tools` and `wasmtime`.
-   - **Unsupported:** Explicitly rejects `effects [concurrent]` (JSPI fibers), `effects [hw]`, non-scalar composite/string exports in `--target component` mode, `Int128`/`UInt128` in WIT, and public `Secret<T>` exports.
-8. **TypeScript `.d.ts` / `.d.mts` (`backends/hosts/ts_dts.spur`, `backends/wasm/wasm_dts.spur`):**
-   - **CLI:** `spur emit ts-dts` / `spur emit dts` (standalone `.d.ts`), `spur emit js --dts` (companion `.d.mts` for `.mjs` ESM outputs, `.d.ts` for `.js`), `spur emit wasm --dts` (standalone `.wasm.d.ts`), `spur build --target wasm --dts` (companion `.wasm.d.mts` matching `.wasm.mjs`), and auto-emitted `spur_web_runtime.d.mts` in `spur build --target web` (`target(ts-dts)`).
-   - **Scope:** Exact runtime-matched strict TypeScript declarations (`bigint` for SPUR integers, `number` for `Float32`/`Float64`, `$case` discriminated unions for `choice`, `SpurRef<T>` for `edit` parameters, `SpurList`/`SpurMap`/`SpurBytes`/`SpurDecimal` runtime types). Loader exports match each emitted runtime surface: `instantiateSpur(wasmBytes: Uint8Array | ArrayBuffer, ...)` for `build --target wasm` (`.wasm.mjs` / `.wasm.d.mts`), and `bootSpurWebApp(wasmSource: Uint8Array | ArrayBuffer | string | URL, ...)`, `createSpurWebHost`, plus all re-exported `spur-web` helpers for `build --target web` (`spur_web_runtime.mjs` / `spur_web_runtime.d.mts`). Explicitly rejects public `Secret<T>` exports. Validated with `tsc --noEmit --strict`.
+### Tier 1 Audit Notes
 
-### Embedded Bare-Metal & PLC Targets (`Embedded`, `Structured Text`)
-9. **Embedded Bare-Metal (`backends/text/c11_embedded.spur`, `backends/llvm/embedded_targets.spur`):**
-   - **CLI:** `spur emit c11 --freestanding [--header] [--fault=abort|flag] [--abi=native|c]`, `spur emit c-header`, `spur emit llvm --target=cortex-m4|riscv32|riscv64`, `spur build --target=cortex-m4|riscv32|riscv64 --no-runtime` (`target(embedded)`).
-   - **Scope:** Zero-heap, zero-libc bare-metal codegen permitting `effects none` and `effects [hw]` only (`8 KiB` stack budget, `ScrubStackOnly`, `TrapOutFlag`). Freestanding C11 emits only `<stdbool.h>`, `<stddef.h>`, `<stdint.h>`, weak `spur_embedded_trap` (`--fault=abort`) or ISR-safe non-halting `spur_last_fault`/`spur_clear_fault`/`*_checked` (`--fault=flag`), plus C/C++20-compatible `.h` headers (`--header`, `--abi=c`). Explicit `export "..."` symbol names are preserved verbatim in emitted freestanding C11 sources and `.h` headers (while `--abi=c` additionally emits unmangled C-ABI wrappers for unique public functions). LLVM bare-metal presets configure exact triples, data layouts, and CPU features for Cortex-M4 (`thumbv7em-none-eabihf`), RISC-V 32 (`riscv32-unknown-none-elf`), and RISC-V 64 (`riscv64-unknown-none-elf`) with zero OS/libc/runtime undefined symbols.
-   - **Unsupported:** Explicitly rejects `alloc`, `io`, `net`, `concurrent`, `ffi`, heap containers, and runtime calls.
-10. **Structured Text (`backends/devices/structured_text.spur`, `st_*.spur`):**
-    - **CLI:** `spur emit st` (`target(st)`).
-    - **Scope:** Zero-heap IEC 61131-3 PLC emitter allowing `effects [hw]` (plus `BoardManifest` located I/O declarations via `emitStructuredTextWithBoard`), `Float64`, `64 KiB` stack, and `VAR_IN_OUT` `SPUR_FAULT` / `SPUR_FAULT_CODE` propagation for checked arithmetic and contracts. Explicitly rejects heap containers, `Int128`, payload-carrying `choice`, fibers, GPU stages, and `Secret<T>`.
+1. **Native LLVM — Hosted (`backends/llvm/` + pure-SPUR `runtime/spur/`):**
+   - **Platforms & CLI:** macOS, Linux, Windows, and arbitrary validated 3-/4-part LLVM target triples (`spur build`, `spur run`, `spur test --native`, `spur emit llvm`).
+   - **Full language semantics:** O(1) CoW across `List`, scalar & `String` `Map`/`Set`, `Queue`, `Pool`, `Bytes`, `Decimal`; `Own<T>` (including nested drop hooks); `Shared<T>`; linear `Memory<item>`; stackful M:N fibers with kqueue/epoll/IOCP reactor; `Secret<T>` compile-time flow isolation plus volatile `memset` on normal, overwrite, and trap paths (`backends/llvm/ownership.spur`); DWARF `-g`/`--debug` (`debug_metadata.spur`, `debug_bundle.spur`).
+   - **GPU note:** Host executables dispatch GPU shaders externally through FFI / graphics packages (e.g., `spur-gfx`); LLVM does not compile `@gpu` kernels into CPU code directly.
+2. **Native LLVM — Bare-Metal (`backends/llvm/embedded_targets.spur`, `embedded_stack.spur`):**
+   - **CLI & presets:** `spur build --target=cortex-m4|riscv32|riscv64 --no-runtime` (auto-enables `--freestanding` and `--no-runtime`), `spur build --no-runtime`, `spur emit llvm --target=cortex-m4|riscv32|riscv64`. Presets configure `thumbv7em-none-eabihf`, `riscv32-unknown-none-elf`, and `riscv64-unknown-none-elf`.
+   - **Hard boundaries:** Permits `effects none` and `effects [hw]` only; rejects `alloc`, `io`, `log`, `net`, `ffi`, `concurrent`, all heap types/containers, recursion, and call chains exceeding the **8 KiB** static stack budget. Traps lower directly to `@llvm.trap()` with **zero** undefined `spur_runtime_*` symbols.
+3. **MIR Bytecode VM (`backends/vm/`):**
+   - **CLI:** `spur run`, `spur test --vm`, `spur repl`, `spur test --simulate [--seed N]`, `--replay TRACE`.
+   - **Full MVS/CoW semantics:** Value-isolated CoW across all containers, `Own<T>`, `Shared<T>`, `Memory<item>` permission sanitizer (`memory_heap.spur`), exact `TrapCode` 1..6 (`TrapReturnFault`).
+   - **Honest limitations:**
+     - **Fibers & I/O are simulated:** `scheduler.spur` / `fibers.spur` / `channels.spur` / `sim_faults.spur` run a deterministic single-threaded cooperative scheduler with virtual clock and chaos fault injection — **not** real OS threads or OS sockets.
+     - **GPU is compute-only simulation:** `gpu_vm.spur` deterministically interprets `gpu compute` shaders with workgroups, barriers, and bounds checks; vertex and fragment rasterization are **not** simulated.
+     - **Debug & secrets:** Carries source `TrapSite` diagnostics without emitting DWARF binaries; `Secret<T>` physical scrubbing is `ScrubBestEffort` (compile-time flow isolation still holds).
 
-### Verified Zero-Heap GPU Targets (5 Hardware GPU Backends: `Apple MSL 3.1`, `SPIR-V 1.6`, `WGSL`, `HLSL DX12`, `CUDA C` — plus `GLSL`; Deterministic `GPU-VM` in §2.2)
-11. **WGSL (`backends/devices/wgsl*.spur`) & GLSL (`backends/devices/glsl*.spur`):**
-    - **CLI:** `spur emit wgsl` (`target(wgsl)`), `spur emit glsl` (`target(glsl)`).
-    - **Effects & Types:** `effects none` only (`limits.spur`); rejects heap containers, `Secret<T>`, `Int128`, `Float64`, payload-carrying `choice`, and fibers. Supports G0 `compute`/`vertex`/`fragment` stages, `Uniform`/`Storage`/`Workgroup`, first-class `Texture2d`/`Sampler` bindings and `textureSample`/`textureSampleLevel` in `@gpu` shaders, barriers, `Float16`/vectors/matrices, payload-free `choice` (`u32`), `$gpu.sample_*`, and `$unchecked` bounds elision.
-    - **Checked Arith & Contracts (`Full`):** Pre-lowered by `ir/check_lower.spur` to `MirTrapIf` setting `spur_fault = 1u`.
-12. **SPIR-V 1.6 (`backends/devices/spirv_*.spur`) & Apple MSL 3.1 (`backends/devices/msl_*.spur`):**
-    - **CLI & Entrypoints:** Wired directly on CLI via `spur emit spirv` and `spur emit msl` (`shell/emit_targets.spur`), alongside library APIs (`emitSpirvBinary`/`emitSpirvShaders`/`emitSpirvConfigured`, `emitMslSource`/`emitMslShaders`, plus Milestone G4 `emitSpirv{RayQueryShader,TaskShader,MeshShader,CoopMatGemm}` and `emitMsl{RayQueryShader,ObjectMeshShader,SimdgroupGemm,FlashAttention}`). Validated by `spirv-val` and live Apple Metal 3.1 GPU execution.
-    - **GPU Stages (`Full`):** G0 `compute`/`vertex`/`fragment`, first-class `Texture2d`/`Sampler` bindings and `textureSample`/`textureSampleLevel` in `@gpu` shaders (SPIR-V 1.6 `OpTypeImage`/`OpTypeSampler`/`OpSampledImage` + MSL 3.1 `texture2d`/`sampler` slots), `$unchecked` elision, plus G4 ray-query (`SPV_KHR_ray_query` / `metal::raytracing`), Task/Object/Mesh shaders, and Tensor Core Cooperative Matrices (`SPV_KHR_cooperative_matrix` / `simdgroup_matrix`).
-    - **Checked Arith (`Partial`) & Contracts (`Full`):** Both emitters lower `MirTrapIf` statements to `spur_fault` traps, while raw `MirExpressionBinary` nodes emit target arithmetic instructions directly unless pre-lowered.
-13. **HLSL DX12 Shader Model 6.6 (`backends/devices/hlsl_*.spur`):**
-    - **CLI:** `spur emit hlsl [--sm=6_6]` (`target(hlsl)`).
-    - **Scope:** Built on shared `gpu_lower.spur` IR; emits SM 6.6 `compute`/`vertex`/`fragment` stages, `ConstantBuffer`/`StructuredBuffer`/`RWStructuredBuffer` (`bN`/`tN`/`uN`), `Texture2D`/`SamplerState` (`tN`/`sN`) with `textureSample`/`textureSampleLevel`, `groupshared` workgroup arrays, non-divergent `GetDimensions` bounds guards (flagging out-of-bounds accesses via `InterlockedOr(spur_fault[0], 3u)` and predicating/skipping the access without early `return` divergence across workgroup barriers; `$unchecked` elision supported), `column_major` matrices + `mul`, Wave intrinsics (`WaveActiveSum`, `WaveReadLaneAt`, `WaveActiveBallot`), payload `MirMatch` lowering, plus DXR 1.1 `RayQuery` and SM 6.5 Amplification/Mesh emitters (`hlsl_rt_mesh.spur`). Validated via `glslangValidator -D -V --target-env vulkan1.2` + `spirv-val`.
-    - **Unsupported:** Rejects `Float64`, `Int128`, heap containers, `Secret<T>`, and GPU resource parameters on helper functions via `TargetHlsl` diagnostics.
-14. **CUDA C `sm_80+` (`backends/devices/cuda_*.spur`, `stdlib/gpu/cuda/ffi.spur`):**
-    - **CLI:** `spur emit cuda [--arch=sm_80|sm_86|sm_89|sm_90]` (`target(cuda)`).
-    - **Scope:** Built on shared `gpu_lower.spur` IR; emits `extern "C" __global__ __launch_bounds__(...)` compute kernels, `__device__` helpers, `__shared__` workgroup arrays, non-divergent length-paired bounds guards (flagging out-of-bounds accesses via atomic `spur_fault` and predicating/skipping the access without early `return` divergence across `__syncthreads()` barriers; `$unchecked` elision supported), `Float64` support on `sm_80+`, warp shuffle/ballot intrinsics, Tensor Core `wmma` GEMM/FlashAttention + C-ABI host launcher (`cuda_wmma.spur`), and a guarded freestanding preamble compatible with both NVIDIA `nvcc` and `clang -x cuda --cuda-device-only -nocudalib -nocudainc -S` PTX compilation.
-    - **Unsupported:** Explicitly rejects graphics stages (`vertex`, `fragment`), pre-Ampere architectures (`< sm_80`), heap containers, `Int128`, and `Secret<T>` via `TargetCuda` diagnostics.
+---
+
+## 3. Tier 2 — Direct Portable & Embedded Backends
+
+| Backend | `CoW` & Containers | `Own` / `Shared` | `Fibers` / `Channels` | `Checked Arith` & `Contracts` | `Secret<T>` Scrub | `GPU Stages` | `DWARF -g` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **WebAssembly (`wasm`)** | **Partial** (linear-mem CoW; no composite keys) | **Full** / **Unsupported** | **Simulated / Host Bridge** (JSPI) | **Full** (`unreachable`) | **Full** (`ScrubFull`, no unwind) | **Unsupported** | **Unsupported** |
+| **Core WASI (`wasi`)** | **Partial** (same as `wasm`) | **Full** / **Unsupported** | **Unsupported** | **Full** (`unreachable`) | **Full** (`ScrubFull`, no unwind) | **Unsupported** | **Unsupported** |
+| **TypeScript Decls (`ts-dts`)** | **Partial** (type decls only) | **Partial** / **Unsupported** | **Unsupported** | **Unsupported** (decls only) | **Rejected on exports** | **Unsupported** | **Unsupported** |
+| **C11 Default (Freestanding)** | **Unsupported** (zero heap / zero `malloc`) | **Unsupported** | **Unsupported** | **Full** (`--fault=abort\|flag`) | **Partial** (`ScrubStackOnly`) | **Unsupported** | **Unsupported** |
+| **C11 Opt-In (`--heap`)** | **Partial** (`List`, `Map`, `Set`, `Queue`, `Pool`, `Bytes`; no `Decimal`) | **Full** / **Unsupported** | **Unsupported** | **Full** (`spur_cow_rt.h`) | **Partial** (`ScrubStackOnly`) | **Unsupported** | **Unsupported** |
+
+### Tier 2 Audit Notes
+
+1. **WebAssembly (`backends/wasm/`):**
+   - **CLI:** `spur emit wasm [--dts] [--memory-pages N]` (hex), `spur build --target wasm [--dts]` (`.wasm` + ESM loader `.wasm.mjs` + optional `.wasm.d.mts`), `spur emit ts-dts|dts`, `spur emit wasi`, `spur build --target wasi`, `spur build --target web [--dts]`.
+   - **Containers & CoW (`Partial`):** Live linear-memory runtime (`backends/wasm/emit_containers.spur`, `runtime_symbols.spur`, `wasm_parity_tests.spur`) lowers O(1) CoW for `List`, scalar & `String` `Map`/`Set`, `Queue`, bounded/unbounded `Pool`, `Bytes`, `String`, `Decimal`, and `Own<T>` (including nested drop hooks and `Secret<Own<T>>`). Explicitly **rejects** composite record keys in `Map`/`Set`, `Shared<T>`, and host imports with heap-typed parameters or returns. *(Note: `backends/caps.spur::supportsFeature` conservatively returns `false` for `Set`/`Queue`/`Pool` on secondary targets even though `emit_containers.spur` implements them.)*
+   - **Fibers (`Simulated / Host Bridge` on `wasm`, `Unsupported` on `wasi`):** `async_fibers.spur` + `emit_async.spur` + `fiber_runtime_js.spur` lower `effects [concurrent]` (`scope`, `spawn`, `select`, channels, `yield`/`sleep`, async WebGPU calls) to `spur_fiber_run` plus a JSPI suspending JS bridge. Requires a JSPI-capable JavaScript host.
+   - **WASI (`wasi`) & `.d.ts` (`ts-dts` / `dts`):** `wasi` emits standard core WASM bytes (`shell/emit_targets.spur`) without JSPI fibers, WIT, or Component Model adapters. `wasm_dts.spur` emits strict TypeScript declarations matching `.wasm`/`.wasm.mjs`/`web` exports (`bigint` integers, `$case` unions) and **rejects** public `Secret<T>` exports (WASM emission also strips `Secret`-typed routines from exports).
+   - **Secrets & traps:** `TargetWasm` uses `ScrubFull` in linear memory and `TrapHardware` (`unreachable`), which terminates immediately without stack unwinding. Linear memory size is configurable in `1..=1024` pages (`--memory-pages`).
+2. **Freestanding C11 (`backends/text/c11*.spur`):**
+   - **CLI:** `spur emit c|c11 [--freestanding] [--header] [--fault=abort|flag] [--abi=native|c] [--heap]`, `spur emit c-header`, `spur emit embedded`.
+   - **Zero-heap freestanding default (`emit c|c11` on pure/`hw` code, `--freestanding`, `--fault=abort|flag`, `emit embedded`):** Verified in `shell/cli_parity_tests.spur` and `backends/text/c11_embedded.spur`. Emits zero-`malloc` C11 using only `<stdbool.h>`, `<stddef.h>`, and `<stdint.h>` with weak trap handler (`--fault=abort`) or ISR-safe non-halting fault propagation (`--fault=flag`, `spur_last_fault`/`spur_clear_fault`), optional C/C++20 `.h` headers (`--header`, `--abi=c`), and inline float-to-int truncation (no `<math.h>`). `--freestanding` / `--fault=*` / `TargetEmbedded` enforce `effects none` or `effects [hw]` only and reject all heap types/containers, OS/concurrent effects, recursion, and call chains exceeding **8 KiB**. (`TargetEmbedded` also disables `Int128`, whereas `TargetC11` permits `Int128`.)
+   - **Opt-in `--heap` mode (`emit c --heap`):** Emits a companion self-contained `spur_cow_rt.h` (`c11_heap_core.spur`, `c11_heap_containers.spur`, `c11_heap_support.spur`) implementing `malloc`-backed reference-counted O(1) CoW for `List`, scalar & `String` `Map`/`Set`, `Queue`, `Pool`, `Bytes`, `String`, `Own<T>`, string formatting, and `io_print_*`. *(Plain `emit c` without `--freestanding` or `--heap` emits external `spur_runtime_*` declarations for `List`/`Map`/`Bytes`/`String`/`Own`/`Decimal` and rejects `Set`/`Queue`/`Pool`.)*
+   - **Honest limitations:** `--heap` explicitly **rejects `Decimal`** (`spur_runtime_dec_*` is not in `spur_cow_rt.h`). All C11 modes reject `Shared<T>`, fibers/channels, GPU stages, and DWARF `-g`. Secret scrubbing is `ScrubStackOnly` (volatile zeroing of stack/slot storage plus compile-time flow isolation).
+
+---
+
+## 4. Tier 3 — GPU Shader Backends (Kernel Subset Only)
+
+All 4 GPU backends route through the single lowering choke point [`backends/devices/gpu_pipeline.spur`](../backends/devices/gpu_pipeline.spur) (`compileDeviceModule`) and share the strict zero-heap kernel subset in [`backends/devices/limits.spur`](../backends/devices/limits.spur).
+
+| Backend | CLI | Shader Stages | Buffers & Textures | `Checked Arith` | `Contracts` & Bounds | Advanced Emitters |
+| --- | --- | --- | --- | --- | --- | --- |
+| **SPIR-V 1.6** | `spur emit spirv [--no-fault]` (hex) | `compute`, `vertex`, `fragment` | `Uniform`, `Storage`, `Workgroup`, `Texture2d` + `Sampler` | **Partial** | **Full** (`spur_fault` + `--elide-proved`) | Library APIs: Ray Query, Task/Mesh, CoopMat GEMM |
+| **WGSL** | `spur emit wgsl [--no-fault]` | `compute`, `vertex`, `fragment` | `Uniform`, `Storage`, `Workgroup`, `Texture2d` + `Sampler` | **Partial** | **Full** (`spur_fault` + `--elide-proved`) | `Float16`, vectors/matrices |
+| **Apple MSL 3.1** | `spur emit msl [--no-fault]` | `compute`, `vertex`, `fragment` | `Uniform`, `Storage`, `Workgroup`, `Texture2d` + `Sampler` | **Partial** | **Full** (`spur_fault` + `--elide-proved`) | Library APIs: Ray Query, Object/Mesh, `simdgroup_matrix` GEMM & FlashAttention |
+| **WebGL2 ESSL 3.00** | `spur emit glsl [--es300] [--no-fault]` | `vertex`, `fragment` **only** (1 entry/file via `--entry`) | `Uniform` & combined samplers **only** | **Partial** | **Full** (`spur_fault` + `--elide-proved`) | **Unsupported** (strict WebGL2 subset) |
+
+### GPU Kernel Subset & Honest Caveats
+
+- **Unsupported across all 4 GPU targets:** Any effect other than `effects none` (`ExecutionGpu`); all heap types (`String`, `Bytes`, `Decimal`, `List`, `Map`, `Set`, `Queue`, `Pool`, `Own<T>`, `Shared<T>`); `Secret<T>` (`ScrubNone`); `Int128`/`UInt128`; `Float64`; `Unit` values; payload-carrying `choice` (payload-free enum `choice` lowers to `u32`); recursion; fibers/channels; DWARF `-g`. Stack budget is **16 KiB** (`16384` B) with structured control flow required.
+- **Checked arithmetic (`Partial`) vs. barrier-safe traps (`Full`):** `backends/caps.spur` sets `hasCheckedOperations=false` for `ClassDevice`. Lowered `MirTrapIf` checks (contracts, bounds, and pre-lowered checks from `ir/check_lower.spur`) emit barrier-safe first-fault-wins atomic compare-and-exchange traps (`gpu_trap_emit.spur`, latching exact `TrapCode` 1..6 into `spur_fault` with per-lane predication and zero early-return barrier divergence); raw binary arithmetic ops emit target GPU instructions directly unless pre-lowered. `--elide-proved` removes proved bounds checks (`prove/gpu_elision.spur`); `--no-fault` strips fault instrumentation.
+- **WebGL2 ESSL 3.00 stricter rejections (`glsl_webgl_validate.spur`):** Explicitly rejects `compute` shaders, compute builtins, storage buffers (SSBOs), `Workgroup` shared memory, separate Vulkan `Sampler` bindings (`$gpu.texture_sample*`), `Float16`, and multiple shader entries in one file without `--entry NAME`.
+- **SPIR-V / MSL advanced pipelines:** Ray query (`spirv_rt.spur`, `msl_rt.spur`), Task/Object/Mesh shaders, and Cooperative Matrix / `simdgroup_matrix` kernels (`spirv_mesh_coopmat.spur`, `msl_mesh_coopmat.spur`) are typed compiler library APIs (`emitSpirv*`, `emitMsl*`), not general `@gpu` CLI stages.
+
+---
+
+## 5. Tier 4 — Formal Verification Backends
+
+| Backend / Solver | CLI | Role & Discharge Scope | Honest Boundaries |
+| --- | --- | --- | --- |
+| **Tier 0 Symbolic** | `spur prove --solver tier0` | Local interval, constant, and structural entailment (`prove/tier0_intervals.spur`, `prove/entail.spur`); zero external processes | Fast local fragment only; open obligations fail verification non-zero |
+| **SMT-LIB2 (Z3 / Bitwuzla / Cross)** | `spur prove --solver z3\|bitwuzla\|cross`, `spur emit smt\|smt2` | Bitvector/integer arithmetic, contracts, refinements (`backends/formal/smt_*.spur`, `prove/external.spur`); `cross` checks both Z3 & Bitwuzla | External solver must be installed; models are replayed against concrete semantics before refuting; timeouts/errors stay `unknown` (never proved) |
+| **Lean 4** | `spur prove --solver lean`, `spur emit lean [--prove=...]` | Kernel-checked proofs (`backends/formal/lean_*.spur`, `0 sorry`, standard axioms only, zero `native_decide`) | `--solver lean` takes **zero** proofs from Tier 0; requires Lean 4 toolchain |
+| **Quint** | `spur emit quint [--mbt] [--module NAME] [--int-domain ...]` | Pure Quint specs (`quint_emit.spur`) and `--mbt` state machines (`quint_mbt.spur`) for ITF trace generation & VM `--replay` | Finite-domain model checking / MBT, not unbounded deductive proof |
+| **Tiered Auto** | `spur prove --solver auto` | Escalates Tier 0 -> Z3 -> Lean 4 with HMAC-keyed proof cache (`--no-cache` to bypass) | Fail-closed: any unproved obligation exits non-zero |
+
+- **Fail-closed FIR subset (`prove/fir_prepare.spur`):** Formal backends model pure FIR routines, `requires`/`ensures`/`invariant` contracts, refinements, and state machines. Unmodeled declarations emit `not modeled: <name>: <reason>` warnings and never silently discharge obligations. Bounded microkernels in `kernels/*.spur` verify protocol invariants exhaustively and are **not** production runtime capacity limits (see [`AUDIT_GUIDE.md`](AUDIT_GUIDE.md) §5).
+
+---
+
+## 6. Authoritative `backends/caps.spur` Presets & `target(...)` Overrides
+
+### 6.1 `capabilitiesFor(TargetId)` Ground Truth (`backends/caps.spur`)
+
+| `TargetId` | Class | Heap | `Int128` | `Float64` | Checked Ops | Struct CF | `TrapStyle` | `SecretScrub` | Max Stack | Allowed Effects | `target(...)` Key |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | --- | --- | ---: | --- | --- |
+| `TargetLlvm` | Execution | Y | Y | Y | Y | N | `Hardware` | `Full` | 8 MiB | All *(hosted)*; `hw` *(freestanding)* | `native` |
+| `TargetVm` | Execution | Y | Y | Y | Y | N | `ReturnFault` | `BestEffort` | 8 MiB | All *(net/io simulated)* | `native` |
+| `TargetWasm` | Object | Y | Y | Y | N *(Y in emitter)* | Y | `Hardware` | `Full` | 1 MiB | All *(concurrent via JSPI)* | `wasm` |
+| `TargetWasi` | Object | Y | Y | Y | N *(Y in emitter)* | Y | `Hardware` | `Full` | 1 MiB | Hosted *(no JSPI fibers)* | `wasi` |
+| `TargetTypeScriptDts` | Object | Y | Y | Y | N *(Y in emitter)* | Y | `HostCallback` | `Full` | 1 MiB | Decls only | `ts-dts` *(CLI only)* |
+| `TargetC11` | Emitted | N *(Y w/ `--heap`)* | Y | Y | Y | Y | `OutFlag` | `StackOnly` | 1 MiB | `hw` *(default)*; hosted *(w/ `--heap`)* | `c` *(alias `c11`)* |
+| `TargetEmbedded` | Emitted | N | N | Y | Y | Y | `OutFlag` | `StackOnly` | 8 KiB | `none`, `hw` only | `embedded` |
+| `TargetSpirv` | Device | N | N | N | N | Y | `OutFlag` | `None` | 16 KiB | `none` only | `spirv` |
+| `TargetWgsl` | Device | N | N | N | N | Y | `OutFlag` | `None` | 16 KiB | `none` only | `wgsl` |
+| `TargetMsl` | Device | N | N | N | N | Y | `OutFlag` | `None` | 16 KiB | `none` only | `msl` |
+| `TargetGlsl` | Device | N | N | N | N | Y | `OutFlag` | `None` | 16 KiB | `none` only | `glsl` |
+
+### 6.2 `target(...)` Source Overrides & Manifest Names ([`types/targets.spur`](../types/targets.spur))
+
+- **Accepted in `target(...)` source overrides (single lexer identifier):** OS names `darwin`, `ios`, `linux`, `android`, `windows`; backend names `native`, `wasm`, `wasi`, `c` (canonicalizes `c11` -> `c`), `embedded`, `wgsl`, `glsl`, `spirv`, `msl`.
+- **Profile-only (rejected in source overrides):** `ts-dts` (hyphenated).
+- **Rejected in `target(...)`:** CLI-only/formal/bundle names (`vm`, `llvm`, `c-header`, `dts`, `smt`, `smt2`, `lean`, `quint`, `web`) and all retired target names.
+- **Manifest targets (`spur.manifest.json`):** `native`, `wasm`, `c` (alias `c11`), `wgsl`.

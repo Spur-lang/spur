@@ -1,0 +1,375 @@
+namespace ir.gpu_ssa
+  use types::mir
+
+  use ir::mir_util
+
+  use ir::thinning_fuse_scan
+
+  use util::text
+
+  -- MIR-level GPU SSA declaration, mutability, use-count, and wrapping-materialization scanner.
+
+  record GpuLocalDeclaration
+    name: String
+    valueType: MirType
+    isParameter: Bool
+  end
+
+  record GpuUseCount
+    name: String
+    count: Int
+  end
+
+  record FunctionSsaScan
+    declarations: MirSeq<GpuLocalDeclaration>
+    declaredNames: List<String>
+    mutableNames: List<String>
+    uses: MirSeq<GpuUseCount>
+    materializedNames: List<String>
+  end
+
+  function isGpuCompilerTemporary(name: String) returns Bool
+  do
+    return startsWith(name, "$") or startsWith(name, "saved$") or startsWith(name, "index$") or startsWith(name, "spur_temp")
+  end
+
+  function isArrayMirType(valueType: MirType) returns Bool
+  do
+    return match valueType
+      case MirTypeArray(_, _)
+        true
+      else
+        false
+    end
+  end
+
+  private function expressionRootLocal(expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        name
+      case MirExpressionField(base, _)
+        expressionRootLocal(unbox(base))
+      else
+        ""
+    end
+  end
+
+  private function markUniqueName(edit names: List<String>, name: String) effects [alloc]
+  do
+    if name != ""
+      insertSortedUnique(edit names, name)
+    end
+  end
+
+  private function addUseCount(edit scan: FunctionSsaScan, name: String) effects [alloc]
+  do
+    var reverse: MirSeq<GpuUseCount> = MirNil
+    var cursor = scan.uses
+    var found = false
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var item = unbox(head)
+          if item.name == name
+            item.count = item.count + 1
+            found = true
+          end
+          reverse = MirCons(own(item), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    if not found
+      reverse = MirCons(own(GpuUseCount(name, 1)), own(reverse))
+    end
+    scan.uses = orderedMir(reverse)
+  end
+
+  function ssaUseCountOf(scan: FunctionSsaScan, name: String) returns Int effects [alloc]
+  do
+    var cursor = scan.uses
+    while true
+      match cursor
+        case MirNil
+          return 0
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == name
+            return item.count
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return 0
+  end
+
+  private function markPlaceMutable(edit scan: FunctionSsaScan, place: MirPlace) effects [alloc]
+  do
+    let root = foldPlaceRoot(place)
+    markUniqueName(edit scan.mutableNames, root)
+    addUseCount(edit scan, root)
+  end
+
+  private function markDynamicArrayRoot(edit scan: FunctionSsaScan, array: MirExpression, indexExpression: MirExpression)
+    effects [alloc]
+  do
+    match indexExpression.kind
+      case MirExpressionInteger(_)
+      else
+        markUniqueName(edit scan.mutableNames, expressionRootLocal(array))
+    end
+  end
+
+  private function recordLocalDeclaration(edit scan: FunctionSsaScan, entry: GpuLocalDeclaration) effects [alloc]
+  do
+    if listHas(scan.declaredNames, entry.name)
+      markUniqueName(edit scan.mutableNames, entry.name)
+      return
+    end
+    insertSortedUnique(edit scan.declaredNames, entry.name)
+    scan.declarations = MirCons(own(entry), own(scan.declarations))
+  end
+
+  function isImmutableScalarLocal(scan: FunctionSsaScan, name: String) returns Bool effects [alloc]
+  do
+    if listHas(scan.mutableNames, name)
+      return false
+    end
+    var cursor = scan.declarations
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == name
+            return not isArrayMirType(item.valueType) and mirGpuRecordKind(item.valueType) == MirGpuRecordNone
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function isMaterializingRuntime(symbol: String) returns Bool
+  do
+    return symbol == "$raw.divide" or symbol == "$raw.remainder" or symbol == "$raw.shiftLeft" or symbol == "$raw.shiftRight" or symbol == "$raw.rotateLeft" or symbol == "$raw.rotateRight"
+  end
+
+  private function scanExpressionSeq(edit scan: FunctionSsaScan, items: MirSeq<MirExpression>, materialize: Bool) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanExpression(edit scan, unbox(head), materialize)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanFieldInitializers(edit scan: FunctionSsaScan, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          scanExpression(edit scan, unbox(head).value, false)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanCallArguments(edit scan: FunctionSsaScan, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              scanExpression(edit scan, value, false)
+            case MirArgumentPlace(place)
+              markPlaceMutable(edit scan, place)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanExpression(edit scan: FunctionSsaScan, expression: MirExpression, materialize: Bool) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        addUseCount(edit scan, name)
+        if materialize
+          markUniqueName(edit scan.materializedNames, name)
+        end
+      case MirExpressionField(base, _)
+        scanExpression(edit scan, unbox(base), materialize)
+      case MirExpressionArrayLiteral(elements)
+        scanExpressionSeq(edit scan, elements, false)
+      case MirExpressionUnary(_, operand)
+        scanExpression(edit scan, unbox(operand), materialize)
+      case MirExpressionBinary(_, left, right)
+        scanExpression(edit scan, unbox(left), materialize)
+        scanExpression(edit scan, unbox(right), materialize)
+      case MirExpressionCast(operand)
+        scanExpression(edit scan, unbox(operand), materialize)
+      case MirExpressionRotate(_, value, count)
+        scanExpression(edit scan, unbox(value), true)
+        scanExpression(edit scan, unbox(count), true)
+      case MirExpressionBitCount(_, operand)
+        scanExpression(edit scan, unbox(operand), true)
+      case MirExpressionWrapping(_, left, right)
+        scanExpression(edit scan, unbox(left), true)
+        scanExpression(edit scan, unbox(right), true)
+      case MirExpressionFloatMath(_, arguments)
+        scanExpressionSeq(edit scan, arguments, false)
+      case MirExpressionRecord(_, fields)
+        scanFieldInitializers(edit scan, fields)
+      case MirExpressionVariant(_, _, fields)
+        scanFieldInitializers(edit scan, fields)
+      case MirExpressionArrayGet(array, index)
+        let arrayExpression = unbox(array)
+        let indexExpression = unbox(index)
+        scanExpression(edit scan, arrayExpression, materialize)
+        scanExpression(edit scan, indexExpression, false)
+        markDynamicArrayRoot(edit scan, arrayExpression, indexExpression)
+      case MirExpressionView(_, arguments)
+        scanExpressionSeq(edit scan, arguments, false)
+      case MirExpressionCall(_, arguments)
+        scanCallArguments(edit scan, arguments)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if symbol == "$raw.arrayGet"
+          match fixedOperands(arguments)
+            case TwoOperands(array, indexExpression)
+              markDynamicArrayRoot(edit scan, array, indexExpression)
+            else
+          end
+        end
+        scanExpressionSeq(edit scan, arguments, isMaterializingRuntime(symbol))
+      case MirExpressionOwnNew(value)
+        scanExpression(edit scan, unbox(value), false)
+      case MirExpressionUnbox(boxed, _)
+        scanExpression(edit scan, unbox(boxed), false)
+      case MirExpressionDeepClone(value)
+        scanExpression(edit scan, unbox(value), false)
+      else
+    end
+  end
+
+  private function scanMatchArms(edit scan: FunctionSsaScan, arms: MirSeq<MirArm>) effects [alloc]
+  do
+    var armCursor = arms
+    while true
+      match armCursor
+        case MirNil
+          break
+        case MirCons(armHead, armTail)
+          let arm = unbox(armHead)
+          match arm.pattern
+            case MirPatternVariant(_, _, bindings)
+              var bindCursor = bindings
+              while true
+                match bindCursor
+                  case MirNil
+                    break
+                  case MirCons(bindHead, bindTail)
+                    let binding = unbox(bindHead)
+                    recordLocalDeclaration(edit scan, GpuLocalDeclaration(binding.local, binding.valueType, false))
+                    bindCursor = unbox(bindTail)
+                end
+              end
+            else
+          end
+          scanStatements(edit scan, arm.body)
+          armCursor = unbox(armTail)
+      end
+    end
+  end
+
+  private function scanStatements(edit scan: FunctionSsaScan, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(name, valueType, value)
+              recordLocalDeclaration(edit scan, GpuLocalDeclaration(name, valueType, false))
+              scanExpression(edit scan, value, false)
+            case MirAssign(place, value)
+              markPlaceMutable(edit scan, place)
+              scanExpression(edit scan, value, false)
+            case MirArraySet(place, index, value)
+              markPlaceMutable(edit scan, place)
+              scanExpression(edit scan, index, false)
+              scanExpression(edit scan, value, false)
+            case MirIf(condition, thenBody, elseBody)
+              scanExpression(edit scan, condition, false)
+              scanStatements(edit scan, thenBody)
+              scanStatements(edit scan, elseBody)
+            case MirWhile(condition, body)
+              scanExpression(edit scan, condition, false)
+              scanStatements(edit scan, body)
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+              recordLocalDeclaration(edit scan, GpuLocalDeclaration(loopVariable, valueType, false))
+              markUniqueName(edit scan.mutableNames, loopVariable)
+              scanExpression(edit scan, rangeStart, false)
+              scanExpression(edit scan, rangeEnd, false)
+              scanStatements(edit scan, body)
+            case MirMatch(scrutinee, arms)
+              scanExpression(edit scan, scrutinee, false)
+              scanMatchArms(edit scan, arms)
+            case MirReturn(returned)
+              match returned
+                case Some(value)
+                  scanExpression(edit scan, value, false)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              scanExpression(edit scan, expression, false)
+            case MirTrapIf(condition, _, _)
+              scanExpression(edit scan, condition, false)
+            case MirDrop(place)
+              markPlaceMutable(edit scan, place)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function scanFunctionSsa(routine: MirFunction) returns FunctionSsaScan effects [alloc]
+  do
+    var scan = FunctionSsaScan(MirNil, listNew(), listNew(), MirNil, listNew())
+    var parameterCursor = routine.parameters
+    while true
+      match parameterCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          recordLocalDeclaration(edit scan, GpuLocalDeclaration(parameter.name, parameter.valueType, true))
+          if parameter.mode == MirModeEdit
+            markUniqueName(edit scan.mutableNames, parameter.name)
+          end
+          parameterCursor = unbox(tail)
+      end
+    end
+    scanStatements(edit scan, routine.body)
+    scan.declarations = orderedMir(scan.declarations)
+    return scan
+  end
+end

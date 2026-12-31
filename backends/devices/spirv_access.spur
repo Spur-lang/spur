@@ -309,13 +309,43 @@ namespace backends.devices.spirv_access
     emitBoundsFaultBranch(edit emitter, labels.secondId, labels.thirdId)
   end
 
-  function spirvPrepareShaderEntry(edit emitter: SpirvEmitter, entry: GpuEntryUnit) effects [alloc]
+  function spirvPrepareShaderEntry(edit emitter: SpirvEmitter, entry: GpuEntryUnit) returns List<SpirvLocalEntry>
+    effects [alloc]
   do
     emitter.bindings = listNew()
     emitter.locals = listNew()
     emitter.interfaceIds = listNew()
     emitter.currentReturnType = MirTypeUnit
     emitter.activeWorkgroupSlots = entry.workgroupSlots
+    var bindingCursor = entry.bindings
+    while true
+      match bindingCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          spirvDeclareBinding(edit emitter, unbox(head))
+          bindingCursor = unbox(tail)
+      end
+    end
+    var inputEntries: List<SpirvLocalEntry> = listNew()
+    var inputCursor = entry.stageInputs
+    while true
+      match inputCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let itemTypeId = spirvMirType(edit emitter, item.valueType)
+          let pointerType = spirvTypePointer(edit emitter, 1, itemTypeId)
+          let variableId = spirvNextId(edit emitter)
+          spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 1))
+          spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 30, item.locationIndex as UInt32, true))
+          spirvAddInterfaceId(edit emitter, variableId)
+          listPush(edit inputEntries, SpirvLocalEntry(item.parameterName, variableId, itemTypeId))
+          inputCursor = unbox(tail)
+      end
+    end
+    return inputEntries
   end
 
   function spirvRejectBindingArgument(edit emitter: SpirvEmitter, argument: MirArgument) returns Bool effects [alloc]
@@ -368,7 +398,7 @@ namespace backends.devices.spirv_access
 
   function spirvEmitPlannedAccess(
     edit emitter: SpirvEmitter,
-    plan: GpuAccessPlan,
+    accessMetadata: backends::devices::gpu_layout_emit::GpuAccessMetadata,
     target: SpirvPlannedOperands
   ) returns UInt32
     effects [alloc]
@@ -376,24 +406,11 @@ namespace backends.devices.spirv_access
     if listLength(target.operands) == 0
       return spirvFail(edit emitter, "buffer access missing index")
     end
-    var unchecked = false
-    var isWrite = false
-    match plan
-      case GpuAccessStorageRead(flag)
-        unchecked = flag
-      case GpuAccessWorkgroupRead(flag)
-        unchecked = flag
-      case GpuAccessStorageWrite(flag)
-        unchecked = flag
-        isWrite = true
-      case GpuAccessWorkgroupWrite(flag)
-        unchecked = flag
-        isWrite = true
-      else
-        return 0
+    if not accessMetadata.isValid or accessMetadata.isUniform
+      return 0
     end
-    let request = SpirvAccessRequest(target.binding, listGet(target.operands, 0), unchecked)
-    if isWrite
+    let request = SpirvAccessRequest(target.binding, listGet(target.operands, 0), accessMetadata.unchecked)
+    if accessMetadata.isWrite
       if listLength(target.operands) < 2
         return spirvFail(edit emitter, "buffer write missing value")
       end

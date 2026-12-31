@@ -28,6 +28,46 @@ namespace stdlib.http
     return bytesToString(raw)
   end
 
+  private function rawTcpReply(rawReply: Bytes, path: String, config: HttpClientConfig) returns Result<HttpResponse, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    var listener = match stdlib::net::tcpListen(stdlib::net::NetAddress(host: "127.0.0.1", port: 0))
+      case Ok(bound)
+        bound
+      case Err(_)
+        assert(false)
+        stdlib::net::TcpListener(handle: 0)
+    end
+    let port = match stdlib::net::tcpLocalPort(edit listener)
+      case Ok(boundPort)
+        boundPort
+      case Err(_)
+        assert(false)
+        0
+    end
+    let url = stringConcat(stringConcat("http://127.0.0.1:", stdlib::text::formatInt64(port as Int64)), path)
+    let noHeaders: List<Header> = listNew()
+    let pending = match requestStart(config, HttpRequestSpec(method: "GET", url: url, headers: noHeaders, body: bytesNew()))
+      case Ok(started)
+        started
+      case Err(problem)
+        stdlib::net::tcpCloseListener(take listener)
+        return Err(problem)
+    end
+    var accepted = match stdlib::net::tcpAccept(edit listener, 5000)
+      case Ok(stream)
+        stream
+      case Err(_)
+        assert(false)
+        stdlib::net::TcpStream(handle: 0)
+    end
+    ignoreResult(stdlib::net::tcpRead(edit accepted, 4096, 5000))
+    ignoreResult(stdlib::net::tcpWrite(edit accepted, rawReply, 5000))
+    stdlib::net::tcpCloseStream(take accepted)
+    stdlib::net::tcpCloseListener(take listener)
+    return requestFinish(take pending)
+  end
+
   test "stdlib.http sseResponseHeaders provides standard RFC 8895 event-stream headers" effects [alloc]
   do
     let headers = sseResponseHeaders()
@@ -39,27 +79,13 @@ namespace stdlib.http
 
   test "stdlib.http formatSseEvent handles single-line, event, id, retry, and multi-line data" effects [alloc]
   do
-    let simple = expectFormatted(formatSseEvent(sseEvent("hello world")))
-    assertEq(simple, "data: hello world\n\n")
-
-    let full = expectFormatted(formatSseEvent(SseEvent(eventName: "token", data: "delta-1", eventId: "evt-42", retryMilliseconds: Some(1500))))
-    assertEq(full, "event: token\nid: evt-42\nretry: 1500\ndata: delta-1\n\n")
-
-    let zeroRetry = expectFormatted(formatSseEvent(SseEvent(eventName: "", data: "immediate", eventId: "", retryMilliseconds: Some(0))))
-    assertEq(zeroRetry, "retry: 0\ndata: immediate\n\n")
-
-    let multiLf = expectFormatted(formatSseEvent(sseEvent("line one\nline two\nline three")))
-    assertEq(multiLf, "data: line one\ndata: line two\ndata: line three\n\n")
-
-    let multiCrlf = expectFormatted(formatSseEvent(sseEvent("alpha\r\nbeta\rgamma\r\n")))
-    assertEq(multiCrlf, "data: alpha\ndata: beta\ndata: gamma\ndata: \n\n")
-
-    let emptyData = expectFormatted(formatSseEvent(sseEvent("")))
-    assertEq(emptyData, "data: \n\n")
-
-    -- Embedded field-looking lines in data stay safely scoped to data: prefixes.
-    let safeData = expectFormatted(formatSseEvent(sseEvent("ok\r\nevent: forged\nid: 999")))
-    assertEq(safeData, "data: ok\ndata: event: forged\ndata: id: 999\n\n")
+    assertEq(expectFormatted(formatSseEvent(sseEvent("hello world"))), "data: hello world\n\n")
+    assertEq(expectFormatted(formatSseEvent(SseEvent(eventName: "token", data: "delta-1", eventId: "evt-42", retryMilliseconds: Some(1500)))), "event: token\nid: evt-42\nretry: 1500\ndata: delta-1\n\n")
+    assertEq(expectFormatted(formatSseEvent(SseEvent(eventName: "", data: "immediate", eventId: "", retryMilliseconds: Some(0)))), "retry: 0\ndata: immediate\n\n")
+    assertEq(expectFormatted(formatSseEvent(sseEvent("line one\nline two\nline three"))), "data: line one\ndata: line two\ndata: line three\n\n")
+    assertEq(expectFormatted(formatSseEvent(sseEvent("alpha\r\nbeta\rgamma\r\n"))), "data: alpha\ndata: beta\ndata: gamma\ndata: \n\n")
+    assertEq(expectFormatted(formatSseEvent(sseEvent(""))), "data: \n\n")
+    assertEq(expectFormatted(formatSseEvent(sseEvent("ok\r\nevent: forged\nid: 999"))), "data: ok\ndata: event: forged\ndata: id: 999\n\n")
   end
 
   test "stdlib.http formatSseComment handles keepalives and rejects CRLF/LF/NUL injection" effects [alloc]
@@ -102,7 +128,7 @@ namespace stdlib.http
     assertEq(sseWriterSendComment(edit writer, "late"), Err(SseError::WriterClosed))
   end
 
-  test "stdlib.http SseWriter formats SSE wire bytes and streams over live HTTP server exchange" effects [alloc, io, net]
+  test "stdlib.http SseWriter formats SSE wire bytes and streams over live HTTP server exchange" effects [alloc, concurrent, io, net]
   do
     var extraHeaders: List<Header> = listNew()
     listPush(edit extraHeaders, Header(name: "X-Accel-Buffering", value: "no"))
@@ -120,14 +146,13 @@ namespace stdlib.http
     let expectedWire = ": heartbeat\nevent: update\nid: seq-1\nretry: 2500\ndata: row-1\ndata: row-2\n\ndata: [DONE]\n\n"
     assertEq(bytesToString(sseWriterBytes(writer)), expectedWire)
 
-    -- Verify live loopback streaming over stdlib.http HttpServer / HttpExchange.
     let beforeHandles = openCount()
     var server = match serverBind("127.0.0.1:0")
       case Ok(bound)
         bound
       case Err(_)
         assert(false)
-        HttpServer(handle: 0)
+        HttpServer(handle: 0, isTls: false)
     end
     let port = match serverPort(edit server)
       case Ok(boundPort)
@@ -143,7 +168,7 @@ namespace stdlib.http
         started
       case Err(_)
         assert(false)
-        PendingRequest(handle: 0)
+        PendingRequest(handle: 0, isTls: false, isHead: false, maxBodyBytes: 0, timeoutMs: 0)
     end
     let exchange = match serverAccept(edit server, 10000)
       case Ok(accepted)
@@ -152,11 +177,13 @@ namespace stdlib.http
         assert(false)
         HttpExchange(
           handle: 0,
+          isTls: false,
+          isHead: false,
           method: "",
           path: "",
           headers: listNew(),
           body: bytesNew(),
-          tls: TlsInfo(isTls: false, isPostQuantum: false, negotiatedGroup: "", cipherSuite: ""),
+          tls: plainTlsInfo(),
         )
     end
     assertEq(sseWriterRespond(take writer, take exchange), Ok())
@@ -165,16 +192,125 @@ namespace stdlib.http
         received
       case Err(_)
         assert(false)
-        HttpResponse(
-          status: 0,
-          headers: listNew(),
-          body: bytesNew(),
-          tls: TlsInfo(isTls: false, isPostQuantum: false, negotiatedGroup: "", cipherSuite: ""),
-        )
+        HttpResponse(status: 0, headers: listNew(), body: bytesNew(), tls: plainTlsInfo())
     end
     assertEq(response.status, 200 as Int32)
-    assertEq(bytesToString(response.body), ": heartbeat\nevent: update\nid: seq-1\nretry: 2500\ndata: row-1\ndata: row-2\n\ndata: [DONE]\n\n")
+    assertEq(bytesToString(response.body), expectedWire)
     assertEq(serverClose(take server), Ok())
     assertEq(openCount(), beforeHandles)
+  end
+
+  test "stdlib.http pure-Spur URL parser, chunked decoder, interim 100, smuggling, and HEAD" effects [alloc, concurrent, io, net]
+  do
+    match parseHttpUrl("HTTPS://Example.COM?q=1")
+      case Ok(parsed)
+        assertEq(parsed.tls, true)
+        assertEq(parsed.host, "example.com")
+        assertEq(parsed.port, 443)
+        assertEq(parsed.target, "/?q=1")
+        assertEq(parsed.hostHeader, "example.com")
+      case Err(_)
+        assert(false)
+    end
+    match parseHttpUrl("http://[::1]:8080/p#f")
+      case Ok(parsed)
+        assertEq(parsed.host, "::1")
+        assertEq(parsed.port, 8080)
+        assertEq(parsed.target, "/p")
+        assertEq(parsed.hostHeader, "[::1]:8080")
+      case Err(_)
+        assert(false)
+    end
+    assertEq(parseHttpUrl("http://user:pw@127.0.0.1/"), Err(HttpError::InvalidUrl))
+    assertEq(parseHttpUrl("http://127.0.0.1:0/"), Err(HttpError::InvalidUrl))
+    assertEq(parseBindAddress("not an address"), Err(HttpError::InvalidArg))
+
+    let chunked = bytesFromString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n")
+    match rawTcpReply(chunked, "/chunked", defaultConfig())
+      case Ok(resp)
+        assertEq(bytesToString(resp.body), "hello world")
+      case Err(_)
+        assert(false)
+    end
+
+    let interim = bytesFromString("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nuntil close")
+    match rawTcpReply(interim, "/interim", defaultConfig())
+      case Ok(resp)
+        assertEq(bytesToString(resp.body), "until close")
+      case Err(_)
+        assert(false)
+    end
+
+    let conflict = bytesFromString("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd")
+    assertEq(isErr(rawTcpReply(conflict, "/conflict", defaultConfig())), true)
+
+    let capped = HttpClientConfig(policy: TlsPolicy::PostQuantumStrict, timeoutMs: 2000, maxBodyBytes: 16, customCaPem: "")
+    let bigChunk = bytesFromString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n")
+    match rawTcpReply(bigChunk, "/big", capped)
+      case Ok(_)
+        assert(false)
+      case Err(problem)
+        assertEq(problem, HttpError::BodyTooLarge)
+    end
+
+    var server = match serverBind("127.0.0.1:0")
+      case Ok(bound)
+        bound
+      case Err(_)
+        assert(false)
+        HttpServer(handle: 0, isTls: false)
+    end
+    let port = match serverPort(edit server)
+      case Ok(p)
+        p
+      case Err(_)
+        assert(false)
+        0
+    end
+    let noHeaders: List<Header> = listNew()
+    let headUrl = stringConcat(stringConcat("http://127.0.0.1:", stdlib::text::formatInt64(port)), "/")
+    let headPending = match requestStart(defaultConfig(), HttpRequestSpec(method: "HEAD", url: headUrl, headers: noHeaders, body: bytesNew()))
+      case Ok(started)
+        started
+      case Err(_)
+        assert(false)
+        PendingRequest(handle: 0, isTls: false, isHead: true, maxBodyBytes: 0, timeoutMs: 0)
+    end
+    match serverAccept(edit server, 5000)
+      case Ok(ex)
+        assertEq(respond(take ex, HttpReply(status: 200, headers: noHeaders, body: bytesFromString("body not sent"))), Ok())
+      case Err(_)
+        assert(false)
+    end
+    match requestFinish(take headPending)
+      case Ok(resp)
+        assertEq(bytesLength(resp.body), 0)
+      case Err(_)
+        assert(false)
+    end
+
+    var rawClient = match stdlib::net::tcpConnect(stdlib::net::NetAddress(host: "127.0.0.1", port: port as Int), 5000)
+      case Ok(stream)
+        stream
+      case Err(_)
+        assert(false)
+        stdlib::net::TcpStream(handle: 0)
+    end
+    ignoreResult(stdlib::net::tcpWrite(edit rawClient, bytesFromString("GET / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"), 5000))
+    match serverAccept(edit server, 5000)
+      case Ok(ex)
+        assert(false)
+        ignoreResult(exchangeClose(take ex))
+      case Err(problem)
+        assertEq(problem, HttpError::ProtocolError)
+    end
+    match stdlib::net::tcpRead(edit rawClient, 1024, 5000)
+      case Ok(replyBytes)
+        assert(stdlib::text::startsWith(bytesToString(replyBytes), "HTTP/1.1 400"))
+      case Err(_)
+        assert(false)
+    end
+    stdlib::net::tcpCloseStream(take rawClient)
+    assertEq(serverClose(take server), Ok())
   end
 end

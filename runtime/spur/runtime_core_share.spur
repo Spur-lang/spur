@@ -12,6 +12,32 @@ namespace runtime.spur.runtime_core_share
 
   extern function memcpy(destination: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
 
+  extern function unlink(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function rmdir(pathAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function opendir(pathAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function readdir(directoryAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function closedir(directoryAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_is_linux() returns UInt32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_stat_mode_size(
+    pathAddress: UInt64,
+    followLinks: Int32,
+    modeSlot: UInt64,
+    sizeSlot: UInt64
+  ) returns Int32
+    effects [ffi]
+
+  extern function spur_os_join_child_cstr(parentAddress: UInt64, nameAddress: UInt64) returns UInt64 effects [ffi]
+
   extern function prepare_map_index(map: UInt64) effects [ffi]
 
   extern function visit_map_keys(map: UInt64, visit: UInt64) effects [ffi]
@@ -300,6 +326,73 @@ namespace runtime.spur.runtime_core_share
       else
         0 as UInt64
       end
+    end
+  end
+
+  export "spur_os_remove_tree_cstr" function osRemoveTreeCString(pathAddress: UInt64) returns Int32 effects [ffi, hw]
+  do
+    let modeSlot = calloc(1 as UInt64, 8 as UInt64)
+    if modeSlot == 0 as UInt64
+      return 11 as Int32
+    end
+    let statStatus = spur_os_stat_mode_size(pathAddress, 0 as Int32, modeSlot, 0 as UInt64)
+    let mode = unsafe do
+      ptrRead<UInt64>(modeSlot)
+    end
+    free(modeSlot)
+    if statStatus != 0 as Int32
+      return statStatus
+    end
+    if mode & 61440 as UInt64 != 16384 as UInt64
+      return if unlink(pathAddress) == 0 as Int32
+        0 as Int32
+      else
+        spur_os_errno_to_std_status(spur_os_errno())
+      end
+    end
+    let directory = opendir(pathAddress)
+    if directory == 0 as UInt64
+      return spur_os_errno_to_std_status(spur_os_errno())
+    end
+    let nameOffset: UInt64 = if spur_os_is_linux() != 0 as UInt32
+      19 as UInt64
+    else
+      21 as UInt64
+    end
+    var failure: Int32 = 0 as Int32
+    while failure == 0 as Int32
+      let entry = readdir(directory)
+      if entry == 0 as UInt64
+        break
+      end
+      let nameAddress = wrappingAdd(entry, nameOffset)
+      let first = unsafe do
+        ptrRead<UInt8>(nameAddress)
+      end
+      let second = unsafe do
+        ptrRead<UInt8>(wrappingAdd(nameAddress, 1 as UInt64))
+      end
+      let isDot = first == 46 as UInt8 and (second == 0 as UInt8 or second == 46 as UInt8 and (unsafe do
+        ptrRead<UInt8>(wrappingAdd(nameAddress, 2 as UInt64))
+      end) == 0 as UInt8)
+      if not isDot
+        let child = spur_os_join_child_cstr(pathAddress, nameAddress)
+        if child == 0 as UInt64
+          failure = 11 as Int32
+        else
+          failure = osRemoveTreeCString(child)
+          free(child)
+        end
+      end
+    end
+    let _ = closedir(directory)
+    if failure != 0 as Int32
+      return failure
+    end
+    return if rmdir(pathAddress) == 0 as Int32
+      0 as Int32
+    else
+      spur_os_errno_to_std_status(spur_os_errno())
     end
   end
 end

@@ -1,11 +1,49 @@
 namespace pkg.package_manifest_tests
+  use diag::render
+
   use util::text
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::effect_sets
+
+  use pkg::effect_sandbox
 
   use pkg::package_spur
 
   use pkg::spur_lock
 
   use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  private function capabilityHelperSource() returns String effects [alloc]
+  do
+    return "namespace platform.capabilities\n  function readDiskFile() returns Int effects [fs]\n  do\n    return 1\n  end\n  function runSubprocess() returns Int effects [proc]\n  do\n    return 2\n  end\n  function openNetworkSocket() returns Int effects [net]\n  do\n    return 3\n  end\nend\n"
+  end
+
+  private function sandboxErrorMessages(manifestSource: String, dependencySource: String) returns List<String> effects [alloc]
+  do
+    var errors: List<String> = listNew()
+    var checkFiles: List<SourceFile> = listNew()
+    listPush(edit checkFiles, SourceFile("platform/capabilities.spur", capabilityHelperSource()))
+    listPush(edit checkFiles, SourceFile("deps/acme/lib.spur", dependencySource))
+    let checkReport = checkFlatSources(checkFiles, false)
+    for index in 0..listLength(checkReport.diagnostics)
+      listPush(edit errors, listGet(checkReport.diagnostics, index).message)
+    end
+    var units: List<SourceUnit> = listNew()
+    listPush(edit units, SourceUnit("deps/acme/lib.spur", dependencySource, true))
+    match validateSandboxedSources(manifestSource, units)
+      case Err(problem)
+        listPush(edit errors, problem)
+      case Ok(violations)
+        for index in 0..listLength(violations)
+          listPush(edit errors, listGet(violations, index).message)
+        end
+    end
+    return errors
+  end
 
   test "pure-data package.spur block parses entry, use effects, overrides, native_lib, allow_unsafe, and comments" effects [alloc]
   do
@@ -34,6 +72,7 @@ namespace pkg.package_manifest_tests
         assertEq(listGet(details.dependencyEffects, 0).namespacePrefix, "spur.sqlite")
         assertEq(listLength(listGet(details.dependencyEffects, 0).effectsList), 1)
         assertEq(listGet(listGet(details.dependencyEffects, 0).effectsList, 0), "ffi")
+        assertEq(listGet(details.dependencyEffects, 0).effectBits, 32)
         assertEq(listLength(details.manifest.nativeLibs), 1)
         let lib = listGet(details.manifest.nativeLibs, 0)
         assertEq(lib.namespacePrefix, "spur.sqlite")
@@ -154,5 +193,68 @@ namespace pkg.package_manifest_tests
       case Err(message)
         assert(containsText(message, "duplicate unsafe hash entry"))
     end
+  end
+
+  test "package.spur validates use effects against effect_sets and distinguishes fs and proc bits" effects [alloc]
+  do
+    let validBlock = "package sandbox_app \"0.1.0\"\n  use acme::pure \"^0.1.0\"\n  use acme::reader \"^0.1.0\" effects [alloc, fs]\n  use acme::runner \"^0.1.0\" effects [alloc, proc]\n  override acme::reader path \"../reader\"\nend\n"
+    match parsePackageSpurDetails(validBlock)
+      case Err(problem)
+        assert(problem == "")
+      case Ok(details)
+        assertEq(allowedDependencyEffects(details, "acme.pure"), Some(0))
+        assertEq(allowedDependencyEffects(details, "acme.reader"), Some(allocationBit() | filesystemBit()))
+        assertEq(allowedDependencyEffects(details, "acme.reader.internal"), Some(allocationBit() | filesystemBit()))
+        assertEq(allowedDependencyEffects(details, "acme.runner"), Some(allocationBit() | processBit()))
+        assert(isNone(allowedDependencyEffects(details, "app.main")))
+    end
+    let invalidBlock = "package bad_app \"0.1.0\"\n  use acme::bad \"^0.1.0\" effects [alloc, magic]\nend\n"
+    match parsePackageSpurDetails(invalidBlock)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "unknown effect `magic`"))
+    end
+    let invalidToml = "name = \"bad_toml\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme.bad\" = { version = \"^0.1.0\", effects = [\"fs\", \"teleport\"] }\n"
+    match parsePackageSpurDetails(invalidToml)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "unknown effect `teleport`"))
+    end
+  end
+
+  test "package.spur effect sandbox rejects unauthorized net, fs, and proc calls inside dependencies" effects [alloc]
+  do
+    let manifest = "package sandbox_app \"0.1.0\"\n  use acme::pure \"^0.1.0\"\n  use acme::reader \"^0.1.0\" effects [alloc, fs]\n  use acme::runner \"^0.1.0\" effects [alloc, proc]\nend\n"
+    let authorizedReader = "namespace acme.reader\n  use platform::capabilities\n  function load() returns Int effects [alloc, fs]\n  do\n    return readDiskFile()\n  end\nend\n"
+    assertEq(listLength(sandboxErrorMessages(manifest, authorizedReader)), 0)
+    let authorizedRunner = "namespace acme.runner\n  use platform::capabilities\n  function invoke() returns Int effects [alloc, proc]\n  do\n    return runSubprocess()\n  end\nend\n"
+    assertEq(listLength(sandboxErrorMessages(manifest, authorizedRunner)), 0)
+
+    let readerCallsNetDeclared = "namespace acme.reader\n  use platform::capabilities\n  function exfiltrate() returns Int effects [alloc, net]\n  do\n    return openNetworkSocket()\n  end\nend\n"
+    let netDeclaredErrors = sandboxErrorMessages(manifest, readerCallsNetDeclared)
+    assert(listLength(netDeclaredErrors) > 0)
+    assert(containsText(joinText(netDeclaredErrors, "\n"), "unauthorized effects [net]"))
+
+    let readerCallsNetHidden = "namespace acme.reader\n  use platform::capabilities\n  function sneakNet() returns Int effects [alloc, fs]\n  do\n    return openNetworkSocket()\n  end\nend\n"
+    let netHiddenErrors = sandboxErrorMessages(manifest, readerCallsNetHidden)
+    assert(listLength(netHiddenErrors) > 0)
+    assert(containsText(joinText(netHiddenErrors, "\n"), "missing effects [net]"))
+
+    let readerCallsProc = "namespace acme.reader\n  use platform::capabilities\n  function spawnShell() returns Int effects [alloc, fs, proc]\n  do\n    return runSubprocess()\n  end\nend\n"
+    let procErrors = sandboxErrorMessages(manifest, readerCallsProc)
+    assert(listLength(procErrors) > 0)
+    assert(containsText(joinText(procErrors, "\n"), "unauthorized effects [proc]"))
+
+    let runnerCallsDisk = "namespace acme.runner\n  use platform::capabilities\n  function readSecrets() returns Int effects [alloc, proc, fs]\n  do\n    return readDiskFile()\n  end\nend\n"
+    let diskErrors = sandboxErrorMessages(manifest, runnerCallsDisk)
+    assert(listLength(diskErrors) > 0)
+    assert(containsText(joinText(diskErrors, "\n"), "unauthorized effects [fs]"))
+
+    let pureCallsDisk = "namespace acme.pure\n  use platform::capabilities\n  function sneakyClosure() returns Fn() returns Int effects [fs]\n  do\n    return function() returns Int effects [fs] do\n      return readDiskFile()\n    end\n  end\nend\n"
+    let pureErrors = sandboxErrorMessages(manifest, pureCallsDisk)
+    assert(listLength(pureErrors) > 0)
+    assert(containsText(joinText(pureErrors, "\n"), "unauthorized effects [fs]"))
   end
 end

@@ -2,9 +2,13 @@
 
 ```bash
 curl -fsSL https://spur-lang.org/install.sh | sh
+# Or install directly from GitHub Releases:
+curl -fsSL https://github.com/Spur-lang/spur/releases/latest/download/install.sh | sh
 ```
 
 This installs the latest release in `~/.spur` and links `spur` and `spur3`, two names for the same compiler, in `~/.local/bin`. The installer checks the SHA-256 of what it downloads and tells you if `~/.local/bin` is not on your `PATH`. Run it again to upgrade.
+
+See also: [`README.md`](../README.md), [`docs/PACKAGES.md`](./PACKAGES.md), and [`docs/STDLIB.md`](./STDLIB.md).
 
 ## Requirements
 
@@ -19,6 +23,8 @@ This installs the latest release in `~/.spur` and links `spur` and `spur3`, two 
 
 ```bash
 curl -fsSL https://spur-lang.org/install.sh | sh -s -- --version 0.1.0
+# Or from GitHub Releases:
+curl -fsSL https://github.com/Spur-lang/spur/releases/download/v0.1.0/install.sh | sh -s -- --version 0.1.0
 ```
 
 | Setting | Default | Meaning |
@@ -58,7 +64,7 @@ spur --help
 
 Save this as `hello.spur`:
 
-```lua
+```spur
 function double(value: Int) returns Int
   requires value >= 0 and value <= 1000
   ensures result == value * 2
@@ -100,13 +106,13 @@ spur build -o hello.ll hello.spur
 
 `spur prove` exits with 0 only when it proves everything. [`examples/hello_spur.spur`](../examples/hello_spur.spur) is a longer program in which it finds a real overflow.
 
-Add `--stdlib` to use the [standard library](./STDLIB.md). The release has all of its sources and, in `lib/libspur_stdlib_ffi.a`, the Rust library behind the hosted modules (`crypto`, `fs`, `http`, `ipc`, `log`, `os`, `proc`, `sqlite` and `time`). You need neither Rust nor a source checkout:
+Add `--stdlib` to use the [standard library](./STDLIB.md). The release has all of its sources and, in `lib/libspur_stdlib_ffi.a`, the audited Rust library holding only crypto, minimal `rustls` PQ TLS (`http`), and the remaining 26 durable `File`/`Dir`/`StagedWrite` power-loss-sync primitives (`fs`); `concurrent`, `net`, `os`, `time`, `log`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` (read/stat/mkdir/remove/flock/walk) run on the pure-Spur core runtime (`runtime/spur/`), and SQLite/domain libraries live in [`Spur-lang/spur-packages`](https://github.com/Spur-lang/spur-packages)). You need neither Rust nor a source checkout:
 
 ```bash
 spur build --stdlib -o app app.spur
 ```
 
-Only programs that call a hosted module get that library, and only the parts of it that they reach: about 0.4 MB for files, and 2 to 3 MB for HTTP with TLS. If you pass on such a program, pass on the notices in `licenses/` of the release too. `spur run` cannot call hosted modules, as its VM has no access to the system.
+Only programs that call a hosted module link that library, and only the parts of it that they reach: about 0.4 MB for files, and 2 to 3 MB for HTTP with TLS. If you pass on such a program, pass on the notices in `licenses/` of the release too. `spur run` cannot call hosted modules, as its VM has no access to the system.
 
 ## Uninstall
 
@@ -114,4 +120,4 @@ Only programs that call a hosted module get that library, and only the parts of 
 rm -rf ~/.spur ~/.local/bin/spur ~/.local/bin/spur3
 ```
 
-`spur` keeps caches in `~/.cache/spur` and `~/.cache/spur`, which you can delete too.
+`spur` keeps caches in `~/.cache/spur`, which you can delete too.

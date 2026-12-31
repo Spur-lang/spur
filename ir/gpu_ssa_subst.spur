@@ -1,0 +1,190 @@
+namespace ir.gpu_ssa
+  use types::mir
+
+  use ir::mir_util
+
+  -- MIR expression substitution and pending single-use binding management for GPU SSA compaction.
+
+  private function findPendingBinding(bindings: MirSeq<PendingBinding>, name: String) returns Option<PendingBinding>
+    effects [alloc]
+  do
+    var cursor = bindings
+    while true
+      match cursor
+        case MirNil
+          return None
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == name
+            return Some(item)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function removePendingBinding(bindings: MirSeq<PendingBinding>, name: String) returns MirSeq<PendingBinding>
+    effects [alloc]
+  do
+    var reverse: MirSeq<PendingBinding> = MirNil
+    var cursor = bindings
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name != name
+            reverse = MirCons(own(item), own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function flushPendingBindings(edit state: FoldState, edit reverse: MirSeq<MirStatement>) effects [alloc]
+  do
+    var ordered = orderedMir(state.pending)
+    while true
+      match ordered
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          reverse = MirCons(own(MirLet(item.name, item.valueType, item.value)), own(reverse))
+          ordered = unbox(tail)
+      end
+    end
+    state.pending = MirNil
+  end
+
+  private function substituteExpressionSeq(edit state: FoldState, items: MirSeq<MirExpression>) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirExpression> = MirNil
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          reverse = MirCons(own(substituteGpuExpression(edit state, unbox(head))), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function substituteFields(
+    edit state: FoldState,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          reverse = MirCons(own(MirFieldInitializer(item.name, substituteGpuExpression(edit state, item.value))), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function substituteArguments(edit state: FoldState, arguments: MirSeq<MirArgument>) returns MirSeq<MirArgument>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirArgument> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirArgumentValue(value)
+              MirArgumentValue(substituteGpuExpression(edit state, value))
+            case MirArgumentPlace(place)
+              MirArgumentPlace(place)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  function substituteGpuExpression(edit state: FoldState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    let kind = match expression.kind
+      case MirExpressionLocal(name)
+        match findPendingBinding(state.copies, name)
+          case Some(copyItem)
+            return copyItem.value
+          case None
+        end
+        match findPendingBinding(state.pending, name)
+          case Some(pendingItem)
+            state.pending = removePendingBinding(state.pending, name)
+            state.foldedSingleUse = state.foldedSingleUse + 1
+            return pendingItem.value
+          case None
+            expression.kind
+        end
+      case MirExpressionField(base, field)
+        MirExpressionField(own(substituteGpuExpression(edit state, unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        MirExpressionArrayLiteral(substituteExpressionSeq(edit state, elements))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(substituteGpuExpression(edit state, unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        let nextLeft = substituteGpuExpression(edit state, unbox(left))
+        let nextRight = substituteGpuExpression(edit state, unbox(right))
+        MirExpressionBinary(operator, own(nextLeft), own(nextRight))
+      case MirExpressionCast(operand)
+        MirExpressionCast(own(substituteGpuExpression(edit state, unbox(operand))))
+      case MirExpressionRotate(rotateLeft, value, count)
+        let nextValue = substituteGpuExpression(edit state, unbox(value))
+        let nextCount = substituteGpuExpression(edit state, unbox(count))
+        MirExpressionRotate(rotateLeft, own(nextValue), own(nextCount))
+      case MirExpressionBitCount(kind, operand)
+        MirExpressionBitCount(kind, own(substituteGpuExpression(edit state, unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        let nextLeft = substituteGpuExpression(edit state, unbox(left))
+        let nextRight = substituteGpuExpression(edit state, unbox(right))
+        MirExpressionWrapping(operator, own(nextLeft), own(nextRight))
+      case MirExpressionFloatMath(operator, arguments)
+        MirExpressionFloatMath(operator, substituteExpressionSeq(edit state, arguments))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, substituteFields(edit state, fields))
+      case MirExpressionVariant(choiceName, tag, fields)
+        MirExpressionVariant(choiceName, tag, substituteFields(edit state, fields))
+      case MirExpressionArrayGet(array, index)
+        let nextArray = substituteGpuExpression(edit state, unbox(array))
+        let nextIndex = substituteGpuExpression(edit state, unbox(index))
+        MirExpressionArrayGet(own(nextArray), own(nextIndex))
+      case MirExpressionView(operator, arguments)
+        MirExpressionView(operator, substituteExpressionSeq(edit state, arguments))
+      case MirExpressionCall(callee, arguments)
+        MirExpressionCall(callee, substituteArguments(edit state, arguments))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        MirExpressionRuntime(symbol, substituteExpressionSeq(edit state, arguments), checkError)
+      case MirExpressionOwnNew(value)
+        MirExpressionOwnNew(own(substituteGpuExpression(edit state, unbox(value))))
+      case MirExpressionUnbox(boxed, consumeBox)
+        MirExpressionUnbox(own(substituteGpuExpression(edit state, unbox(boxed))), consumeBox)
+      case MirExpressionDeepClone(value)
+        MirExpressionDeepClone(own(substituteGpuExpression(edit state, unbox(value))))
+      else
+        expression.kind
+    end
+    return MirExpression(kind, expression.valueType)
+  end
+end

@@ -14,10 +14,8 @@ pub mod crypto;
 pub mod ffi_helpers;
 pub mod handles;
 pub mod http;
-pub mod ipc_proc;
 pub mod os_fs;
 pub mod runtime_bridge;
-pub mod time_log;
 
 /// The stdlib FFI ABI version: SPUR `1.1.5` as `major * 10_000 + minor * 100 + patch`.
 #[unsafe(no_mangle)]

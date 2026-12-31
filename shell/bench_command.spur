@@ -157,66 +157,6 @@ namespace shell.main
     return ShellOutcome(0, lines, listNew())
   end
 
-  private function extractManifestQuotedList(content: String, key: String) returns List<String> effects [alloc]
-  do
-    var items: List<String> = listNew()
-    let marker = "\"" + key + "\""
-    var cursor = 0
-    let limit = stringLength(content)
-    while cursor + stringLength(marker) <= limit
-      if matchAt(content, cursor, marker)
-        cursor = cursor + stringLength(marker)
-        break
-      end
-      cursor = cursor + 1
-    end
-    if cursor >= limit
-      return items
-    end
-    while cursor < limit and byteAt(content, cursor) != 91
-      cursor = cursor + 1
-    end
-    if cursor >= limit
-      return items
-    end
-    cursor = cursor + 1
-    while cursor < limit and byteAt(content, cursor) != 93
-      if byteAt(content, cursor) == 34
-        let start = cursor + 1
-        cursor = start
-        while cursor < limit and byteAt(content, cursor) != 34
-          cursor = cursor + 1
-        end
-        if cursor > start
-          listPush(edit items, stringSlice(content, start, cursor))
-        end
-      end
-      cursor = cursor + 1
-    end
-    return items
-  end
-
-  private function resolveManifestRelativeSource(manifestPath: String, rawSource: String) returns String effects [alloc]
-  do
-    if rawSource == "" or startsWith(rawSource, "/")
-      return rawSource
-    end
-    var slashIndex = -1
-    for index in 0..stringLength(manifestPath)
-      if byteAt(manifestPath, index) == 47
-        slashIndex = index
-      end
-    end
-    if slashIndex <= 0
-      return rawSource
-    end
-    let folder = stringSlice(manifestPath, 0, slashIndex)
-    if folder == "."
-      return rawSource
-    end
-    return folder + "/" + rawSource
-  end
-
   private function resolveVirtualManifestCommand(edit command: ShellCommand, files: List<SourceFile>) returns Option<ShellOutcome>
     effects [alloc]
   do
@@ -231,34 +171,40 @@ namespace shell.main
         listPush(edit existingPaths, "./" + name)
       end
     end
-    return match selectManifestPath(command.parity.manifestPath, ".", existingPaths)
+    let manifestPath = match selectManifestPath(command.parity.manifestPath, ".", existingPaths)
+      case Err(reason)
+        return Some(shellLine(reason, 2))
+      case Ok(None)
+        return None
+      case Ok(Some(found))
+        found
+    end
+    if listLength(command.inputPaths) > 0
+      return None
+    end
+    let lookupPath = if startsWith(manifestPath, "./")
+      stringSlice(manifestPath, 2, stringLength(manifestPath))
+    else
+      manifestPath
+    end
+    let content = match shell::check_report::findVirtualFileText(files, manifestPath)
+      case Some(text)
+        text
+      case None
+        match shell::check_report::findVirtualFileText(files, lookupPath)
+          case Some(text)
+            text
+          case None
+            return Some(shellLine("cannot read manifest: " + manifestPath, 2))
+        end
+    end
+    let request = shell::workspace_plan::WorkspacePlanRequest(lookupPath, ".", listNew(), command.entryName, command.targetTriple, command.kind == CommandTest)
+    let inputs = shell::workspace_plan::WorkspaceTextInputs(lookupPath, stdlib::path::pathDirname(lookupPath), content, None)
+    return match shell::workspace_plan::resolveWorkspacePlanFromTexts(request, inputs, listNew())
       case Err(reason)
         Some(shellLine(reason, 2))
-      case Ok(None)
-        None
-      case Ok(Some(manifestPath))
-        if listLength(command.inputPaths) == 0
-          let lookupPath = if startsWith(manifestPath, "./")
-            stringSlice(manifestPath, 2, stringLength(manifestPath))
-          else
-            manifestPath
-          end
-          let found = match shell::check_report::findVirtualFileText(files, manifestPath)
-            case Some(content)
-              Some(content)
-            case None
-              shell::check_report::findVirtualFileText(files, lookupPath)
-          end
-          match found
-            case Some(content)
-              let sources = extractManifestQuotedList(content, "sources")
-              for sourceIndex in 0..listLength(sources)
-                listPush(edit command.inputPaths, resolveManifestRelativeSource(lookupPath, listGet(sources, sourceIndex)))
-              end
-            case None
-              return Some(shellLine("cannot read manifest: " + manifestPath, 2))
-          end
-        end
+      case Ok(plan)
+        shell::workspace_plan::applyWorkspacePlanToCommand(edit command, plan)
         None
     end
   end

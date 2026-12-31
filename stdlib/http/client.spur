@@ -1,83 +1,343 @@
 namespace stdlib.http
-  private function headerList(headers: List<Header>) returns Result<Int64, HttpError> effects [alloc, io]
-  do
-    let list = spur_std_http_headers_new()
-    if list == 0
-      return Err(HttpError::Io)
-    end
-    for i in 0..listLength(headers)
-      let field = listGet(headers, i)
-      let code = spur_std_http_headers_push(list, field.name, field.value)
-      if code != 0
-        spur_std_http_headers_free(list)
-        return Err(httpError(code))
-      end
-    end
-    return Ok(list)
+  private record PreparedRequest
+    url: ParsedUrl
+    wire: Bytes
+    isHead: Bool
+    maxBodyBytes: Int64
   end
 
-  private function messageHeaders(msg: Int64) returns Result<List<Header>, HttpError> effects [alloc, io]
+  function newHttpStream(isTls: Bool, handle: Int64, timeoutMs: Int64) returns HttpStream effects [alloc]
   do
-    let count = try httpInt(spur_std_http_msg_header_count(msg))
-    var output: List<Header> = listNew()
-    for i in 0..count
-      let name = try httpText(spur_std_http_msg_header_name(msg, i))
-      let value = try httpText(spur_std_http_msg_header_value(msg, i))
-      listPush(edit output, Header(name: name, value: value))
+    return HttpStream(isTls: isTls, handle: handle, buffer: bytesNew(), cursor: 0, timeoutMs: timeoutMs)
+  end
+
+  private function netTimeoutMillis(timeoutMs: Int64) returns Int
+  do
+    if timeoutMs <= 0
+      return -1
+    end
+    return timeoutMs as Int
+  end
+
+  function tcpCloseRaw(handle: Int64) effects [concurrent, io, net]
+  do
+    let stream = stdlib::net::TcpStream(handle: handle as Int)
+    stdlib::net::tcpCloseStream(take stream)
+  end
+
+  function tcpWriteRaw(handle: Int64, data: Bytes, timeoutMs: Int) returns Result<Unit, HttpError>
+    effects [concurrent, io, net]
+  do
+    var stream = stdlib::net::TcpStream(handle: handle as Int)
+    let outcome = stdlib::net::tcpWrite(edit stream, data, timeoutMs)
+    let stdlib::net::TcpStream(handle: _) = take stream
+    return match outcome
+      case Ok(_)
+        Ok()
+      case Err(problem)
+        Err(netErrorToHttp(problem, false))
+    end
+  end
+
+  private function streamReadChunk(edit stream: HttpStream) returns Result<Bool, HttpError> effects [alloc, concurrent, io, net]
+  do
+    if stream.cursor == bytesLength(stream.buffer)
+      stream.buffer = bytesNew()
+      stream.cursor = 0
+    end
+    if stream.isTls
+      return match spur_std_http_msg_body(stream.handle)
+        case Ok(chunk)
+          if bytesLength(chunk) == 0
+            return Ok(false)
+          end
+          bytesAppend(edit stream.buffer, chunk)
+          return Ok(true)
+        case Err(code)
+          Err(httpError(code))
+      end
+    end
+    var tcp = stdlib::net::TcpStream(handle: stream.handle as Int)
+    let outcome = stdlib::net::tcpRead(edit tcp, 16384, netTimeoutMillis(stream.timeoutMs))
+    let stdlib::net::TcpStream(handle: _) = take tcp
+    return match outcome
+      case Ok(chunk)
+        if bytesLength(chunk) == 0
+          return Ok(false)
+        end
+        bytesAppend(edit stream.buffer, chunk)
+        return Ok(true)
+      case Err(problem)
+        Err(netErrorToHttp(problem, false))
+    end
+  end
+
+  function streamReadHead(edit stream: HttpStream) returns Result<Option<Bytes>, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    while true
+      let total = bytesLength(stream.buffer)
+      var found = -1
+      var index = stream.cursor
+      while index + 3 < total
+        if bytesGet(stream.buffer, index) == 13 as UInt8 and bytesGet(stream.buffer, index + 1) == 10 as UInt8 and bytesGet(stream.buffer, index + 2) == 13 as UInt8 and bytesGet(stream.buffer, index + 3) == 10 as UInt8
+          found = index
+          break
+        end
+        index = index + 1
+      end
+      if found >= 0
+        let head = bytesSlice(stream.buffer, stream.cursor, found + 4)
+        stream.cursor = found + 4
+        return Ok(Some(head))
+      end
+      let pending = total - stream.cursor
+      if pending > 0
+        let first = bytesGet(stream.buffer, stream.cursor) as Int
+        if not (first >= 65 and first <= 90 or first >= 97 and first <= 122 or first == 13 or first == 10)
+          return Err(HttpError::ProtocolError)
+        end
+      end
+      if pending > 65536
+        return Err(HttpError::ProtocolError)
+      end
+      if not try streamReadChunk(edit stream)
+        if bytesLength(stream.buffer) == stream.cursor
+          return Ok(None)
+        end
+        return Err(HttpError::ProtocolError)
+      end
+    end
+    return Err(HttpError::ProtocolError)
+  end
+
+  private function streamReadLine(edit stream: HttpStream, limit: Int) returns Result<Bytes, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    while true
+      let total = bytesLength(stream.buffer)
+      var nl = -1
+      for index in stream.cursor..total
+        if bytesGet(stream.buffer, index) == 10 as UInt8
+          nl = index
+          break
+        end
+      end
+      if nl >= 0
+        var stop = nl
+        if stop > stream.cursor and bytesGet(stream.buffer, stop - 1) == 13 as UInt8
+          stop = stop - 1
+        end
+        let line = bytesSlice(stream.buffer, stream.cursor, stop)
+        stream.cursor = nl + 1
+        if bytesLength(line) > limit
+          return Err(HttpError::ProtocolError)
+        end
+        return Ok(line)
+      end
+      if total - stream.cursor > limit + 2 or not try streamReadChunk(edit stream)
+        return Err(HttpError::ProtocolError)
+      end
+    end
+    return Err(HttpError::ProtocolError)
+  end
+
+  private function streamReadExact(edit stream: HttpStream, count: Int64, edit output: Bytes) returns Result<Unit, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    var remaining = count
+    while remaining > 0
+      if stream.cursor == bytesLength(stream.buffer) and not try streamReadChunk(edit stream)
+        return Err(HttpError::ProtocolError)
+      end
+      let avail = (bytesLength(stream.buffer) - stream.cursor) as Int64
+      let takeCount = if remaining < avail
+        remaining
+      else
+        avail
+      end
+      bytesAppend(edit output, bytesSlice(stream.buffer, stream.cursor, stream.cursor + takeCount as Int))
+      stream.cursor = stream.cursor + takeCount as Int
+      remaining = remaining - takeCount
+    end
+    return Ok()
+  end
+
+  private function streamReadChunked(edit stream: HttpStream, maxBytes: Int64) returns Result<Bytes, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    var output = bytesNew()
+    while true
+      let line = try streamReadLine(edit stream, 1024)
+      var stop = bytesLength(line)
+      for index in 0..stop
+        if bytesGet(line, index) == 59 as UInt8
+          stop = index
+          break
+        end
+      end
+      let size = try parseHexChunkSize(stdlib::text::trim(bytesToString(bytesSlice(line, 0, stop))))
+      if size == 0
+        var trailerBytes = 0
+        while true
+          let trailerLen = bytesLength(try streamReadLine(edit stream, 65536))
+          if trailerLen == 0
+            return Ok(output)
+          end
+          trailerBytes = trailerBytes + trailerLen
+          if trailerBytes > 65536
+            return Err(HttpError::ProtocolError)
+          end
+        end
+      end
+      if size > maxBytes or bytesLength(output) as Int64 + size > maxBytes
+        return Err(HttpError::BodyTooLarge)
+      end
+      let _ = try streamReadExact(edit stream, size, edit output)
+      if bytesLength(try streamReadLine(edit stream, 0)) != 0
+        return Err(HttpError::ProtocolError)
+      end
     end
     return Ok(output)
   end
 
-  private function messageTls(msg: Int64) returns Result<TlsInfo, HttpError> effects [alloc, io]
+  function streamReadBody(edit stream: HttpStream, framing: BodyFraming, maxBytes: Int64) returns Result<Bytes, HttpError>
+    effects [alloc, concurrent, io, net]
   do
-    let flags = try httpInt(spur_std_http_msg_tls_flags(msg))
-    let group = try httpText(spur_std_http_msg_tls_group(msg))
-    let cipher = try httpText(spur_std_http_msg_tls_cipher(msg))
-    return Ok(TlsInfo(isTls: flags % 2 == 1, isPostQuantum: flags / 2 % 2 == 1, negotiatedGroup: group, cipherSuite: cipher))
-  end
-
-  private function readResponse(msg: Int64) returns Result<HttpResponse, HttpError> effects [alloc, io]
-  do
-    defer spur_std_http_msg_close(msg)
-    let status = try httpInt(spur_std_http_msg_status(msg))
-    let headers = try messageHeaders(msg)
-    let body = try httpBytes(spur_std_http_msg_body(msg))
-    let tls = try messageTls(msg)
-    return Ok(HttpResponse(status: status as Int32, headers: headers, body: body, tls: tls))
-  end
-
-  function readRequest(msg: Int64) returns Result<HttpRequest, HttpError> effects [alloc, io]
-  do
-    defer spur_std_http_msg_close(msg)
-    let method = try httpText(spur_std_http_msg_method(msg))
-    let path = try httpText(spur_std_http_msg_path(msg))
-    let headers = try messageHeaders(msg)
-    let body = try httpBytes(spur_std_http_msg_body(msg))
-    let tls = try messageTls(msg)
-    return Ok(HttpRequest(method: method, path: path, headers: headers, body: body, tls: tls))
-  end
-
-  function request(config: HttpClientConfig, spec: HttpRequestSpec) returns Result<HttpResponse, HttpError>
-    effects [alloc, io, net]
-  do
-    let list = try headerList(spec.headers)
-    defer spur_std_http_headers_free(list)
-    match spur_std_http_request(spec.method, spec.url, list, spec.body, policyCode(config.policy), config.timeoutMs, config.maxBodyBytes, config.customCaPem)
-      case Ok(msg)
-        return readResponse(msg)
-      case Err(code)
-        return Err(httpError(code))
+    return match framing
+      case BodyFraming::FramingEmpty
+        Ok(bytesNew())
+      case BodyFraming::FramingLength(count)
+        if count > maxBytes
+          return Err(HttpError::BodyTooLarge)
+        end
+        var output = bytesNew()
+        let _ = try streamReadExact(edit stream, count, edit output)
+        return Ok(output)
+      case BodyFraming::FramingChunked
+        streamReadChunked(edit stream, maxBytes)
+      case BodyFraming::FramingUntilClose
+        var output = bytesNew()
+        while true
+          let avail = (bytesLength(stream.buffer) - stream.cursor) as Int64
+          if bytesLength(output) as Int64 + avail > maxBytes
+            return Err(HttpError::BodyTooLarge)
+          end
+          if avail > 0
+            bytesAppend(edit output, bytesSlice(stream.buffer, stream.cursor, bytesLength(stream.buffer)))
+            stream.cursor = bytesLength(stream.buffer)
+          end
+          if not try streamReadChunk(edit stream)
+            return Ok(output)
+          end
+        end
+        return Ok(output)
     end
   end
 
-  function get(config: HttpClientConfig, url: String) returns Result<HttpResponse, HttpError> effects [alloc, io, net]
+  function readTlsStreamInfo(connHandle: Int64) returns Result<TlsInfo, HttpError> effects [alloc, io]
+  do
+    let flags = try httpInt(spur_std_http_msg_tls_flags(connHandle))
+    let group = try httpText(spur_std_http_msg_tls_group(connHandle))
+    let cipher = try httpText(spur_std_http_msg_tls_cipher(connHandle))
+    return Ok(TlsInfo(isTls: flags % 2 == 1, isPostQuantum: flags / 2 % 2 == 1, negotiatedGroup: group, cipherSuite: cipher))
+  end
+
+  private function streamReadResponse(
+    edit stream: HttpStream,
+    headRequest: Bool,
+    maxBodyBytes: Int64
+  ) returns Result<HttpResponse, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    let tls = if stream.isTls
+      try readTlsStreamInfo(stream.handle)
+    else
+      plainTlsInfo()
+    end
+    for attempt in 0..9
+      let _ = attempt
+      let headBytes = match try streamReadHead(edit stream)
+        case Some(head)
+          head
+        case None
+          return Err(HttpError::ProtocolError)
+      end
+      let parsed = try parseHttpResponseHead(headBytes)
+      if parsed.status >= 100 and parsed.status < 200 and parsed.status != 101
+        continue
+      end
+      let framing = try responseFraming(headRequest, parsed.status, parsed.headers)
+      let body = try streamReadBody(edit stream, framing, maxBodyBytes)
+      return Ok(HttpResponse(status: parsed.status, headers: parsed.headers, body: body, tls: tls))
+    end
+    return Err(HttpError::ProtocolError)
+  end
+
+  private function prepareRequest(config: HttpClientConfig, spec: HttpRequestSpec) returns Result<PreparedRequest, HttpError>
+    effects [alloc]
+  do
+    if not isValidMethod(spec.method)
+      return Err(HttpError::InvalidArg)
+    end
+    let _ = try validateUserHeaders(spec.headers)
+    let parsedUrl = try parseHttpUrl(spec.url)
+    let wire = serializeHttpRequest(WireRequestSpec(method: spec.method, url: parsedUrl, headers: spec.headers, body: spec.body))
+    let cap = if config.maxBodyBytes <= 0
+      16777216
+    else if config.maxBodyBytes > 1073741824
+      1073741824
+    else
+      config.maxBodyBytes
+    end
+    return Ok(PreparedRequest(url: parsedUrl, wire: wire, isHead: stringEquals(spec.method, "HEAD"), maxBodyBytes: cap))
+  end
+
+  private function connectAndSendPlain(prepared: PreparedRequest, timeoutMs: Int64) returns Result<Int64, HttpError>
+    effects [concurrent, io, net]
+  do
+    let waitMs = netTimeoutMillis(timeoutMs)
+    let stream = match stdlib::net::tcpConnect(stdlib::net::NetAddress(host: prepared.url.host, port: prepared.url.port), waitMs)
+      case Ok(connected)
+        connected
+      case Err(problem)
+        return Err(netErrorToHttp(problem, true))
+    end
+    let stdlib::net::TcpStream(handle: rawHandle) = take stream
+    match tcpWriteRaw(rawHandle as Int64, prepared.wire, waitMs)
+      case Ok(_)
+        return Ok(rawHandle as Int64)
+      case Err(problem)
+        tcpCloseRaw(rawHandle as Int64)
+        return Err(problem)
+    end
+  end
+
+  function request(config: HttpClientConfig, spec: HttpRequestSpec) returns Result<HttpResponse, HttpError>
+    effects [alloc, concurrent, io, net]
+  do
+    let prepared = try prepareRequest(config, spec)
+    if prepared.url.tls
+      let connHandle = try httpInt(spur_std_http_request(prepared.url.host, "", prepared.url.port as Int64, prepared.wire, policyCode(config.policy), config.timeoutMs, 0, config.customCaPem))
+      defer spur_std_http_exchange_close(connHandle)
+      var stream = newHttpStream(true, connHandle, config.timeoutMs)
+      return streamReadResponse(edit stream, prepared.isHead, prepared.maxBodyBytes)
+    end
+    let rawHandle = try connectAndSendPlain(prepared, config.timeoutMs)
+    defer tcpCloseRaw(rawHandle)
+    var stream = newHttpStream(false, rawHandle, config.timeoutMs)
+    return streamReadResponse(edit stream, prepared.isHead, prepared.maxBodyBytes)
+  end
+
+  function get(config: HttpClientConfig, url: String) returns Result<HttpResponse, HttpError>
+    effects [alloc, concurrent, io, net]
   do
     let noHeaders: List<Header> = listNew()
     return request(config, HttpRequestSpec(method: "GET", url: url, headers: noHeaders, body: bytesNew()))
   end
 
   function post(config: HttpClientConfig, spec: PostRequest) returns Result<HttpResponse, HttpError>
-    effects [alloc, io, net]
+    effects [alloc, concurrent, io, net]
   do
     var headers: List<Header> = listNew()
     listPush(edit headers, Header(name: "Content-Type", value: spec.contentType))
@@ -85,26 +345,41 @@ namespace stdlib.http
   end
 
   function requestStart(config: HttpClientConfig, spec: HttpRequestSpec) returns Result<PendingRequest, HttpError>
-    effects [alloc, io, net]
+    effects [alloc, concurrent, io, net]
   do
-    let list = try headerList(spec.headers)
-    defer spur_std_http_headers_free(list)
-    match spur_std_http_request_start(spec.method, spec.url, list, spec.body, policyCode(config.policy), config.timeoutMs, config.maxBodyBytes, config.customCaPem)
-      case Ok(h)
-        return Ok(PendingRequest(handle: h))
-      case Err(code)
-        return Err(httpError(code))
+    let prepared = try prepareRequest(config, spec)
+    if prepared.url.tls
+      let pendingHandle = try httpInt(spur_std_http_request_start(prepared.url.host, "", prepared.url.port as Int64, prepared.wire, policyCode(config.policy), config.timeoutMs, 0, config.customCaPem))
+      return Ok(PendingRequest(
+        handle: pendingHandle,
+        isTls: true,
+        isHead: prepared.isHead,
+        maxBodyBytes: prepared.maxBodyBytes,
+        timeoutMs: config.timeoutMs,
+      ))
     end
+    let rawHandle = try connectAndSendPlain(prepared, config.timeoutMs)
+    return Ok(PendingRequest(
+      handle: rawHandle,
+      isTls: false,
+      isHead: prepared.isHead,
+      maxBodyBytes: prepared.maxBodyBytes,
+      timeoutMs: config.timeoutMs,
+    ))
   end
 
-  function requestFinish(take pending: PendingRequest) returns Result<HttpResponse, HttpError> effects [alloc, io, net]
+  function requestFinish(take pending: PendingRequest) returns Result<HttpResponse, HttpError>
+    effects [alloc, concurrent, io, net]
   do
-    let PendingRequest(handle: h) = take pending
-    match spur_std_http_request_finish(h)
-      case Ok(msg)
-        return readResponse(msg)
-      case Err(code)
-        return Err(httpError(code))
+    let PendingRequest(handle: h, isTls, isHead, maxBodyBytes, timeoutMs) = take pending
+    if isTls
+      let connHandle = try httpInt(spur_std_http_request_finish(h))
+      defer spur_std_http_exchange_close(connHandle)
+      var stream = newHttpStream(true, connHandle, timeoutMs)
+      return streamReadResponse(edit stream, isHead, maxBodyBytes)
     end
+    defer tcpCloseRaw(h)
+    var stream = newHttpStream(false, h, timeoutMs)
+    return streamReadResponse(edit stream, isHead, maxBodyBytes)
   end
 end

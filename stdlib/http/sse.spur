@@ -48,8 +48,7 @@ namespace stdlib.http
 
   private function sseContainsControlBreak(text: String) returns Bool
   do
-    let total = stringLength(text)
-    for cursor in 0..total
+    for cursor in 0..stringLength(text)
       let byteValue = stringByteAt(text, cursor)
       if byteValue == 0 or byteValue == 10 or byteValue == 13
         return true
@@ -163,8 +162,7 @@ namespace stdlib.http
   function sseWriterWithHeaders(extraHeaders: List<Header>) returns Result<SseWriter, SseError> effects [alloc]
   do
     var headers = sseResponseHeaders()
-    let total = listLength(extraHeaders)
-    for index in 0..total
+    for index in 0..listLength(extraHeaders)
       let extra = listGet(extraHeaders, index)
       let _ = try sseValidateHeader(extra)
       listPush(edit headers, extra)
@@ -178,8 +176,7 @@ namespace stdlib.http
     if writer.closed
       return Err(SseError::WriterClosed)
     end
-    let formatted = try formatSseEvent(event)
-    bytesAppend(edit writer.payload, bytesFromString(formatted))
+    bytesAppend(edit writer.payload, bytesFromString(try formatSseEvent(event)))
     writer.eventCount = writer.eventCount + 1
     return Ok()
   end
@@ -190,8 +187,7 @@ namespace stdlib.http
     if writer.closed
       return Err(SseError::WriterClosed)
     end
-    let formatted = try formatSseComment(comment)
-    bytesAppend(edit writer.payload, bytesFromString(formatted))
+    bytesAppend(edit writer.payload, bytesFromString(try formatSseComment(comment)))
     writer.commentCount = writer.commentCount + 1
     return Ok()
   end
@@ -212,13 +208,9 @@ namespace stdlib.http
   function sseWriterHttpWire(writer: SseWriter) returns Bytes effects [alloc]
   do
     var wire = bytesFromString("HTTP/1.1 200 OK\r\n")
-    let total = listLength(writer.headers)
-    for index in 0..total
+    for index in 0..listLength(writer.headers)
       let header = listGet(writer.headers, index)
-      bytesAppend(edit wire, bytesFromString(header.name))
-      bytesAppend(edit wire, bytesFromString(": "))
-      bytesAppend(edit wire, bytesFromString(header.value))
-      bytesAppend(edit wire, bytesFromString("\r\n"))
+      appendWireHeader(edit wire, header.name, header.value)
     end
     bytesAppend(edit wire, bytesFromString("\r\n"))
     bytesAppend(edit wire, writer.payload)
@@ -229,8 +221,7 @@ namespace stdlib.http
   function sseWriterToReply(writer: SseWriter) returns HttpReply effects [alloc]
   do
     var filtered: List<Header> = listNew()
-    let total = listLength(writer.headers)
-    for index in 0..total
+    for index in 0..listLength(writer.headers)
       let header = listGet(writer.headers, index)
       if not isConnectionHeaderName(header.name)
         listPush(edit filtered, header)
@@ -241,14 +232,108 @@ namespace stdlib.http
 
   -- Streams the accumulated SSE response over a live HTTP server exchange.
   function sseWriterRespond(take writer: SseWriter, take exchange: HttpExchange) returns Result<Unit, SseError>
-    effects [alloc, io, net]
+    effects [alloc, concurrent, io, net]
   do
-    let reply = sseWriterToReply(writer)
-    return match respond(take exchange, reply)
+    return match respond(take exchange, sseWriterToReply(writer))
       case Ok(_)
         Ok()
       case Err(problem)
         Err(SseError::TransportError(cause: problem))
     end
+  end
+
+  private function appendWireHeader(edit output: Bytes, name: String, value: String) effects [alloc]
+  do
+    bytesAppend(edit output, bytesFromString(name))
+    bytesAppend(edit output, bytesFromString(": "))
+    bytesAppend(edit output, bytesFromString(value))
+    bytesAppend(edit output, bytesFromString("\r\n"))
+  end
+
+  function serializeHttpRequest(spec: WireRequestSpec) returns Bytes effects [alloc]
+  do
+    var output = bytesNew()
+    bytesAppend(edit output, bytesFromString(spec.method))
+    bytesPush(edit output, 32 as UInt8)
+    bytesAppend(edit output, bytesFromString(spec.url.target))
+    bytesAppend(edit output, bytesFromString(" HTTP/1.1\r\n"))
+    appendWireHeader(edit output, "Host", spec.url.hostHeader)
+    var hasUserAgent = false
+    for index in 0..listLength(spec.headers)
+      if stringEquals(stdlib::text::toAsciiLower(listGet(spec.headers, index).name), "user-agent")
+        hasUserAgent = true
+      end
+    end
+    if not hasUserAgent
+      appendWireHeader(edit output, "User-Agent", "spur-stdlib-http/1.1.5")
+    end
+    let bodyLen = bytesLength(spec.body)
+    if bodyLen > 0 or stringEquals(spec.method, "POST") or stringEquals(spec.method, "PUT") or stringEquals(spec.method, "PATCH")
+      appendWireHeader(edit output, "Content-Length", stdlib::text::formatInt64(bodyLen as Int64))
+    end
+    appendWireHeader(edit output, "Connection", "close")
+    for index in 0..listLength(spec.headers)
+      let field = listGet(spec.headers, index)
+      appendWireHeader(edit output, field.name, field.value)
+    end
+    bytesAppend(edit output, bytesFromString("\r\n"))
+    if bodyLen > 0
+      bytesAppend(edit output, spec.body)
+    end
+    return output
+  end
+
+  private function reasonPhrase(status: Int32) returns String
+  do
+    if status == 200
+      return "OK"
+    end
+    if status == 201
+      return "Created"
+    end
+    if status == 204
+      return "No Content"
+    end
+    if status == 304
+      return "Not Modified"
+    end
+    if status == 400
+      return "Bad Request"
+    end
+    if status == 404
+      return "Not Found"
+    end
+    if status == 413
+      return "Content Too Large"
+    end
+    if status == 500
+      return "Internal Server Error"
+    end
+    return ""
+  end
+
+  function serializeHttpResponse(spec: WireResponseSpec) returns Bytes effects [alloc]
+  do
+    var output = bytesNew()
+    bytesAppend(edit output, bytesFromString("HTTP/1.1 "))
+    bytesAppend(edit output, bytesFromString(stdlib::text::formatInt64(spec.status as Int64)))
+    bytesPush(edit output, 32 as UInt8)
+    bytesAppend(edit output, bytesFromString(reasonPhrase(spec.status)))
+    bytesAppend(edit output, bytesFromString("\r\n"))
+    let hasBodySlot = spec.status != 204 and spec.status != 304
+    let bodyLen = bytesLength(spec.body)
+    if hasBodySlot
+      appendWireHeader(edit output, "Content-Length", stdlib::text::formatInt64(bodyLen as Int64))
+    end
+    appendWireHeader(edit output, "Connection", "close")
+    for index in 0..listLength(spec.headers)
+      let field = listGet(spec.headers, index)
+      appendWireHeader(edit output, field.name, field.value)
+    end
+    bytesAppend(edit output, bytesFromString("\r\n"))
+    if spec.sendBody and hasBodySlot and bodyLen > 0
+      bytesAppend(edit output, spec.body)
+    end
+    return output
   end
 end

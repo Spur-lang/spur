@@ -5,11 +5,11 @@ SPUR verifies contracts, refinements, arithmetic safety, and check elision throu
 ```text
   Typed Program
       │
-      ▼  prove/fir_prepare.spur       (fail-closed FIR preparation + refined field assumptions)
-      ▼  ir/refinement_keys.spur      (dense typed RefinementSiteKey / canonical origin IDs)
-      ▼  --solver auto|tier0|z3|lean (tiered obligation discharge + HMAC proof cache)
-      ▼  prove/elision_index.spur     (single-pass OriginBucketTable summary)
-      ▼  prove/elision_raw_certs.spur (per-site CertifiedRawTable -> ir/verify_raw_certs.spur)
+      ▼  prove/fir_prepare.spur                      (fail-closed FIR preparation + refined field assumptions)
+      ▼  ir/refinement_keys.spur                     (dense typed RefinementSiteKey / canonical origin IDs)
+      ▼  --solver auto|tier0|z3|bitwuzla|cross|lean  (tiered obligation discharge + HMAC proof cache)
+      ▼  prove/elision_index.spur                    (single-pass OriginBucketTable summary)
+      ▼  prove/elision_raw_certs.spur                (per-site CertifiedRawTable -> ir/verify_raw_certs.spur)
 ```
 
 ---
@@ -27,12 +27,12 @@ SPUR verifies contracts, refinements, arithmetic safety, and check elision throu
 
 ## 2. Tiered Solvers & Single-Pass Indexed Elision
 
-- **Supported solver modes (`--solver auto|tier0|z3|lean`):**
+- **Supported solver modes (`--solver auto|tier0|z3|bitwuzla|cross|lean`):**
   - **`tier0`:** Fast local interval, constant, and structural discharge (`prove/tier0_intervals.spur`, `prove/entail.spur`).
-  - **`z3`:** External SMT-LIB discharge for arithmetic, bitvector, and refinement obligations.
+  - **`z3` / `bitwuzla` / `cross`:** External SMT-LIB discharge via Z3, Bitwuzla, or dual-solver cross-checking (`prove/solver_schedule.spur`) for arithmetic, bitvector, and refinement obligations.
   - **`lean`:** External Lean 4 kernel proofs (`0 sorry`, standard axioms only, zero `native_decide`).
   - **`auto`:** Escalates cleanly across tiers with HMAC proof caching (`prove/cache.spur`, `prove/hmac.spur`).
-  - **Strict solver allowlist:** Accepted solvers are `auto|tier0|z3|lean` only — legacy Rust solver flags are rejected; `spur3 prove` never spawns an external solver unless `--solver` selects one, and open obligations exit non-zero.
+  - **Strict solver allowlist:** Unrecognized `--solver` names are rejected fail-closed; `spur3 prove` never spawns an external solver unless `--solver` selects one, and open obligations exit non-zero.
 - **Single-pass indexed elision (`prove/elision_index.spur`, `prove/elision.spur`):**
   - Aggregates FIR verdicts in one linear pass into `OriginBucketTable` (`MirNameIndex<Int>` -> `List<OriginSummary>` tracking `certifiedCount` and `hasUnproved`).
   - Feeds the Lean-proved fail-closed gate (`kernels/elide.spur`) before `ir/elide_apply.spur` rewrites a checked operation into `$raw.*`.
@@ -50,9 +50,9 @@ SPUR verifies contracts, refinements, arithmetic safety, and check elision throu
 
 ## 4. Bounded Lean 4 Microkernels vs. Live Compiler & Runtime
 
-- **Verified microkernels (`kernels/*.spur`):** Pure (`effects none`), standalone modules proved 100% in Lean 4 (`0 sorry`, standard axioms only) plus 6 Quint `--mbt`/`--replay` state-machine models.
+- **Verified microkernels (`kernels/*.spur`):** 20 pure (`effects none`), standalone modules proved in Lean 4 (`0 sorry`, standard axioms only) plus 6 Quint `--mbt`/`--replay` state-machine models.
 - **Two distinct roles — do not conflate them during audits:**
-  - *Wired decision kernels* (`kernels/arith.spur`, `effects.spur`, `elide.spur`, `types.spur`, `mir_verify.spur`) are imported and executed directly by the compiler.
+  - *Wired decision kernels* (`kernels/arith.spur`, `effects.spur`, `elide.spur`, `types.spur`, `mir_verify.spur`, `thinning.spur`, `signed_count.spur`, `parallel_tree.spur`) are imported and executed directly by the compiler or stdlib.
   - *Bounded finite-state proof models* (2-slot `kernels/pool.spur`, 4-slot `kernels/intern.spur`, non-atomic 2-worker `kernels/fiber_mem.spur` / `kernels/sched.spur`) verify protocol invariants exhaustively and are **not** production capacity limits or replacements for `runtime/spur/`.
 
 ---

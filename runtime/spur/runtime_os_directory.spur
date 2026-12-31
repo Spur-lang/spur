@@ -1,0 +1,225 @@
+namespace runtime.spur.runtime_os_directory
+  -- Pure-SPUR cross-platform directory iteration primitives (opendir/readdir/closedir on POSIX,
+  -- FindFirstFileA/FindNextFileA/FindClose on Windows via target(windows)).
+  -- Zero traps, zero `spur_literals` entries, zero unresolved cross-OS link symbols.
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function opendir(pathAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function readdir(directoryAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function closedir(directoryAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function FindFirstFileA(patternAddress: UInt64, findDataAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function FindNextFileA(searchHandle: UInt64, findDataAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function FindClose(searchHandle: UInt64) returns Int32 effects [ffi]
+
+  extern function GetLastError() returns UInt32 effects [ffi]
+
+  extern function spur_os_is_linux() returns UInt32 effects [ffi]
+
+  extern function spur_os_str_from_utf8(sourceAddress: UInt64, length: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_record_error(code: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_record_os_error() returns Int64 effects [ffi]
+
+  extern function spur_os_zero_length(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_copy_path_buffer(textHandle: Int64, allowEmpty: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_signed_bits(value: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_unsigned_signed(bits: UInt64) returns Int64 effects [ffi]
+
+  private function isDotEntryName(nameAddress: UInt64) returns Bool effects [hw]
+  do
+    let firstByte = unsafe do
+      ptrRead<UInt8>(nameAddress)
+    end
+    if firstByte != 46 as UInt8
+      return false
+    end
+    let secondByte = unsafe do
+      ptrRead<UInt8>(wrappingAdd(nameAddress, 1 as UInt64))
+    end
+    if secondByte == 0 as UInt8
+      return true
+    end
+    if secondByte == 46 as UInt8
+      let thirdByte = unsafe do
+        ptrRead<UInt8>(wrappingAdd(nameAddress, 2 as UInt64))
+      end
+      return thirdByte == 0 as UInt8
+    end
+    return false
+  end
+
+  private function platformDirectoryOpen(pathAddress: UInt64) returns Int64 effects [ffi, hw]
+  default
+    let handle = opendir(pathAddress)
+    if handle == 0 as UInt64
+      let _ = spur_os_record_os_error()
+      return 0 as Int64
+    end
+    let _ = spur_os_record_error(0 as Int64)
+    return spur_os_unsigned_signed(handle)
+  target(windows)
+    let length = spur_os_zero_length(pathAddress)
+    let pattern = calloc(1 as UInt64, wrappingAdd(length, 4 as UInt64))
+    if pattern == 0 as UInt64
+      let _ = spur_os_record_error(11 as Int64)
+      return 0 as Int64
+    end
+    if length > 0 as UInt64
+      let _ = memcpy(pattern, pathAddress, length)
+    end
+    let lastByte = if length > 0 as UInt64
+      unsafe do
+        ptrRead<UInt8>(wrappingAdd(pattern, wrappingSub(length, 1 as UInt64)))
+      end
+    else
+      0 as UInt8
+    end
+    var cursor = length
+    if lastByte != 92 as UInt8 and lastByte != 47 as UInt8
+      unsafe do
+        ptrWrite(wrappingAdd(pattern, cursor), 92 as UInt8)
+      end
+      cursor = wrappingAdd(cursor, 1 as UInt64)
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(pattern, cursor), 42 as UInt8)
+      ptrWrite(wrappingAdd(pattern, wrappingAdd(cursor, 1 as UInt64)), 0 as UInt8)
+    end
+    -- State block: [0] searchHandle (8B), [8] hasPendingFirst (8B), [16] WIN32_FIND_DATAA (320B).
+    let state = calloc(1 as UInt64, 344 as UInt64)
+    if state == 0 as UInt64
+      free(pattern)
+      let _ = spur_os_record_error(11 as Int64)
+      return 0 as Int64
+    end
+    let searchHandle = FindFirstFileA(pattern, wrappingAdd(state, 16 as UInt64))
+    free(pattern)
+    if searchHandle == wrappingSub(0 as UInt64, 1 as UInt64)
+      let _ = spur_os_record_os_error()
+      free(state)
+      return 0 as Int64
+    end
+    unsafe do
+      ptrWrite(state, searchHandle)
+      ptrWrite(wrappingAdd(state, 8 as UInt64), 1 as UInt64)
+    end
+    let _ = spur_os_record_error(0 as Int64)
+    return spur_os_unsigned_signed(state)
+  end
+
+  private function platformDirectoryRead(directoryHandle: Int64) returns Int64 effects [ffi, hw]
+  default
+    let nameOffset: UInt64 = if spur_os_is_linux() != 0 as UInt32
+      19 as UInt64
+    else
+      21 as UInt64
+    end
+    let directoryPointer = spur_os_signed_bits(directoryHandle)
+    while true
+      let entry = readdir(directoryPointer)
+      if entry == 0 as UInt64
+        let _ = spur_os_record_error(0 as Int64)
+        return 0 as Int64
+      end
+      let nameAddress = wrappingAdd(entry, nameOffset)
+      if not isDotEntryName(nameAddress)
+        let length = spur_os_zero_length(nameAddress)
+        let _ = spur_os_record_error(0 as Int64)
+        return spur_os_str_from_utf8(nameAddress, spur_os_unsigned_signed(length))
+      end
+    end
+    return 0 as Int64
+  target(windows)
+    let state = spur_os_signed_bits(directoryHandle)
+    let searchHandle = unsafe do
+      ptrRead<UInt64>(state)
+    end
+    let findData = wrappingAdd(state, 16 as UInt64)
+    let nameAddress = wrappingAdd(state, 60 as UInt64)
+    while true
+      let pending = unsafe do
+        ptrRead<UInt64>(wrappingAdd(state, 8 as UInt64))
+      end
+      if pending != 0 as UInt64
+        unsafe do
+          ptrWrite(wrappingAdd(state, 8 as UInt64), 0 as UInt64)
+        end
+      else if FindNextFileA(searchHandle, findData) == 0 as Int32
+        if GetLastError() == 18 as UInt32
+          let _ = spur_os_record_error(0 as Int64)
+        else
+          let _ = spur_os_record_os_error()
+        end
+        return 0 as Int64
+      end
+
+      if not isDotEntryName(nameAddress)
+        let length = spur_os_zero_length(nameAddress)
+        let _ = spur_os_record_error(0 as Int64)
+        return spur_os_str_from_utf8(nameAddress, spur_os_unsigned_signed(length))
+      end
+    end
+    return 0 as Int64
+  end
+
+  private function platformDirectoryClose(directoryHandle: Int64) returns Int64 effects [ffi, hw]
+  default
+    if closedir(spur_os_signed_bits(directoryHandle)) == 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  target(windows)
+    let state = spur_os_signed_bits(directoryHandle)
+    let searchHandle = unsafe do
+      ptrRead<UInt64>(state)
+    end
+    let closed = FindClose(searchHandle)
+    free(state)
+    if closed != 0 as Int32
+      return spur_os_record_error(0 as Int64)
+    end
+    return spur_os_record_os_error()
+  end
+
+  export "spur_runtime_os_dir_open" function osDirectoryOpen(pathHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    let pathBuffer = spur_os_copy_path_buffer(pathHandle, 0 as Int64)
+    if pathBuffer == 0 as UInt64
+      return 0 as Int64
+    end
+    let handle = platformDirectoryOpen(pathBuffer)
+    free(pathBuffer)
+    return handle
+  end
+
+  export "spur_runtime_os_dir_read" function osDirectoryRead(directoryHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    if directoryHandle == 0 as Int64
+      let _ = spur_os_record_error(1 as Int64)
+      return 0 as Int64
+    end
+    return platformDirectoryRead(directoryHandle)
+  end
+
+  export "spur_runtime_os_dir_close" function osDirectoryClose(directoryHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    if directoryHandle == 0 as Int64
+      return spur_os_record_error(1 as Int64)
+    end
+    return platformDirectoryClose(directoryHandle)
+  end
+end

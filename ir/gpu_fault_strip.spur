@@ -1,0 +1,348 @@
+namespace ir.gpu_fault_strip
+  use types::mir
+
+  use types::span
+
+  use ir::mir_util
+
+  use util::text
+
+  -- Unified MIR-level GPU fault and bounds-check elision pass for `--no-fault` and proved kernels.
+  -- Runs in `ir/` before WGSL, MSL, SPIR-V, and ESSL 300 emission with zero `prove::` imports.
+
+  record GpuFaultStripOptions
+    stripTraps: Bool
+    rewriteGpuBounds: Bool
+    clearTrapSites: Bool
+    targetFunctions: List<String>
+  end
+
+  record GpuFaultStripReport
+    strippedTraps: Int
+    uncheckedRewrites: Int
+    affectedFunctions: Int
+  end
+
+  record GpuFaultStripResult
+    moduleValue: MirModule
+    report: GpuFaultStripReport
+  end
+
+  private record FaultStripState
+    stripTraps: Bool
+    rewriteGpuBounds: Bool
+    strippedTraps: Int
+    uncheckedRewrites: Int
+  end
+
+  function gpuNoFaultOptions() returns GpuFaultStripOptions effects [alloc]
+  do
+    return GpuFaultStripOptions(true, true, true, listNew())
+  end
+
+  function gpuProvedKernelOptions(targetFunctions: List<String>) returns GpuFaultStripOptions effects [alloc]
+  do
+    return GpuFaultStripOptions(true, true, true, targetFunctions)
+  end
+
+  function isGpuCheckedBoundsSymbol(symbol: String) returns Bool
+  do
+    return symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_read_write_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
+  end
+
+  function uncheckedGpuBoundsSymbol(symbol: String) returns String effects [alloc]
+  do
+    if isGpuCheckedBoundsSymbol(symbol)
+      return symbol + "$unchecked"
+    end
+    return symbol
+  end
+
+  private function rewriteExpressionList(edit state: FaultStripState, items: MirSeq<MirExpression>) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirExpression> = MirNil
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = rewriteExpression(edit state, unbox(head))
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteArgumentList(edit state: FaultStripState, arguments: MirSeq<MirArgument>) returns MirSeq<MirArgument>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirArgument> = MirNil
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirArgumentValue(value)
+              MirArgumentValue(rewriteExpression(edit state, value))
+            case MirArgumentPlace(place)
+              MirArgumentPlace(place)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteFieldInitializers(
+    edit state: FaultStripState,
+    fields: MirSeq<MirFieldInitializer>
+  ) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirFieldInitializer> = MirNil
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          let updated = MirFieldInitializer(item.name, rewriteExpression(edit state, item.value))
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteExpression(edit state: FaultStripState, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    let kind = match expression.kind
+      case MirExpressionField(base, field)
+        MirExpressionField(own(rewriteExpression(edit state, unbox(base))), field)
+      case MirExpressionArrayLiteral(elements)
+        MirExpressionArrayLiteral(rewriteExpressionList(edit state, elements))
+      case MirExpressionUnary(operator, operand)
+        MirExpressionUnary(operator, own(rewriteExpression(edit state, unbox(operand))))
+      case MirExpressionBinary(operator, left, right)
+        let nextLeft = rewriteExpression(edit state, unbox(left))
+        let nextRight = rewriteExpression(edit state, unbox(right))
+        MirExpressionBinary(operator, own(nextLeft), own(nextRight))
+      case MirExpressionCast(operand)
+        MirExpressionCast(own(rewriteExpression(edit state, unbox(operand))))
+      case MirExpressionRotate(rotateLeft, value, count)
+        let nextValue = rewriteExpression(edit state, unbox(value))
+        let nextCount = rewriteExpression(edit state, unbox(count))
+        MirExpressionRotate(rotateLeft, own(nextValue), own(nextCount))
+      case MirExpressionBitCount(kind, operand)
+        MirExpressionBitCount(kind, own(rewriteExpression(edit state, unbox(operand))))
+      case MirExpressionWrapping(operator, left, right)
+        let nextLeft = rewriteExpression(edit state, unbox(left))
+        let nextRight = rewriteExpression(edit state, unbox(right))
+        MirExpressionWrapping(operator, own(nextLeft), own(nextRight))
+      case MirExpressionFloatMath(operator, arguments)
+        MirExpressionFloatMath(operator, rewriteExpressionList(edit state, arguments))
+      case MirExpressionRecord(name, fields)
+        MirExpressionRecord(name, rewriteFieldInitializers(edit state, fields))
+      case MirExpressionVariant(choiceName, tag, fields)
+        MirExpressionVariant(choiceName, tag, rewriteFieldInitializers(edit state, fields))
+      case MirExpressionArrayGet(array, index)
+        let nextArray = rewriteExpression(edit state, unbox(array))
+        let nextIndex = rewriteExpression(edit state, unbox(index))
+        MirExpressionArrayGet(own(nextArray), own(nextIndex))
+      case MirExpressionView(operator, arguments)
+        MirExpressionView(operator, rewriteExpressionList(edit state, arguments))
+      case MirExpressionCall(callee, arguments)
+        MirExpressionCall(callee, rewriteArgumentList(edit state, arguments))
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        let rewrittenArguments = rewriteExpressionList(edit state, arguments)
+        if state.rewriteGpuBounds and isGpuCheckedBoundsSymbol(symbol)
+          state.uncheckedRewrites = state.uncheckedRewrites + 1
+          MirExpressionRuntime(uncheckedGpuBoundsSymbol(symbol), rewrittenArguments, false)
+        else
+          MirExpressionRuntime(symbol, rewrittenArguments, checkError)
+        end
+      case MirExpressionOwnNew(value)
+        MirExpressionOwnNew(own(rewriteExpression(edit state, unbox(value))))
+      case MirExpressionUnbox(boxed, consumeBox)
+        MirExpressionUnbox(own(rewriteExpression(edit state, unbox(boxed))), consumeBox)
+      case MirExpressionDeepClone(value)
+        MirExpressionDeepClone(own(rewriteExpression(edit state, unbox(value))))
+      else
+        expression.kind
+    end
+    return MirExpression(kind, expression.valueType)
+  end
+
+  private function rewriteArms(edit state: FaultStripState, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    var reverse: MirSeq<MirArm> = MirNil
+    var cursor = arms
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let arm = unbox(head)
+          let updated = MirArm(arm.pattern, rewriteStatements(edit state, arm.body))
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function rewriteStatements(edit state: FaultStripState, statements: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirStatement> = MirNil
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          match statement
+            case MirTrapIf(condition, code, origin)
+              if state.stripTraps
+                state.strippedTraps = state.strippedTraps + 1
+              else
+                reverse = MirCons(own(MirTrapIf(rewriteExpression(edit state, condition), code, origin)), own(reverse))
+              end
+            case MirLet(name, valueType, value)
+              reverse = MirCons(own(MirLet(name, valueType, rewriteExpression(edit state, value))), own(reverse))
+            case MirAssign(place, value)
+              reverse = MirCons(own(MirAssign(place, rewriteExpression(edit state, value))), own(reverse))
+            case MirArraySet(place, index, value)
+              let nextIndex = rewriteExpression(edit state, index)
+              let nextValue = rewriteExpression(edit state, value)
+              reverse = MirCons(own(MirArraySet(place, nextIndex, nextValue)), own(reverse))
+            case MirIf(condition, thenBody, elseBody)
+              let nextCondition = rewriteExpression(edit state, condition)
+              let nextThen = rewriteStatements(edit state, thenBody)
+              let nextElse = rewriteStatements(edit state, elseBody)
+              reverse = MirCons(own(MirIf(nextCondition, nextThen, nextElse)), own(reverse))
+            case MirWhile(condition, body)
+              let nextCondition = rewriteExpression(edit state, condition)
+              let nextBody = rewriteStatements(edit state, body)
+              reverse = MirCons(own(MirWhile(nextCondition, nextBody)), own(reverse))
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, body)
+              let nextStart = rewriteExpression(edit state, rangeStart)
+              let nextEnd = rewriteExpression(edit state, rangeEnd)
+              let nextBody = rewriteStatements(edit state, body)
+              reverse = MirCons(own(MirForRange(loopVariable, valueType, nextStart, nextEnd, nextBody)), own(reverse))
+            case MirMatch(scrutinee, arms)
+              let nextScrutinee = rewriteExpression(edit state, scrutinee)
+              let nextArms = rewriteArms(edit state, arms)
+              reverse = MirCons(own(MirMatch(nextScrutinee, nextArms)), own(reverse))
+            case MirReturn(returned)
+              let updatedReturn = match returned
+                case Some(value)
+                  Some(rewriteExpression(edit state, value))
+                case None
+                  None
+              end
+              reverse = MirCons(own(MirReturn(updatedReturn)), own(reverse))
+            case MirExpressionStatement(expression)
+              reverse = MirCons(own(MirExpressionStatement(rewriteExpression(edit state, expression))), own(reverse))
+            else
+              reverse = MirCons(own(statement), own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function shouldStripFunction(options: GpuFaultStripOptions, functionName: String) returns Bool
+  do
+    if listLength(options.targetFunctions) == 0
+      return true
+    end
+    return listHas(options.targetFunctions, functionName)
+  end
+
+  private function filterRemainingTrapSites(sites: List<TrapSite>, options: GpuFaultStripOptions) returns List<TrapSite>
+    effects [alloc]
+  do
+    if options.clearTrapSites and options.stripTraps and listLength(options.targetFunctions) == 0
+      return listNew()
+    end
+    return sites
+  end
+
+  function countGpuFaultSitesInFunction(routine: MirFunction) returns Int effects [alloc]
+  do
+    var probe = FaultStripState(true, true, 0, 0)
+    let _ = rewriteStatements(edit probe, routine.body)
+    return probe.strippedTraps + probe.uncheckedRewrites
+  end
+
+  function countGpuFaultSites(program: MirModule) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = program.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + countGpuFaultSitesInFunction(unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  function stripGpuFunctionFaults(routine: MirFunction, options: GpuFaultStripOptions) returns MirFunction effects [alloc]
+  do
+    var state = FaultStripState(options.stripTraps, options.rewriteGpuBounds, 0, 0)
+    var updated = routine
+    updated.body = rewriteStatements(edit state, routine.body)
+    return updated
+  end
+
+  function stripGpuModuleFaultsWithReport(program: MirModule, options: GpuFaultStripOptions) returns GpuFaultStripResult
+    effects [alloc]
+  do
+    var state = FaultStripState(options.stripTraps, options.rewriteGpuBounds, 0, 0)
+    var affectedFunctions = 0
+    var reverse: MirSeq<MirFunction> = MirNil
+    var cursor = program.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var routine = unbox(head)
+          if shouldStripFunction(options, routine.name)
+            let trapsBefore = state.strippedTraps
+            let rewritesBefore = state.uncheckedRewrites
+            routine.body = rewriteStatements(edit state, routine.body)
+            if state.strippedTraps > trapsBefore or state.uncheckedRewrites > rewritesBefore
+              affectedFunctions = affectedFunctions + 1
+            end
+          end
+          reverse = MirCons(own(routine), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    var updatedModule = program
+    updatedModule.functions = orderedMir(reverse)
+    updatedModule.trapSites = filterRemainingTrapSites(program.trapSites, options)
+    let report = GpuFaultStripReport(state.strippedTraps, state.uncheckedRewrites, affectedFunctions)
+    return GpuFaultStripResult(updatedModule, report)
+  end
+
+  function stripGpuModuleFaults(program: MirModule) returns MirModule effects [alloc]
+  do
+    return stripGpuModuleFaultsWithReport(program, gpuNoFaultOptions()).moduleValue
+  end
+end

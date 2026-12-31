@@ -1,0 +1,281 @@
+namespace runtime.spur.runtime_os_ipc_stream
+  -- Pure-SPUR `stdlib::ipc` Unix-domain stream connect, read, write, timeout, and close exports. Zero traps, zero `spur_literals`.
+
+  extern function malloc(size: UInt64) returns UInt64 effects [ffi]
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function socket(domain: Int32, kind: Int32, protocol: Int32) returns Int32 effects [ffi]
+
+  extern function connect(descriptor: Int32, address: UInt64, addressLength: UInt32) returns Int32 effects [ffi]
+
+  extern function sendto(
+    descriptor: Int32,
+    bufferAddress: UInt64,
+    count: UInt64,
+    flags: Int32,
+    address: UInt64,
+    addressLength: UInt32
+  ) returns Int64
+    effects [ffi]
+
+  extern function shutdown(descriptor: Int32, how: Int32) returns Int32 effects [ffi]
+
+  extern function close(descriptor: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_is_linux() returns UInt32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_errno_to_std_status(errorCode: Int32) returns Int32 effects [ffi]
+
+  extern function spur_os_read_fd(descriptor: Int32, bufferAddress: UInt64, count: UInt64) returns Int64 effects [ffi]
+
+  extern function spur_os_view_bytes(handle: Int64, viewSlot: UInt64) returns Bool effects [ffi]
+
+  extern function spur_os_bytes_from_slice(sourceAddress: UInt64, length: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_table_insert(tableIndex: Int32, payload: UInt64) returns Int64 effects [ffi]
+
+  extern function spur_os_table_op(tableIndex: Int32, handleIdentifier: Int64, mode: Int32) returns UInt64 effects [ffi]
+
+  extern function spur_os_copy_text(textHandle: Int64, allowEmpty: Int32, lengthSlot: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_ipc_init_addr(pathCopy: UInt64, pathLength: Int64, addressBuffer: UInt64) returns UInt32 effects [ffi]
+
+  extern function spur_os_ipc_configure_fd(descriptor: Int32, nonBlocking: Int32) effects [ffi]
+
+  extern function spur_os_ipc_poll_ready(descriptor: Int32, eventMask: Int16, timeoutMillis: Int64) returns Int32 effects [ffi]
+
+  export "spur_std_ipc_unix_connect" function standardIpcUnixConnect(pathHandle: Int64, outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    let scratch = calloc(1 as UInt64, 144 as UInt64)
+    if scratch == 0 as UInt64
+      return 11 as Int32
+    end
+    let pathCopy = spur_os_copy_text(pathHandle, 0 as Int32, scratch)
+    if pathCopy == 0 as UInt64
+      free(scratch)
+      return 2 as Int32
+    end
+    let pathLength = unsafe do
+      ptrRead<UInt64>(scratch)
+    end
+    let addressBuffer = wrappingAdd(scratch, 16 as UInt64)
+    let addressLength = spur_os_ipc_init_addr(pathCopy, pathLength as Int64, addressBuffer)
+    free(pathCopy)
+    if addressLength == 0 as UInt32
+      free(scratch)
+      return 2 as Int32
+    end
+    let descriptor = socket(1 as Int32, 1 as Int32, 0 as Int32)
+    if descriptor < 0 as Int32
+      let socketError = spur_os_errno()
+      free(scratch)
+      return spur_os_errno_to_std_status(socketError)
+    end
+    spur_os_ipc_configure_fd(descriptor, 0 as Int32)
+    var connectStatus: Int32 = -1 as Int32
+    var connecting = true
+    while connecting
+      connectStatus = connect(descriptor, addressBuffer, addressLength)
+      if connectStatus == 0 as Int32 or spur_os_errno() != 4 as Int32
+        connecting = false
+      end
+    end
+    free(scratch)
+    if connectStatus < 0 as Int32
+      let connectError = spur_os_errno()
+      let _ = close(descriptor)
+      return spur_os_errno_to_std_status(connectError)
+    end
+    let streamRecord = calloc(1 as UInt64, 24 as UInt64)
+    let handleIdentifier = if streamRecord != 0 as UInt64
+      unsafe do
+        ptrWrite(streamRecord, descriptor)
+      end
+      spur_os_table_insert(4 as Int32, streamRecord)
+    else
+      0 as Int64
+    end
+    if handleIdentifier == 0 as Int64
+      if streamRecord != 0 as UInt64
+        free(streamRecord)
+      end
+      let _ = close(descriptor)
+      return 11 as Int32
+    end
+    unsafe do
+      ptrWrite(outputSlot, handleIdentifier)
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_ipc_unix_set_timeout" function standardIpcUnixSetTimeout(streamHandle: Int64, readMillis: Int64, writeMillis: Int64) returns Int32
+    effects [ffi, hw]
+  do
+    let recordAddress = spur_os_table_op(4 as Int32, streamHandle, 0 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    var safeRead = readMillis
+    if safeRead < 0 as Int64
+      safeRead = 0 as Int64
+    end
+    var safeWrite = writeMillis
+    if safeWrite < 0 as Int64
+      safeWrite = 0 as Int64
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(recordAddress, 8 as UInt64), safeRead)
+      ptrWrite(wrappingAdd(recordAddress, 16 as UInt64), safeWrite)
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_ipc_unix_read" function standardIpcUnixRead(streamHandle: Int64, maxBytes: Int64, outputSlot: UInt64) returns Int32 effects [ffi, hw]
+  do
+    if outputSlot == 0 as UInt64 or maxBytes <= 0 as Int64
+      return 2 as Int32
+    end
+    let recordAddress = spur_os_table_op(4 as Int32, streamHandle, 0 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    var wantBytes = maxBytes
+    if wantBytes > 16777216 as Int64
+      wantBytes = 16777216 as Int64
+    end
+    let descriptor = unsafe do
+      ptrRead<Int32>(recordAddress)
+    end
+    let readTimeout = unsafe do
+      ptrRead<Int64>(wrappingAdd(recordAddress, 8 as UInt64))
+    end
+    if readTimeout > 0 as Int64
+      let pollStatus = spur_os_ipc_poll_ready(descriptor, 1 as Int16, readTimeout)
+      if pollStatus != 0 as Int32
+        return pollStatus
+      end
+    end
+    let bufferAddress = malloc(wantBytes as UInt64)
+    if bufferAddress == 0 as UInt64
+      return 11 as Int32
+    end
+    var readBytes: Int64 = -1 as Int64
+    var reading = true
+    while reading
+      readBytes = spur_os_read_fd(descriptor, bufferAddress, wantBytes as UInt64)
+      if readBytes >= 0 as Int64 or spur_os_errno() != 4 as Int32
+        reading = false
+      end
+    end
+    if readBytes < 0 as Int64
+      let readError = spur_os_errno()
+      free(bufferAddress)
+      return spur_os_errno_to_std_status(readError)
+    end
+    let bytesHandle = spur_os_bytes_from_slice(bufferAddress, readBytes)
+    free(bufferAddress)
+    unsafe do
+      ptrWrite(outputSlot, bytesHandle)
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_ipc_unix_write" function standardIpcUnixWrite(streamHandle: Int64, dataHandle: Int64, writtenSlot: UInt64) returns Int32
+    effects [ffi, hw]
+  do
+    if writtenSlot == 0 as UInt64
+      return 2 as Int32
+    end
+    let viewSlot = calloc(1 as UInt64, 16 as UInt64)
+    if viewSlot == 0 as UInt64
+      return 11 as Int32
+    end
+    if not spur_os_view_bytes(dataHandle, viewSlot)
+      free(viewSlot)
+      return 2 as Int32
+    end
+    let dataAddress = unsafe do
+      ptrRead<UInt64>(viewSlot)
+    end
+    let byteLength = unsafe do
+      ptrRead<UInt64>(wrappingAdd(viewSlot, 8 as UInt64))
+    end
+    free(viewSlot)
+    let recordAddress = spur_os_table_op(4 as Int32, streamHandle, 0 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    let descriptor = unsafe do
+      ptrRead<Int32>(recordAddress)
+    end
+    let writeTimeout = unsafe do
+      ptrRead<Int64>(wrappingAdd(recordAddress, 16 as UInt64))
+    end
+    var sendFlags: Int32 = 0 as Int32
+    if spur_os_is_linux() != 0 as UInt32
+      sendFlags = 16384 as Int32
+    end
+    var writtenBytes: UInt64 = 0 as UInt64
+    var status: Int32 = 0 as Int32
+    while status == 0 as Int32 and writtenBytes < byteLength
+      if writeTimeout > 0 as Int64
+        status = spur_os_ipc_poll_ready(descriptor, 4 as Int16, writeTimeout)
+      end
+      if status == 0 as Int32
+        let sent = sendto(descriptor, wrappingAdd(dataAddress, writtenBytes), wrappingSub(byteLength, writtenBytes), sendFlags, 0 as UInt64, 0 as UInt32)
+        if sent > 0 as Int64
+          writtenBytes = wrappingAdd(writtenBytes, sent as UInt64)
+        else if sent == 0 as Int64
+          status = 7 as Int32
+        else
+          let writeError = spur_os_errno()
+          if writeError != 4 as Int32
+            status = spur_os_errno_to_std_status(writeError)
+          end
+        end
+      end
+    end
+    unsafe do
+      ptrWrite(writtenSlot, writtenBytes as Int64)
+    end
+    return status
+  end
+
+  export "spur_std_ipc_unix_shutdown_write" function standardIpcUnixShutdownWrite(streamHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let recordAddress = spur_os_table_op(4 as Int32, streamHandle, 0 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    let descriptor = unsafe do
+      ptrRead<Int32>(recordAddress)
+    end
+    if shutdown(descriptor, 1 as Int32) < 0 as Int32
+      return spur_os_errno_to_std_status(spur_os_errno())
+    end
+    return 0 as Int32
+  end
+
+  export "spur_std_ipc_unix_stream_close" function standardIpcUnixStreamClose(streamHandle: Int64) returns Int32 effects [ffi, hw]
+  do
+    let recordAddress = spur_os_table_op(4 as Int32, streamHandle, 1 as Int32)
+    if recordAddress == 0 as UInt64
+      return 1 as Int32
+    end
+    let descriptor = unsafe do
+      ptrRead<Int32>(recordAddress)
+    end
+    let _ = shutdown(descriptor, 2 as Int32)
+    let _ = close(descriptor)
+    free(recordAddress)
+    return 0 as Int32
+  end
+end

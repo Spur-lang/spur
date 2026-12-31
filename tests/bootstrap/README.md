@@ -3,6 +3,24 @@
 Run from the repository root with Bash, clang and a `spur3` to
 start from, the seed. Linux also needs lld for ThinLTO.
 
+## Reproduce `spur3 == spur4` (~65s)
+
+On Linux `x86_64`, download the pinned `seed-v1` compiler binary, verify its
+SHA-256, and run the self-hosting fixed-point gate:
+
+```sh
+curl -fsSL -o spur3-linux-x86_64 \
+  https://github.com/Spur-lang/spur/releases/download/seed-v1/spur3-linux-x86_64
+echo "a93ca55653fea1888c8ee476885a55d8be802b7457ac38ba2f1af4e63bec444b  spur3-linux-x86_64" \
+  | sha256sum --check --strict -
+chmod +x spur3-linux-x86_64
+
+# Reproduce the byte-identical fixed point (build/spur3 == build/spur4) in ~65s
+bash tests/bootstrap/bootstrap.sh --seed ./spur3-linux-x86_64 --skip-rungs
+```
+
+Omit `--skip-rungs` to also run the post-fixed-point probe and full oracle suite.
+
 ## Self-compilation
 
 ```sh
@@ -32,7 +50,7 @@ A seed with the literal format from before sharding first builds a temporary
 compiler as one -O0 module with its own literal ABI.
 
 The seed must accept the source of this tree and emit all pure-SPUR runtime
-ABIs (use a `seed-v7` release or a current `spur3` binary; the legacy C fallback
+ABIs (use the `seed-v1` release or a current `spur3` binary; the legacy C fallback
 stage has been removed). To use a new language feature in the compiler itself,
 first land the feature, then replace the seed.
 
@@ -45,28 +63,57 @@ independently of module count. A link probe tries lld first, then the
 system linker, preferring ThinLTO to full LTO on each. If neither works
 the build uses plain -O2. Timings include Clang for all modules, bridge
 and runtime sources, plus the link. They exclude emission and auditing.
+
+## Cold-bootstrap lineage (`Spur-lang/spur-bootstrap`)
+
+The self-hosted compiler's bootstrap chain originates from a source-only
+**Stage-0 Rust seed compiler** archived in
+[`Spur-lang/spur-bootstrap`](https://github.com/Spur-lang/spur-bootstrap):
+
+1. **Stage-0 (historical Rust seed):** `Spur-lang/spur-bootstrap` (`sal-cli`,
+   built from stable Rust via `cargo build --release -p sal-cli`; accepts both
+   `.spur` and historical `.sal` source files) compiled the earliest self-hosted
+   compiler snapshots (`spur1`/`spur2`) while the compiler still shared the
+   Stage-0 syntax and runtime boundary.
+2. **Self-hosted convergence (`seed-v1`):** Once the self-hosted compiler moved
+   to the 100% pure-SPUR, zero-C runtime (`runtime/spur/`) and reached a
+   byte-identical fixed point (`build/spur3 == build/spur4`), the converged
+   Linux `x86_64` binary was published as the `seed-v1` release asset
+   (`spur3-linux-x86_64`, SHA-256
+   `a93ca55653fea1888c8ee476885a55d8be802b7457ac38ba2f1af4e63bec444b`).
+3. **Current tree:** This repository depends on pure-SPUR runtime ABIs and
+   self-hosted language features added after Stage-0 was frozen, so rebuilding
+   HEAD directly starts from `seed-v1` (or any recent `spur3` release) rather
+   than invoking `sal-cli` directly on HEAD. `Spur-lang/spur-bootstrap` remains
+   public, CI-tested, and buildable from source so the entire bootstrap lineage
+   is transparent and auditable.
+
 ## The seed in CI
 
-`ci.yml` downloads a Linux x86_64 `spur3` from the `seed-v7` release (100% pure-SPUR, zero-C runtime) and accepts
-it only with the SHA-256 written there. The repository variables
-`SPUR3_SEED_URL` and `SPUR3_SEED_SHA256` override both. `release.yml` starts from
-the same seed. For macOS the seed emits its own LLVM IR on Linux, and the macOS
-runner links that into a seed of its own. To replace the seed, upload a `spur3`
-that passed a full bootstrap, then change the SHA-256 in both workflows:
+`ci.yml` downloads `spur3-linux-x86_64` from the `seed-v1` release
+(`https://github.com/Spur-lang/spur/releases/download/seed-v1/spur3-linux-x86_64`,
+100% pure-SPUR, zero-C runtime) and accepts it only if its SHA-256 matches
+`a93ca55653fea1888c8ee476885a55d8be802b7457ac38ba2f1af4e63bec444b`. The repository
+variables `SPUR3_SEED_URL` and `SPUR3_SEED_SHA256` override both. `release.yml`
+starts from the same seed. For macOS, Linux `arm64`, and Windows `x86_64`, the
+seed emits target LLVM IR on Linux, and each target runner links that into a
+native seed of its own. To replace the seed, upload a `spur3` that passed a full
+bootstrap, then update the URL/SHA-256 in both workflows:
 
 ```sh
 cp build/spur3 spur3-linux-x86_64
-gh release upload seed-v7 spur3-linux-x86_64 --clobber
+gh release upload seed-v1 spur3-linux-x86_64 --clobber
 sha256sum spur3-linux-x86_64
 ```
 
-The first time, create the release instead. It must be a prerelease, because
-the installer takes the latest full release:
+The first time, create the release instead. Mark it as a prerelease if you want
+the release installer to keep selecting the latest versioned `v*` release:
 
 ```sh
-gh release create seed-v7 spur3-linux-x86_64 --prerelease --title "Bootstrap seed" \
+gh release create seed-v1 spur3-linux-x86_64 --prerelease --title "Bootstrap seed" \
   --notes "The spur3 that CI starts from. To use SPUR, install a release."
 ```
+
 ## Determinism
 
 Use `emit llvm --shards N` with a positive decimal count. Omitting the

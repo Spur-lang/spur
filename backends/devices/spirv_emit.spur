@@ -219,35 +219,7 @@ namespace backends.devices.spirv_emit
   do
     let definition = entry.definition
     let shader = entry.shader
-    spirvPrepareShaderEntry(edit emitter, entry)
-    var bindingCursor = entry.bindings
-    while true
-      match bindingCursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          spirvDeclareBinding(edit emitter, unbox(head))
-          bindingCursor = unbox(tail)
-      end
-    end
-    var inputEntries: List<SpirvLocalEntry> = listNew()
-    var inputCursor = entry.stageInputs
-    while true
-      match inputCursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let item = unbox(head)
-          let itemTypeId = spirvMirType(edit emitter, item.valueType)
-          let pointerType = spirvTypePointer(edit emitter, 1, itemTypeId)
-          let variableId = spirvNextId(edit emitter)
-          spirvAppendThree(edit emitter.sections.typesGlobals, 59, SpirvTernaryOperands(pointerType, variableId, 1))
-          spirvDecorate(edit emitter, SpirvDecorationItem(variableId, 30, item.locationIndex as UInt32, true))
-          spirvAddInterfaceId(edit emitter, variableId)
-          listPush(edit inputEntries, SpirvLocalEntry(item.parameterName, variableId, itemTypeId))
-          inputCursor = unbox(tail)
-      end
-    end
+    let inputEntries = spirvPrepareShaderEntry(edit emitter, entry)
     var outputVariableId: UInt32 = 0
     if entry.hasStageReturn
       let returnTypeId = spirvMirType(edit emitter, definition.returnType)
@@ -365,48 +337,12 @@ namespace backends.devices.spirv_emit
   ) returns Result<Bytes, String>
     effects [alloc]
   do
-    let compiled = match backends::devices::gpu_pipeline::compileDeviceModule(program, shaders, GpuLowerOptions(TargetSpirv, true, config.workgroupSlotCount, true))
+    return match backends::devices::gpu_pipeline::compileDeviceModule(program, shaders, GpuLowerOptions(TargetSpirv, true, config.workgroupSlotCount, true))
       case Err(reason)
-        return Err(reason)
-      case Ok(module)
-        module
+        Err(reason)
+      case Ok(compiled)
+        emitSpirvCompiled(compiled, config)
     end
-    let lowered = compiled.lowered
-    var emitter = spirvCreateEmitter(config)
-    emitter.records = program.records
-    emitter.choices = program.choices
-    emitter.faultingFunctions = compiled.faultingFunctions
-    emitter.faultBindingIndex = backends::devices::gpu_trap_emit::spirvComputeFaultBinding(lowered.entries)
-    spirvDeclareConfigGlobals(edit emitter)
-    var helperCursor = lowered.helpers
-    while true
-      match helperCursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let definition = unbox(head)
-          let helperId = spirvNextId(edit emitter)
-          listPush(edit emitter.typeKeys, "function_id:" + definition.name)
-          listPush(edit emitter.typeIds, helperId)
-          emitHelperFunction(edit emitter, definition, helperId)
-          helperCursor = unbox(tail)
-      end
-    end
-    var entryCursor = lowered.entries
-    while true
-      match entryCursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          emitShaderEntry(edit emitter, unbox(head))
-          entryCursor = unbox(tail)
-      end
-    end
-    spirvDecorateMatrixMembers(edit emitter)
-    if emitter.failure != ""
-      return Err(emitter.failure)
-    end
-    return Ok(spirvAssembleBinary(emitter.sections))
   end
 
   function emitSpirvShaders(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<Bytes, String>
@@ -418,5 +354,61 @@ namespace backends.devices.spirv_emit
   function emitSpirvBinary(program: MirModule) returns Result<Bytes, String> effects [alloc]
   do
     return emitSpirvConfigured(program, MirNil, defaultSpirvConfig())
+  end
+
+  private function emitSpirvCompiled(
+    compiled: backends::devices::gpu_pipeline::VerifiedDeviceModule,
+    config: SpirvConfig
+  ) returns Result<Bytes, String>
+    effects [alloc]
+  do
+    var emitter = spirvCreateEmitter(config)
+    emitter.records = compiled.module.records
+    emitter.choices = compiled.module.choices
+    emitter.faultingFunctions = compiled.faultingFunctions
+    emitter.faultBindingIndex = backends::devices::gpu_trap_emit::gpuComputeFaultBinding(compiled.lowered.entries)
+    spirvDeclareConfigGlobals(edit emitter)
+    var helperCursor = compiled.lowered.helpers
+    while true
+      match helperCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let helperId = spirvNextId(edit emitter)
+          listPush(edit emitter.typeKeys, "function_id:" + unbox(head).name)
+          listPush(edit emitter.typeIds, helperId)
+          emitHelperFunction(edit emitter, unbox(head), helperId)
+          helperCursor = unbox(tail)
+      end
+    end
+    var entryCursor = compiled.lowered.entries
+    while true
+      match entryCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          emitShaderEntry(edit emitter, unbox(head))
+          entryCursor = unbox(tail)
+      end
+    end
+    spirvDecorateMatrixMembers(edit emitter)
+    return if emitter.failure != ""
+      Err(emitter.failure)
+    else
+      Ok(spirvAssembleBinary(emitter.sections))
+    end
+  end
+
+  function emitSpirvUnchecked(program: MirModule, shaders: MirSeq<GpuShaderDescriptor>) returns Result<Bytes, String>
+    effects [alloc]
+  do
+    let config = defaultSpirvConfig()
+    let options = GpuLowerOptions(TargetSpirv, true, config.workgroupSlotCount, true)
+    return match backends::devices::gpu_pipeline::compileDeviceModuleUnchecked(program, shaders, options)
+      case Err(reason)
+        Err(reason)
+      case Ok(compiled)
+        emitSpirvCompiled(compiled, config)
+    end
   end
 end

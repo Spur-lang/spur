@@ -198,7 +198,7 @@ cp runtime/spur/epoch_wake.spur runtime/spur/host_interface.spur runtime/spur/ru
    runtime/spur/runtime_values_dec.spur runtime/spur/runtime_values_queue.spur \
    runtime/spur/runtime_os_*.spur runtime/spur/runtime_test_runner.spur \
    "$stage/share/spur/runtime/spur/"
-find stdlib -type f -name '*.spur' | sort > "$work/stdlib"
+find -L stdlib -type f -name '*.spur' | sort > "$work/stdlib"
 [[ -s $work/stdlib ]] || die "no sources under stdlib/"
 while IFS= read -r source; do
     # --stdlib loads only what the compiler lists.

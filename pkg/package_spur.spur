@@ -1,6 +1,8 @@
 namespace pkg.package_spur
   use util::text
 
+  use frontend::flat_check::effect_sets
+
   use pkg::unsafe_policy
 
   record SpurNativeLib
@@ -30,6 +32,14 @@ namespace pkg.package_spur
   record SpurDependencyEffects
     namespacePrefix: String
     effectsList: List<String>
+    effectBits: Int
+  end
+
+  record DependencyEffectUpdate
+    namespacePrefix: String
+    effectsList: List<String>
+    hasClause: Bool
+    contextLabel: String
   end
 
   record SpurManifestDetails
@@ -133,19 +143,72 @@ namespace pkg.package_spur
     return trimHorizontal(line)
   end
 
-  function upsertDependencyEffects(edit state: PackageParseState, namespacePrefix: String, effectsList: List<String>)
+  function upsertDependencyEffects(
+    edit state: PackageParseState,
+    update: DependencyEffectUpdate
+  ) returns Result<Int, String>
     effects [alloc]
   do
-    if listLength(effectsList) == 0
-      return
+    if not update.hasClause
+      return Ok(0)
     end
+    let parsedBits = match parseEffectNames(update.effectsList)
+      case Err(problem)
+        return Err(update.contextLabel + ": " + problem)
+      case Ok(mask)
+        mask
+    end
+    let entry = SpurDependencyEffects(update.namespacePrefix, update.effectsList, parsedBits)
     for index in 0..listLength(state.dependencyEffects)
-      if listGet(state.dependencyEffects, index).namespacePrefix == namespacePrefix
-        listSet(edit state.dependencyEffects, index, SpurDependencyEffects(namespacePrefix, effectsList))
-        return
+      if listGet(state.dependencyEffects, index).namespacePrefix == update.namespacePrefix
+        listSet(edit state.dependencyEffects, index, entry)
+        return Ok(0)
       end
     end
-    listPush(edit state.dependencyEffects, SpurDependencyEffects(namespacePrefix, effectsList))
+    listPush(edit state.dependencyEffects, entry)
+    return Ok(0)
+  end
+
+  private function namespaceMatchesPrefix(namespaceName: String, prefix: String) returns Bool effects [alloc]
+  do
+    if prefix == ""
+      return false
+    end
+    return namespaceName == prefix or startsWith(namespaceName, prefix + ".")
+  end
+
+  -- Returns the allowed capability effect bitmask for `namespaceName` if it belongs to a declared
+  -- dependency in `details`. A dependency without an explicit `effects [...]` clause defaults to pure (`0`).
+  function allowedDependencyEffects(details: SpurManifestDetails, namespaceName: String) returns Option<Int>
+    effects [alloc]
+  do
+    let normalized = canonicalNamespacePrefix(namespaceName)
+    if normalized == ""
+      return None
+    end
+    var matchedPrefix = ""
+    for index in 0..listLength(details.manifest.dependencies)
+      let prefix = listGet(details.manifest.dependencies, index).namespacePrefix
+      if namespaceMatchesPrefix(normalized, prefix) and stringLength(prefix) > stringLength(matchedPrefix)
+        matchedPrefix = prefix
+      end
+    end
+    for index in 0..listLength(details.dependencyEffects)
+      let prefix = listGet(details.dependencyEffects, index).namespacePrefix
+      if namespaceMatchesPrefix(normalized, prefix) and stringLength(prefix) > stringLength(matchedPrefix)
+        matchedPrefix = prefix
+      end
+    end
+    if matchedPrefix == ""
+      return None
+    end
+    for index in 0..listLength(details.dependencyEffects)
+      let entry = listGet(details.dependencyEffects, index)
+      if entry.namespacePrefix == matchedPrefix
+        return Some(entry.effectBits)
+      end
+    end
+    return Some(0)
   end
 
   function applyDependencyOverride(edit state: PackageParseState, namespacePrefix: String, localPath: String)

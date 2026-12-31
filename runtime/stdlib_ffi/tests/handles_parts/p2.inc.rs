@@ -104,20 +104,40 @@ fn collect_rust_spur_std_exports(dir: &std::path::Path, out: &mut BTreeSet<Strin
     }
 }
 
+fn collect_spur_runtime_std_exports(dir: &std::path::Path, out: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).expect("read runtime/spur dir").filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "spur") {
+            let src = std::fs::read_to_string(&path).expect("read runtime/spur .spur");
+            for line in src.lines().map(str::trim_start) {
+                if let Some(rest) = line.strip_prefix("export \"")
+                    && let Some(name) = rest.split('"').next()
+                    && name.starts_with("spur_std_")
+                {
+                    assert!(out.insert(name.to_owned()), "duplicate spur_std_* export across Rust/runtime: {name}");
+                }
+            }
+        }
+    }
+}
+
 // @sace-calls collect_spur_std_externs
 // @sace-calls collect_rust_spur_std_exports
+// @sace-calls collect_spur_runtime_std_exports
 // @sace-calls stdlib_root
 #[test]
 fn rust_exports_match_every_spur_std_extern_bijectively() {
     let mut declared = BTreeSet::new();
     collect_spur_std_externs(&common::stdlib_root(), &mut declared);
-    assert!(declared.len() >= 160, "expected full stdlib extern surface, got {}", declared.len());
-    assert!(declared.contains("spur_std_http_request"), "HTTP exports must be covered");
+    assert!(declared.len() >= 140, "expected full stdlib extern surface, got {}", declared.len());
+    assert!(declared.contains("spur_std_http_request"), "TLS-only HTTP exports must be covered");
     let mut exported = BTreeSet::new();
-    collect_rust_spur_std_exports(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut exported);
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    collect_rust_spur_std_exports(&manifest_dir.join("src"), &mut exported);
+    collect_spur_runtime_std_exports(&manifest_dir.join("../spur"), &mut exported);
     exported.remove("spur_std_version");
     let missing: Vec<&String> = declared.difference(&exported).collect();
     let extra: Vec<&String> = exported.difference(&declared).collect();
-    assert!(missing.is_empty(), "declared in stdlib/*.spur but missing from Rust exports: {missing:?}");
-    assert!(extra.is_empty(), "exported in Rust but not declared in stdlib/*.spur: {extra:?}");
+    assert!(missing.is_empty(), "declared in stdlib/*.spur but missing from Rust/runtime exports: {missing:?}");
+    assert!(extra.is_empty(), "exported in Rust/runtime but not declared in stdlib/*.spur: {extra:?}");
 }

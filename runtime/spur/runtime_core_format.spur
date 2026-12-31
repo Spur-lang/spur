@@ -6,6 +6,22 @@ namespace runtime.spur.runtime_core_format
 
   extern function free(address: UInt64) effects [ffi]
 
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function realloc(address: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function pthread_mutex_init(mutexAddress: UInt64, attributeAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_destroy(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_lock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_mutex_unlock(mutexAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_glob_runtime_3a_3aspur_3a_3aruntime_5fcore_5fformat_3a_3afsLockTableAddress() returns UInt64 effects [ffi]
+
+  global var fsLockTableAddress: UInt64 = 0
+
   use runtime::spur::runtime_core_strings
 
   private function digitAscii(digit: UInt64) returns UInt8
@@ -334,5 +350,74 @@ namespace runtime.spur.runtime_core_format
     let result = stringFromUtf8(buffer, wrappingAdd(outputOffset, bodyLength))
     free(buffer)
     return result
+  end
+
+  export "spur_os_lock_table_get" function osLockTableGet(createIfMissing: Int32) returns UInt64 effects [ffi, hw]
+  do
+    unsafe do
+      let slot = functionAddress(spur_glob_runtime_3a_3aspur_3a_3aruntime_5fcore_5fformat_3a_3afsLockTableAddress)
+      let existing = atomicLoad<UInt64>(slot, Acquire)
+      if existing != 0 as UInt64 or createIfMissing == 0 as Int32
+        return existing
+      end
+      let fresh = calloc(1 as UInt64, 128 as UInt64)
+      if fresh == 0 as UInt64
+        return 0 as UInt64
+      end
+      let _ = pthread_mutex_init(fresh, 0 as UInt64)
+      ptrWrite<Int64>(wrappingAdd(fresh, 96 as UInt64), 1 as Int64)
+      let previous = atomicCompareSwap<UInt64>(slot, 0 as UInt64, fresh, AcqRel)
+      if previous == 0 as UInt64
+        return fresh
+      end
+      let _ = pthread_mutex_destroy(fresh)
+      free(fresh)
+      return previous
+    end
+  end
+
+  export "spur_os_lock_table_insert" function osLockTableInsert(descriptor: Int32) returns Int64 effects [ffi, hw]
+  do
+    let table = osLockTableGet(1 as Int32)
+    if table == 0 as UInt64
+      return 0 as Int64
+    end
+    let _ = pthread_mutex_lock(table)
+    var handle: Int64 = 0 as Int64
+    unsafe do
+      let countAddress = wrappingAdd(table, 104 as UInt64)
+      let capacityAddress = wrappingAdd(table, 112 as UInt64)
+      let entriesSlot = wrappingAdd(table, 120 as UInt64)
+      let count = ptrRead<UInt64>(countAddress)
+      if count < 65536 as UInt64
+        var capacity = ptrRead<UInt64>(capacityAddress)
+        var entries = ptrRead<UInt64>(entriesSlot)
+        if count == capacity
+          let nextCapacity = if capacity == 0 as UInt64
+            16 as UInt64
+          else
+            wrappingMul(capacity, 2 as UInt64)
+          end
+          let grown = realloc(entries, wrappingMul(nextCapacity, 16 as UInt64))
+          if grown != 0 as UInt64
+            entries = grown
+            capacity = nextCapacity
+            ptrWrite<UInt64>(entriesSlot, entries)
+            ptrWrite<UInt64>(capacityAddress, capacity)
+          end
+        end
+        if count < capacity
+          let nextAddress = wrappingAdd(table, 96 as UInt64)
+          handle = ptrRead<Int64>(nextAddress)
+          let entryAddress = wrappingAdd(entries, wrappingMul(count, 16 as UInt64))
+          ptrWrite<Int64>(nextAddress, wrappingAdd(handle, 1 as Int64))
+          ptrWrite<Int64>(entryAddress, handle)
+          ptrWrite<Int32>(wrappingAdd(entryAddress, 8 as UInt64), descriptor)
+          ptrWrite<UInt64>(countAddress, wrappingAdd(count, 1 as UInt64))
+        end
+      end
+    end
+    let _ = pthread_mutex_unlock(table)
+    return handle
   end
 end

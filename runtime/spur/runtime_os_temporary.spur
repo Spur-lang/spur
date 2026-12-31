@@ -1,0 +1,254 @@
+namespace runtime.spur.runtime_os_temporary
+  -- Pure-SPUR system temp directory lookup and unique temp directory creation (POSIX + Win32).
+  -- Zero traps, zero `spur_literals` entries, zero unresolved cross-OS link symbols.
+
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function memcpy(target: UInt64, source: UInt64, count: UInt64) returns UInt64 effects [ffi]
+
+  extern function getenv(nameAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function mkdtemp(templateAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function GetTempPathA(bufferLength: UInt32, bufferAddress: UInt64) returns UInt32 effects [ffi]
+
+  extern function CreateDirectoryA(pathAddress: UInt64, securityAttributes: UInt64) returns Int32 effects [ffi]
+
+  extern function GetCurrentProcessId() returns UInt32 effects [ffi]
+
+  extern function spur_os_str_from_utf8(sourceAddress: UInt64, length: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_record_error(code: Int64) returns Int64 effects [ffi]
+
+  extern function spur_os_record_os_error() returns Int64 effects [ffi]
+
+  extern function spur_os_zero_length(textAddress: UInt64) returns UInt64 effects [ffi]
+
+  extern function spur_os_copy_path_buffer(textHandle: Int64, allowEmpty: Int64) returns UInt64 effects [ffi]
+
+  extern function spur_os_unsigned_signed(bits: UInt64) returns Int64 effects [ffi]
+
+  private global var temporarySerialCounter: UInt64 = 0
+
+  private function temporaryWidenWord(value: UInt32) returns UInt64
+  do
+    return value as UInt64
+  end
+
+  private function temporaryHexDigit(tag: UInt64, digitIndex: UInt64) returns UInt8
+  do
+    let shiftBits = wrappingMul(wrappingSub(7 as UInt64, digitIndex), 4 as UInt64) & 31 as UInt64
+    let shift: UInt32 = if shiftBits <= 31 as UInt64
+      shiftBits as UInt32
+    else
+      0 as UInt32
+    end
+    let masked = tag >> shift & 15 as UInt64
+    let code = if masked < 10 as UInt64
+      wrappingAdd(48 as UInt64, masked)
+    else
+      wrappingAdd(87 as UInt64, masked)
+    end
+    if code <= 255 as UInt64
+      return code as UInt8
+    end
+    return 48 as UInt8
+  end
+
+  private function hasSlashByte(textAddress: UInt64) returns Bool effects [hw]
+  do
+    var index: UInt64 = 0 as UInt64
+    while true
+      let byteValue = unsafe do
+        ptrRead<UInt8>(wrappingAdd(textAddress, index))
+      end
+      if byteValue == 0 as UInt8
+        return false
+      end
+      if byteValue == 47 as UInt8 or byteValue == 92 as UInt8
+        return true
+      end
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+    return false
+  end
+
+  private function platformTempBaseBuffer() returns UInt64 effects [ffi, hw]
+  default
+    let keyBuffer = calloc(1 as UInt64, 8 as UInt64)
+    var candidate: UInt64 = 0 as UInt64
+    if keyBuffer != 0 as UInt64
+      -- "TMPDIR" = 0x0000524944504d54
+      unsafe do
+        ptrWrite(keyBuffer, 90474632203604 as UInt64)
+      end
+      candidate = getenv(keyBuffer)
+      free(keyBuffer)
+    end
+    if candidate != 0 as UInt64
+      let length = spur_os_zero_length(candidate)
+      if length > 0 as UInt64
+        let copy = calloc(1 as UInt64, wrappingAdd(length, 1 as UInt64))
+        if copy != 0 as UInt64
+          let _ = memcpy(copy, candidate, length)
+          return copy
+        end
+      end
+    end
+    let fallback = calloc(1 as UInt64, 8 as UInt64)
+    if fallback == 0 as UInt64
+      let _ = spur_os_record_error(11 as Int64)
+      return 0 as UInt64
+    end
+    -- "/tmp" = 0x00000000706d742f
+    unsafe do
+      ptrWrite(fallback, 1886221359 as UInt64)
+    end
+    return fallback
+  target(windows)
+    let buffer = calloc(1 as UInt64, 512 as UInt64)
+    if buffer == 0 as UInt64
+      let _ = spur_os_record_error(11 as Int64)
+      return 0 as UInt64
+    end
+    let written = GetTempPathA(511 as UInt32, buffer)
+    if written == 0 as UInt32 or written >= 511 as UInt32
+      let _ = spur_os_record_os_error()
+      free(buffer)
+      return 0 as UInt64
+    end
+    return buffer
+  end
+
+  private function platformMakeTempDirectory(baseAddress: UInt64, prefixAddress: UInt64) returns Int64 effects [ffi, hw]
+  default
+    let baseLength = spur_os_zero_length(baseAddress)
+    let prefixLength = spur_os_zero_length(prefixAddress)
+    let needsSlash = baseLength > 0 as UInt64 and (unsafe do
+      ptrRead<UInt8>(wrappingAdd(baseAddress, wrappingSub(baseLength, 1 as UInt64)))
+    end) != 47 as UInt8
+    let slashBytes: UInt64 = if needsSlash
+      1 as UInt64
+    else
+      0 as UInt64
+    end
+    let totalBytes = wrappingAdd(wrappingAdd(baseLength, slashBytes), wrappingAdd(prefixLength, 8 as UInt64))
+    let template = calloc(1 as UInt64, totalBytes)
+    if template == 0 as UInt64
+      let _ = spur_os_record_error(11 as Int64)
+      return 0 as Int64
+    end
+    let _ = memcpy(template, baseAddress, baseLength)
+    var cursor = baseLength
+    if needsSlash
+      unsafe do
+        ptrWrite(wrappingAdd(template, cursor), 47 as UInt8)
+      end
+      cursor = wrappingAdd(cursor, 1 as UInt64)
+    end
+    let _ = memcpy(wrappingAdd(template, cursor), prefixAddress, prefixLength)
+    cursor = wrappingAdd(cursor, prefixLength)
+    unsafe do
+      ptrWrite(wrappingAdd(template, cursor), 46 as UInt8)
+      var dotIndex: UInt64 = 1 as UInt64
+      while dotIndex <= 6 as UInt64
+        ptrWrite(wrappingAdd(template, wrappingAdd(cursor, dotIndex)), 88 as UInt8)
+        dotIndex = wrappingAdd(dotIndex, 1 as UInt64)
+      end
+      ptrWrite(wrappingAdd(template, wrappingAdd(cursor, 7 as UInt64)), 0 as UInt8)
+    end
+    if mkdtemp(template) == 0 as UInt64
+      let _ = spur_os_record_os_error()
+      free(template)
+      return 0 as Int64
+    end
+    let finalLength = spur_os_zero_length(template)
+    let _ = spur_os_record_error(0 as Int64)
+    let answer = spur_os_str_from_utf8(template, spur_os_unsigned_signed(finalLength))
+    free(template)
+    return answer
+  target(windows)
+    let baseLength = spur_os_zero_length(baseAddress)
+    let prefixLength = spur_os_zero_length(prefixAddress)
+    let totalBytes = wrappingAdd(wrappingAdd(baseLength, prefixLength), 24 as UInt64)
+    let candidate = calloc(1 as UInt64, totalBytes)
+    if candidate == 0 as UInt64
+      let _ = spur_os_record_error(11 as Int64)
+      return 0 as Int64
+    end
+    let _ = memcpy(candidate, baseAddress, baseLength)
+    let _ = memcpy(wrappingAdd(candidate, baseLength), prefixAddress, prefixLength)
+    let tagStart = wrappingAdd(baseLength, prefixLength)
+    unsafe do
+      ptrWrite(wrappingAdd(candidate, tagStart), 45 as UInt8)
+    end
+    var attempt: UInt32 = 0 as UInt32
+    while attempt < 32 as UInt32
+      let serial = unsafe do
+        let next = wrappingAdd(temporarySerialCounter, 1 as UInt64)
+        temporarySerialCounter = next
+        next
+      end
+      let tag = wrappingAdd(wrappingMul(temporaryWidenWord(GetCurrentProcessId()), 10000 as UInt64), serial)
+      var digitIndex: UInt64 = 0 as UInt64
+      while digitIndex < 8 as UInt64
+        let character = temporaryHexDigit(tag, digitIndex)
+        unsafe do
+          ptrWrite(wrappingAdd(candidate, wrappingAdd(wrappingAdd(tagStart, 1 as UInt64), digitIndex)), character)
+        end
+        digitIndex = wrappingAdd(digitIndex, 1 as UInt64)
+      end
+      unsafe do
+        ptrWrite(wrappingAdd(candidate, wrappingAdd(tagStart, 9 as UInt64)), 0 as UInt8)
+      end
+      if CreateDirectoryA(candidate, 0 as UInt64) != 0 as Int32
+        let finalLength = wrappingAdd(tagStart, 9 as UInt64)
+        let _ = spur_os_record_error(0 as Int64)
+        let answer = spur_os_str_from_utf8(candidate, spur_os_unsigned_signed(finalLength))
+        free(candidate)
+        return answer
+      end
+      attempt = wrappingAdd(attempt, 1 as UInt32)
+    end
+    let _ = spur_os_record_os_error()
+    free(candidate)
+    return 0 as Int64
+  end
+
+  export "spur_runtime_os_temp_dir" function osTemporaryDirectory() returns Int64 effects [ffi, hw]
+  do
+    let baseBuffer = platformTempBaseBuffer()
+    if baseBuffer == 0 as UInt64
+      return 0 as Int64
+    end
+    let length = spur_os_zero_length(baseBuffer)
+    let _ = spur_os_record_error(0 as Int64)
+    let answer = spur_os_str_from_utf8(baseBuffer, spur_os_unsigned_signed(length))
+    free(baseBuffer)
+    return answer
+  end
+
+  export "spur_runtime_os_make_temp_dir" function osMakeTemporaryDirectory(prefixHandle: Int64) returns Int64 effects [ffi, hw]
+  do
+    let prefixBuffer = spur_os_copy_path_buffer(prefixHandle, 0 as Int64)
+    if prefixBuffer == 0 as UInt64
+      return 0 as Int64
+    end
+    if hasSlashByte(prefixBuffer)
+      free(prefixBuffer)
+      let _ = spur_os_record_error(2 as Int64)
+      return 0 as Int64
+    end
+    let baseBuffer = platformTempBaseBuffer()
+    if baseBuffer == 0 as UInt64
+      free(prefixBuffer)
+      return 0 as Int64
+    end
+    let answer = platformMakeTempDirectory(baseBuffer, prefixBuffer)
+    free(baseBuffer)
+    free(prefixBuffer)
+    return answer
+  end
+end

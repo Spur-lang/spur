@@ -11,21 +11,6 @@ namespace shell.native_entry
 
   use shell::outcome
 
-  private function printCoverageLines(lines: List<String>) effects [alloc, io]
-  do
-    for index in 0..listLength(lines)
-      printText(listGet(lines, index))
-    end
-  end
-
-  private function printErrorLines(lines: List<String>) effects [alloc, ffi]
-  do
-    for index in 0..listLength(lines)
-      let line = listGet(lines, index)
-      nativeErrorLine(asStrSlice(line))
-    end
-  end
-
   function nativeDiscardedCheck(command: ShellCommand) returns Int effects [alloc, ffi, io]
   do
     let logPath = proofLogPath()
@@ -36,24 +21,8 @@ namespace shell.native_entry
       return 1
     end
     let outcome = discardedFromContent(nativeText(handle), command.outputJson)
-    printCoverageLines(outcome.outputLines)
+    shell::fs_io::emitOutputLines(outcome.outputLines)
     return outcome.exitCode
-  end
-
-  private function readNativeSources(paths: List<String>) returns Option<List<String>> effects [alloc, ffi]
-  do
-    var sources: List<String> = listNew()
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
-        let message = "cannot read " + path
-        nativeErrorLine(asStrSlice(message))
-        return None
-      end
-      listPush(edit sources, nativeText(handle))
-    end
-    return Some(sources)
   end
 
   function collectPolicyConfigFromReads(
@@ -116,18 +85,6 @@ namespace shell.native_entry
     return Ok(configFiles)
   end
 
-  private function readNativePolicyFiles() returns Result<List<SourceFile>, String> effects [alloc, ffi]
-  do
-    let packageRead = readNativePolicyFile("package.spur")
-    let tomlRead = match packageRead
-      case Ok(None)
-        readNativePolicyFile("spur.toml")
-      else
-        Ok(None)
-    end
-    return collectWorkspacePolicyFromReads(packageRead, tomlRead, readNativePolicyFile("spur.lock"))
-  end
-
   -- Returns true only when `emit llvm --builtin-runtime` compiles files strictly under the compiler's own `runtime/spur` folder.
   function allInputsAreBuiltinRuntimeSources(command: ShellCommand) returns Bool effects [alloc, ffi]
   do
@@ -160,72 +117,14 @@ namespace shell.native_entry
     return nativeAppendPolicyConfigFiles(edit files)
   end
 
-  function nativeEnforceSpurTomlPolicy(command: ShellCommand) returns Int effects [alloc, ffi]
-  do
-    let configFiles = match readNativePolicyFiles()
-      case Err(message)
-        nativeErrorLine(asStrSlice(message))
-        return 1
-      case Ok(loaded)
-        loaded
-    end
-    if not hasWorkspacePolicyFile(configFiles)
-      return 0
-    end
-    let sources = match readNativeSources(command.inputPaths)
-      case None
-        return 1
-      case Some(loaded)
-        loaded
-    end
-    return match enforceSpurTomlPolicyIfPresent(command.inputPaths, sources, configFiles)
-      case None
-        0
-      case Some(failure)
-        printErrorLines(failure.errorLines)
-        failure.exitCode
-    end
-  end
-
   function auditPublishFailed(published: Int) returns Bool
   do
     return published == 0
   end
 
-  function nativeAuditReport(command: ShellCommand) returns Int effects [alloc, ffi, io]
-  do
-    let sources = match readNativeSources(command.inputPaths)
-      case None
-        return 1
-      case Some(loaded)
-        loaded
-    end
-    let configFiles = match readNativePolicyFiles()
-      case Err(message)
-        nativeErrorLine(asStrSlice(message))
-        return 1
-      case Ok(loaded)
-        loaded
-    end
-    let result = executeCheckAudit(command, sources, configFiles)
-    match result.lockfileContent
-      case Some(lockText)
-        let lockPath = "spur.lock"
-        if auditPublishFailed(nativeCachePublish(asStrSlice(lockPath), asStrSlice(lockText)))
-          let message = "failed to write " + lockPath
-          nativeErrorLine(asStrSlice(message))
-          return 1
-        end
-      case None
-    end
-    printCoverageLines(result.outcome.outputLines)
-    printErrorLines(result.outcome.errorLines)
-    return result.outcome.exitCode
-  end
-
   function nativeCoverageReport(command: ShellCommand) returns Int effects [alloc, ffi, io]
   do
-    let sources = match readNativeSources(command.inputPaths)
+    let sources = match loadWorkspaceSourceTexts(command.inputPaths)
       case None
         return 1
       case Some(loaded)
@@ -236,7 +135,7 @@ namespace shell.native_entry
     let logPath = proofLogPath()
     let _ = nativeCachePublish(asStrSlice(logPath), asStrSlice(ledger))
     let outcome = renderCheckCoverageOutcome(command, report, command.inputPaths)
-    printCoverageLines(outcome.outputLines)
+    shell::fs_io::emitOutputLines(outcome.outputLines)
     return outcome.exitCode
   end
 end

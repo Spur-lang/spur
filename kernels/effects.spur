@@ -1,7 +1,7 @@
 namespace kernels.effect
   -- ROLE: Wired decision API (backends/caps.spur, frontend/flat_check/effect_sets.spur, ir/*, backends/*).
-  -- Wave 1 microkernel: the 7-effect lattice (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`),
-  -- `Secret<T>` sink rule, and per-target effect capability rules (`fs`/`proc` are not SPUR effects).
+  -- Wave 1 microkernel: the 9-effect lattice (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc`),
+  -- `Secret<T>` sink rule, and per-target effect capability rules.
   choice EffectKind
     EffectAllocate
     EffectIo
@@ -10,6 +10,8 @@ namespace kernels.effect
     EffectHardware
     EffectFfi
     EffectConcurrent
+    EffectFilesystem
+    EffectProcess
   end
 
   -- `ExecutionHosted`: Native/WASM/C11/Rust/Swift/Kotlin/JS (`hosted_effects`); `ExecutionPlc`: ST
@@ -20,7 +22,7 @@ namespace kernels.effect
     ExecutionGpu
   end
 
-  -- One flag per canonical effect: exactly the 128 points of the powerset lattice.
+  -- One flag per canonical effect: exactly the 512 points of the powerset lattice.
   record EffectMask
     allocate: Bool
     io: Bool
@@ -29,16 +31,18 @@ namespace kernels.effect
     hardware: Bool
     ffi: Bool
     concurrent: Bool
+    filesystem: Bool
+    process: Bool
   end
 
   function effectNone() returns EffectMask
   do
-    return EffectMask(allocate: false, io: false, log: false, network: false, hardware: false, ffi: false, concurrent: false)
+    return EffectMask(false, false, false, false, false, false, false, false, false)
   end
 
   function effectAll() returns EffectMask
   do
-    return EffectMask(allocate: true, io: true, log: true, network: true, hardware: true, ffi: true, concurrent: true)
+    return EffectMask(true, true, true, true, true, true, true, true, true)
   end
 
   function effectSingle(kind: EffectKind) returns EffectMask
@@ -59,6 +63,10 @@ namespace kernels.effect
         mask.ffi = true
       case EffectConcurrent
         mask.concurrent = true
+      case EffectFilesystem
+        mask.filesystem = true
+      case EffectProcess
+        mask.process = true
     end
     return mask
   end
@@ -80,6 +88,10 @@ namespace kernels.effect
         return mask.ffi
       case EffectConcurrent
         return mask.concurrent
+      case EffectFilesystem
+        return mask.filesystem
+      case EffectProcess
+        return mask.process
     end
   end
 
@@ -93,6 +105,8 @@ namespace kernels.effect
       hardware: first.hardware or second.hardware,
       ffi: first.ffi or second.ffi,
       concurrent: first.concurrent or second.concurrent,
+      filesystem: first.filesystem or second.filesystem,
+      process: first.process or second.process,
     )
   end
 
@@ -106,13 +120,15 @@ namespace kernels.effect
       hardware: first.hardware and second.hardware,
       ffi: first.ffi and second.ffi,
       concurrent: first.concurrent and second.concurrent,
+      filesystem: first.filesystem and second.filesystem,
+      process: first.process and second.process,
     )
   end
 
   -- Powerset inclusion: every effect of `subset` is also in `superset`.
   function effectSubset(subset: EffectMask, superset: EffectMask) returns Bool
   do
-    return (not subset.allocate or superset.allocate) and (not subset.io or superset.io) and (not subset.log or superset.log) and (not subset.network or superset.network) and (not subset.hardware or superset.hardware) and (not subset.ffi or superset.ffi) and (not subset.concurrent or superset.concurrent)
+    return (not subset.allocate or superset.allocate) and (not subset.io or superset.io) and (not subset.log or superset.log) and (not subset.network or superset.network) and (not subset.hardware or superset.hardware) and (not subset.ffi or superset.ffi) and (not subset.concurrent or superset.concurrent) and (not subset.filesystem or superset.filesystem) and (not subset.process or superset.process)
   end
 
   function effectIsPure(mask: EffectMask) returns Bool
@@ -135,19 +151,19 @@ namespace kernels.effect
 
   function effectMaskHasSecretSink(mask: EffectMask) returns Bool
   do
-    return mask.io or mask.log or mask.network or mask.hardware or mask.ffi
+    return mask.io or mask.log or mask.network or mask.hardware or mask.ffi or mask.filesystem or mask.process
   end
 
   -- Whether a call may wait and go on later, for a fiber even on another thread (SEMANTICS.md 6).
   function effectMaySuspend(mask: EffectMask) returns Bool
   do
-    return mask.io or mask.network or mask.concurrent
+    return mask.io or mask.network or mask.concurrent or mask.filesystem or mask.process
   end
 
   -- Whether code with these effects needs the runtime with a heap, the tier `Alloc`.
   function effectRaisesTier(mask: EffectMask) returns Bool
   do
-    return mask.allocate or mask.io or mask.log or mask.network or mask.concurrent
+    return mask.allocate or mask.io or mask.log or mask.network or mask.concurrent or mask.filesystem or mask.process
   end
 
   -- `use_effect`: `is_hosted` effects need `hosted_effects`; `hw` needs only `effects`.
@@ -175,8 +191,7 @@ namespace kernels.effect
     return not hasSecretArgument or not effectMaskHasSecretSink(callee)
   end
 
-  -- Lattice laws. Record equalities are stated field by field (one Lean goal per field);
-  -- `spur3 test` samples the 16384 cases of two masks, so what few of them meet stands in `ensures`.
+  -- Lattice laws. Record equalities are stated field by field (one Lean goal per field).
   law effectSubsetReflexive(mask: EffectMask)
     ensures effectSubset(mask, mask)
   end
@@ -190,6 +205,8 @@ namespace kernels.effect
     ensures effectSubset(second, first) implies first.hardware == second.hardware
     ensures effectSubset(second, first) implies first.ffi == second.ffi
     ensures effectSubset(second, first) implies first.concurrent == second.concurrent
+    ensures effectSubset(second, first) implies first.filesystem == second.filesystem
+    ensures effectSubset(second, first) implies first.process == second.process
   end
 
   law effectUnionCommutative(first: EffectMask, second: EffectMask)
@@ -200,6 +217,8 @@ namespace kernels.effect
     ensures effectUnion(first, second).hardware == effectUnion(second, first).hardware
     ensures effectUnion(first, second).ffi == effectUnion(second, first).ffi
     ensures effectUnion(first, second).concurrent == effectUnion(second, first).concurrent
+    ensures effectUnion(first, second).filesystem == effectUnion(second, first).filesystem
+    ensures effectUnion(first, second).process == effectUnion(second, first).process
   end
 
   law effectUnionAssociative(first: EffectMask, second: EffectMask, third: EffectMask)
@@ -210,6 +229,8 @@ namespace kernels.effect
     ensures effectUnion(effectUnion(first, second), third).hardware == effectUnion(first, effectUnion(second, third)).hardware
     ensures effectUnion(effectUnion(first, second), third).ffi == effectUnion(first, effectUnion(second, third)).ffi
     ensures effectUnion(effectUnion(first, second), third).concurrent == effectUnion(first, effectUnion(second, third)).concurrent
+    ensures effectUnion(effectUnion(first, second), third).filesystem == effectUnion(first, effectUnion(second, third)).filesystem
+    ensures effectUnion(effectUnion(first, second), third).process == effectUnion(first, effectUnion(second, third)).process
   end
 
   law effectUnionIdempotent(mask: EffectMask)
@@ -220,6 +241,8 @@ namespace kernels.effect
     ensures effectUnion(mask, mask).hardware == mask.hardware
     ensures effectUnion(mask, mask).ffi == mask.ffi
     ensures effectUnion(mask, mask).concurrent == mask.concurrent
+    ensures effectUnion(mask, mask).filesystem == mask.filesystem
+    ensures effectUnion(mask, mask).process == mask.process
   end
 
   -- Upper bound for both operands: `second <= effectUnion(second, first) == effectUnion(first, second)` by `effectUnionCommutative`.
@@ -323,32 +346,20 @@ namespace kernels.effect
 
   test "every effect kind: single masks, membership, sinks, FIR eligibility and targets" effects none
   do
+    let allKinds: Array<EffectKind, 9> = [EffectAllocate, EffectIo, EffectLog, EffectNetwork, EffectHardware, EffectFfi, EffectConcurrent, EffectFilesystem, EffectProcess]
     assert(effectIsPure(effectNone()) and effectFirEligible(effectNone()) and not effectMaskHasSecretSink(effectNone()))
     assert(not effectIsPure(effectAll()) and not effectFirEligible(effectAll()) and effectMaskHasSecretSink(effectAll()))
-    assert(effectHas(effectSingle(EffectAllocate), EffectAllocate) and not effectHas(effectSingle(EffectAllocate), EffectIo))
-    assert(effectHas(effectSingle(EffectIo), EffectIo) and not effectHas(effectSingle(EffectIo), EffectLog))
-    assert(effectHas(effectSingle(EffectLog), EffectLog) and not effectHas(effectSingle(EffectLog), EffectNetwork))
-    assert(effectHas(effectSingle(EffectNetwork), EffectNetwork) and not effectHas(effectSingle(EffectNetwork), EffectHardware))
-    assert(effectHas(effectSingle(EffectHardware), EffectHardware) and not effectHas(effectSingle(EffectHardware), EffectFfi))
-    assert(effectHas(effectSingle(EffectFfi), EffectFfi) and not effectHas(effectSingle(EffectFfi), EffectConcurrent))
-    assert(effectHas(effectSingle(EffectConcurrent), EffectConcurrent) and not effectHas(effectSingle(EffectConcurrent), EffectAllocate))
-    assert(not effectIsSecretSink(EffectAllocate) and not effectMaskHasSecretSink(effectSingle(EffectAllocate)))
-    assert(effectIsSecretSink(EffectIo) and effectIsSecretSink(EffectLog) and effectIsSecretSink(EffectNetwork))
-    assert(effectIsSecretSink(EffectHardware) and effectIsSecretSink(EffectFfi))
-    assert(not effectIsSecretSink(EffectConcurrent) and not effectMaskHasSecretSink(effectSingle(EffectConcurrent)))
-    assert(effectFirEligible(effectSingle(EffectAllocate)) and not effectIsPure(effectSingle(EffectAllocate)))
-    assert(not effectFirEligible(effectSingle(EffectIo)) and not effectFirEligible(effectSingle(EffectLog)))
-    assert(not effectFirEligible(effectSingle(EffectNetwork)) and not effectFirEligible(effectSingle(EffectHardware)))
-    assert(not effectFirEligible(effectSingle(EffectFfi)) and not effectFirEligible(effectSingle(EffectConcurrent)))
-    assert(effectAllowedOnTarget(ExecutionHosted, effectAll()) and effectAllowedOnTarget(ExecutionHosted, effectNone()))
-    assert(effectAllowedOnTarget(ExecutionPlc, effectNone()) and effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectHardware)))
-    assert(not effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectAllocate)) and not effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectIo)))
-    assert(not effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectLog)) and not effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectNetwork)))
-    assert(not effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectFfi)) and not effectAllowedOnTarget(ExecutionPlc, effectAll()))
-    assert(effectAllowedOnTarget(ExecutionHosted, effectSingle(EffectConcurrent)))
-    assert(not effectAllowedOnTarget(ExecutionPlc, effectSingle(EffectConcurrent)) and not effectAllowedOnTarget(ExecutionGpu, effectSingle(EffectConcurrent)))
-    assert(effectAllowedOnTarget(ExecutionGpu, effectNone()) and not effectAllowedOnTarget(ExecutionGpu, effectSingle(EffectHardware)))
-    assert(not effectAllowedOnTarget(ExecutionGpu, effectSingle(EffectAllocate)) and not effectAllowedOnTarget(ExecutionGpu, effectAll()))
+    for index in 0..9
+      let kind = arrayGet(allKinds, index)
+      let single = effectSingle(kind)
+      assert(effectHas(single, kind) and not effectHas(single, arrayGet(allKinds, (index + 1) % 9)))
+      assert(effectMaskHasSecretSink(single) == effectIsSecretSink(kind) and effectFirEligible(single) == (kind == EffectAllocate))
+      assert(effectAllowedOnTarget(ExecutionHosted, single) and not effectAllowedOnTarget(ExecutionGpu, single))
+      assert(effectAllowedOnTarget(ExecutionPlc, single) == (kind == EffectHardware))
+      assert(effectSecretCallAllowed(true, single) == (kind == EffectAllocate or kind == EffectConcurrent))
+    end
+    assert(effectAllowedOnTarget(ExecutionHosted, effectAll()) and effectAllowedOnTarget(ExecutionPlc, effectNone()) and effectAllowedOnTarget(ExecutionGpu, effectNone()))
+    assert(not effectAllowedOnTarget(ExecutionPlc, effectAll()) and not effectAllowedOnTarget(ExecutionGpu, effectAll()))
   end
 
   test "lattice edges, call-effect checking and the secret-sink call rule" effects none
@@ -356,28 +367,18 @@ namespace kernels.effect
     let shell = effectUnion(effectUnion(effectSingle(EffectAllocate), effectSingle(EffectIo)), effectSingle(EffectFfi))
     let ioLog = effectUnion(effectSingle(EffectIo), effectSingle(EffectLog))
     let waiting = effectUnion(effectUnion(effectSingle(EffectAllocate), ioLog), effectSingle(EffectConcurrent))
-    assert(effectMaySuspend(effectSingle(EffectNetwork)) and effectMaySuspend(ioLog) and effectMaySuspend(waiting))
+    let filesystemOnly = effectSingle(EffectFilesystem)
+    let processOnly = effectSingle(EffectProcess)
+    assert(effectMaySuspend(effectSingle(EffectNetwork)) and effectMaySuspend(ioLog) and effectMaySuspend(waiting) and effectMaySuspend(filesystemOnly) and effectMaySuspend(processOnly))
     assert(not effectMaySuspend(effectSingle(EffectAllocate)) and not effectMaySuspend(effectSingle(EffectLog)))
-    assert(effectRaisesTier(waiting) and not effectRaisesTier(effectSingle(EffectHardware)) and not effectRaisesTier(effectSingle(EffectFfi)))
-    assert(effectSubset(effectNone(), shell) and effectSubset(shell, effectAll()) and effectSubset(shell, shell))
-    assert(not effectSubset(shell, effectSingle(EffectIo)) and not effectSubset(effectAll(), shell))
-    assert(effectUnion(shell, effectNone()) == shell and effectUnion(shell, effectAll()) == effectAll())
-    assert(effectIntersect(shell, ioLog) == effectSingle(EffectIo) and effectIntersect(shell, effectNone()) == effectNone())
-    assert(effectIntersect(shell, effectAll()) == shell and effectUnion(shell, ioLog) == effectUnion(ioLog, shell))
-    assert(effectHas(shell, EffectAllocate) and effectHas(shell, EffectFfi) and not effectHas(shell, EffectNetwork))
-    assert(effectCallAllowed(shell, effectSingle(EffectAllocate)) and effectCallAllowed(shell, effectNone()))
-    assert(effectCallAllowed(shell, shell) and effectCallAllowed(effectAll(), shell))
-    assert(not effectCallAllowed(shell, ioLog) and not effectCallAllowed(effectNone(), effectSingle(EffectAllocate)))
-    assert(not effectCallAllowed(effectSingle(EffectAllocate), effectSingle(EffectHardware)))
-    assert(not effectCallAllowed(shell, effectSingle(EffectConcurrent)) and effectCallAllowed(effectAll(), effectSingle(EffectConcurrent)))
-    assert(effectSecretCallAllowed(true, effectNone()) and effectSecretCallAllowed(true, effectSingle(EffectAllocate)))
-    assert(effectSecretCallAllowed(true, effectSingle(EffectConcurrent)))
-    assert(effectSecretCallAllowed(true, effectUnion(effectSingle(EffectAllocate), effectSingle(EffectConcurrent))))
-    assert(not effectSecretCallAllowed(true, effectUnion(effectSingle(EffectIo), effectSingle(EffectConcurrent))))
-    assert(effectSecretCallAllowed(false, shell) and effectSecretCallAllowed(false, effectAll()))
-    assert(not effectSecretCallAllowed(true, effectSingle(EffectIo)) and not effectSecretCallAllowed(true, effectSingle(EffectLog)))
-    assert(not effectSecretCallAllowed(true, effectSingle(EffectNetwork)) and not effectSecretCallAllowed(true, effectSingle(EffectHardware)))
-    assert(not effectSecretCallAllowed(true, effectSingle(EffectFfi)) and not effectSecretCallAllowed(true, shell))
+    assert(effectRaisesTier(waiting) and effectRaisesTier(filesystemOnly) and effectRaisesTier(processOnly) and not effectRaisesTier(effectSingle(EffectHardware)) and not effectRaisesTier(effectSingle(EffectFfi)))
+    assert(effectSubset(effectNone(), shell) and effectSubset(shell, effectAll()) and effectSubset(shell, shell) and not effectSubset(shell, effectSingle(EffectIo)))
+    assert(not effectSubset(filesystemOnly, effectSingle(EffectIo)) and not effectSubset(processOnly, effectSingle(EffectIo)) and not effectSubset(filesystemOnly, processOnly) and not effectSubset(processOnly, filesystemOnly))
+    assert(effectUnion(shell, effectNone()) == shell and effectUnion(shell, effectAll()) == effectAll() and effectUnion(shell, ioLog) == effectUnion(ioLog, shell))
+    assert(effectIntersect(shell, ioLog) == effectSingle(EffectIo) and effectIntersect(shell, effectNone()) == effectNone() and effectIntersect(shell, effectAll()) == shell)
+    assert(effectCallAllowed(shell, effectSingle(EffectAllocate)) and effectCallAllowed(shell, effectNone()) and effectCallAllowed(effectAll(), shell))
+    assert(not effectCallAllowed(shell, ioLog) and not effectCallAllowed(shell, filesystemOnly) and not effectCallAllowed(shell, processOnly) and not effectCallAllowed(shell, effectSingle(EffectConcurrent)))
+    assert(effectSecretCallAllowed(true, effectUnion(effectSingle(EffectAllocate), effectSingle(EffectConcurrent))) and not effectSecretCallAllowed(true, effectUnion(effectSingle(EffectIo), effectSingle(EffectConcurrent))) and effectSecretCallAllowed(false, effectAll()))
   end
 
   -- Pointwise transitivity (56.25% `requires` hit rate on every seed; equivalent to full

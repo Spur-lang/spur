@@ -7,11 +7,11 @@
 
 | Subsystem | Model Doc | Core Invariants |
 | --- | --- | --- |
-| **Frontend** | [`frontend/CHECKING_MODEL.md`](../frontend/CHECKING_MODEL.md) | Namespace-graph resolution, flat parser, MVS/linearity, 7 effects, `Secret<T>` flow, GPU uniformity, `spur_runtime_*` provenance. |
+| **Frontend** | [`frontend/CHECKING_MODEL.md`](../frontend/CHECKING_MODEL.md) | Namespace-graph resolution, flat parser, MVS/linearity, 9 effects (`alloc`, `io`, `fs`, `proc`, `log`, `net`, `hw`, `ffi`, `concurrent`), `Secret<T>` flow, GPU uniformity, `spur_runtime_*` provenance. |
 | **IR & Ownership** | [`ir/OWNERSHIP_MODEL.md`](../ir/OWNERSHIP_MODEL.md) | One shared IR semantic truth vs. per-backend idiomatic lowering; optional uniqueness facts (no forced LLVM hooks). |
-| **Prover** | [`prove/VERIFICATION_MODEL.md`](../prove/VERIFICATION_MODEL.md) | Fail-closed FIR prep, typed refinement keys, `--solver auto\|tier0\|z3\|lean`, single-pass elision, `CertifiedRawTable`. |
-| **Backends** | [`backends/BACKENDS_MODEL.md`](../backends/BACKENDS_MODEL.md) | 6 backend families, `compileDeviceModule` + barrier-safe GPU traps, tiered `SecretScrub`, C11 `--fault=flag` (8 KiB), WASM JSPI. |
-| **Pure-SPUR Runtime** | [`runtime/spur/RUNTIME_MODEL.md`](../runtime/spur/RUNTIME_MODEL.md) | Zero-C pure-SPUR runtime layout, split secret/non-secret fast paths, hybrid `Pool` CoW (`flags & 4`), zero-trap ABI ratchets. |
+| **Prover** | [`prove/VERIFICATION_MODEL.md`](../prove/VERIFICATION_MODEL.md) | Fail-closed FIR prep, typed refinement keys, `--solver auto\|tier0\|z3\|bitwuzla\|cross\|lean`, single-pass elision, `CertifiedRawTable`. |
+| **Backends** | [`backends/BACKENDS_MODEL.md`](../backends/BACKENDS_MODEL.md) | 6 backend families (LLVM, VM, WASM/WASI, C11, 4 GPU shaders, 3 formal extractors), `compileDeviceModule` + barrier-safe GPU traps, tiered `SecretScrub`, C11 `--fault=flag` (8 KiB). |
+| **Core Runtime & FFI** | [`runtime/spur/RUNTIME_MODEL.md`](../runtime/spur/RUNTIME_MODEL.md) | Pure-Spur core runtime (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor, `time`, `log`, `os`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` read/stat/mkdir/remove/flock/walk) + audited Rust crypto, minimal `rustls` PQ TLS, and 26 durable `File`/`Dir`/`StagedWrite` power-loss-sync primitives (`runtime/stdlib_ffi/`), split secret/non-secret fast paths, hybrid `Pool` CoW (`flags & 4`), zero-trap ABI ratchets. |
 
 ---
 
@@ -22,7 +22,7 @@ SPUR is an independent compiled systems language with its own memory, concurrenc
 - **Memory & value model:** Mutable Value Semantics (MVS: `read` / `edit` / `take`) + O(1) Copy-on-Write containers + single-owner heap box `Own<T>` (deep-copied inside non-`must` aggregates, not unconditionally linear) + linear `must` records and linear `Memory<item>`.
 - **Two-layer ownership architecture:** See [`ir/OWNERSHIP_MODEL.md`](../ir/OWNERSHIP_MODEL.md) — one shared IR semantic truth (`ir/ownership_plan.spur`, `ir/verify_ownership.spur`, `ir/secret_types.spur`) lowered idiomatically per backend (do **not** flag non-LLVM backends for lacking LLVM `$own.install_hooks` or the slab ABI).
 - **Concurrency:** Stackful fibers with structured concurrency.
-- **Effects:** Explicit 7-bit `effects [...]` mask (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`).
+- **Effects:** Explicit 9-bit `effects [...]` mask (`alloc`, `io`, `fs`, `proc`, `log`, `net`, `hw`, `ffi`, `concurrent`).
 
 **Never import Rust rules, RFCs, or idioms as audit criteria:**
 
@@ -32,7 +32,7 @@ SPUR is an independent compiled systems language with its own memory, concurrenc
 | Borrow-checker lifetimes (`'a`, `&mut`) | MVS (`read` / `edit` / `take`) + CoW eliminate reference lifetimes by design. |
 | `Drop` / RAII implicit destructors | Linear `must` records, linear `Memory<item>`, and explicit lifecycle rules replace implicit RAII. |
 | `RefCell` interior mutability | Mutation is explicit on `var` locals, `edit` parameters, and uniquely owned `take` parameters; no native runtime borrow cells. |
-| Cargo crate DAGs / `#[panic_handler]` | SPUR uses SACE/namespace modules and explicit target trap lowering (`--no-runtime`). |
+| Cargo crate DAGs / `#[panic_handler]` | SPUR uses namespace modules (`package.spur`) and explicit target trap lowering (`--no-runtime`). |
 
 - **Authoritative sources:** [`docs/TENETS.md`](TENETS.md), [`docs/RUST_BRAIN.md`](RUST_BRAIN.md), [`docs/spec/SEMANTICS.md`](spec/SEMANTICS.md), and live `spur3` probes.
 
@@ -42,7 +42,7 @@ SPUR is an independent compiled systems language with its own memory, concurrenc
 
 | Term | What It Actually Is | False Positive to Avoid |
 | --- | --- | --- |
-| **Stage 0 (`spur0`)** | Retired Rust bootstrap compiler in a separate repo. | Never run `spur0` or cite it as proof of current Stage 1 behavior. |
+| **Stage 0 (`spur0`)** | Retired Rust bootstrap compiler in [`Spur-lang/spur-bootstrap`](https://github.com/Spur-lang/spur-bootstrap). | Never run `spur0` or cite it as proof of current Stage 1 behavior. |
 | **Stage 1 (`0.x`, `spur` / `spur3`)** | This self-hosted compiler repo (`spur`). | The `spur3` binary name is Stage 1, not a "v3" language. |
 | **`spur3` / `spur4` (`tests/bootstrap/bootstrap.sh`)** | Consecutive self-compile generations (`seed -> spur3 -> spur4`). When the seed predates HEAD codegen, `spur4` is promoted to `spur3` and recompiled into a fresh `spur4`, then `sha256(spur3) == sha256(spur4)` is asserted. | Standard 3-stage fixed-point verification. Expecting `spur2 == spur3` across a codegen change is mathematically impossible. |
 | **SPUR 2** | Future v2.0 language roadmap (`docs/ROADMAP.md`). | **Not** a bootstrap stage or intermediate compiler binary. |
@@ -51,12 +51,12 @@ SPUR is an independent compiled systems language with its own memory, concurrenc
 
 ## 3. Visibility vs Foreign ABI Boundaries
 
-SPUR strictly separates **internal SPURto-SPUR module linkage** from **untrusted foreign ABI boundaries**:
+SPUR strictly separates **internal SPUR-to-SPUR module linkage** from **untrusted foreign ABI boundaries**:
 
 | Declaration Kind | Linkage / Boundary | `Secret<T>` Policy |
 | --- | --- | --- |
-| Plain `function` | Internal SPURto-SPUR linkage (`spur_fn_*`). Required for cross-module SPUR APIs (e.g., `stdlib/crypto` passing and returning `Secret<T>`). | **Allowed** — flow tracking stays inside SPUR. |
-| `export "c_sym"`, `extern`, `.d.ts`, WIT | Untrusted foreign ABI / bindgen boundary where SPUR type and flow guarantees end. | **Rejected** at compile time. |
+| Plain `function` | Internal SPUR-to-SPUR linkage (`spur_fn_*`). Required for cross-module SPUR APIs (e.g., `stdlib/crypto` passing and returning `Secret<T>`). | **Allowed** — flow tracking stays inside SPUR. |
+| `export "c_sym"`, `extern`, `.d.ts` | Untrusted foreign ABI / bindgen boundary where SPUR type and flow guarantees end. | **Rejected** at compile time. |
 
 - **Audit rule:** Never flag a plain SPUR `function` taking or returning `Secret<T>` as an FFI leak; verify whether the declaration actually crosses `export "..."`, `extern`, or generated bindings.
 
@@ -64,16 +64,16 @@ SPUR strictly separates **internal SPURto-SPUR module linkage** from **untrusted
 
 ## 4. Runtime Split, `Secret<T>` Tiers & Bare-Metal Traps
 
-### Pure-SPUR runtime vs hosted Rust FFI
-- **`runtime/spur/`:** 100% pure-SPUR runtime — **zero C runtime library** (`tests/bootstrap/spur1_main.c` is only a thin `main()` entrypoint stub).
+### Pure-Spur core runtime vs audited Rust crypto, PQ TLS, and durable `fs`
+- **`runtime/spur/`:** Pure-Spur core runtime (allocator, CoW, fibers, epoll/kqueue/IOCP reactor, `time`, `log`, `os`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` read/stat/mkdir/remove/flock/walk) — **zero C runtime library** (`tests/bootstrap/spur1_main.c` is only a thin `main()` entrypoint stub).
   - Secret scrubbing uses `atomicStore` + LLVM volatile `memset`.
   - Zero-trap runtime ABI modules (`containers_abi`, `slab_abi`, `fiber_abi`, etc.) intentionally communicate via isolated slices and must contain zero `@spur_runtime_has_arith_error` or `@spur_runtime_set_trap` references.
-- **`runtime/stdlib_ffi/`:** Hosted Rust FFI crate where **17 modules intentionally declare `#![forbid(unsafe_code)]`** (`handles.rs`, `ffi_helpers.rs`, `crypto/{provider,pq,envelope}.rs`, `http/*`, `os_fs/{durable,fs_handles,staged}.rs`). Raw `ptr::write_volatile` cannot compile in those modules; scrubbing intentionally uses `zeroize`.
+- **`runtime/stdlib_ffi/`:** Holds **only** audited Rust crypto, minimal `rustls` PQ TLS, and the remaining 26 durable `File`/`Dir`/`StagedWrite` power-loss-sync primitives (`time`, `log`, `os`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` read/stat/mkdir/remove/flock/walk run in pure Spur under `runtime/spur/`), where **17 modules intentionally declare `#![forbid(unsafe_code)]`** (`lib.rs`, `handles.rs`, `ffi_helpers.rs`, `crypto/{provider,pq,envelope}.rs`, `http/*`, `os_fs/{durable,durable_ffi,fs_handles,staged}.rs`). Raw `ptr::write_volatile` cannot compile in those modules; scrubbing intentionally uses `zeroize`.
 
 ### `Secret<T>` guarantees & target tiers (`backends/caps.spur`)
 - **Compile-time information-flow isolation everywhere:** Applies across all targets (no printing, formatting, unguarded secret leaks, or foreign ABI export).
 - **Tiered physical scrubbing:** Governed by `backends/caps.spur` — `capabilitiesFor` returns the freestanding/no-heap preset; `emitterCapabilitiesFor` returns the hosted emitter capability row.
-- **Managed & non-unwinding targets:** JS and JVM primitive numbers are immutable managed values (mutable byte arrays are `.fill(0)`'d); Swift `fatalError` and WASM `unreachable` terminate immediately without stack unwinding.
+- **Non-unwinding & GPU targets:** WASM `unreachable` terminates immediately without stack unwinding; GPU shader targets reject `Secret<T>` outright at compile time.
 
 ### Bare-metal traps & linear native memory
 - **`--no-runtime` LLVM traps:** Lower directly to `@llvm.trap()` (`udf` / `ebreak` / `ud2`) so freestanding builds have **zero** undefined `spur_runtime_*` runtime symbols.

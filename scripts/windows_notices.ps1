@@ -78,23 +78,11 @@ foreach ($crate in $bare) {
     if (-not $groups[$apacheKey].Contains($label)) { $groups[$apacheKey].Add($label) }
 }
 
-$sqlitePkg = $crates | Where-Object { $_.name -eq "libsqlite3-sys" } | Select-Object -First 1
-if (-not $sqlitePkg) { throw "libsqlite3-sys package not found" }
-$sqliteVer = ""; $dedication = [System.Collections.Generic.List[string]]::new(); $inDed = $false
-foreach ($hl in (Get-Content -LiteralPath (Join-Path (Split-Path -Parent $sqlitePkg.manifest_path) "sqlite3\sqlite3.h") -Encoding UTF8)) {
-    if (-not $sqliteVer -and $hl -match '^#define SQLITE_VERSION\s+"([^"]+)"') { $sqliteVer = $Matches[1] }
-    if (-not $inDed -and $dedication.Count -eq 0 -and $hl.StartsWith("** The author disclaims copyright")) { $inDed = $true }
-    if ($inDed) { if ($hl.StartsWith("********************")) { $inDed = $false } else { $dedication.Add(($hl -replace '^\*\* ?', '')) } }
-}
-if (-not $sqliteVer -or $dedication.Count -eq 0) { throw "sqlite3.h missing version or dedication" }
-$sqliteHeading = "SQLite $sqliteVer, public domain (https://www.sqlite.org/copyright.html)"
-
 $rule = "=" * 80; $out = [System.Collections.Generic.List[string]]::new()
 $out.Add("libspur_stdlib_ffi.a, the Rust library behind the hosted standard library of SPUR, contains:"); $out.Add("")
 foreach ($c in $crates) { $s = if ($c.repository) { " $($c.repository)" } else { "" }; $out.Add("  $($c.name) $($c.version): $($c.license)$s") }
-$out.Add("  $sqliteHeading"); $out.Add("  the Rust standard library: see rust-standard-library.html"); $out.Add("")
+$out.Add("  the Rust standard library: see rust-standard-library.html"); $out.Add("")
 foreach ($b in $groups.Keys) { $out.Add($rule); $out.Add("For $(($groups[$b] | Sort-Object) -join ', '):"); $out.Add(""); $out.Add($b); $out.Add("") }
-$out.Add($rule); $out.Add("For ${sqliteHeading}:"); $out.Add(""); $out.Add(($dedication -join "`n").Trim("`r", "`n")); $out.Add("")
 New-Item -ItemType Directory -Path $Folder -Force | Out-Null
 [System.IO.File]::WriteAllText((Join-Path $Folder "crates.txt"), ($out -join "`n"), [System.Text.UTF8Encoding]::new($false))
 $rustDoc = Join-Path $sysroot "share\doc\rust\COPYRIGHT-library.html"

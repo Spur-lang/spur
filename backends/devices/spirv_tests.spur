@@ -38,64 +38,6 @@ namespace backends.devices.spirv_tests
     return emitSpirvShaders(lowered.module, shaders)
   end
 
-  private function rewriteAccessUnchecked(expression: MirExpression) returns MirExpression effects [alloc]
-  do
-    return match expression.kind
-      case MirExpressionRuntime(symbol, arguments, checked)
-        if symbol == "$gpu.storage_read_at" or symbol == "$gpu.storage_write_at" or symbol == "$gpu.workgroup_read_at" or symbol == "$gpu.workgroup_write_at"
-          mirExpressionOf(MirExpressionRuntime(symbol + "$unchecked", arguments, false), expression.valueType)
-        else
-          mirExpressionOf(MirExpressionRuntime(symbol, arguments, checked), expression.valueType)
-        end
-      else
-        expression
-    end
-  end
-
-  private function markStatementsUnchecked(statements: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
-  do
-    var reverse: MirSeq<MirStatement> = MirNil
-    var cursor = statements
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          let updated = match unbox(head)
-            case MirLet(name, valueType, value)
-              MirLet(name, valueType, rewriteAccessUnchecked(value))
-            case MirExpressionStatement(value)
-              MirExpressionStatement(rewriteAccessUnchecked(value))
-            else
-              unbox(head)
-          end
-          reverse = MirCons(own(updated), own(reverse))
-          cursor = unbox(tail)
-      end
-    end
-    return orderedMir(reverse)
-  end
-
-  private function markProgramUnchecked(module: MirModule) returns MirModule effects [alloc]
-  do
-    var reverse: MirSeq<MirFunction> = MirNil
-    var cursor = module.functions
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(head, tail)
-          var updated = unbox(head)
-          updated.body = markStatementsUnchecked(updated.body)
-          reverse = MirCons(own(updated), own(reverse))
-          cursor = unbox(tail)
-      end
-    end
-    var result = module
-    result.functions = orderedMir(reverse)
-    return result
-  end
-
   test "SPIR-V 1.6 emits valid binary header, capabilities, bindings, barriers, and compute entry" effects [alloc]
   do
     let source = "gpu_layout record FrameUniform\n" + "  exposure: Float32\n" + "  color: Vec4f\n" + "end\n" + "gpu compute(workgroup = (64, 1, 1)) function saxpy(params: Uniform<FrameUniform>, input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>, edit shared: Workgroup<Float32>)\n" + "do\n" + "  let config = uniformRead(params)\n" + "  let lane = localInvocationIndex()\n" + "  let globalIndex = vec3uGet(globalInvocationId(), 0)\n" + "  let sample = storageReadAt(input, globalIndex)\n" + "  workgroupWriteAt(edit shared, lane, sample * config.exposure)\n" + "  workgroupBarrier()\n" + "  let cached = workgroupReadAt(shared, lane)\n" + "  storageBarrier()\n" + "  storageWriteAt(edit output, globalIndex, cached)\n" + "end\n"
@@ -205,7 +147,7 @@ namespace backends.devices.spirv_tests
     let lowered = lowerFlatCheckedProgram(edit checked, take request)
     assertEq(listLength(lowered.errors), 0)
     let shaders = extractGpuShaders(checked.index, lowered.module)
-    let uncheckedModule = markProgramUnchecked(lowered.module)
+    let uncheckedModule = backends::devices::wgsl_unchecked::stripWgslModuleFaults(lowered.module)
     let advancedConfig = SpirvConfig(
       enablePushConstants: true,
       pushConstantByteSize: 64,
@@ -227,6 +169,18 @@ namespace backends.devices.spirv_tests
         assert(spirvContainsOpcodeWithFirst(binary, 17, 12))
         assert(spirvContainsOpcodeWithFirst(binary, 17, 5302))
         assert(spirvContainsOpcode(binary, 10))
+    end
+    match emitSpirvUnchecked(lowered.module, shaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(uncheckedBinary)
+        match spirvValidateBinary(uncheckedBinary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(not spirvContainsOpcode(uncheckedBinary, 68))
+        assert(not spirvContainsOpcode(uncheckedBinary, 230))
     end
 
     let subgroupValue = mirExpressionOf(MirExpressionRuntime("$gpu.subgroup_add", MirCons(own(mirExpressionOf(MirExpressionFloat(2.5), MirTypeFloat32)), own(MirNil)), false), MirTypeFloat32)

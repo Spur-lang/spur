@@ -19,6 +19,13 @@ namespace stdlib.http
     InvalidArg
   end
 
+  choice BodyFraming
+    FramingEmpty
+    FramingLength(count: Int64)
+    FramingChunked
+    FramingUntilClose
+  end
+
   record Header
     name: String
     value: String
@@ -79,12 +86,37 @@ namespace stdlib.http
     body: Bytes
   end
 
+  record WireRequestSpec
+    method: String
+    url: ParsedUrl
+    headers: List<Header>
+    body: Bytes
+  end
+
+  record WireResponseSpec
+    status: Int32
+    headers: List<Header>
+    body: Bytes
+    sendBody: Bool
+  end
+
+  record HttpStream
+    isTls: Bool
+    handle: Int64
+    buffer: Bytes
+    cursor: Int
+    timeoutMs: Int64
+  end
+
   must record HttpServer
     handle: Int64
+    isTls: Bool
   end
 
   must record HttpExchange
     handle: Int64
+    isTls: Bool
+    isHead: Bool
     method: String
     path: String
     headers: List<Header>
@@ -94,6 +126,10 @@ namespace stdlib.http
 
   must record PendingRequest
     handle: Int64
+    isTls: Bool
+    isHead: Bool
+    maxBodyBytes: Int64
+    timeoutMs: Int64
   end
 
   function defaultConfig() returns HttpClientConfig
@@ -118,6 +154,37 @@ namespace stdlib.http
         0
       case TlsPolicy::HybridPreferred
         1
+    end
+  end
+
+  function plainTlsInfo() returns TlsInfo
+  do
+    return TlsInfo(isTls: false, isPostQuantum: false, negotiatedGroup: "", cipherSuite: "")
+  end
+
+  function netErrorToHttp(problem: stdlib::net::NetError, isConnect: Bool) returns HttpError
+  do
+    return match problem
+      case stdlib::net::NetError::NetTimedOut
+        HttpError::Timeout
+      case stdlib::net::NetError::NetClosed
+        if isConnect
+          HttpError::ConnectFailed
+        else
+          HttpError::ProtocolError
+        end
+      case stdlib::net::NetError::NetCancelled
+        if isConnect
+          HttpError::ConnectFailed
+        else
+          HttpError::Io
+        end
+      case stdlib::net::NetError::NetFailed
+        if isConnect
+          HttpError::ConnectFailed
+        else
+          HttpError::Io
+        end
     end
   end
 
@@ -208,18 +275,122 @@ namespace stdlib.http
     end
   end
 
-  private function httpBytes(r: Result<Bytes, Int32>) returns Result<Bytes, HttpError>
-  do
-    return match r
-      case Ok(v)
-        Ok(v)
-      case Err(code)
-        Err(httpError(code))
-    end
-  end
-
   function openCount() returns Int64 effects [io]
   do
     return spur_std_http_open_count()
+  end
+
+  function parseDecimalSize(text: String, maxDigits: Int) returns Result<Int64, HttpError>
+  do
+    let total = stringLength(text)
+    if total == 0 or total > maxDigits
+      return Err(HttpError::ProtocolError)
+    end
+    var acc: Int64 = 0
+    for index in 0..total
+      let byteValue = stringByteAt(text, index)
+      if byteValue < 48 or byteValue > 57
+        return Err(HttpError::ProtocolError)
+      end
+      let digit = (byteValue - 48) as Int64
+      if acc > (9223372036854775807 - digit) / 10
+        return Err(HttpError::ProtocolError)
+      end
+      acc = acc * 10 + digit
+    end
+    return Ok(acc)
+  end
+
+  function parseHexChunkSize(text: String) returns Result<Int64, HttpError>
+  do
+    let total = stringLength(text)
+    if total == 0 or total > 15
+      return Err(HttpError::ProtocolError)
+    end
+    var acc: Int64 = 0
+    for index in 0..total
+      let b = stringByteAt(text, index)
+      let digit = if b >= 48 and b <= 57
+        b - 48
+      else if b >= 65 and b <= 70
+        b - 55
+      else if b >= 97 and b <= 102
+        b - 87
+      else
+        return Err(HttpError::ProtocolError)
+      end
+      acc = acc * 16 + digit as Int64
+    end
+    return Ok(acc)
+  end
+
+  function headerFraming(headers: List<Header>) returns Result<Option<BodyFraming>, HttpError> effects [alloc]
+  do
+    var hasLength = false
+    var lengthValue: Int64 = 0
+    var hasTe = false
+    var isChunked = false
+    for index in 0..listLength(headers)
+      let field = listGet(headers, index)
+      let lowerName = stdlib::text::toAsciiLower(field.name)
+      if stringEquals(lowerName, "transfer-encoding")
+        hasTe = true
+        var start = stringLength(field.value)
+        while start > 0 and stringByteAt(field.value, start - 1) != 44
+          start = start - 1
+        end
+        let token = stdlib::text::toAsciiLower(stdlib::text::trim(stringSlice(field.value, start, stringLength(field.value))))
+        isChunked = stringEquals(token, "chunked")
+      else if stringEquals(lowerName, "content-length")
+        let parts = stdlib::text::split(field.value, ",")
+        for partIndex in 0..listLength(parts)
+          let parsed = try parseDecimalSize(stdlib::text::trim(listGet(parts, partIndex)), 19)
+          if hasLength and lengthValue != parsed
+            return Err(HttpError::ProtocolError)
+          end
+          hasLength = true
+          lengthValue = parsed
+        end
+      end
+    end
+    if hasTe and hasLength
+      return Err(HttpError::ProtocolError)
+    end
+    if hasTe
+      if isChunked
+        return Ok(Some(BodyFraming::FramingChunked))
+      end
+      return Ok(Some(BodyFraming::FramingUntilClose))
+    end
+    if hasLength
+      return Ok(Some(BodyFraming::FramingLength(count: lengthValue)))
+    end
+    return Ok(None)
+  end
+
+  function responseFraming(headRequest: Bool, status: Int32, headers: List<Header>) returns Result<BodyFraming, HttpError>
+    effects [alloc]
+  do
+    if headRequest or status >= 100 and status < 200 or status == 204 or status == 304
+      return Ok(BodyFraming::FramingEmpty)
+    end
+    return match try headerFraming(headers)
+      case Some(framing)
+        Ok(framing)
+      case None
+        Ok(BodyFraming::FramingUntilClose)
+    end
+  end
+
+  function requestFraming(headers: List<Header>) returns Result<BodyFraming, HttpError> effects [alloc]
+  do
+    return match try headerFraming(headers)
+      case Some(BodyFraming::FramingUntilClose)
+        Err(HttpError::ProtocolError)
+      case Some(framing)
+        Ok(framing)
+      case None
+        Ok(BodyFraming::FramingEmpty)
+    end
   end
 end

@@ -1,4 +1,41 @@
 namespace runtime.spur.slots_abi
+  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
+
+  extern function free(address: UInt64) effects [ffi]
+
+  extern function fork() returns Int32 effects [ffi]
+
+  extern function sigemptyset(setAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function sigaddset(setAddress: UInt64, signalNumber: Int32) returns Int32 effects [ffi]
+
+  extern function sigismember(setAddress: UInt64, signalNumber: Int32) returns Int32 effects [ffi]
+
+  extern function sigpending(setAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function sigwait(setAddress: UInt64, signalSlot: UInt64) returns Int32 effects [ffi]
+
+  extern function pthread_sigmask(how: Int32, setAddress: UInt64, oldAddress: UInt64) returns Int32 effects [ffi]
+
+  extern function spur_os_is_linux() returns UInt32 effects [ffi]
+
+  extern function spur_os_errno() returns Int32 effects [ffi]
+
+  extern function spur_os_launch_lock() effects [ffi]
+
+  extern function spur_os_launch_unlock() effects [ffi]
+
+  extern function spur_os_proc_clock_ms() returns Int64 effects [ffi]
+
+  extern function spur_os_proc_close_slot(slotAddress: UInt64) effects [ffi]
+
+  extern function spur_os_proc_open_pipe(launch: UInt64, channel: Int32) returns Bool effects [ffi]
+
+  extern function spur_os_proc_run_child(launch: UInt64, words: UInt64, savedMask: UInt64) effects [ffi]
+
+  extern function spur_os_proc_supervise(launch: UInt64, inputData: UInt64, inputLength: UInt64, processAddress: UInt64)
+    effects [ffi]
+
   private function toUnsignedWord(value: Int64) returns UInt64
   do
     return (value & 9223372036854775807 as Int64) as UInt64
@@ -222,5 +259,146 @@ namespace runtime.spur.slots_abi
       return 1 as UInt64
     end
     return 0 as UInt64
+  end
+
+  c_layout record RawCaptureLaunch
+    launchAddress: UInt64
+    wordsAddress: UInt64
+    savedMaskAddress: UInt64
+  end
+
+  private function startRawCaptureChild(target: RawCaptureLaunch) returns Int32 effects [ffi, hw]
+  do
+    let launch = target.launchAddress
+    let wordsAddress = target.wordsAddress
+    let savedMask = target.savedMaskAddress
+    spur_os_launch_lock()
+    var problem: Int32 = 0 as Int32
+    var channel: Int32 = 0 as Int32
+    while channel < 4 as Int32 and problem == 0 as Int32
+      if not spur_os_proc_open_pipe(launch, channel)
+        problem = spur_os_errno()
+      end
+      channel = wrappingAdd(channel, 1 as Int32)
+    end
+    if problem == 0 as Int32
+      let child = fork()
+      unsafe do
+        ptrWrite(launch, child)
+      end
+      if child == 0 as Int32
+        spur_os_proc_run_child(launch, wordsAddress, savedMask)
+      end
+      if child < 0 as Int32
+        problem = spur_os_errno()
+      end
+    end
+    var closeIndex: UInt64 = 0 as UInt64
+    while closeIndex < 4 as UInt64
+      spur_os_proc_close_slot(wrappingAdd(launch, wrappingAdd(20 as UInt64, wrappingMul(closeIndex, 4 as UInt64))))
+      closeIndex = wrappingAdd(closeIndex, 1 as UInt64)
+    end
+    spur_os_launch_unlock()
+    return problem
+  end
+
+  export "spur_os_proc_run_raw" function osProcessRunRaw(wordsAddress: UInt64, inputViewAddress: UInt64, processAddress: UInt64) returns Int32
+    effects [ffi, hw]
+  do
+    let inputData = unsafe do
+      ptrRead<UInt64>(inputViewAddress)
+    end
+    let inputLength = unsafe do
+      ptrRead<UInt64>(wrappingAdd(inputViewAddress, 8 as UInt64))
+    end
+    let timeoutMillis = unsafe do
+      ptrRead<Int64>(wrappingAdd(processAddress, 24 as UInt64))
+    end
+    let outputByteLimit = unsafe do
+      ptrRead<UInt64>(wrappingAdd(processAddress, 80 as UInt64))
+    end
+    let launch = calloc(1 as UInt64, 128 as UInt64)
+    let signalSets = calloc(1 as UInt64, 388 as UInt64)
+    if launch == 0 as UInt64 or signalSets == 0 as UInt64
+      if launch != 0 as UInt64
+        free(launch)
+      end
+      if signalSets != 0 as UInt64
+        free(signalSets)
+      end
+      return 11 as Int32
+    end
+    var noTimeoutFlag: Int32 = 0 as Int32
+    var deadlineMillis: Int64 = 0 as Int64
+    if timeoutMillis <= 0 as Int64
+      noTimeoutFlag = 1 as Int32
+    else
+      deadlineMillis = wrappingAdd(spur_os_proc_clock_ms(), timeoutMillis)
+    end
+    unsafe do
+      ptrWrite(launch, -1 as Int32)
+      ptrWrite(wrappingAdd(launch, 48 as UInt64), deadlineMillis)
+      ptrWrite(wrappingAdd(launch, 112 as UInt64), outputByteLimit)
+      ptrWrite(wrappingAdd(launch, 120 as UInt64), noTimeoutFlag)
+    end
+    var slotIndex: UInt64 = 0 as UInt64
+    while slotIndex < 4 as UInt64
+      let offset = wrappingMul(slotIndex, 4 as UInt64)
+      unsafe do
+        ptrWrite(wrappingAdd(launch, wrappingAdd(4 as UInt64, offset)), -1 as Int32)
+        ptrWrite(wrappingAdd(launch, wrappingAdd(20 as UInt64, offset)), -1 as Int32)
+      end
+      slotIndex = wrappingAdd(slotIndex, 1 as UInt64)
+    end
+    let broken = signalSets
+    let saved = wrappingAdd(signalSets, 128 as UInt64)
+    let waiting = wrappingAdd(signalSets, 256 as UInt64)
+    let consumedSlot = wrappingAdd(signalSets, 384 as UInt64)
+    var blockHow: Int32 = 1 as Int32
+    var setMaskHow: Int32 = 3 as Int32
+    if spur_os_is_linux() != 0 as UInt32
+      blockHow = 0 as Int32
+      setMaskHow = 2 as Int32
+    end
+    let _ = sigemptyset(broken)
+    let _ = sigaddset(broken, 13 as Int32)
+    let _ = pthread_sigmask(blockHow, broken, saved)
+    let _ = sigpending(waiting)
+    let earlier = sigismember(waiting, 13 as Int32) == 1 as Int32
+    let startProblem = startRawCaptureChild(RawCaptureLaunch(launch, wordsAddress, saved))
+    var problemWide: Int64 = 0 as Int64
+    var problemStep: Int32 = 0 as Int32
+    while problemStep < startProblem
+      problemWide = wrappingAdd(problemWide, 1 as Int64)
+      problemStep = wrappingAdd(problemStep, 1 as Int32)
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(processAddress, 32 as UInt64), 4 as Int64)
+      ptrWrite(wrappingAdd(processAddress, 40 as UInt64), problemWide)
+    end
+    if startProblem == 0 as Int32
+      spur_os_proc_supervise(launch, inputData, inputLength, processAddress)
+    end
+    var parentClose: UInt64 = 0 as UInt64
+    while parentClose < 4 as UInt64
+      spur_os_proc_close_slot(wrappingAdd(launch, wrappingAdd(4 as UInt64, wrappingMul(parentClose, 4 as UInt64))))
+      parentClose = wrappingAdd(parentClose, 1 as UInt64)
+    end
+    if not earlier
+      let _ = sigpending(waiting)
+      if sigismember(waiting, 13 as Int32) == 1 as Int32
+        let _ = sigwait(broken, consumedSlot)
+      end
+    end
+    let _ = pthread_sigmask(setMaskHow, saved, 0 as UInt64)
+    unsafe do
+      ptrWrite(wrappingAdd(processAddress, 48 as UInt64), ptrRead<UInt64>(wrappingAdd(launch, 64 as UInt64)))
+      ptrWrite(wrappingAdd(processAddress, 56 as UInt64), ptrRead<UInt64>(wrappingAdd(launch, 72 as UInt64)))
+      ptrWrite(wrappingAdd(processAddress, 64 as UInt64), ptrRead<UInt64>(wrappingAdd(launch, 88 as UInt64)))
+      ptrWrite(wrappingAdd(processAddress, 72 as UInt64), ptrRead<UInt64>(wrappingAdd(launch, 96 as UInt64)))
+    end
+    free(signalSets)
+    free(launch)
+    return 0 as Int32
   end
 end
