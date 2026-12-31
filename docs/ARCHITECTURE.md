@@ -9,13 +9,13 @@
 | **Core Data Shapes** | `types/` | Phase-scoped pure types (`span`, `diag`, `mir`, `fir`, `bc`, `refined`, `facts`). |
 | **Verified Microkernels** | `kernels/` | 20 pure (`effects none`) compiler/runtime decision kernels: Lean 4 obligations (0 `sorry`, standard axioms only) and Quint state-machine models (`tests/kernels/`). |
 | **Memory-Model & Metatheory Proofs** | `proofs/` | Standalone Lean 4 `MemoryModel` soundness/erasure proofs plus MVS/CoW, SIMD, and Phase-1 metatheory proofs. |
-| **Flat Frontend** | `frontend/` | Integer-table lexer/parser (`flat/`), semantic/MVS/effect/refinement checker (`flat_check/`), and formatter (`fmt/`). |
+| **Flat Frontend** | `frontend/` | Integer-table lexer/parser (`flat/`), semantic/MVS/effect/refinement checker with package-sealed `private` visibility (`flat_check/`), and formatter (`fmt/`). |
 | **Shared MIR Pipeline** | `ir/` | Flat MIR lowering, monomorphization, verification fork (`fir_lower.spur`), check elision, secret/CoW lowering, optimization, capability-driven check expansion, and SIMD/Memory/Shared/HW/Device ops. |
 | **Verification Engine** | `prove/` | Tier 0 interval/exact-Ite prover, Z3 / Bitwuzla / cross SMT (`rlimit=`), Lean 4 runner, property testing, 7-rule trusted certificate kernel (`cert_rules.spur`), `refined_fields.spur`, `diff_prove.spur`, `board_assumptions.spur`, `spur.proofs`, and `.spur/proof-log.jsonl`. |
 | **Target Backends** | `backends/` | `caps.spur` (`TargetCapabilities`), Tier 0 Bytecode VM (`vm/`), Tier 2 LLVM IR `.ll` (`llvm/`, incl. bare-metal embedded triples), WebAssembly / WASI / `.d.ts` (`wasm/`), freestanding & opt-in `--heap` C11 (`text/`), 4 verified GPU shader targets (`devices/`: Metal 3 MSL, Vulkan SPIR-V, WebGPU WGSL, WebGL2 GLSL), and 3 formal extractors (`formal/`: SMT, Lean, Quint). |
 | **Core Runtime & Hosted FFI** | `runtime/` | `runtime/abi.spur` + pure-Spur core runtime `runtime/spur/` (allocator, CoW, fibers, epoll/kqueue/IOCP reactor; zero C runtime library) + audited Rust crypto/TLS & hosted FFI shims `runtime/stdlib_ffi/` (being reduced to crypto/TLS-only). |
-| **Core Stdlib & Tooling** | `stdlib/`, `tools/spur-pkg/`, `bindgen/`, `docgen/`, `lsp/`, `repl/` | Lean 26-subsystem core stdlib (142 `.spur` files + `ffi_codes.spur`), standalone `spur-pkg` package manager, Clang AST JSON -> SPUR bindgen, doc/AI-index generator, LSP server, and REPL. |
-| **Packages, Diagnostics & Shell** | `pkg/`, `diag/`, `util/`, `shell/` | `package.spur` manifests, module graph/SCC resolution, `spur.proofs`, unsafe audit/policy, structured diagnostics, incremental caches, CLI dispatch, and ITF replay. |
+| **Core Stdlib & Tooling** | `stdlib/`, `tools/spur-pkg/`, `bindgen/`, `docgen/`, `lsp/`, `repl/` | Lean 26-subsystem core stdlib (142 `.spur` files + `ffi_codes.spur`), standalone `spur-pkg` package manager, Clang AST JSON -> SPUR bindgen, Apollo doc/AI-index generator, `spur lsp` server (with live visibility/zone/policy diagnostics), and REPL. |
+| **Packages, Policy Gates & Shell** | `pkg/`, `diag/`, `util/`, `shell/` | `package.spur` manifests, non-transitive architectural zones (`zone_manifest.spur`), dependency effect sandboxing (`effect_sandbox.spur`), `UnsafeForbid` + `[unsafe_hashes]` policy (`unsafe_policy.spur`), MVS/SCC resolution, `spur.proofs`, `shell/check_report.spur` policy/zone gates, structured diagnostics, incremental caches, CLI dispatch, and ITF replay. |
 
 > Domain libraries live in dedicated first-party repositories: [`Spur-lang/spur-packages`](https://github.com/Spur-lang/spur-packages) (`spur::csv`, `spur::sqlite`, `spur::toml`, `spur::compress`, `spur::archive`, `spur::http2`, `spur::ws`, `spur::dns`, `spur::tls_pq`, `spur::audio`), [`Spur-lang/spur-gfx`](https://github.com/Spur-lang/spur-gfx) (`spur::gfx`, GPU engine & zero-JSPI `spur-web`), [`Spur-lang/spur-ui`](https://github.com/Spur-lang/spur-ui) (`spur::ui::router`, `spur-mobile`), and [`Spur-lang/spur-ai`](https://github.com/Spur-lang/spur-ai) (`spur::ai`, `spur::tensor`).
 
@@ -26,15 +26,19 @@
 ```text
 spur/
   README.md
+  CLA.md                      # Unified v1.0 CLA across all 6 Spur-lang repos + SACE
   docs/
     ARCHITECTURE.md           # This document
     AUDIT_GUIDE.md            # Audit & architecture review guide
     BACKEND_MATRIX.md         # Per-target capability matrix
+    BRAND.md                  # S4-B Apollo brand & logo guidelines
+    DESIGN_SYSTEM.md          # Apollo design tokens & component spec
     INSTALL.md                # Release installation & first program
     PACKAGES.md               # package.spur, spur.lock & spur pkg reference
     ROADMAP.md                # Open SPUR v2.0 roadmap & completed milestones
     STDLIB.md                 # Lean 26-subsystem core standard library
     TENETS.md                 # Core tenets, hard nos, proposal gate
+    ZONES.md                  # Package-sealed visibility & non-transitive architectural zones
     spec/
       GRAMMAR.md              # Tokens, operator precedence, syntax
       SEMANTICS.md            # Types, MVS/linearity, Secret, effects, refinements, overflow
@@ -65,7 +69,7 @@ spur/
     utf8.spur                 # UTF-8 validation & char boundaries
 
   proofs/                     # Lean 4 MemoryModel + MVS/CoW, SIMD, and Phase-1 metatheory proofs
-  frontend/                   # Table-driven compiler frontend (flat/, flat_check/, fmt/)
+  frontend/                   # Table-driven frontend: flat/, flat_check/ (package-sealed private visibility), fmt/
   ir/                         # ONE shared SPURMIR pipeline before any backend
   prove/                      # Tier 0, Z3/Bitwuzla/cross SMT, Lean 4, property testing, 7-rule cert kernel
   backends/                   # 6 thin backend families consuming pre-lowered SPURMIR + TargetCapabilities
@@ -90,11 +94,11 @@ spur/
 
   tools/spur-pkg/             # Standalone package manager (`spur pkg` offline exec dispatch)
   bindgen/                    # Clang AST JSON -> SPUR extern binding generator
-  docgen/                     # HTML / Markdown / AI stdlib index generator
-  lsp/                        # Language Server Protocol implementation
+  docgen/                     # Apollo HTML / Markdown / AI stdlib index generator
+  lsp/                        # Language Server Protocol implementation (incl. live zone/policy diagnostics)
   repl/                       # Interactive REPL
-  pkg/                        # package.spur manifest, MVS/SCC resolver, spur.proofs, unsafe audit/policy
-  shell/                      # Effectful CLI (effects [alloc, io, ffi]), caches, ITF replay
+  pkg/                        # package.spur manifests, zone_manifest.spur, effect_sandbox.spur, unsafe policy, MVS/SCC, spur.proofs
+  shell/                      # Effectful CLI (effects [alloc, io, ffi]), check_report.spur policy/zone gates, caches, ITF replay
   diag/                       # Hints, source caret & NDJSON diagnostic rendering
   util/                       # String interning, SHA-256, TOML, text helpers & line index
   examples/                   # Example SPUR programs

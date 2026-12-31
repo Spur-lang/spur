@@ -1,0 +1,416 @@
+namespace pkg.zone_manifest
+  use util::text
+
+  use pkg::unsafe_policy
+
+  record ZoneMatchPattern
+    canonicalPath: String
+    isPrefix: Bool
+    rawPattern: String
+    lineNumber: Int
+  end
+
+  record ZoneDefinition
+    name: String
+    parentName: String
+    matches: List<ZoneMatchPattern>
+    entries: List<String>
+    sealed: Bool
+    allowTests: Bool
+    opaque: Bool
+    lineNumber: Int
+  end
+
+  record ZoneAllowEdge
+    fromZone: String
+    toZone: String
+    lineNumber: Int
+  end
+
+  record ZonePolicy
+    zones: List<ZoneDefinition>
+    edges: List<ZoneAllowEdge>
+    strictZones: Bool
+  end
+
+  function emptyZonePolicy() returns ZonePolicy effects [alloc]
+  do
+    return ZonePolicy(listNew(), listNew(), false)
+  end
+
+  function isEmptyZonePolicy(policy: ZonePolicy) returns Bool
+  do
+    return listLength(policy.zones) == 0 and listLength(policy.edges) == 0 and not policy.strictZones
+  end
+
+  function canonicalZoneName(raw: String) returns String effects [alloc]
+  do
+    return normalizeNamespaceKey(raw)
+  end
+
+  function zoneParentFromName(zoneName: String) returns String effects [alloc]
+  do
+    let normalized = canonicalZoneName(zoneName)
+    let limit = stringLength(normalized)
+    var lastDot = -1
+    for index in 0..limit
+      if byteAt(normalized, index) == 46
+        lastDot = index
+      end
+    end
+    if lastDot <= 0
+      return ""
+    end
+    return stringSlice(normalized, 0, lastDot)
+  end
+
+  function qualifyZoneEntry(parentZoneName: String, rawEntry: String) returns String effects [alloc]
+  do
+    let normalized = canonicalZoneName(rawEntry)
+    if normalized == ""
+      return ""
+    end
+    if hasByte(normalized, 46)
+      return normalized
+    end
+    if parentZoneName == ""
+      return normalized
+    end
+    return parentZoneName + "." + normalized
+  end
+
+  private function isValidDottedPath(path: String) returns Bool
+  do
+    let limit = stringLength(path)
+    if limit == 0
+      return false
+    end
+    if byteAt(path, 0) == 46 or byteAt(path, limit - 1) == 46
+      return false
+    end
+    var previousDot = false
+    for index in 0..limit
+      let byteValue = byteAt(path, index)
+      if byteValue == 42 or byteValue == 32 or byteValue == 9 or byteValue == 13 or byteValue == 10
+        return false
+      end
+      if byteValue == 46
+        if previousDot
+          return false
+        end
+        previousDot = true
+      else
+        previousDot = false
+      end
+    end
+    return true
+  end
+
+  private function zoneLinePrefix(lineNumber: Int) returns String effects [alloc]
+  do
+    if lineNumber > 0
+      return "package.spur:" + integerText(lineNumber) + ": "
+    end
+    return "package.spur: "
+  end
+
+  private function isDescendantZone(candidateZone: String, ancestorZone: String) returns Bool effects [alloc]
+  do
+    if ancestorZone == "" or candidateZone == ""
+      return false
+    end
+    return startsWith(candidateZone, ancestorZone + ".")
+  end
+
+  private function formatPatternLabel(pattern: ZoneMatchPattern) returns String effects [alloc]
+  do
+    if pattern.isPrefix
+      return pattern.canonicalPath + ".*"
+    end
+    return pattern.canonicalPath
+  end
+
+  function parseZoneMatchPattern(rawPattern: String, lineNumber: Int) returns Result<ZoneMatchPattern, String>
+    effects [alloc]
+  do
+    let trimmed = trimHorizontal(rawPattern)
+    let prefix = zoneLinePrefix(lineNumber)
+    if trimmed == ""
+      return Err(prefix + "empty zone match pattern")
+    end
+    let normalized = normalizeNamespaceKey(trimmed)
+    var isPrefix = false
+    var canonicalPath = normalized
+    if endsWith(normalized, ".*")
+      isPrefix = true
+      canonicalPath = stringSlice(normalized, 0, stringLength(normalized) - 2)
+    end
+    if not isValidDottedPath(canonicalPath)
+      return Err(prefix + "invalid zone match pattern `" + trimmed + "`")
+    end
+    return Ok(ZoneMatchPattern(canonicalPath, isPrefix, trimmed, lineNumber))
+  end
+
+  function findZoneDefinition(policy: ZonePolicy, zoneName: String) returns Option<ZoneDefinition>
+  do
+    for index in 0..listLength(policy.zones)
+      let zone = listGet(policy.zones, index)
+      if zone.name == zoneName
+        return Some(zone)
+      end
+    end
+    return None
+  end
+
+  function zoneHasChildren(policy: ZonePolicy, zoneName: String) returns Bool
+  do
+    for index in 0..listLength(policy.zones)
+      if listGet(policy.zones, index).parentName == zoneName
+        return true
+      end
+    end
+    return false
+  end
+
+  function isZoneSealed(policy: ZonePolicy, zoneName: String) returns Bool effects [alloc]
+  do
+    var currentName = canonicalZoneName(zoneName)
+    var steps = 0
+    while currentName != "" and steps < 64
+      steps = steps + 1
+      match findZoneDefinition(policy, currentName)
+        case None
+          return false
+        case Some(definition)
+          if definition.sealed
+            return true
+          end
+          currentName = definition.parentName
+      end
+    end
+    return false
+  end
+
+  function isZoneOpaque(policy: ZonePolicy, zoneName: String) returns Bool effects [alloc]
+  do
+    var currentName = canonicalZoneName(zoneName)
+    var steps = 0
+    while currentName != "" and steps < 64
+      steps = steps + 1
+      match findZoneDefinition(policy, currentName)
+        case None
+          return false
+        case Some(definition)
+          if definition.opaque
+            return true
+          end
+          currentName = definition.parentName
+      end
+    end
+    return false
+  end
+
+  function zoneAllowsTests(policy: ZonePolicy, zoneName: String) returns Bool effects [alloc]
+  do
+    let canonical = canonicalZoneName(zoneName)
+    match findZoneDefinition(policy, canonical)
+      case None
+        return true
+      case Some(definition)
+        return definition.allowTests
+    end
+  end
+
+  function findZonePatternConflicts(policy: ZonePolicy) returns List<String> effects [alloc]
+  do
+    var conflicts: List<String> = listNew()
+    let zoneCount = listLength(policy.zones)
+    for leftIndex in 0..zoneCount
+      let leftZone = listGet(policy.zones, leftIndex)
+      for rightIndex in leftIndex + 1..zoneCount
+        let rightZone = listGet(policy.zones, rightIndex)
+        if leftZone.name == rightZone.name
+          continue
+        end
+        for leftPatternIndex in 0..listLength(leftZone.matches)
+          let leftPattern = listGet(leftZone.matches, leftPatternIndex)
+          for rightPatternIndex in 0..listLength(rightZone.matches)
+            let rightPattern = listGet(rightZone.matches, rightPatternIndex)
+            if leftPattern.isPrefix == rightPattern.isPrefix and leftPattern.canonicalPath == rightPattern.canonicalPath
+              let detail = "conflicting zone match pattern `" + formatPatternLabel(leftPattern) + "` in zones `" + leftZone.name + "` and `" + rightZone.name + "`"
+              if not listHas(conflicts, detail)
+                listPush(edit conflicts, detail)
+              end
+            end
+          end
+        end
+      end
+    end
+    return conflicts
+  end
+
+  private function validateSingleZone(policy: ZonePolicy, zone: ZoneDefinition) returns Result<Int, String> effects [alloc]
+  do
+    let prefix = zoneLinePrefix(zone.lineNumber)
+    if not isValidDottedPath(zone.name)
+      return Err(prefix + "invalid zone name `" + zone.name + "`")
+    end
+    if zone.parentName != ""
+      if not isDescendantZone(zone.name, zone.parentName)
+        return Err(prefix + "subzone `" + zone.name + "` does not belong to parent `" + zone.parentName + "`")
+      end
+      if isNone(findZoneDefinition(policy, zone.parentName))
+        return Err(prefix + "subzone `" + zone.name + "` references unknown parent zone `" + zone.parentName + "`")
+      end
+    end
+    if listLength(zone.matches) == 0 and not zoneHasChildren(policy, zone.name)
+      return Err(prefix + "leaf zone `" + zone.name + "` must declare at least one `match` pattern")
+    end
+    for patternIndex in 0..listLength(zone.matches)
+      let pattern = listGet(zone.matches, patternIndex)
+      if not isValidDottedPath(pattern.canonicalPath)
+        return Err(zoneLinePrefix(pattern.lineNumber) + "invalid zone match pattern `" + pattern.rawPattern + "`")
+      end
+    end
+    for entryIndex in 0..listLength(zone.entries)
+      let entryName = listGet(zone.entries, entryIndex)
+      if isNone(findZoneDefinition(policy, entryName))
+        return Err(prefix + "zone `" + zone.name + "` entry references unknown zone `" + entryName + "`")
+      end
+      if not isDescendantZone(entryName, zone.name)
+        return Err(prefix + "zone `" + zone.name + "` entry `" + entryName + "` is not a subzone of `" + zone.name + "`")
+      end
+    end
+    return Ok(0)
+  end
+
+  function validateZonePolicy(policy: ZonePolicy) returns Result<Int, String> effects [alloc]
+  do
+    let zoneCount = listLength(policy.zones)
+    var seenNames: List<String> = listNew()
+    for index in 0..zoneCount
+      let zone = listGet(policy.zones, index)
+      if listHas(seenNames, zone.name)
+        return Err(zoneLinePrefix(zone.lineNumber) + "duplicate zone `" + zone.name + "`")
+      end
+      listPush(edit seenNames, zone.name)
+    end
+    for index in 0..zoneCount
+      let _ = try validateSingleZone(policy, listGet(policy.zones, index))
+    end
+    let conflicts = findZonePatternConflicts(policy)
+    if listLength(conflicts) > 0
+      return Err("package.spur: " + listGet(conflicts, 0))
+    end
+    for edgeIndex in 0..listLength(policy.edges)
+      let edge = listGet(policy.edges, edgeIndex)
+      let prefix = zoneLinePrefix(edge.lineNumber)
+      if isNone(findZoneDefinition(policy, edge.fromZone))
+        return Err(prefix + "unknown source zone `" + edge.fromZone + "` in allow rule")
+      end
+      if isNone(findZoneDefinition(policy, edge.toZone))
+        return Err(prefix + "unknown target zone `" + edge.toZone + "` in allow rule")
+      end
+    end
+    return Ok(zoneCount)
+  end
+
+  function resolveSymbolZone(policy: ZonePolicy, qualifiedSymbol: String) returns Option<String> effects [alloc]
+  do
+    let symbol = canonicalZoneName(qualifiedSymbol)
+    if symbol == ""
+      return None
+    end
+    var bestZone = ""
+    var bestIsExact = false
+    var bestPrefixLength = -1
+    for zoneIndex in 0..listLength(policy.zones)
+      let zone = listGet(policy.zones, zoneIndex)
+      for patternIndex in 0..listLength(zone.matches)
+        let pattern = listGet(zone.matches, patternIndex)
+        if not pattern.isPrefix
+          if pattern.canonicalPath == symbol
+            bestZone = zone.name
+            bestIsExact = true
+          end
+        else if not bestIsExact
+          let prefixWithDot = pattern.canonicalPath + "."
+          if startsWith(symbol, prefixWithDot)
+            let pathLength = stringLength(pattern.canonicalPath)
+            if pathLength > bestPrefixLength
+              bestPrefixLength = pathLength
+              bestZone = zone.name
+            end
+          end
+        end
+      end
+    end
+    if bestZone == ""
+      return None
+    end
+    return Some(bestZone)
+  end
+
+  private function edgeCoversCaller(edge: ZoneAllowEdge, fromZone: String, toZone: String) returns Bool effects [alloc]
+  do
+    if edge.fromZone == fromZone
+      return true
+    end
+    if isDescendantZone(fromZone, edge.fromZone)
+      return toZone != edge.fromZone and not isDescendantZone(toZone, edge.fromZone)
+    end
+    return false
+  end
+
+  private function targetReachesZone(policy: ZonePolicy, targetName: String, toZone: String) returns Bool effects [alloc]
+  do
+    var queue: List<String> = listNew()
+    var visited: List<String> = listNew()
+    listPush(edit queue, targetName)
+    var cursor = 0
+    while cursor < listLength(queue)
+      let currentName = listGet(queue, cursor)
+      cursor = cursor + 1
+      if listHas(visited, currentName)
+        continue
+      end
+      listPush(edit visited, currentName)
+      match findZoneDefinition(policy, currentName)
+        case None
+          if currentName == toZone
+            return true
+          end
+        case Some(definition)
+          if listLength(definition.entries) == 0
+            if currentName == toZone
+              return true
+            end
+          else
+            for entryIndex in 0..listLength(definition.entries)
+              listPush(edit queue, listGet(definition.entries, entryIndex))
+            end
+          end
+      end
+    end
+    return false
+  end
+
+  function isZoneCallAllowed(policy: ZonePolicy, fromZone: String, toZone: String) returns Bool effects [alloc]
+  do
+    let canonicalFrom = canonicalZoneName(fromZone)
+    let canonicalTo = canonicalZoneName(toZone)
+    if canonicalFrom == "" or canonicalTo == ""
+      return false
+    end
+    if canonicalFrom == canonicalTo
+      return true
+    end
+    for edgeIndex in 0..listLength(policy.edges)
+      let edge = listGet(policy.edges, edgeIndex)
+      if edgeCoversCaller(edge, canonicalFrom, canonicalTo) and targetReachesZone(policy, edge.toZone, canonicalTo)
+        return true
+      end
+    end
+    return false
+  end
+end

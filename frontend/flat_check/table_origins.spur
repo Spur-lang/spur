@@ -1,6 +1,16 @@
 namespace frontend.flat_check.table
   use types::span
 
+  private record ByteSpan
+    start: Int
+    finish: Int
+  end
+
+  private record PathSlice
+    text: String
+    finish: Int
+  end
+
   -- Returns the verified `SourceOrigin` of file index `file`, failing closed to `OriginUser`.
   function fileOriginOf(index: FlatIndex, file: Int) returns SourceOrigin
   do
@@ -31,6 +41,183 @@ namespace frontend.flat_check.table
       return listGet(index.filePaths, file)
     end
     return ""
+  end
+
+  -- Returns the program file index owning AST node `node`, or `-1` when outside program files.
+  -- `index.files` can be topologically reordered by `checkFileGraphWithOrigins`, so node ranges
+  -- are not guaranteed monotonic across `index.files`. Check `index.site.file` first for O(1)
+  -- same-file lookups and scan `0..index.programFiles` on cross-file lookups.
+  private function nodeOwnerFile(index: FlatIndex, node: Int) returns Int
+  do
+    let currentFile = index.site.file
+    if currentFile >= 0 and currentFile < index.programFiles
+      let currentRows = listGet(index.files, currentFile)
+      if node >= currentRows.firstNode and node < currentRows.endNode
+        return currentFile
+      end
+    end
+    for file in 0..index.programFiles
+      let rows = listGet(index.files, file)
+      if node >= rows.firstNode and node < rows.endNode
+        return file
+      end
+    end
+    return -1
+  end
+
+  private function isSlash(byte: Int) returns Bool
+  do
+    return byte == 47 or byte == 92
+  end
+
+  private function skipDotSlash(path: String) returns Int
+  do
+    let limit = stringLength(path)
+    var cursor = 0
+    while cursor + 1 < limit and stringByteAt(path, cursor) == 46 and isSlash(stringByteAt(path, cursor + 1))
+      cursor = cursor + 2
+      while cursor < limit and isSlash(stringByteAt(path, cursor))
+        cursor = cursor + 1
+      end
+    end
+    return cursor
+  end
+
+  private function nextSegment(path: String, startFrom: Int) returns ByteSpan
+  do
+    let limit = stringLength(path)
+    var start = startFrom
+    while start < limit and isSlash(stringByteAt(path, start))
+      start = start + 1
+    end
+    var finish = start
+    while finish < limit and not isSlash(stringByteAt(path, finish))
+      finish = finish + 1
+    end
+    return ByteSpan(start, finish)
+  end
+
+  private function segmentEquals(path: String, span: ByteSpan, expected: String) returns Bool
+  do
+    let length = span.finish - span.start
+    if length != stringLength(expected)
+      return false
+    end
+    for offset in 0..length
+      if stringByteAt(path, span.start + offset) != stringByteAt(expected, offset)
+        return false
+      end
+    end
+    return true
+  end
+
+  private function leadingParentRootEnd(path: String) returns Int
+  do
+    var cursor = skipDotSlash(path)
+    var parentEnd = -1
+    while true
+      let segment = nextSegment(path, cursor)
+      if segment.finish == segment.start or not segmentEquals(path, segment, "..")
+        break
+      end
+      parentEnd = segment.finish
+      cursor = segment.finish
+    end
+    if parentEnd < 0
+      return -1
+    end
+    let afterParent = nextSegment(path, cursor)
+    if afterParent.finish > afterParent.start and afterParent.finish < stringLength(path)
+      return afterParent.finish
+    end
+    return parentEnd
+  end
+
+  -- End offset (exclusive) of the external package root prefix, or `-1` for the root package.
+  private function packageRootEnd(path: String) returns Int
+  do
+    let limit = stringLength(path)
+    var rootEnd = leadingParentRootEnd(path)
+    var cursor = skipDotSlash(path)
+    var previous = ByteSpan(0, 0)
+    while cursor < limit
+      let segment = nextSegment(path, cursor)
+      if segment.finish == segment.start
+        break
+      end
+      let isContainer = segmentEquals(path, segment, "deps") or segmentEquals(path, segment, "vendor") or segmentEquals(path, segment, "packages")
+      let isCachePackage = segmentEquals(path, segment, "pkg") and (segmentEquals(path, previous, "spur") or segmentEquals(path, previous, ".spur-cache"))
+      if isContainer or isCachePackage
+        let packageSegment = nextSegment(path, segment.finish)
+        if packageSegment.finish > packageSegment.start and packageSegment.finish < limit
+          rootEnd = packageSegment.finish
+        end
+      end
+      previous = segment
+      cursor = segment.finish
+    end
+    return rootEnd
+  end
+
+  private function sameNormalizedPrefix(left: PathSlice, right: PathSlice) returns Bool
+  do
+    var leftIndex = skipDotSlash(left.text)
+    var rightIndex = skipDotSlash(right.text)
+    while leftIndex < left.finish and rightIndex < right.finish
+      let leftByte = stringByteAt(left.text, leftIndex)
+      let rightByte = stringByteAt(right.text, rightIndex)
+      if isSlash(leftByte)
+        if not isSlash(rightByte)
+          return false
+        end
+        while leftIndex < left.finish and isSlash(stringByteAt(left.text, leftIndex))
+          leftIndex = leftIndex + 1
+        end
+        while rightIndex < right.finish and isSlash(stringByteAt(right.text, rightIndex))
+          rightIndex = rightIndex + 1
+        end
+      else
+        if leftByte != rightByte
+          return false
+        end
+        leftIndex = leftIndex + 1
+        rightIndex = rightIndex + 1
+      end
+    end
+    return leftIndex == left.finish and rightIndex == right.finish
+  end
+
+  function samePackagePath(leftPath: String, rightPath: String) returns Bool
+  do
+    let leftEnd = packageRootEnd(leftPath)
+    let rightEnd = packageRootEnd(rightPath)
+    if leftEnd < 0 and rightEnd < 0
+      return true
+    end
+    if leftEnd < 0 or rightEnd < 0
+      return false
+    end
+    return sameNormalizedPrefix(PathSlice(leftPath, leftEnd), PathSlice(rightPath, rightEnd))
+  end
+
+  -- Whether two program files belong to the same package (matching verified origin and package root).
+  function samePackage(index: FlatIndex, ownerFile: Int, callerFile: Int) returns Bool
+  do
+    if ownerFile == callerFile
+      return true
+    end
+    if ownerFile < 0 or callerFile < 0
+      return false
+    end
+    if listLength(index.fileOrigins) == index.programFiles
+      if listGet(index.fileOrigins, ownerFile) != listGet(index.fileOrigins, callerFile)
+        return false
+      end
+    end
+    if listLength(index.filePaths) == index.programFiles
+      return samePackagePath(filePathOf(index, ownerFile), filePathOf(index, callerFile))
+    end
+    return true
   end
 
   -- What `namespacePath::symbol` stands for.
@@ -87,17 +274,33 @@ namespace frontend.flat_check.table
     return row.first & 255
   end
 
-  -- Private names are visible inside their namespace and below it; at top level, everywhere.
+  -- Whether `index.site` can access `private` items owned by `ownerRow`: top-level items are
+  -- file-local, and namespaced items are sealed to the owning package and namespace subtree.
+  function canAccessPrivate(index: FlatIndex, ownerRow: DeclarationRow) returns Bool
+  do
+    let ownerFile = nodeOwnerFile(index, ownerRow.node)
+    let callerFile = index.site.file
+    let home = pathParent(index, ownerRow.path)
+    if home == 0
+      return ownerFile >= 0 and ownerFile == callerFile
+    end
+    var caller = index.site.namespacePath
+    while caller != home and caller != 0
+      caller = pathParent(index, caller)
+    end
+    if caller != home
+      return false
+    end
+    return samePackage(index, ownerFile, callerFile)
+  end
+
+  -- Private names are visible inside their namespace and below it within the same package;
+  -- top-level private names are file-local.
   function isVisible(index: FlatIndex, row: DeclarationRow) returns Bool
   do
     if not declarationHas(row, declarationPrivate())
       return true
     end
-    let home = pathParent(index, row.path)
-    var caller = index.site.namespacePath
-    while caller != home and caller != 0
-      caller = pathParent(index, caller)
-    end
-    return caller == home
+    return canAccessPrivate(index, row)
   end
 end

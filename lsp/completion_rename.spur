@@ -27,6 +27,17 @@ namespace lsp.completion_rename
 
   use lsp::workspace
 
+  use lsp::zone_filter
+
+  use pkg::zone_manifest
+
+  private record NamespaceCompletionInput
+    analysis: WorkspaceAnalysis
+    identifier: IdentifierSpan
+    policy: ZonePolicy
+    callerName: String
+  end
+
   record RenameRequest
     uri: String
     position: LspPosition
@@ -121,19 +132,17 @@ namespace lsp.completion_rename
     end
   end
 
-  private function addNamespaceCompletions(
-    analysis: WorkspaceAnalysis,
-    identifier: IdentifierSpan,
-    edit items: List<LspCompletionItem>
-  )
-    effects [alloc]
+  private function addNamespaceCompletions(input: NamespaceCompletionInput, edit items: List<LspCompletionItem>) effects [alloc]
   do
+    let analysis = input.analysis
+    let identifier = input.identifier
     let index = analysis.checked.index
     let limit = if index.builtins.firstDeclaration > 0
       index.builtins.firstDeclaration
     else
       listLength(index.declarations)
     end
+    var candidates: List<ZoneCompletionCandidate> = listNew()
     let targetPrefix = identifier.qualifier + "::"
     for rowNumber in 1..limit
       let row = listGet(index.declarations, rowNumber)
@@ -146,7 +155,7 @@ namespace lsp.completion_rename
           else
             22
           end
-          addCompletionItem(edit items, LspCompletionItem(rest, kind, formatDeclarationSignature(analysis, rowNumber)), identifier.name)
+          listPush(edit candidates, ZoneCompletionCandidate(full, LspCompletionItem(rest, kind, formatDeclarationSignature(analysis, rowNumber))))
         end
       end
     end
@@ -157,8 +166,12 @@ namespace lsp.completion_rename
       let ownerShort = declarationShortName(index, owner)
       if ownerFull == identifier.qualifier or ownerShort == identifier.qualifier
         let label = symbolText(index.types.names, variant.symbol)
-        addCompletionItem(edit items, LspCompletionItem(label, 20, ownerFull), identifier.name)
+        listPush(edit candidates, ZoneCompletionCandidate(ownerFull + "::" + label, LspCompletionItem(label, 20, ownerFull)))
       end
+    end
+    let filtered = filterCompletionsByZone(input.policy, input.callerName, candidates)
+    for filteredIndex in 0..listLength(filtered)
+      addCompletionItem(edit items, listGet(filtered, filteredIndex), identifier.name)
     end
   end
 
@@ -220,8 +233,10 @@ namespace lsp.completion_rename
       addDotCompletions(analysis, identifier, edit items)
       return items
     end
+    let zonePolicy = workspaceZonePolicy(workspace)
+    let callerName = callerQualifiedNameAtOffset(analysis, offset)
     if identifier.afterDoubleColon
-      addNamespaceCompletions(analysis, identifier, edit items)
+      addNamespaceCompletions(NamespaceCompletionInput(analysis, identifier, zonePolicy, callerName), edit items)
       return items
     end
     let locals = addLocalCompletions(analysis, offset, identifier.name)
@@ -234,8 +249,10 @@ namespace lsp.completion_rename
     else
       listLength(index.declarations)
     end
+    var candidates: List<ZoneCompletionCandidate> = listNew()
     for rowNumber in 1..limit
       let row = listGet(index.declarations, rowNumber)
+      let full = declarationName(index, row)
       let label = declarationShortName(index, row)
       let kind = if declarationKind(row) == declaredFunction()
         3
@@ -246,7 +263,11 @@ namespace lsp.completion_rename
       else
         21
       end
-      addCompletionItem(edit items, LspCompletionItem(label, kind, formatDeclarationSignature(analysis, rowNumber)), identifier.name)
+      listPush(edit candidates, ZoneCompletionCandidate(full, LspCompletionItem(label, kind, formatDeclarationSignature(analysis, rowNumber))))
+    end
+    let filtered = filterCompletionsByZone(zonePolicy, callerName, candidates)
+    for filteredIndex in 0..listLength(filtered)
+      addCompletionItem(edit items, listGet(filtered, filteredIndex), identifier.name)
     end
     let builtins = words(publicBuiltinNames())
     for builtinIndex in 0..listLength(builtins)

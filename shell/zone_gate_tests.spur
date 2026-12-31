@@ -1,0 +1,106 @@
+namespace shell.zone_gate_tests
+  use util::text
+
+  use diag::render
+
+  use shell::check_report
+
+  use shell::cli_args
+
+  use shell::main
+
+  private function worthZoneManifest() returns String effects [alloc]
+  do
+    return "package worth \"0.3.0\" {\n  sources [\"src\"]\n  strict_zones\n\n  zone WorthTree { match worth::tree::* }\n  zone WorthEngine { match worth::engine::* }\n\n  zone WorthStore {\n    match worth::store::*\n    entry WorthStore.PageAccess, WorthStore.TxControl\n\n    subzone PageAccess {\n      match worth::store::pagedReadPage\n    }\n    subzone TxControl {\n      match worth::store::pagedCommitRoot, worth::store::TxHandle\n      opaque\n    }\n    subzone RawSyscalls {\n      match worth::store::syscalls::*\n      sealed\n      allow_tests false\n    }\n  }\n\n  allow WorthTree -> WorthStore.PageAccess\n  allow WorthEngine -> WorthStore.PageAccess, WorthStore.TxControl\n}\n"
+  end
+
+  private function worthStoreSource() returns String effects [alloc]
+  do
+    return "namespace worth.store\n  record TxHandle\n    commitNumber: Int\n  end\n  function pagedReadPage() returns Int do return 1 end\n  function pagedCommitRoot() returns Int do return 2 end\nend\n"
+  end
+
+  private function worthSyscallsSource() returns String effects [alloc]
+  do
+    return "namespace worth.store.syscalls\n  function rawFsync() returns Int do return 0 end\nend\n"
+  end
+
+  private function worthEngineSource() returns String effects [alloc]
+  do
+    return "namespace worth.engine\n  use worth::store\n  function commitBatch() returns Int do return pagedReadPage() + pagedCommitRoot() end\nend\n"
+  end
+
+  test "spur check passes clean WorthStore stage 3 workspace and rejects forbidden cross-zone calls" effects [alloc]
+  do
+    let cleanTree = "namespace worth.tree\n  use worth::store\n  function splitNode() returns Int do return pagedReadPage() end\nend\n"
+    var cleanFiles: List<SourceFile> = listNew()
+    listPush(edit cleanFiles, SourceFile("package.spur", worthZoneManifest()))
+    listPush(edit cleanFiles, SourceFile("src/store.spur", worthStoreSource()))
+    listPush(edit cleanFiles, SourceFile("src/syscalls.spur", worthSyscallsSource()))
+    listPush(edit cleanFiles, SourceFile("src/engine.spur", worthEngineSource()))
+    listPush(edit cleanFiles, SourceFile("src/tree.spur", cleanTree))
+    let cleanOutcome = executeShellCommand(words("check src/store.spur src/syscalls.spur src/engine.spur src/tree.spur"), cleanFiles)
+    assertEq(cleanOutcome.exitCode, 0)
+    assertEq(listLength(cleanOutcome.errorLines), 0)
+
+    let badTree = "namespace worth.tree\n  use worth::store\n  function splitNode() returns Int do return pagedCommitRoot() end\nend\n"
+    var badFiles: List<SourceFile> = listNew()
+    listPush(edit badFiles, SourceFile("package.spur", worthZoneManifest()))
+    listPush(edit badFiles, SourceFile("src/store.spur", worthStoreSource()))
+    listPush(edit badFiles, SourceFile("src/syscalls.spur", worthSyscallsSource()))
+    listPush(edit badFiles, SourceFile("src/engine.spur", worthEngineSource()))
+    listPush(edit badFiles, SourceFile("src/tree.spur", badTree))
+    let badOutcome = executeShellCommand(words("check src/store.spur src/syscalls.spur src/engine.spur src/tree.spur"), badFiles)
+    assertEq(badOutcome.exitCode, 1)
+    let errorText = joinText(badOutcome.errorLines, "\n")
+    assert(containsText(errorText, "zone violation in WorthTree"))
+    assert(containsText(errorText, "worth::store::pagedCommitRoot"))
+    assert(containsText(errorText, "WorthStore.TxControl"))
+    assert(containsText(errorText, "allowed callers: WorthEngine"))
+
+    let buildOutcome = executeShellCommand(words("build src/store.spur src/syscalls.spur src/engine.spur src/tree.spur"), badFiles)
+    assertEq(buildOutcome.exitCode, 1)
+    assert(containsText(joinText(buildOutcome.errorLines, "\n"), "WorthStore.TxControl"))
+  end
+
+  test "spur check surfaces strict_zones, stale match suggestion, opaque type, and sealed escape errors" effects [alloc]
+  do
+    let rogueSource = "namespace worth.rogue\n  function bypass() returns Int do return 9 end\nend\n"
+    let opaqueAndSealedTree = "namespace worth.tree\n  use worth::store\n  function inspectHandle(handle: TxHandle) returns TxHandle do return handle end\nend\n"
+    let leakingSyscalls = "namespace worth.store.syscalls\n  function rawFsync() returns Int do return 0 end\n  function leakFsync() returns Fn() returns Int do return rawFsync end\nend\n"
+    var strictFiles: List<SourceFile> = listNew()
+    listPush(edit strictFiles, SourceFile("package.spur", worthZoneManifest()))
+    listPush(edit strictFiles, SourceFile("src/store.spur", worthStoreSource()))
+    listPush(edit strictFiles, SourceFile("src/syscalls.spur", leakingSyscalls))
+    listPush(edit strictFiles, SourceFile("src/engine.spur", worthEngineSource()))
+    listPush(edit strictFiles, SourceFile("src/tree.spur", opaqueAndSealedTree))
+    listPush(edit strictFiles, SourceFile("src/rogue.spur", rogueSource))
+    var paths: List<String> = listNew()
+    var sources: List<String> = listNew()
+    for index in 1..listLength(strictFiles)
+      let file = listGet(strictFiles, index)
+      listPush(edit paths, file.name)
+      listPush(edit sources, file.text)
+    end
+    match enforceSpurTomlPolicyIfPresent(paths, sources, strictFiles)
+      case None
+        assert(false)
+      case Some(failure)
+        assertEq(failure.exitCode, 1)
+        let text = joinText(failure.errorLines, "\n")
+        assert(containsText(text, "strict_zones violation"))
+        assert(containsText(text, "worth::rogue::bypass"))
+        assert(containsText(text, "cannot reference opaque type worth::store::TxHandle"))
+        assert(containsText(text, "sealed function worth::store::syscalls::rawFsync"))
+    end
+
+    let staleManifest = "package worth \"0.3.0\"\n  zone WorthStore {\n    match worth::store::*\n    subzone TxControl { match worth::store::pagedComitRoot }\n  }\nend\n"
+    var staleFiles: List<SourceFile> = listNew()
+    listPush(edit staleFiles, SourceFile("package.spur", staleManifest))
+    listPush(edit staleFiles, SourceFile("src/store.spur", worthStoreSource()))
+    let staleOutcome = executeShellCommand(words("check src/store.spur"), staleFiles)
+    assertEq(staleOutcome.exitCode, 1)
+    let staleText = joinText(staleOutcome.errorLines, "\n")
+    assert(containsText(staleText, "stale zone match pattern"))
+    assert(containsText(staleText, "did you mean `worth::store::pagedCommitRoot`?"))
+  end
+end

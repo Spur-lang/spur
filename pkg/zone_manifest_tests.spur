@@ -1,0 +1,241 @@
+namespace pkg.zone_manifest_tests
+  use util::text
+
+  use pkg::package_spur
+
+  use pkg::zone_manifest
+
+  private function parsePolicyOrFail(source: String) returns ZonePolicy effects [alloc]
+  do
+    match parsePackageSpurDetails(source)
+      case Err(problem)
+        assertEq(problem, "")
+        return emptyZonePolicy()
+      case Ok(details)
+        return details.zones
+    end
+  end
+
+  private function stageTwoBlockManifest() returns String effects [alloc]
+  do
+    return "package worth \"0.2.0\"\n  sources [\"src\"]\nend\n\nzone WorthIndexes {\n  match worth::indexes::*\n}\n\nzone WorthTree {\n  match worth::tree::*\n}\n\nzone WorthEngine {\n  match worth::engine::*\n}\n\nzone WorthStore {\n  match worth::store::*\n  entry PublicApi\n\n  subzone PublicApi {\n    match worth::store::public::*\n  }\n  subzone CommitOrder {\n    match worth::store::commit::*\n  }\n  subzone FrameCache {\n    match worth::store::cache::*\n  }\n  subzone MediaPageFile {\n    match worth::store::pagefile::*\n  }\n  subzone MediaJournal {\n    match worth::store::journal::*\n  }\n  subzone RawSyscalls {\n    match worth::store::syscalls::*\n    sealed\n    allow_tests false\n  }\n}\n\nallow WorthIndexes -> WorthTree\nallow WorthTree -> WorthEngine, WorthStore\nallow WorthEngine -> WorthStore\nallow WorthStore.PublicApi -> WorthStore.CommitOrder, WorthStore.FrameCache\nallow WorthStore.CommitOrder -> WorthStore.FrameCache, WorthStore.MediaPageFile, WorthStore.MediaJournal\nallow WorthStore.FrameCache -> WorthStore.MediaPageFile\nallow WorthStore.MediaPageFile, WorthStore.MediaJournal -> WorthStore.RawSyscalls\n"
+  end
+
+  private function stageThreeBlockManifest() returns String effects [alloc]
+  do
+    return "package worth \"0.3.0\" {\n  sources [\"src\"]\n\n  zone WorthIndexes { match worth::indexes::* }\n  zone WorthTree { match worth::tree::* }\n  zone WorthEngine { match worth::engine::* }\n\n  zone WorthStore {\n    match worth::store::*\n    entry WorthStore.PageAccess, WorthStore.TxControl\n\n    subzone PageAccess {\n      match worth::store::pagedReadPage, worth::store::pagedWritePage\n      match worth::store::pagedPin, worth::store::pagedUnpin\n    }\n    subzone TxControl {\n      match worth::store::pagedCommitRoot, worth::store::pagedCheckpoint, worth::store::pagedReclaim, worth::store::pagedRollback\n    }\n    subzone CommitOrder {\n      match worth::store::commit::*\n    }\n    subzone FrameCache {\n      match worth::store::cache::*\n    }\n    subzone MediaPageFile {\n      match worth::store::pagefile::*\n    }\n    subzone MediaJournal {\n      match worth::store::journal::*\n    }\n    subzone RawSyscalls {\n      match worth::store::syscalls::*\n      sealed\n    }\n  }\n\n  allow WorthIndexes -> WorthTree\n  allow WorthTree -> WorthStore.PageAccess\n  allow WorthEngine -> WorthStore.PageAccess, WorthStore.TxControl\n  allow WorthStore.CommitOrder -> WorthStore.FrameCache, WorthStore.MediaPageFile, WorthStore.MediaJournal\n  allow WorthStore.FrameCache -> WorthStore.MediaPageFile\n  allow WorthStore.MediaPageFile, WorthStore.MediaJournal -> WorthStore.RawSyscalls\n}\n"
+  end
+
+  private function stageThreeTomlManifest() returns String effects [alloc]
+  do
+    return "name = \"worth\"\nversion = \"0.3.0\"\n\n[zones.WorthIndexes]\nmatch = [\"worth::indexes::*\"]\n\n[zones.WorthTree]\nmatch = [\"worth::tree::*\"]\n\n[zones.WorthEngine]\nmatch = [\"worth::engine::*\"]\n\n[zones.WorthStore]\nmatch = [\"worth::store::*\"]\nentry = [\"WorthStore.PageAccess\", \"TxControl\"]\n\n[zones.\"WorthStore.PageAccess\"]\nmatch = [\"worth::store::pagedReadPage\", \"worth::store::pagedWritePage\", \"worth::store::pagedPin\", \"worth::store::pagedUnpin\"]\n\n[zones.WorthStore.TxControl]\nmatch = [\"worth::store::pagedCommitRoot\", \"worth::store::pagedCheckpoint\"]\n\n[zones.\"WorthStore.CommitOrder\"]\nmatch = [\"worth::store::commit::*\"]\n\n[zones.\"WorthStore.FrameCache\"]\nmatch = [\"worth::store::cache::*\"]\n\n[zones.\"WorthStore.MediaPageFile\"]\nmatch = [\"worth::store::pagefile::*\"]\n\n[zones.\"WorthStore.MediaJournal\"]\nmatch = [\"worth::store::journal::*\"]\n\n[zones.\"WorthStore.RawSyscalls\"]\nmatch = [\"worth::store::syscalls::*\"]\nsealed = true\nallow_tests = false\n\n[[allow]]\nfrom = \"WorthIndexes\"\nto = \"WorthTree\"\n\n[[allow]]\nfrom = [\"WorthTree\"]\nto = [\"WorthStore.PageAccess\"]\n\n[[allow]]\nfrom = [\"WorthEngine\"]\nto = [\"WorthStore.PageAccess\", \"WorthStore.TxControl\"]\n\n[[allow]]\nfrom = [\"WorthStore.CommitOrder\"]\nto = [\"WorthStore.FrameCache\", \"WorthStore.MediaPageFile\", \"WorthStore.MediaJournal\"]\n\n[[allow]]\nfrom = [\"WorthStore.FrameCache\"]\nto = [\"WorthStore.MediaPageFile\"]\n\n[[allow]]\nfrom = [\"WorthStore.MediaPageFile\", \"WorthStore.MediaJournal\"]\nto = [\"WorthStore.RawSyscalls\"]\n"
+  end
+
+  test "Stage 1 broad zones enforce non-transitive edges and same-zone self calls" effects [alloc]
+  do
+    let source = "package worth \"0.1.0\"\n  sources [\"src\"]\nend\n\nzone WorthIndexes {\n  match worth::indexes::*\n}\nzone WorthTree {\n  match worth::tree::*\n}\nzone WorthEngine {\n  match worth::engine::*\n}\nzone WorthStore {\n  match worth::store::*\n}\n\nallow WorthIndexes -> WorthTree\nallow WorthTree -> WorthEngine, WorthStore\nallow WorthEngine -> WorthStore\n"
+    let policy = parsePolicyOrFail(source)
+    assertEq(listLength(policy.zones), 4)
+    assertEq(listLength(policy.edges), 4)
+    assert(isZoneCallAllowed(policy, "WorthIndexes", "WorthIndexes"))
+    assert(isZoneCallAllowed(policy, "WorthIndexes", "WorthTree"))
+    assert(isZoneCallAllowed(policy, "WorthTree", "WorthEngine"))
+    assert(isZoneCallAllowed(policy, "WorthTree", "WorthStore"))
+    assert(isZoneCallAllowed(policy, "WorthEngine", "WorthStore"))
+    assert(not isZoneCallAllowed(policy, "WorthIndexes", "WorthEngine"))
+    assert(not isZoneCallAllowed(policy, "WorthIndexes", "WorthStore"))
+    assert(not isZoneCallAllowed(policy, "WorthStore", "WorthEngine"))
+    assert(not isZoneCallAllowed(policy, "WorthStore", "WorthTree"))
+  end
+
+  test "Stage 2 WorthStore entry boundary and internal subzone edges block non-transitive and sibling leaks" effects [alloc]
+  do
+    let policy = parsePolicyOrFail(stageTwoBlockManifest())
+    assertEq(listLength(policy.zones), 10)
+    assert(isZoneSealed(policy, "WorthStore.RawSyscalls"))
+    assert(not isZoneSealed(policy, "WorthStore.CommitOrder"))
+    assert(not zoneAllowsTests(policy, "WorthStore.RawSyscalls"))
+    assert(zoneAllowsTests(policy, "WorthStore.PublicApi"))
+
+    -- External callers targeting WorthStore enter ONLY via declared entry WorthStore.PublicApi
+    assert(isZoneCallAllowed(policy, "WorthTree", "WorthStore.PublicApi"))
+    assert(isZoneCallAllowed(policy, "WorthEngine", "WorthStore.PublicApi"))
+    assert(not isZoneCallAllowed(policy, "WorthTree", "WorthStore.CommitOrder"))
+    assert(not isZoneCallAllowed(policy, "WorthTree", "WorthStore.FrameCache"))
+    assert(not isZoneCallAllowed(policy, "WorthTree", "WorthStore.MediaPageFile"))
+    assert(not isZoneCallAllowed(policy, "WorthTree", "WorthStore.MediaJournal"))
+    assert(not isZoneCallAllowed(policy, "WorthTree", "WorthStore.RawSyscalls"))
+    assert(not isZoneCallAllowed(policy, "WorthTree", "WorthStore"))
+    assert(not isZoneCallAllowed(policy, "WorthEngine", "WorthStore.MediaJournal"))
+    assert(not isZoneCallAllowed(policy, "WorthIndexes", "WorthStore.PublicApi"))
+
+    -- Internal WorthStore subzone rules (non-transitive, explicit sibling edges only)
+    assert(isZoneCallAllowed(policy, "WorthStore.PublicApi", "WorthStore.CommitOrder"))
+    assert(isZoneCallAllowed(policy, "WorthStore.PublicApi", "WorthStore.FrameCache"))
+    assert(not isZoneCallAllowed(policy, "WorthStore.PublicApi", "WorthStore.MediaPageFile"))
+    assert(not isZoneCallAllowed(policy, "WorthStore.PublicApi", "WorthStore.RawSyscalls"))
+    assert(isZoneCallAllowed(policy, "WorthStore.FrameCache", "WorthStore.MediaPageFile"))
+    assert(not isZoneCallAllowed(policy, "WorthStore.FrameCache", "WorthStore.MediaJournal"))
+    assert(isZoneCallAllowed(policy, "WorthStore.CommitOrder", "WorthStore.FrameCache"))
+    assert(isZoneCallAllowed(policy, "WorthStore.CommitOrder", "WorthStore.MediaPageFile"))
+    assert(isZoneCallAllowed(policy, "WorthStore.CommitOrder", "WorthStore.MediaJournal"))
+    assert(not isZoneCallAllowed(policy, "WorthStore.CommitOrder", "WorthStore.RawSyscalls"))
+    assert(isZoneCallAllowed(policy, "WorthStore.MediaPageFile", "WorthStore.RawSyscalls"))
+    assert(isZoneCallAllowed(policy, "WorthStore.MediaJournal", "WorthStore.RawSyscalls"))
+    assert(not isZoneCallAllowed(policy, "WorthStore.RawSyscalls", "WorthStore.MediaPageFile"))
+  end
+
+  test "Stage 3 per-caller PageAccess vs TxControl and most-specific symbol resolution in block and TOML" effects [alloc]
+  do
+    let blockPolicy = parsePolicyOrFail(stageThreeBlockManifest())
+    let tomlPolicy = parsePolicyOrFail(stageThreeTomlManifest())
+
+    assert(isZoneCallAllowed(blockPolicy, "WorthTree", "WorthStore.PageAccess"))
+    assert(not isZoneCallAllowed(blockPolicy, "WorthTree", "WorthStore.TxControl"))
+    assert(isZoneCallAllowed(blockPolicy, "WorthEngine", "WorthStore.PageAccess"))
+    assert(isZoneCallAllowed(blockPolicy, "WorthEngine", "WorthStore.TxControl"))
+    assert(not isZoneCallAllowed(blockPolicy, "WorthStore.PageAccess", "WorthStore.TxControl"))
+    assert(not isZoneCallAllowed(blockPolicy, "WorthIndexes", "WorthStore.PageAccess"))
+    assert(isZoneCallAllowed(blockPolicy, "WorthStore.CommitOrder", "WorthStore.MediaJournal"))
+    assert(not isZoneCallAllowed(blockPolicy, "WorthStore.CommitOrder", "WorthStore.RawSyscalls"))
+
+    assert(isZoneCallAllowed(tomlPolicy, "WorthTree", "WorthStore.PageAccess"))
+    assert(not isZoneCallAllowed(tomlPolicy, "WorthTree", "WorthStore.TxControl"))
+    assert(isZoneCallAllowed(tomlPolicy, "WorthEngine", "WorthStore.PageAccess"))
+    assert(isZoneCallAllowed(tomlPolicy, "WorthEngine", "WorthStore.TxControl"))
+    assert(not isZoneCallAllowed(tomlPolicy, "WorthStore.FrameCache", "WorthStore.MediaJournal"))
+    assert(isZoneCallAllowed(tomlPolicy, "WorthStore.MediaJournal", "WorthStore.RawSyscalls"))
+    assert(isZoneSealed(tomlPolicy, "WorthStore.RawSyscalls"))
+    assert(not zoneAllowsTests(tomlPolicy, "WorthStore.RawSyscalls"))
+
+    -- Exact-symbol match beats parent prefix match; longer prefix beats shorter prefix
+    assertEq(resolveSymbolZone(blockPolicy, "worth::store::pagedCommitRoot"), Some("WorthStore.TxControl"))
+    assertEq(resolveSymbolZone(blockPolicy, "worth.store.pagedReadPage"), Some("WorthStore.PageAccess"))
+    assertEq(resolveSymbolZone(blockPolicy, "worth::store::commit::flushBatch"), Some("WorthStore.CommitOrder"))
+    assertEq(resolveSymbolZone(blockPolicy, "worth::store::helper"), Some("WorthStore"))
+    assert(isNone(resolveSymbolZone(blockPolicy, "worth::storehouse::helper")))
+    assert(isNone(resolveSymbolZone(blockPolicy, "util::text::splitText")))
+
+    assertEq(resolveSymbolZone(tomlPolicy, "worth::store::pagedCommitRoot"), Some("WorthStore.TxControl"))
+    assertEq(resolveSymbolZone(tomlPolicy, "worth::store::pagedPin"), Some("WorthStore.PageAccess"))
+    assertEq(resolveSymbolZone(tomlPolicy, "worth::store::syscalls::fsync"), Some("WorthStore.RawSyscalls"))
+    assertEq(resolveSymbolZone(tomlPolicy, "worth::store::helper"), Some("WorthStore"))
+  end
+
+  test "parent zone without catch-all match is valid and parent allow edges never leak across sibling subzones" effects [alloc]
+  do
+    let source = "package layered \"0.1.0\"\n  zone Engine {\n    subzone Planner {\n      match app::engine::planner::*\n    }\n    subzone Executor {\n      match app::engine::executor::*\n    }\n  }\n  zone Logger {\n    match app::log::*\n  }\n  allow Engine -> Logger\nend\n"
+    let policy = parsePolicyOrFail(source)
+    -- Subzones inherit parent outgoing edge to an external zone, never to sibling subzones
+    assert(isZoneCallAllowed(policy, "Engine.Planner", "Logger"))
+    assert(isZoneCallAllowed(policy, "Engine.Executor", "Logger"))
+    assert(not isZoneCallAllowed(policy, "Engine.Planner", "Engine.Executor"))
+    assert(not isZoneCallAllowed(policy, "Engine.Executor", "Engine.Planner"))
+  end
+
+  test "zone policy validation rejects duplicates, unknown allow zones, invalid entries, empty leaves, and pattern conflicts" effects [alloc]
+  do
+    let duplicateZone = "package bad \"0.1.0\"\n  zone Alpha { match app::alpha::* }\n  zone Alpha { match app::beta::* }\nend\n"
+    match parsePackageSpurDetails(duplicateZone)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "duplicate zone"))
+    end
+
+    let unknownTarget = "package bad \"0.1.0\"\n  zone Alpha { match app::alpha::* }\n  allow Alpha -> MissingZone\nend\n"
+    match parsePackageSpurDetails(unknownTarget)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "unknown target zone"))
+    end
+
+    let unknownSource = "package bad \"0.1.0\"\n  zone Alpha { match app::alpha::* }\n  allow MissingZone -> Alpha\nend\n"
+    match parsePackageSpurDetails(unknownSource)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "unknown source zone"))
+    end
+
+    let invalidEntry = "package bad \"0.1.0\"\n  zone Other { match app::other::* }\n  zone Store {\n    match app::store::*\n    entry Other\n  }\nend\n"
+    match parsePackageSpurDetails(invalidEntry)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "entry references unknown zone"))
+    end
+
+    let nonChildEntry = "package bad \"0.1.0\"\n  zone Other {\n    subzone Api { match app::other::* }\n  }\n  zone Store {\n    match app::store::*\n    entry Other.Api\n  }\nend\n"
+    match parsePackageSpurDetails(nonChildEntry)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "is not a subzone of"))
+    end
+
+    let emptyLeaf = "package bad \"0.1.0\"\n  zone EmptyLeaf {\n  }\nend\n"
+    match parsePackageSpurDetails(emptyLeaf)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "must declare at least one `match` pattern"))
+    end
+
+    let conflictingPatterns = "package bad \"0.1.0\"\n  zone First { match worth::store::* }\n  zone Second { match worth.store.* }\nend\n"
+    match parsePackageSpurDetails(conflictingPatterns)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "conflicting zone match pattern"))
+    end
+
+    -- Direct conflict helper verification on constructed ZonePolicy
+    var firstPatterns: List<ZoneMatchPattern> = listNew()
+    listPush(edit firstPatterns, ZoneMatchPattern("worth.store.commitRoot", false, "worth::store::commitRoot", 1))
+    var secondPatterns: List<ZoneMatchPattern> = listNew()
+    listPush(edit secondPatterns, ZoneMatchPattern("worth.store.commitRoot", false, "worth.store.commitRoot", 2))
+    var directZones: List<ZoneDefinition> = listNew()
+    listPush(edit directZones, ZoneDefinition("ZoneAlpha", "", firstPatterns, listNew(), false, true, false, 1))
+    listPush(edit directZones, ZoneDefinition("ZoneBeta", "", secondPatterns, listNew(), false, true, false, 2))
+    let conflictPolicy = ZonePolicy(directZones, listNew(), false)
+    let conflicts = findZonePatternConflicts(conflictPolicy)
+    assertEq(listLength(conflicts), 1)
+    assert(containsText(listGet(conflicts, 0), "worth.store.commitRoot"))
+    match validateZonePolicy(conflictPolicy)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "conflicting zone match pattern"))
+    end
+  end
+
+  test "end-delimited zones, partial subzone quarantine without entry, sealed inheritance, and TOML errors" effects [alloc]
+  do
+    let partialQuarantine = "package worth \"0.1.5\"\n  zone WorthEngine\n    match worth::engine::*\n  end\n  zone WorthStore\n    match worth::store::*\n    subzone RawSyscalls\n      match worth::store::syscalls::*\n      sealed\n      subzone Posix\n        match worth::store::syscalls::posix::*\n      end\n    end\n  end\n  allow WorthEngine -> WorthStore\nend\n"
+    let policy = parsePolicyOrFail(partialQuarantine)
+    assert(isZoneCallAllowed(policy, "WorthEngine", "WorthStore"))
+    assert(not isZoneCallAllowed(policy, "WorthEngine", "WorthStore.RawSyscalls"))
+    assert(not isZoneCallAllowed(policy, "WorthEngine", "WorthStore.RawSyscalls.Posix"))
+    assert(isZoneSealed(policy, "WorthStore.RawSyscalls"))
+    assert(isZoneSealed(policy, "WorthStore.RawSyscalls.Posix"))
+    assert(not isZoneSealed(policy, "WorthStore"))
+
+    let badTomlSealed = "name = \"bad\"\nversion = \"0.1.0\"\n\n[zones.Core]\nmatch = [\"app::core::*\"]\nsealed = \"yes\"\n"
+    match parsePackageSpurDetails(badTomlSealed)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "`sealed` in zone `Core` must be boolean"))
+    end
+
+    let badTomlAllow = "name = \"bad\"\nversion = \"0.1.0\"\n\n[zones.Core]\nmatch = [\"app::core::*\"]\n\n[[allow]]\nfrom = [\"Core\"]\nto = [\"Missing\"]\n"
+    match parsePackageSpurDetails(badTomlAllow)
+      case Ok(_)
+        assert(false)
+      case Err(message)
+        assert(containsText(message, "unknown target zone `Missing`"))
+    end
+  end
+end

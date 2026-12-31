@@ -3,6 +3,8 @@ namespace pkg.package_spur
 
   use util::toml
 
+  use pkg::zone_manifest
+
   private function stripCommentsForDeclarative(source: String) returns String effects [alloc]
   do
     let lines = splitText(source, "\n")
@@ -55,6 +57,27 @@ namespace pkg.package_spur
         end
     end
     return Ok(values)
+  end
+
+  function readTomlStringOrList(document: TomlDocument, tableId: Int, key: String) returns Result<List<String>, String>
+    effects [alloc]
+  do
+    match tomlGet(document, tableId, key)
+      case None
+        return Ok(listNew())
+      case Some(nodeId)
+        match tomlNodeString(document, nodeId)
+          case Some(singleText)
+            var singleList: List<String> = listNew()
+            listPush(edit singleList, singleText)
+            return Ok(singleList)
+          case None
+            if isNone(tomlGetArray(document, tableId, key))
+              return Err("package.spur: expected string or array of strings for `" + key + "`")
+            end
+            return readTomlStringList(document, tableId, key)
+        end
+    end
   end
 
   private function parseNativeLibArray(
@@ -206,6 +229,43 @@ namespace pkg.package_spur
     return appendAllowedUnsafeNamespaces(edit state, allowed, "package.spur [unsafe]")
   end
 
+  private function parseDeclarativeAllowList(
+    document: TomlDocument,
+    rootId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    match tomlGetArray(document, rootId, "allow")
+      case None
+        return Ok(0)
+      case Some(items)
+        for index in 0..listLength(items)
+          let itemId = listGet(items, index)
+          let keys = tomlNodeKeys(document, itemId)
+          for keyIndex in 0..listLength(keys)
+            let key = listGet(keys, keyIndex)
+            if key != "from" and key != "to"
+              return Err("package.spur: unknown key `" + key + "` in [[allow]]")
+            end
+          end
+          let fromZones = try readTomlStringOrList(document, itemId, "from")
+          let toZones = try readTomlStringOrList(document, itemId, "to")
+          if listLength(fromZones) == 0 or listLength(toZones) == 0
+            return Err("package.spur: [[allow]] entry requires non-empty `from` and `to`")
+          end
+          for fromIndex in 0..listLength(fromZones)
+            let fromName = canonicalZoneName(listGet(fromZones, fromIndex))
+            for toIndex in 0..listLength(toZones)
+              let toName = canonicalZoneName(listGet(toZones, toIndex))
+              listPush(edit state.zones.edges, ZoneAllowEdge(fromName, toName, 0))
+            end
+          end
+        end
+    end
+    return Ok(0)
+  end
+
   function parsePackageSpurDeclarative(source: String) returns Result<SpurManifestDetails, String> effects [alloc]
   do
     let sanitized = stripCommentsForDeclarative(source)
@@ -254,6 +314,17 @@ namespace pkg.package_spur
         let _ = try parseDeclarativeUnsafe(document, tableId, edit state)
       case None
     end
+    let _ = try applyTomlStrictZones(document, rootId, edit state)
+    if metaTableId != rootId
+      let _ = try applyTomlStrictZones(document, metaTableId, edit state)
+    end
+    match tomlGetTable(document, rootId, "zones")
+      case Some(tableId)
+        let _ = try parseDeclarativeZones(document, tableId, edit state)
+      case None
+    end
+    let _ = try parseDeclarativeAllowList(document, rootId, edit state)
+    let _ = try validateZonePolicy(state.zones)
     return Ok(finalizePackageParseState(state))
   end
 end

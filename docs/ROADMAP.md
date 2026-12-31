@@ -1,8 +1,8 @@
 # SPUR Execution Roadmap & Milestone Ledger
 
-> **Current Status:** Stage 0 (`spur0` in [`Spur-lang/spur-bootstrap`](https://github.com/Spur-lang/spur-bootstrap)) is retired to cold-bootstrap duty. Stage 1 (`spur3`, `0.x`) self-hosts to a byte-identical fixed point (`sha256(spur3) == sha256(spur4)`) on a **pure-Spur core runtime** (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor) paired with **audited Rust crypto/TLS & hosted FFI shims** (`runtime/stdlib_ffi/`, being reduced to crypto/TLS-only). Waves 0–6, post-bootstrap milestones (`D1`–`D16`), **Phase 0 Central Seams**, **Wave 1 (all 7 lanes)**, and **Wave 2 (all 4 lanes)** are shipped and verified.
+> **Current Status:** Stage 0 (`spur0` in [`Spur-lang/spur-bootstrap`](https://github.com/Spur-lang/spur-bootstrap)) is retired to cold-bootstrap duty. Stage 1 (`spur3`, `0.x`) self-hosts to a byte-identical fixed point (`sha256(spur3) == sha256(spur4)`) on a **pure-Spur core runtime** (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor) paired with **audited Rust crypto/TLS & hosted FFI shims** (`runtime/stdlib_ffi/`, being reduced to crypto/TLS-only). Waves 0–6, post-bootstrap milestones (`D1`–`D16`), **Phase 0 Central Seams**, **Wave 1 (all 7 lanes)**, **Wave 2 (all 4 lanes)**, and **Architecture Policies, Brand & Governance** are shipped and verified.
 >
-> **Companion Docs:** [`TENETS.md`](./TENETS.md) (4-question feature gate) · [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md) (per-backend capability matrix) · [`FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) · [`GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md) · [`AUDIT_GUIDE.md`](./AUDIT_GUIDE.md)
+> **Companion Docs:** [`TENETS.md`](./TENETS.md) (4-question feature gate) · [`ZONES.md`](./ZONES.md) (architectural zones & sealed visibility) · [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md) (per-backend capability matrix) · [`FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) · [`GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md) · [`AUDIT_GUIDE.md`](./AUDIT_GUIDE.md)
 
 ---
 
@@ -31,6 +31,13 @@
 ---
 
 ## Completed (`[x]`)
+
+### Architecture Policies, Brand & Ecosystem Governance
+
+- [x] **Package-Sealed `private` Namespaces & File-Local Top-Level `private`:** Sealed `private` declarations and `private` record fields by owning package origin in `frontend/flat_check/` so external packages cannot reopen a namespace to access private internals, while top-level `private` declarations outside any `namespace` are strictly file-local.
+- [x] **`package.spur` Non-Transitive Architectural Zones:** Pure-data `zone` / `subzone` / `match` / `entry` / `allow` policy model and block + TOML parser (`pkg/zone_manifest.spur`, `pkg/package_spur_zones.spur`) with `sealed` closure-escape locks, `opaque`, `allow_tests`, `strict_zones`, and `spur check` / `spur lsp` enforcement — documented in [`docs/ZONES.md`](./ZONES.md).
+- [x] **`S4-B` Apollo Brand System, `spur doc` Upgrade & `spur-lang.org`:** Installed the `S4-B` Apollo logo kit, brand guidelines ([`docs/BRAND.md`](./BRAND.md)), and design system tokens ([`docs/DESIGN_SYSTEM.md`](./DESIGN_SYSTEM.md)); upgraded `docgen/` (`spur doc`) and [`spur-lang.org`](https://spur-lang.org) to the responsive Apollo design system.
+- [x] **6-Repo Federated CLA Rollout:** Unified Contributor License Agreement ([`CLA.md`](../CLA.md) v1.0) and automated PR signature workflow (`.github/workflows/cla.yml`) rolled out across all 6 `Spur-lang/*` repositories (`spur`, `spur-bootstrap`, `spur-packages`, `spur-gfx`, `spur-ui`, `spur-ai`) plus `sace-dev/sace`.
 
 ### Phase 0 — Central Seams
 

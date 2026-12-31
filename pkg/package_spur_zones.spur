@@ -1,0 +1,396 @@
+namespace pkg.package_spur
+  use util::text
+
+  use util::toml
+
+  use pkg::zone_manifest
+
+  private record TomlZoneEntry
+    tableId: Int
+    fullName: String
+    parentName: String
+  end
+
+  record ZoneBlockFrame
+    zoneIndex: Int
+    closeToken: String
+  end
+
+  record ManifestLineTokens
+    tokens: List<String>
+    lineNumber: Int
+  end
+
+  function isZoneManifestKeyword(word: String) returns Bool
+  do
+    return word == "zone" or word == "subzone" or word == "allow" or word == "strict_zones"
+  end
+
+  private function sliceTokenRange(tokens: List<String>, startIndex: Int, endIndex: Int) returns List<String> effects [alloc]
+  do
+    var items: List<String> = listNew()
+    for index in startIndex..endIndex
+      listPush(edit items, listGet(tokens, index))
+    end
+    return items
+  end
+
+  private function parseCommaSeparatedItems(line: ManifestLineTokens, startIndex: Int) returns Result<List<String>, String>
+    effects [alloc]
+  do
+    let count = listLength(line.tokens)
+    let label = "package.spur:" + integerText(line.lineNumber)
+    if startIndex >= count
+      return Err(label + ": expected at least one item")
+    end
+    var items: List<String> = listNew()
+    var expectItem = true
+    for index in startIndex..count
+      let token = listGet(line.tokens, index)
+      if expectItem
+        if token == "," or token == "->" or token == "{" or token == "}"
+          return Err(label + ": unexpected token `" + token + "`")
+        end
+        let decoded = try decodeWordOrQuoted(token, line.lineNumber)
+        listPush(edit items, decoded)
+        expectItem = false
+      else
+        if token != ","
+          return Err(label + ": expected `,` between items, got `" + token + "`")
+        end
+        expectItem = true
+      end
+    end
+    if expectItem
+      return Err(label + ": trailing `,` without item")
+    end
+    return Ok(items)
+  end
+
+  private function parseZoneFlagValue(line: ManifestLineTokens, flagName: String) returns Result<Bool, String> effects [alloc]
+  do
+    let count = listLength(line.tokens)
+    let label = "package.spur:" + integerText(line.lineNumber)
+    if count == 1
+      return Ok(true)
+    end
+    if count == 2
+      let rawValue = try decodeWordOrQuoted(listGet(line.tokens, 1), line.lineNumber)
+      if rawValue == "true"
+        return Ok(true)
+      end
+      if rawValue == "false"
+        return Ok(false)
+      end
+    end
+    return Err(label + ": `" + flagName + "` accepts no value or `true`/`false`")
+  end
+
+  private function applyZoneBodyDirective(
+    edit state: PackageParseState,
+    zoneIndex: Int,
+    line: ManifestLineTokens
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let head = listGet(line.tokens, 0)
+    let label = "package.spur:" + integerText(line.lineNumber)
+    var zone = listGet(state.zones.zones, zoneIndex)
+    if head == "match"
+      let rawPatterns = try parseCommaSeparatedItems(line, 1)
+      for index in 0..listLength(rawPatterns)
+        let parsed = try parseZoneMatchPattern(listGet(rawPatterns, index), line.lineNumber)
+        listPush(edit zone.matches, parsed)
+      end
+      listSet(edit state.zones.zones, zoneIndex, zone)
+      return Ok(0)
+    end
+    if head == "entry"
+      let rawEntries = try parseCommaSeparatedItems(line, 1)
+      for index in 0..listLength(rawEntries)
+        let qualified = qualifyZoneEntry(zone.name, listGet(rawEntries, index))
+        if qualified == ""
+          return Err(label + ": empty entry target in zone `" + zone.name + "`")
+        end
+        if not listHas(zone.entries, qualified)
+          listPush(edit zone.entries, qualified)
+        end
+      end
+      listSet(edit state.zones.zones, zoneIndex, zone)
+      return Ok(0)
+    end
+    if head == "sealed"
+      zone.sealed = try parseZoneFlagValue(line, "sealed")
+      listSet(edit state.zones.zones, zoneIndex, zone)
+      return Ok(0)
+    end
+    if head == "allow_tests"
+      zone.allowTests = try parseZoneFlagValue(line, "allow_tests")
+      listSet(edit state.zones.zones, zoneIndex, zone)
+      return Ok(0)
+    end
+    if head == "opaque"
+      zone.opaque = try parseZoneFlagValue(line, "opaque")
+      listSet(edit state.zones.zones, zoneIndex, zone)
+      return Ok(0)
+    end
+    if isForbiddenCodeKeyword(head)
+      return Err(label + ": package.spur is pure data; executable code is not allowed (`" + head + "`)")
+    end
+    return Err(label + ": unknown zone directive `" + head + "`")
+  end
+
+  private function openZoneDeclaration(
+    edit state: PackageParseState,
+    edit stack: List<ZoneBlockFrame>,
+    line: ManifestLineTokens
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let count = listLength(line.tokens)
+    let head = listGet(line.tokens, 0)
+    let label = "package.spur:" + integerText(line.lineNumber)
+    if count < 2
+      return Err(label + ": `" + head + "` requires a zone name")
+    end
+    let rawName = try decodeWordOrQuoted(listGet(line.tokens, 1), line.lineNumber)
+    let normalized = canonicalZoneName(rawName)
+    if normalized == ""
+      return Err(label + ": empty zone name")
+    end
+    var fullName = normalized
+    var parentName = zoneParentFromName(normalized)
+    let stackDepth = listLength(stack)
+    if head == "subzone"
+      if stackDepth == 0
+        return Err(label + ": `subzone` must appear inside a `zone` block")
+      end
+      let parentZone = listGet(state.zones.zones, listGet(stack, stackDepth - 1).zoneIndex)
+      parentName = parentZone.name
+      if startsWith(normalized, parentName + ".")
+        fullName = normalized
+      else if hasByte(normalized, 46)
+        return Err(label + ": subzone `" + normalized + "` must be unqualified or inside `" + parentName + "`")
+      else
+        fullName = parentName + "." + normalized
+      end
+    else if stackDepth > 0
+      return Err(label + ": nested zones must use `subzone`")
+    end
+    let zoneIndex = listLength(state.zones.zones)
+    let definition = ZoneDefinition(fullName, parentName, listNew(), listNew(), false, true, false, line.lineNumber)
+    listPush(edit state.zones.zones, definition)
+    if count == 2
+      listPush(edit stack, ZoneBlockFrame(zoneIndex, "end"))
+      return Ok(0)
+    end
+    if listGet(line.tokens, 2) != "{"
+      return Err(label + ": expected `{` or newline after `" + head + " " + rawName + "`")
+    end
+    if count == 3
+      listPush(edit stack, ZoneBlockFrame(zoneIndex, "}"))
+      return Ok(0)
+    end
+    if listGet(line.tokens, count - 1) != "}"
+      return Err(label + ": inline `" + head + "` block must end with `}`")
+    end
+    if count > 4
+      let inlineTokens = sliceTokenRange(line.tokens, 3, count - 1)
+      return applyZoneBodyDirective(edit state, zoneIndex, ManifestLineTokens(inlineTokens, line.lineNumber))
+    end
+    return Ok(0)
+  end
+
+  private function parseAllowDirectiveLine(edit state: PackageParseState, line: ManifestLineTokens) returns Result<Int, String>
+    effects [alloc]
+  do
+    let count = listLength(line.tokens)
+    let label = "package.spur:" + integerText(line.lineNumber)
+    var arrowIndex = -1
+    for index in 1..count
+      if listGet(line.tokens, index) == "->"
+        if arrowIndex >= 0
+          return Err(label + ": multiple `->` arrows in `allow` directive")
+        end
+        arrowIndex = index
+      end
+    end
+    if arrowIndex <= 1 or arrowIndex >= count - 1
+      return Err(label + ": `allow` syntax is `allow <From[, ...]> -> <To[, ...]>`")
+    end
+    let fromTokens = sliceTokenRange(line.tokens, 1, arrowIndex)
+    let toTokens = sliceTokenRange(line.tokens, arrowIndex + 1, count)
+    let fromZones = try parseCommaSeparatedItems(ManifestLineTokens(fromTokens, line.lineNumber), 0)
+    let toZones = try parseCommaSeparatedItems(ManifestLineTokens(toTokens, line.lineNumber), 0)
+    for fromIndex in 0..listLength(fromZones)
+      let fromName = canonicalZoneName(listGet(fromZones, fromIndex))
+      for toIndex in 0..listLength(toZones)
+        let toName = canonicalZoneName(listGet(toZones, toIndex))
+        listPush(edit state.zones.edges, ZoneAllowEdge(fromName, toName, line.lineNumber))
+      end
+    end
+    return Ok(0)
+  end
+
+  function handleZoneBlockLine(
+    edit state: PackageParseState,
+    edit stack: List<ZoneBlockFrame>,
+    line: ManifestLineTokens
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let first = listGet(line.tokens, 0)
+    let stackDepth = listLength(stack)
+    if stackDepth == 0
+      if first == "zone" or first == "subzone"
+        return openZoneDeclaration(edit state, edit stack, line)
+      end
+      if first == "strict_zones"
+        state.zones.strictZones = try parseZoneFlagValue(line, "strict_zones")
+        return Ok(0)
+      end
+      return parseAllowDirectiveLine(edit state, line)
+    end
+    let topFrame = listGet(stack, stackDepth - 1)
+    if first == topFrame.closeToken
+      if listLength(line.tokens) != 1
+        return Err("package.spur:" + integerText(line.lineNumber) + ": unexpected token after `" + topFrame.closeToken + "`")
+      end
+      let _ = listPop(edit stack)
+      return Ok(0)
+    end
+    if first == "subzone" or first == "zone"
+      return openZoneDeclaration(edit state, edit stack, line)
+    end
+    return applyZoneBodyDirective(edit state, topFrame.zoneIndex, line)
+  end
+
+  function parsePackageBlockHeader(edit state: PackageParseState, line: ManifestLineTokens) returns Result<String, String>
+    effects [alloc]
+  do
+    let count = listLength(line.tokens)
+    let isBraceHeader = count == 4 and listGet(line.tokens, 3) == "{"
+    let validArity = count == 3 or isBraceHeader
+    if listGet(line.tokens, 0) != "package" or not validArity
+      return Err("package.spur:" + integerText(line.lineNumber) + ": expected `package <name> \"<version>\"`")
+    end
+    state.name = try decodeWordOrQuoted(listGet(line.tokens, 1), line.lineNumber)
+    state.version = try decodeQuotedDirectiveText(listGet(line.tokens, 2), line.lineNumber)
+    if state.name == "" or state.version == ""
+      return Err("package.spur:" + integerText(line.lineNumber) + ": package name and version must be non-empty")
+    end
+    if isBraceHeader
+      return Ok("}")
+    end
+    return Ok("end")
+  end
+
+  private function readTomlZoneFlag(
+    document: TomlDocument,
+    entry: TomlZoneEntry,
+    key: String
+  ) returns Result<Option<Bool>, String>
+    effects [alloc]
+  do
+    if isNone(tomlGet(document, entry.tableId, key))
+      return Ok(None)
+    end
+    match tomlGetBool(document, entry.tableId, key)
+      case Some(flagValue)
+        return Ok(Some(flagValue))
+      case None
+        return Err("package.spur: `" + key + "` in zone `" + entry.fullName + "` must be boolean")
+    end
+  end
+
+  function applyTomlStrictZones(
+    document: TomlDocument,
+    tableId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    if isNone(tomlGet(document, tableId, "strict_zones"))
+      return Ok(0)
+    end
+    match tomlGetBool(document, tableId, "strict_zones")
+      case Some(flagValue)
+        state.zones.strictZones = flagValue
+        return Ok(0)
+      case None
+        return Err("package.spur: `strict_zones` must be boolean")
+    end
+  end
+
+  private function parseDeclarativeZoneEntry(
+    document: TomlDocument,
+    entry: TomlZoneEntry,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let rawMatches = try readTomlStringOrList(document, entry.tableId, "match")
+    var matches: List<ZoneMatchPattern> = listNew()
+    for patternIndex in 0..listLength(rawMatches)
+      let parsed = try parseZoneMatchPattern(listGet(rawMatches, patternIndex), 0)
+      listPush(edit matches, parsed)
+    end
+    let rawEntries = try readTomlStringOrList(document, entry.tableId, "entry")
+    var entries: List<String> = listNew()
+    for entryIndex in 0..listLength(rawEntries)
+      let qualified = qualifyZoneEntry(entry.fullName, listGet(rawEntries, entryIndex))
+      if qualified == ""
+        return Err("package.spur: empty entry in zone `" + entry.fullName + "`")
+      end
+      if not listHas(entries, qualified)
+        listPush(edit entries, qualified)
+      end
+    end
+    let sealed = unwrapOr(try readTomlZoneFlag(document, entry, "sealed"), false)
+    let allowTests = unwrapOr(try readTomlZoneFlag(document, entry, "allow_tests"), true)
+    let opaque = unwrapOr(try readTomlZoneFlag(document, entry, "opaque"), false)
+    listPush(edit state.zones.zones, ZoneDefinition(entry.fullName, entry.parentName, matches, entries, sealed, allowTests, opaque, 0))
+    let childKeys = tomlNodeKeys(document, entry.tableId)
+    for childKeyIndex in 0..listLength(childKeys)
+      let childKey = listGet(childKeys, childKeyIndex)
+      if childKey == "match" or childKey == "entry" or childKey == "sealed" or childKey == "allow_tests" or childKey == "opaque"
+        continue
+      end
+      match tomlGetTable(document, entry.tableId, childKey)
+        case Some(nestedTableId)
+          let nestedFullName = entry.fullName + "." + canonicalZoneName(childKey)
+          let _ = try parseDeclarativeZoneEntry(document, TomlZoneEntry(nestedTableId, nestedFullName, entry.fullName), edit state)
+        case None
+          return Err("package.spur: unknown key `" + childKey + "` in [zones." + entry.fullName + "]")
+      end
+    end
+    return Ok(0)
+  end
+
+  function parseDeclarativeZones(
+    document: TomlDocument,
+    tableId: Int,
+    edit state: PackageParseState
+  ) returns Result<Int, String>
+    effects [alloc]
+  do
+    let keys = tomlNodeKeys(document, tableId)
+    for index in 0..listLength(keys)
+      let rawKey = listGet(keys, index)
+      if rawKey == "strict_zones"
+        let _ = try applyTomlStrictZones(document, tableId, edit state)
+        continue
+      end
+      let childTableId = match tomlGetTable(document, tableId, rawKey)
+        case Some(foundId)
+          foundId
+        case None
+          return Err("package.spur: zone `" + rawKey + "` must be a TOML table")
+      end
+      let fullName = canonicalZoneName(rawKey)
+      let parentName = zoneParentFromName(fullName)
+      let _ = try parseDeclarativeZoneEntry(document, TomlZoneEntry(childTableId, fullName, parentName), edit state)
+    end
+    return Ok(0)
+  end
+end

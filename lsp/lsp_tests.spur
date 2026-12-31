@@ -15,6 +15,10 @@ namespace lsp.lsp_tests
 
   use lsp::workspace
 
+  use lsp::zone_filter
+
+  use pkg::package_spur
+
   private function sampleMathSource() returns String effects [alloc]
   do
     return "namespace demo.math\n" + "  record Point\n" + "    horizontal: Int\n" + "    vertical: Int\n" + "  end\n\n" + "  choice Direction\n" + "    North\n" + "    South(steps: Int)\n" + "  end\n\n" + "  -- Adds two positive integers safely.\n" + "  function addNumbers(left: Int, right: Int) returns Int\n" + "    requires left >= 0\n" + "    ensures result >= left\n" + "  do\n" + "    let total = left + right\n" + "    return total\n" + "  end\n\n" + "  function usePoint(point: Point) returns Int\n" + "  do\n" + "    let sum = addNumbers(point.horizontal, point.vertical)\n" + "    return sum\n" + "  end\n" + "end\n"
@@ -263,5 +267,46 @@ namespace lsp.lsp_tests
       let label = listGet(diagnosticItems, index).label
       assert(label != "listRefCount" and label != "mapRefCount" and label != "setRefCount" and label != "queueRefCount")
     end
+  end
+
+  private function containsCompletionLabel(items: List<LspCompletionItem>, expected: String) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index).label == expected
+        return true
+      end
+    end
+    return false
+  end
+
+  test "lsp.completion_rename filters non-callable zone symbols using package.spur" effects [alloc]
+  do
+    let manifest = "package worth \"0.3.0\" {\n  zone WorthTree { match worth::tree::* }\n  zone WorthEngine { match worth::engine::* }\n  zone WorthStore {\n    match worth::store::*\n    entry PageAccess, TxControl\n    subzone PageAccess { match worth::store::pagedReadPage, worth::store::pagedWritePage }\n    subzone TxControl { match worth::store::pagedCommitRoot, worth::store::pagedCheckpoint }\n  }\n  allow WorthTree -> WorthStore.PageAccess\n  allow WorthEngine -> WorthStore.PageAccess, WorthStore.TxControl\n}\n"
+    let policy = match parsePackageSpurDetails(manifest)
+      case Ok(details)
+        details.zones
+      case Err(_)
+        assert(false)
+        pkg::zone_manifest::emptyZonePolicy()
+    end
+    var rawCandidates: List<ZoneCompletionCandidate> = listNew()
+    listPush(edit rawCandidates, ZoneCompletionCandidate("worth::store::pagedReadPage", LspCompletionItem("pagedReadPage", 3, "fn")))
+    listPush(edit rawCandidates, ZoneCompletionCandidate("worth::store::pagedCommitRoot", LspCompletionItem("pagedCommitRoot", 3, "fn")))
+    let treeFiltered = filterCompletionsByZone(policy, "worth::tree::split", rawCandidates)
+    assertEq(listLength(treeFiltered), 1)
+    assertEq(listGet(treeFiltered, 0).label, "pagedReadPage")
+    let engineFiltered = filterCompletionsByZone(policy, "worth::engine::commit", rawCandidates)
+    assertEq(listLength(engineFiltered), 2)
+
+    var workspace = newWorkspaceState()
+    upsertDocument(edit workspace, DocumentEntry("file:///worth/package.spur", "package.spur", 1, manifest))
+    upsertDocument(edit workspace, DocumentEntry("file:///worth/src/store.spur", "src/store.spur", 1, "namespace worth.store\n  function pagedReadPage() returns Int do return 1 end\n  function pagedWritePage() returns Int do return 2 end\n  function pagedCommitRoot() returns Int do return 3 end\n  function pagedCheckpoint() returns Int do return 4 end\nend\n"))
+    let treeSource = "namespace worth.tree\n  function split() returns Int\n  do\n    return worth::store::paged\n  end\nend\n"
+    upsertDocument(edit workspace, DocumentEntry("file:///worth/src/tree.spur", "src/tree.spur", 1, treeSource))
+    let items = computeCompletions(workspace, CursorQuery("file:///worth/src/tree.spur", LspPosition(3, 28)))
+    assert(containsCompletionLabel(items, "pagedReadPage"))
+    assert(containsCompletionLabel(items, "pagedWritePage"))
+    assert(not containsCompletionLabel(items, "pagedCommitRoot"))
+    assert(not containsCompletionLabel(items, "pagedCheckpoint"))
   end
 end

@@ -1,0 +1,178 @@
+namespace frontend.flat_check.resolve_visibility_tests
+  use diag::render
+
+  use types::diag
+
+  use types::span
+
+  use util::text
+
+  use pkg::resolve
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use frontend::flat_check::table
+
+  private function hasMessage(diagnostics: List<Diagnostic>, fragment: String) returns Bool
+  do
+    for index in 0..listLength(diagnostics)
+      if containsText(listGet(diagnostics, index).message, fragment)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function twoFiles(first: SourceFile, second: SourceFile) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, first)
+    listPush(edit files, second)
+    return files
+  end
+
+  private function twoOrigins(first: SourceOrigin, second: SourceOrigin) returns List<SourceOrigin> effects [alloc]
+  do
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit origins, first)
+    listPush(edit origins, second)
+    return origins
+  end
+
+  private function vaultLibrarySource(namespaceName: String) returns String effects [alloc]
+  do
+    return "namespace " + namespaceName + "\n  private const SECRET: Int = 7\n  private record Hidden\n    value: Int\n  end\n  record Vault\n    private count: Int\n    private hook: Fn(Int) returns Int\n  end\n  private function secretStep(value: Int) returns Int\n  do\n    return value + SECRET\n  end\n  function makeVault(count: Int) returns Vault\n  do\n    return Vault(count: count, hook: function(value: Int) returns Int do return value + 1 end)\n  end\nend\n"
+  end
+
+  private function reopenAttemptSource(namespaceName: String) returns String effects [alloc]
+  do
+    return "namespace " + namespaceName + "\n  private function takeHidden(item: Hidden) returns Int\n  do\n    return item.value\n  end\n  function attackCall() returns Int\n  do\n    return secretStep(SECRET)\n  end\n  function attackConstruct() returns Vault\n  do\n    let hidden = Hidden(value: 1)\n    let _ = hidden\n    return Vault(count: 1, hook: function(value: Int) returns Int do return value end)\n  end\n  function attackRead(vault: Vault) returns Int\n  do\n    return vault.count\n  end\n  function attackWrite(edit vault: Vault)\n  do\n    vault.count = 9\n  end\n  function attackDestructure(vault: Vault) returns Int\n  do\n    let Vault(count: leaked, hook: _) = vault\n    return leaked\n  end\n  function attackFieldCall(vault: Vault) returns Int\n  do\n    return vault.hook(1)\n  end\nend\n"
+  end
+
+  private function childReopenAttemptSource(namespaceName: String) returns String effects [alloc]
+  do
+    let qualifier = joinText(splitText(namespaceName, "."), "::")
+    return "namespace " + namespaceName + ".child\n  use " + qualifier + "\n  function attackChild(vault: Vault) returns Int\n  do\n    return " + qualifier + "::secretStep(vault.count)\n  end\nend\n"
+  end
+
+  test "frontend.flat_check.visibility top-level private is strictly file-local" effects [alloc]
+  do
+    let declarations = "private const LOCAL_CONST: Int = 42\nprivate unit SecretMeters: Int\nprivate record LocalHidden\n  value: Int\nend\nprivate choice LocalFlag\n  HiddenOn\nend\nrecord LocalVault\n  private count: Int\nend\nprivate function localHelper(value: Int) returns Int\ndo\n  return value + LOCAL_CONST\nend\nfunction sameFileValid() returns Int\ndo\n  let item = LocalHidden(value: 1)\n  let meters = 5 SecretMeters\n  let _ = meters\n  let _ = HiddenOn\n  var vault = LocalVault(count: item.value)\n  vault.count = vault.count + 1\n  return localHelper(vault.count)\nend\nnamespace nested\n  function sameFileNestedValid() returns Int\n  do\n    return localHelper(LOCAL_CONST)\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(declarations).diagnostics), 0)
+
+    let otherFunction = "function callOther() returns Int\ndo\n  return localHelper(LOCAL_CONST)\nend\n"
+    let functionDiagnostics = checkFlatSources(twoFiles(SourceFile("a.spur", declarations), SourceFile("b.spur", otherFunction)), false).diagnostics
+    assert(hasMessage(functionDiagnostics, "function `localHelper` is private to its declaring file"))
+    assert(hasMessage(functionDiagnostics, "constant `LOCAL_CONST` is private to its declaring file"))
+
+    let otherType = "private function takeOther(item: LocalHidden) returns Int\ndo\n  let _ = HiddenOn\n  let meters = 2 SecretMeters\n  let _ = meters\n  return item.value\nend\n"
+    let typeDiagnostics = checkFlatSources(twoFiles(SourceFile("a.spur", declarations), SourceFile("b.spur", otherType)), false).diagnostics
+    assert(hasMessage(typeDiagnostics, "`LocalHidden` is private to its declaring file"))
+    assert(hasMessage(typeDiagnostics, "`HiddenOn` is private to its declaring file"))
+    assert(hasMessage(typeDiagnostics, "`SecretMeters` is private to its declaring file"))
+
+    let otherField = "function peekVault(edit vault: LocalVault) returns Int\ndo\n  vault.count = 3\n  let forged = LocalVault(count: 1)\n  let LocalVault(count: leaked) = forged\n  return vault.count + leaked\nend\n"
+    let fieldDiagnostics = checkFlatSources(twoFiles(SourceFile("a.spur", declarations), SourceFile("b.spur", otherField)), false).diagnostics
+    assert(hasMessage(fieldDiagnostics, "field `count` of record `LocalVault` is private to its declaring file"))
+    assert(hasMessage(fieldDiagnostics, "cannot construct record `LocalVault` with private fields outside its declaring file"))
+
+    let exposeTop = "private record FileOnly\n  value: Int\nend\nfunction leak() returns FileOnly\ndo\n  return FileOnly(1)\nend\n"
+    assert(hasMessage(checkFlatSource(exposeTop).diagnostics, "public `leak` exposes private type `FileOnly`"))
+  end
+
+  test "frontend.flat_check.visibility same-package multi-file namespaces share private items" effects [alloc]
+  do
+    let library = vaultLibrarySource("app.core")
+    let peer = "namespace app.core\n  private function usePeer(edit vault: Vault) returns Int\n  do\n    let hidden = Hidden(value: SECRET)\n    vault.count = vault.count + hidden.value\n    let Vault(count: current, hook: _) = vault\n    return secretStep(current) + vault.hook(1)\n  end\nend\nnamespace app.core.child\n  use app::core\n  function useChild(vault: Vault) returns Int\n  do\n    return app::core::secretStep(vault.count)\n  end\nend\n"
+    let samePackageDiagnostics = checkFlatSourcesWithOrigins(twoFiles(SourceFile("src/core/a.spur", library), SourceFile("src/core/b.spur", peer)), twoOrigins(OriginUser, OriginUser), false).diagnostics
+    assertEq(listLength(samePackageDiagnostics), 0)
+
+    let withTests = checkFlatSourcesWithOrigins(twoFiles(SourceFile("src/core/a.spur", library), SourceFile("tests/core_tests.spur", peer)), twoOrigins(OriginUser, OriginUser), false).diagnostics
+    assertEq(listLength(withTests), 0)
+
+    let sameDependency = checkFlatSourcesWithOrigins(twoFiles(SourceFile("deps/alpha/src/a.spur", library), SourceFile("./deps/alpha/src/b.spur", peer)), twoOrigins(OriginUser, OriginUser), false).diagnostics
+    assertEq(listLength(sameDependency), 0)
+
+    let virtualPair = checkFlatSources(twoFiles(SourceFile("a.spur", library), SourceFile("b.spur", peer)), false).diagnostics
+    assertEq(listLength(virtualPair), 0)
+  end
+
+  test "frontend.flat_check.visibility different origins cannot reopen private namespaces" effects [alloc]
+  do
+    let stdlibLibrary = vaultLibrarySource("stdlib.vault")
+    let reopen = reopenAttemptSource("stdlib.vault")
+    let diagnostics = checkFlatSourcesWithOrigins(twoFiles(SourceFile("stdlib/vault/core.spur", stdlibLibrary), SourceFile("app/main.spur", reopen)), twoOrigins(OriginStdlib, OriginUser), false).diagnostics
+    assert(hasMessage(diagnostics, "`stdlib::vault::Hidden` is private to namespace `stdlib.vault`"))
+    assert(hasMessage(diagnostics, "function `stdlib::vault::secretStep` is private to namespace `stdlib::vault`"))
+    assert(hasMessage(diagnostics, "constant `stdlib::vault::SECRET` is private to namespace `stdlib::vault`"))
+    assert(hasMessage(diagnostics, "cannot construct record `stdlib::vault::Vault` with private fields outside its owning namespace"))
+    assert(hasMessage(diagnostics, "field `count` of record `stdlib::vault::Vault` is private to its owning namespace"))
+    assert(hasMessage(diagnostics, "field `hook` of record `stdlib::vault::Vault` is private to its owning namespace"))
+
+    let childDiagnostics = checkFlatSourcesWithOrigins(twoFiles(SourceFile("stdlib/vault/core.spur", stdlibLibrary), SourceFile("app/child.spur", childReopenAttemptSource("stdlib.vault"))), twoOrigins(OriginStdlib, OriginUser), false).diagnostics
+    assert(hasMessage(childDiagnostics, "function `stdlib::vault::secretStep` is private to namespace `stdlib::vault`"))
+    assert(hasMessage(childDiagnostics, "field `count` of record `stdlib::vault::Vault` is private to its owning namespace"))
+
+    let runtimeDiagnostics = checkFlatSourcesWithOrigins(twoFiles(SourceFile("runtime/spur/core.spur", vaultLibrarySource("runtime.core")), SourceFile("app/main.spur", childReopenAttemptSource("runtime.core"))), twoOrigins(OriginCompilerRuntime, OriginUser), false).diagnostics
+    assert(hasMessage(runtimeDiagnostics, "function `runtime::core::secretStep` is private to namespace `runtime::core`"))
+  end
+
+  test "frontend.flat_check.visibility external dependency packages cannot reopen namespaces" effects [alloc]
+  do
+    let library = vaultLibrarySource("app.core")
+    let reopen = reopenAttemptSource("app.core")
+    let childReopen = childReopenAttemptSource("app.core")
+
+    let dependencyAgainstRoot = checkFlatSourcesWithOrigins(twoFiles(SourceFile("src/core.spur", library), SourceFile("deps/evil/src/reopen.spur", reopen)), twoOrigins(OriginUser, OriginUser), false).diagnostics
+    assert(hasMessage(dependencyAgainstRoot, "function `app::core::secretStep` is private to namespace `app::core`"))
+    assert(hasMessage(dependencyAgainstRoot, "field `count` of record `app::core::Vault` is private to its owning namespace"))
+    assert(hasMessage(dependencyAgainstRoot, "cannot construct record `app::core::Vault` with private fields outside its owning namespace"))
+
+    let dependencyChild = checkFlatSources(twoFiles(SourceFile("src/core.spur", library), SourceFile("deps/evil/src/child.spur", childReopen)), false).diagnostics
+    assert(hasMessage(dependencyChild, "function `app::core::secretStep` is private to namespace `app::core`"))
+    assert(hasMessage(dependencyChild, "field `count` of record `app::core::Vault` is private to its owning namespace"))
+
+    let dependencyPair = checkFlatSources(twoFiles(SourceFile("deps/alpha/src/a.spur", library), SourceFile("deps/beta/src/b.spur", childReopen)), false).diagnostics
+    assert(hasMessage(dependencyPair, "function `app::core::secretStep` is private to namespace `app::core`"))
+
+    let vendorAgainstRoot = checkFlatSources(twoFiles(SourceFile("vendor/alpha/src/a.spur", library), SourceFile("src/main.spur", childReopen)), false).diagnostics
+    assert(hasMessage(vendorAgainstRoot, "function `app::core::secretStep` is private to namespace `app::core`"))
+
+    let cachePair = checkFlatSources(twoFiles(SourceFile("/home/dev/.cache/spur/pkg/aaa111/src/a.spur", library), SourceFile("/home/dev/.cache/spur/pkg/bbb222/src/b.spur", childReopen)), false).diagnostics
+    assert(hasMessage(cachePair, "function `app::core::secretStep` is private to namespace `app::core`"))
+
+    let siblingAgainstRoot = checkFlatSources(twoFiles(SourceFile("../sibling_pkg/src/a.spur", library), SourceFile("src/main.spur", childReopen)), false).diagnostics
+    assert(hasMessage(siblingAgainstRoot, "function `app::core::secretStep` is private to namespace `app::core`"))
+
+    assert(samePackagePath("src/a.spur", "tests/a_tests.spur"))
+    assert(samePackagePath("pkg/effect_sandbox.spur", "pkg/resolve.spur"))
+    assert(samePackagePath("deps/alpha/src/a.spur", "./deps/alpha/src/b.spur"))
+    assert(not samePackagePath("deps/alpha/src/a.spur", "deps/beta/src/b.spur"))
+    assert(not samePackagePath("deps/alpha/deps/gamma/src/a.spur", "deps/alpha/src/b.spur"))
+  end
+
+  test "frontend.flat_check.visibility topologically reordered module graph preserves private ownership" effects [alloc]
+  do
+    let helpersSource = "namespace demo.helpers\n  private function helperBias() returns Int\n  do\n    return 2\n  end\n  function baseValue() returns Int\n  do\n    return helperBias() + 1\n  end\nend\n"
+    let consumerSource = "namespace demo.consumer\n  use demo::helpers\n  use demo::index\n  private function scaleValue(value: Int) returns Int\n  do\n    return value * 2\n  end\n  function totalValue() returns Int\n  do\n    return scaleValue(baseValue() + indexValue())\n  end\nend\n"
+    let indexSource = "namespace demo.index\n  use demo::helpers\n  private function offsetValue() returns Int\n  do\n    return 4\n  end\n  function indexValue() returns Int\n  do\n    return baseValue() + offsetValue()\n  end\nend\n"
+
+    var headers: List<HeaderSource> = listNew()
+    listPush(edit headers, HeaderSource("src/helpers.spur", helpersSource, 0 as UInt32))
+    listPush(edit headers, HeaderSource("src/consumer.spur", consumerSource, 1 as UInt32))
+    listPush(edit headers, HeaderSource("src/index.spur", indexSource, 2 as UInt32))
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit origins, OriginUser)
+    listPush(edit origins, OriginUser)
+    listPush(edit origins, OriginUser)
+    assertEq(listLength(checkFileGraphWithOrigins(headers, origins, false).program.diagnostics), 0)
+
+    var reversed: List<HeaderSource> = listNew()
+    listPush(edit reversed, HeaderSource("src/index.spur", indexSource, 0 as UInt32))
+    listPush(edit reversed, HeaderSource("src/consumer.spur", consumerSource, 1 as UInt32))
+    listPush(edit reversed, HeaderSource("src/helpers.spur", helpersSource, 2 as UInt32))
+    assertEq(listLength(checkFileGraphWithOrigins(reversed, origins, false).program.diagnostics), 0)
+  end
+end

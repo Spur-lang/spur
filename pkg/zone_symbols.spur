@@ -1,0 +1,212 @@
+namespace pkg.zone_policy
+  use util::text
+
+  use util::text_index
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use pkg::resolve
+
+  use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  choice ZoneSymbolKind
+    ZoneSymbolFunction
+    ZoneSymbolRecord
+    ZoneSymbolChoice
+    ZoneSymbolVariant
+    ZoneSymbolType
+    ZoneSymbolValue
+    ZoneSymbolUnknown
+  end
+
+  choice ZoneReferenceKind
+    ZoneReferenceCall
+    ZoneReferenceConstruct
+    ZoneReferenceFunctionValue
+    ZoneReferenceType
+  end
+
+  record ZoneDeclaredSymbol
+    qualifiedName: String
+    namespaceName: String
+    leafName: String
+    ownerName: String
+    kind: ZoneSymbolKind
+    path: String
+    lineNumber: Int
+    isExternal: Bool
+  end
+
+  record ZoneImportEntry
+    scope: String
+    target: String
+    alias: String
+  end
+
+  record ZoneSymbolTable
+    symbols: List<ZoneDeclaredSymbol>
+    lookup: TextIndex
+    namespaces: List<String>
+  end
+
+  record ZoneReferenceSite
+    callerSymbol: String
+    callerNamespace: String
+    inTestBlock: Bool
+    targetName: String
+    targetOwner: String
+    targetKind: ZoneSymbolKind
+    referenceKind: ZoneReferenceKind
+    path: String
+    lineNumber: Int
+  end
+
+  private record ParserUnit
+    parser: FlatParser
+    path: String
+    sourceText: String
+    isDependency: Bool
+  end
+
+  private record ChoiceIndexInput
+    choiceNode: AstNode
+    choiceEntry: ZoneDeclaredSymbol
+  end
+
+  function joinDottedName(namespaceName: String, leafName: String) returns String effects [alloc]
+  do
+    if namespaceName == ""
+      return leafName
+    end
+    return namespaceName + "." + leafName
+  end
+
+  function declarationSymbolKind(tag: Int) returns Option<ZoneSymbolKind>
+  do
+    if tag == tagFunction()
+      return Some(ZoneSymbolFunction)
+    end
+    if tag == tagRecord()
+      return Some(ZoneSymbolRecord)
+    end
+    if tag == tagChoice()
+      return Some(ZoneSymbolChoice)
+    end
+    if tag == tagConst() or tag == tagGlobal()
+      return Some(ZoneSymbolValue)
+    end
+    if tag == tagAlias() or tag == tagUnit() or tag == tagFlags()
+      return Some(ZoneSymbolType)
+    end
+    return None
+  end
+
+  function lookupDeclaredSymbol(table: ZoneSymbolTable, qualifiedName: String) returns Option<ZoneDeclaredSymbol>
+  do
+    let slot = textPosition(table.lookup, qualifiedName)
+    if slot >= 0 and slot < listLength(table.symbols)
+      return Some(listGet(table.symbols, slot))
+    end
+    return None
+  end
+
+  private function isExternalSource(path: String, namespaceName: String, isDependency: Bool) returns Bool
+  do
+    if isDependency or startsWith(path, "stdlib/") or containsText(path, "/stdlib/")
+      return true
+    end
+    return namespaceName == "std" or startsWith(namespaceName, "std.")
+  end
+
+  private function pushDeclaredSymbol(edit table: ZoneSymbolTable, entry: ZoneDeclaredSymbol) effects [alloc]
+  do
+    let slot = listLength(table.symbols)
+    listPush(edit table.symbols, entry)
+    let _ = indexFirstText(edit table.lookup, entry.qualifiedName, slot)
+  end
+
+  private function indexChoiceVariants(parsedUnit: ParserUnit, input: ChoiceIndexInput, edit table: ZoneSymbolTable)
+    effects [alloc]
+  do
+    let variantsList = partOf(parsedUnit.parser.tree, rightOf(input.choiceNode), 1)
+    let variantCount = childListLength(parsedUnit.parser.tree, variantsList)
+    for variantIndex in 0..variantCount
+      let variantId = childAt(parsedUnit.parser.tree, variantsList, variantIndex)
+      let variantNode = nodeAt(parsedUnit.parser.tree, variantId)
+      if nodeTag(variantNode) != tagVariant()
+        continue
+      end
+      let variantLeaf = symbolText(parsedUnit.parser.lexer.names, leftOf(variantNode))
+      if variantLeaf == ""
+        continue
+      end
+      let variantLine = lineNumberAtOffset(parsedUnit.sourceText, nodeOffset(variantNode))
+      let namespaceQualified = joinDottedName(input.choiceEntry.namespaceName, variantLeaf)
+      pushDeclaredSymbol(edit table, ZoneDeclaredSymbol(namespaceQualified, input.choiceEntry.namespaceName, variantLeaf, input.choiceEntry.qualifiedName, ZoneSymbolVariant, parsedUnit.path, variantLine, input.choiceEntry.isExternal))
+      let choiceQualified = input.choiceEntry.qualifiedName + "." + variantLeaf
+      pushDeclaredSymbol(edit table, ZoneDeclaredSymbol(choiceQualified, input.choiceEntry.namespaceName, variantLeaf, input.choiceEntry.qualifiedName, ZoneSymbolVariant, parsedUnit.path, variantLine, input.choiceEntry.isExternal))
+    end
+  end
+
+  private function indexScopedItem(parsedUnit: ParserUnit, item: ScopedItem, edit table: ZoneSymbolTable) effects [alloc]
+  do
+    let node = nodeAt(parsedUnit.parser.tree, item.node)
+    let tag = nodeTag(node)
+    let namespaceName = normalizeNamespaceKey(item.scope)
+    if namespaceName != "" and not listHas(table.namespaces, namespaceName)
+      listPush(edit table.namespaces, namespaceName)
+    end
+    let kind = match declarationSymbolKind(tag)
+      case Some(found)
+        found
+      case None
+        return
+    end
+    let leafName = symbolText(parsedUnit.parser.lexer.names, leftOf(node))
+    if leafName == ""
+      return
+    end
+    let qualifiedName = joinDottedName(namespaceName, leafName)
+    let lineNumber = lineNumberAtOffset(parsedUnit.sourceText, nodeOffset(node))
+    let external = isExternalSource(parsedUnit.path, namespaceName, parsedUnit.isDependency)
+    let entry = ZoneDeclaredSymbol(qualifiedName, namespaceName, leafName, "", kind, parsedUnit.path, lineNumber, external)
+    pushDeclaredSymbol(edit table, entry)
+    if tag == tagChoice()
+      indexChoiceVariants(parsedUnit, ChoiceIndexInput(node, entry), edit table)
+    end
+  end
+
+  function collectZoneSymbolTable(units: List<SourceUnit>) returns ZoneSymbolTable effects [alloc]
+  do
+    var table = ZoneSymbolTable(listNew(), newTextIndex(), listNew())
+    for unitIndex in 0..listLength(units)
+      let sourceUnit = listGet(units, unitIndex)
+      var parser = newParser()
+      let syntax = parseFile(edit parser, sourceUnit.text, 0 as UInt32)
+      let normalizedPath = normalizedRelativePath(sourceUnit.path)
+      let declaredNamespaces = syntaxDeclaredNamespaces(parser, syntax)
+      for namespaceIndex in 0..listLength(declaredNamespaces)
+        let candidate = normalizeNamespaceKey(listGet(declaredNamespaces, namespaceIndex))
+        if candidate != "" and candidate != "root" and not listHas(table.namespaces, candidate)
+          listPush(edit table.namespaces, candidate)
+        end
+      end
+      let parsedUnit = ParserUnit(parser, normalizedPath, sourceUnit.text, sourceUnit.isDependency)
+      let items = scopedItems(parser, syntax)
+      for itemIndex in 0..listLength(items)
+        indexScopedItem(parsedUnit, listGet(items, itemIndex), edit table)
+      end
+    end
+    return table
+  end
+end

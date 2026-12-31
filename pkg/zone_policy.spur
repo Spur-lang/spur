@@ -1,0 +1,347 @@
+namespace pkg.zone_policy
+  use util::text
+
+  use pkg::package_spur
+
+  use pkg::unsafe_scan
+
+  use pkg::zone_manifest
+
+  choice ZoneViolationKind
+    ZoneCallViolation
+    ZoneConstructViolation
+    ZoneOpaqueTypeViolation
+    ZoneSealedEscapeViolation
+    ZoneStrictUnmatchedViolation
+    ZoneStalePatternViolation
+  end
+
+  record ZonePolicyViolation
+    kind: ZoneViolationKind
+    zoneName: String
+    symbolName: String
+    path: String
+    lineNumber: Int
+    message: String
+  end
+
+  private record NamespaceLeaf
+    namespaceName: String
+    leafName: String
+  end
+
+  private function dottedToColons(dotted: String) returns String effects [alloc]
+  do
+    return joinText(splitText(dotted, "."), "::")
+  end
+
+  private function splitNamespaceAndLeaf(dotted: String) returns NamespaceLeaf effects [alloc]
+  do
+    let total = stringLength(dotted)
+    var lastDot = -1
+    for index in 0..total
+      if byteAt(dotted, index) == 46
+        lastDot = index
+      end
+    end
+    if lastDot < 0
+      return NamespaceLeaf("", dotted)
+    end
+    return NamespaceLeaf(stringSlice(dotted, 0, lastDot), stringSlice(dotted, lastDot + 1, total))
+  end
+
+  private function smallerNumber(first: Int, second: Int) returns Int
+  do
+    if first < second
+      return first
+    end
+    return second
+  end
+
+  private function editDistance(first: String, second: String) returns Int effects [alloc]
+  do
+    let firstLength = stringLength(first)
+    let secondLength = stringLength(second)
+    if firstLength == 0
+      return secondLength
+    end
+    if secondLength == 0
+      return firstLength
+    end
+    var previousRow: List<Int> = listNew()
+    var currentRow: List<Int> = listNew()
+    for column in 0..secondLength + 1
+      listPush(edit previousRow, column)
+      listPush(edit currentRow, 0)
+    end
+    for row in 0..firstLength
+      listSet(edit currentRow, 0, row + 1)
+      let firstByte = byteAt(first, row)
+      for column in 0..secondLength
+        let substitutionCost = if firstByte == byteAt(second, column)
+          0
+        else
+          1
+        end
+        let deletion = listGet(previousRow, column + 1) + 1
+        let insertion = listGet(currentRow, column) + 1
+        let substitution = listGet(previousRow, column) + substitutionCost
+        listSet(edit currentRow, column + 1, smallerNumber(smallerNumber(deletion, insertion), substitution))
+      end
+      for column in 0..secondLength + 1
+        listSet(edit previousRow, column, listGet(currentRow, column))
+      end
+    end
+    return listGet(previousRow, secondLength)
+  end
+
+  private function sharedPrefixLength(first: String, second: String) returns Int
+  do
+    let firstLength = stringLength(first)
+    let secondLength = stringLength(second)
+    let limit = if firstLength < secondLength
+      firstLength
+    else
+      secondLength
+    end
+    var count = 0
+    while count < limit and byteAt(first, count) == byteAt(second, count)
+      count = count + 1
+    end
+    return count
+  end
+
+  private function closestLiveSibling(patternPath: String, symbols: List<ZoneDeclaredSymbol>) returns Option<String>
+    effects [alloc]
+  do
+    let parts = splitNamespaceAndLeaf(patternPath)
+    var bestName = ""
+    var bestDistance = 1000000
+    var bestPrefix = -1
+    for index in 0..listLength(symbols)
+      let symbol = listGet(symbols, index)
+      if symbol.kind == ZoneSymbolVariant or symbol.namespaceName != parts.namespaceName
+        continue
+      end
+      let distance = editDistance(parts.leafName, symbol.leafName)
+      let prefix = sharedPrefixLength(parts.leafName, symbol.leafName)
+      if distance < bestDistance or distance == bestDistance and prefix > bestPrefix
+        bestDistance = distance
+        bestPrefix = prefix
+        bestName = symbol.qualifiedName
+      end
+    end
+    if bestName == ""
+      return None
+    end
+    return Some(bestName)
+  end
+
+  private function patternMatchesAnySymbol(pattern: ZoneMatchPattern, table: ZoneSymbolTable) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(table.symbols)
+      let symbol = listGet(table.symbols, index)
+      if not pattern.isPrefix
+        if symbol.qualifiedName == pattern.canonicalPath
+          return true
+        end
+      else if startsWith(symbol.qualifiedName, pattern.canonicalPath + ".") or symbol.namespaceName == pattern.canonicalPath
+        return true
+      end
+    end
+
+    if pattern.isPrefix
+      for namespaceIndex in 0..listLength(table.namespaces)
+        let candidate = listGet(table.namespaces, namespaceIndex)
+        if candidate == pattern.canonicalPath or startsWith(candidate, pattern.canonicalPath + ".")
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function checkStaleZonePatterns(policy: ZonePolicy, table: ZoneSymbolTable, edit violations: List<ZonePolicyViolation>)
+    effects [alloc]
+  do
+    for zoneIndex in 0..listLength(policy.zones)
+      let zone = listGet(policy.zones, zoneIndex)
+      for patternIndex in 0..listLength(zone.matches)
+        let pattern = listGet(zone.matches, patternIndex)
+        if patternMatchesAnySymbol(pattern, table)
+          continue
+        end
+        let location = if pattern.lineNumber > 0
+          "package.spur:" + integerText(pattern.lineNumber) + ": "
+        else
+          "package.spur: "
+        end
+        var message = location + "stale zone match pattern `" + pattern.rawPattern + "` in zone `" + zone.name + "` matches 0 live symbols"
+        if not pattern.isPrefix
+          match closestLiveSibling(pattern.canonicalPath, table.symbols)
+            case None
+            case Some(suggestion)
+              message = message + "; did you mean `" + dottedToColons(suggestion) + "`?"
+          end
+        end
+        listPush(edit violations, ZonePolicyViolation(ZoneStalePatternViolation, zone.name, pattern.canonicalPath, "package.spur", pattern.lineNumber, message))
+      end
+    end
+  end
+
+  private function checkStrictZones(policy: ZonePolicy, table: ZoneSymbolTable, edit violations: List<ZonePolicyViolation>)
+    effects [alloc]
+  do
+    if not policy.strictZones
+      return
+    end
+    for index in 0..listLength(table.symbols)
+      let symbol = listGet(table.symbols, index)
+      if symbol.isExternal or symbol.kind == ZoneSymbolVariant
+        continue
+      end
+      if isNone(resolveSymbolZone(policy, symbol.qualifiedName))
+        let namespaceLabel = if symbol.namespaceName == ""
+          "<root>"
+        else
+          dottedToColons(symbol.namespaceName)
+        end
+        let message = "strict_zones violation: production symbol " + dottedToColons(symbol.qualifiedName) + " (in namespace " + namespaceLabel + " at " + symbol.path + ":" + integerText(symbol.lineNumber) + ") does not match any zone in package.spur"
+        listPush(edit violations, ZonePolicyViolation(ZoneStrictUnmatchedViolation, "<unzoned>", symbol.qualifiedName, symbol.path, symbol.lineNumber, message))
+      end
+    end
+  end
+
+  private function allowedCallersSummary(policy: ZonePolicy, targetZone: String) returns String effects [alloc]
+  do
+    var callers: List<String> = listNew()
+    for index in 0..listLength(policy.zones)
+      let candidate = listGet(policy.zones, index)
+      if candidate.name == targetZone
+        continue
+      end
+      if isZoneCallAllowed(policy, candidate.name, targetZone)
+        let parentAlreadyAllowed = candidate.parentName != "" and candidate.parentName != targetZone and isZoneCallAllowed(policy, candidate.parentName, targetZone)
+        if not parentAlreadyAllowed and not listHas(callers, candidate.name)
+          listPush(edit callers, candidate.name)
+        end
+      end
+    end
+    if listLength(callers) == 0
+      return "none"
+    end
+    return joinText(callers, ", ")
+  end
+
+  private function resolveReferenceTargetZone(policy: ZonePolicy, reference: ZoneReferenceSite) returns Option<String>
+    effects [alloc]
+  do
+    match resolveSymbolZone(policy, reference.targetName)
+      case Some(found)
+        return Some(found)
+      case None
+        if reference.targetOwner != ""
+          return resolveSymbolZone(policy, reference.targetOwner)
+        end
+        return None
+    end
+  end
+
+  private function evaluateReferenceSite(
+    policy: ZonePolicy,
+    reference: ZoneReferenceSite,
+    edit violations: List<ZonePolicyViolation>
+  )
+    effects [alloc]
+  do
+    let targetZone = match resolveReferenceTargetZone(policy, reference)
+      case Some(found)
+        found
+      case None
+        return
+    end
+    if reference.inTestBlock and zoneAllowsTests(policy, targetZone)
+      return
+    end
+    let callerZoneOption = resolveSymbolZone(policy, reference.callerSymbol)
+    let callerZoneLabel = unwrapOr(callerZoneOption, "<unzoned>")
+    let isAllowed = match callerZoneOption
+      case None
+        false
+      case Some(fromZone)
+        isZoneCallAllowed(policy, fromZone, targetZone)
+    end
+    let targetSpelling = dottedToColons(reference.targetName)
+    let locationSuffix = " at " + reference.path + ":" + integerText(reference.lineNumber)
+    if reference.referenceKind == ZoneReferenceFunctionValue and isZoneSealed(policy, targetZone)
+      let message = "zone violation in " + callerZoneLabel + " (" + reference.callerSymbol + locationSuffix + "): cannot capture or escape sealed function " + targetSpelling + " in zone " + targetZone + " as a Fn value"
+      listPush(edit violations, ZonePolicyViolation(ZoneSealedEscapeViolation, callerZoneLabel, reference.callerSymbol, reference.path, reference.lineNumber, message))
+      return
+    end
+    if isAllowed
+      return
+    end
+    if reference.referenceKind == ZoneReferenceType
+      if not isZoneOpaque(policy, targetZone)
+        return
+      end
+      let callers = allowedCallersSummary(policy, targetZone)
+      let message = "zone violation in " + callerZoneLabel + " (" + reference.callerSymbol + locationSuffix + "): cannot reference opaque type " + targetSpelling + " in zone " + targetZone + " (allowed callers: " + callers + ")"
+      listPush(edit violations, ZonePolicyViolation(ZoneOpaqueTypeViolation, callerZoneLabel, reference.callerSymbol, reference.path, reference.lineNumber, message))
+      return
+    end
+    let callers = allowedCallersSummary(policy, targetZone)
+    if reference.referenceKind == ZoneReferenceConstruct
+      let message = "zone violation in " + callerZoneLabel + " (" + reference.callerSymbol + locationSuffix + "): cannot construct " + targetSpelling + " in zone " + targetZone + " (allowed callers: " + callers + ")"
+      listPush(edit violations, ZonePolicyViolation(ZoneConstructViolation, callerZoneLabel, reference.callerSymbol, reference.path, reference.lineNumber, message))
+      return
+    end
+    let message = "zone violation in " + callerZoneLabel + " (" + reference.callerSymbol + locationSuffix + "): cannot call " + targetSpelling + " in zone " + targetZone + " (allowed callers: " + callers + ")"
+    listPush(edit violations, ZonePolicyViolation(ZoneCallViolation, callerZoneLabel, reference.callerSymbol, reference.path, reference.lineNumber, message))
+  end
+
+  private function pushUniqueViolation(edit violations: List<ZonePolicyViolation>, candidate: ZonePolicyViolation) effects [alloc]
+  do
+    for index in 0..listLength(violations)
+      if listGet(violations, index).message == candidate.message
+        return
+      end
+    end
+    listPush(edit violations, candidate)
+  end
+
+  -- Validates every source unit against non-transitive architectural zone boundaries declared in `package.spur`.
+  function validateZoneBoundaries(policy: ZonePolicy, units: List<SourceUnit>) returns List<ZonePolicyViolation>
+    effects [alloc]
+  do
+    var rawViolations: List<ZonePolicyViolation> = listNew()
+    if isEmptyZonePolicy(policy) or listLength(units) == 0
+      return rawViolations
+    end
+    let table = collectZoneSymbolTable(units)
+    checkStaleZonePatterns(policy, table, edit rawViolations)
+    checkStrictZones(policy, table, edit rawViolations)
+    for unitIndex in 0..listLength(units)
+      let references = collectUnitZoneReferences(policy, table, listGet(units, unitIndex))
+      for referenceIndex in 0..listLength(references)
+        evaluateReferenceSite(policy, listGet(references, referenceIndex), edit rawViolations)
+      end
+    end
+    var deduplicated: List<ZonePolicyViolation> = listNew()
+    for index in 0..listLength(rawViolations)
+      pushUniqueViolation(edit deduplicated, listGet(rawViolations, index))
+    end
+    return deduplicated
+  end
+
+  -- Parses `package.spur` and validates every source unit against its architectural zone policy.
+  function validateManifestZoneBoundaries(
+    manifestSource: String,
+    units: List<SourceUnit>
+  ) returns Result<List<ZonePolicyViolation>, String>
+    effects [alloc]
+  do
+    let details = try parsePackageSpurDetails(manifestSource)
+    return Ok(validateZoneBoundaries(details.zones, units))
+  end
+end

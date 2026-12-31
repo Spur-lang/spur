@@ -1,6 +1,6 @@
 # Spur Packages (`package.spur`, `spur.lock`, and `spur pkg`)
 
-Spur packages are **pure-data manifests** paired with a **cryptographically verified lockfile**, a **global read-only content-addressed cache**, **default-deny `unsafe` auditing**, and **reachability-gated native archive linking**.
+Spur packages are **pure-data manifests** paired with a **cryptographically verified lockfile**, a **global read-only content-addressed cache**, **default-deny `unsafe` auditing**, **non-transitive architectural zones** (see [`docs/ZONES.md`](./ZONES.md)), and **reachability-gated native archive linking**.
 
 All network, registry, and tarball logic lives in the standalone `spur-pkg` helper (`~/.spur/libexec/spur-pkg` or `$SPUR_PKG_BIN`), invoked via offline exec dispatch from `spur pkg <subcommand>`. The `spur` compiler itself never touches the network.
 
@@ -76,6 +76,7 @@ allow = ["spur.sqlite"]
 | `native_lib <ns> "<archive>" [flags [...]]` | `native_libs = [...]` | Static native archive linked only when `<ns>` externs are reachable |
 | `allow_unsafe [<ns>, ...]` | `[unsafe] allow = [...]` | Explicit opt-in allowlist for namespaces permitted to contain `unsafe` |
 | `unsafe_default "forbid" \| "none"` | `[unsafe] default = "..."` | Package-wide default unsafe policy (`"forbid"` if omitted) |
+| `zone` / `subzone` / `allow` / `strict_zones` | `[zones.*]` / `[[allow]]` / `strict_zones` | Non-transitive architectural boundaries — see [`docs/ZONES.md`](./ZONES.md) |
 
 ---
 

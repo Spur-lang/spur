@@ -62,8 +62,8 @@ Saying no to grammar bloat does not mean saying no to power. SPUR gets its lever
    Destructive `match` CoW, borrowed-`read` RC elision, and `--elide-proved` trap deletion make clean, obvious SPUR fast without forcing users to annotate around the optimizer.
 3. **Narrow built-in structural intrinsics.**
    Compiler-known structural `hash`/`equals` and JSON/GPU layout helpers deliver most of derive-macro value with none of the compile-time or debuggability tax.
-4. **Superpowered runtime & tooling.**
-   Deterministic fault injection (`--simulate --seed`), `spur bindgen`, `spur lsp`, `spur pkg`, and multi-target `emit` solve real engineering problems outside the language grammar.
+4. **Superpowered runtime, policy & tooling.**
+   Deterministic fault injection (`--simulate --seed`), pure-data `package.spur` non-transitive architectural zones ([`docs/ZONES.md`](./ZONES.md), adding **zero grammar, backend, or prover tax**), `spur bindgen`, `spur lsp`, `spur pkg`, and multi-target `emit` solve real engineering problems outside the language grammar.
 5. **Clean `stdlib/` & target adapters.**
    Put platform quirks, FFI glue, and domain complexity in libraries behind clean, idiomatic SPUR APIs.
 
@@ -82,4 +82,4 @@ Mandatory check for every contributor and AI agent proposing a new language feat
 
 ---
 
-*See also: [`docs/THINKING_IN_SPUR.md`](./THINKING_IN_SPUR.md) for idiomatic SPUR design, and [`docs/ROADMAP.md`](./ROADMAP.md) for open SPUR v2.0 roadmap items and shipped milestones.*
+*See also: [`docs/THINKING_IN_SPUR.md`](./THINKING_IN_SPUR.md) for idiomatic SPUR design, [`docs/ZONES.md`](./ZONES.md) for `package.spur` architectural boundaries, and [`docs/ROADMAP.md`](./ROADMAP.md) for open SPUR v2.0 roadmap items and shipped milestones.*

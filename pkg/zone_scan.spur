@@ -1,0 +1,378 @@
+namespace pkg.zone_policy
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use pkg::resolve
+
+  use pkg::unsafe_policy
+
+  use pkg::unsafe_scan
+
+  use pkg::zone_manifest
+
+  private record ResolvedZoneTarget
+    qualifiedName: String
+    ownerName: String
+    kind: ZoneSymbolKind
+  end
+
+  private record ReferenceScanContext
+    policy: ZonePolicy
+    table: ZoneSymbolTable
+    imports: List<ZoneImportEntry>
+    path: String
+    sourceText: String
+  end
+
+  private record ItemScanState
+    callerSymbol: String
+    callerNamespace: String
+    inTestBlock: Bool
+    calleeNodeIds: Set<Int>
+    lambdaNodeIds: Set<Int>
+    localNames: List<String>
+  end
+
+  private record ReferenceQuery
+    rawPath: String
+    isQualified: Bool
+    callerNamespace: String
+  end
+
+  private record NodeScanCursor
+    parser: FlatParser
+    state: ItemScanState
+    nodeId: Int
+  end
+
+  private function importVisibleInNamespace(importScope: String, callerNamespace: String) returns Bool effects [alloc]
+  do
+    if importScope == "" or importScope == callerNamespace
+      return true
+    end
+    return startsWith(callerNamespace, importScope + ".")
+  end
+
+  private function expandImportAlias(
+    normalizedPath: String,
+    callerNamespace: String,
+    imports: List<ZoneImportEntry>
+  ) returns String
+    effects [alloc]
+  do
+    for index in 0..listLength(imports)
+      let entry = listGet(imports, index)
+      if entry.alias == "" or not importVisibleInNamespace(entry.scope, callerNamespace)
+        continue
+      end
+      if normalizedPath == entry.alias
+        return entry.target
+      end
+      if startsWith(normalizedPath, entry.alias + ".")
+        let suffix = stringSlice(normalizedPath, stringLength(entry.alias), stringLength(normalizedPath))
+        return entry.target + suffix
+      end
+    end
+    return normalizedPath
+  end
+
+  private function hasExactZonePattern(policy: ZonePolicy, candidatePath: String) returns Bool
+  do
+    for zoneIndex in 0..listLength(policy.zones)
+      let zone = listGet(policy.zones, zoneIndex)
+      for patternIndex in 0..listLength(zone.matches)
+        let pattern = listGet(zone.matches, patternIndex)
+        if not pattern.isPrefix and pattern.canonicalPath == candidatePath
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function targetFromSymbol(symbol: ZoneDeclaredSymbol) returns ResolvedZoneTarget
+  do
+    return ResolvedZoneTarget(symbol.qualifiedName, symbol.ownerName, symbol.kind)
+  end
+
+  private function resolveQualifiedTarget(context: ReferenceScanContext, query: ReferenceQuery) returns Option<ResolvedZoneTarget>
+    effects [alloc]
+  do
+    let normalized = normalizeNamespaceKey(query.rawPath)
+    if normalized == ""
+      return None
+    end
+    let expanded = expandImportAlias(normalized, query.callerNamespace, context.imports)
+    match lookupDeclaredSymbol(context.table, expanded)
+      case Some(found)
+        return Some(targetFromSymbol(found))
+      case None
+    end
+    if query.callerNamespace != ""
+      match lookupDeclaredSymbol(context.table, query.callerNamespace + "." + expanded)
+        case Some(found)
+          return Some(targetFromSymbol(found))
+        case None
+      end
+    end
+    for index in 0..listLength(context.imports)
+      let entry = listGet(context.imports, index)
+      if entry.alias == "" and importVisibleInNamespace(entry.scope, query.callerNamespace)
+        match lookupDeclaredSymbol(context.table, entry.target + "." + expanded)
+          case Some(found)
+            return Some(targetFromSymbol(found))
+          case None
+        end
+      end
+    end
+    if isSome(resolveSymbolZone(context.policy, expanded))
+      return Some(ResolvedZoneTarget(expanded, "", ZoneSymbolUnknown))
+    end
+    return None
+  end
+
+  private function resolveUnqualifiedTarget(
+    context: ReferenceScanContext,
+    query: ReferenceQuery
+  ) returns Option<ResolvedZoneTarget>
+    effects [alloc]
+  do
+    let directName = joinDottedName(query.callerNamespace, query.rawPath)
+    match lookupDeclaredSymbol(context.table, directName)
+      case Some(found)
+        return Some(targetFromSymbol(found))
+      case None
+    end
+    for index in 0..listLength(context.imports)
+      let entry = listGet(context.imports, index)
+      if entry.alias != "" or not importVisibleInNamespace(entry.scope, query.callerNamespace)
+        continue
+      end
+      let candidate = entry.target + "." + query.rawPath
+      match lookupDeclaredSymbol(context.table, candidate)
+        case Some(found)
+          return Some(targetFromSymbol(found))
+        case None
+      end
+      if endsWith(entry.target, "." + query.rawPath)
+        match lookupDeclaredSymbol(context.table, entry.target)
+          case Some(found)
+            return Some(targetFromSymbol(found))
+          case None
+        end
+      end
+    end
+    for index in 0..listLength(context.imports)
+      let entry = listGet(context.imports, index)
+      if entry.alias == "" and importVisibleInNamespace(entry.scope, query.callerNamespace)
+        let candidate = entry.target + "." + query.rawPath
+        if hasExactZonePattern(context.policy, candidate)
+          return Some(ResolvedZoneTarget(candidate, "", ZoneSymbolUnknown))
+        end
+      end
+    end
+    return None
+  end
+
+  private function resolveTargetReference(context: ReferenceScanContext, query: ReferenceQuery) returns Option<ResolvedZoneTarget>
+    effects [alloc]
+  do
+    if query.rawPath == ""
+      return None
+    end
+    if query.isQualified
+      return resolveQualifiedTarget(context, query)
+    end
+    return resolveUnqualifiedTarget(context, query)
+  end
+
+  private function nodePathSpelling(parser: FlatParser, node: AstNode) returns String effects [alloc]
+  do
+    if hasFlag(node, flagQualified())
+      return pathSpelling(parser, rightOf(node))
+    end
+    return symbolText(parser.lexer.names, rightOf(node))
+  end
+
+  private function buildItemScanState(parser: FlatParser, item: ScopedItem, firstNodeId: Int) returns ItemScanState
+    effects [alloc]
+  do
+    let itemNode = nodeAt(parser.tree, item.node)
+    let itemTag = nodeTag(itemNode)
+    let callerNamespace = normalizeNamespaceKey(item.scope)
+    let inTestBlock = itemTag == tagTest()
+    let leafName = if inTestBlock
+      "<test>"
+    else if isSome(declarationSymbolKind(itemTag)) or itemTag == tagLaw()
+      symbolText(parser.lexer.names, leftOf(itemNode))
+    else
+      "<item>"
+    end
+    let callerSymbol = joinDottedName(callerNamespace, leafName)
+    var calleeNodeIds: Set<Int> = setNew()
+    var lambdaNodeIds: Set<Int> = setNew()
+    var localNames: List<String> = listNew()
+    for nodeId in firstNodeId..item.node + 1
+      let node = nodeAt(parser.tree, nodeId)
+      let tag = nodeTag(node)
+      if tag == tagCall()
+        let calleeId = leftOf(node)
+        if calleeId > 0
+          let _ = setInsert(edit calleeNodeIds, calleeId)
+        end
+      else if tag == tagLambda()
+        let lambdaStartOffset = nodeOffset(node)
+        for innerId in firstNodeId..nodeId
+          if nodeOffset(nodeAt(parser.tree, innerId)) >= lambdaStartOffset
+            let _ = setInsert(edit lambdaNodeIds, innerId)
+          end
+        end
+      else if tag == tagParameter() or tag == tagLet() or tag == tagVariable() or tag == tagFor()
+        let boundName = symbolText(parser.lexer.names, leftOf(node))
+        if boundName != "" and not listHas(localNames, boundName)
+          listPush(edit localNames, boundName)
+        end
+      else if tag == tagPatternBind()
+        let boundName = symbolText(parser.lexer.names, rightOf(node))
+        if boundName != "" and not listHas(localNames, boundName)
+          listPush(edit localNames, boundName)
+        end
+      else if tag == tagPatternField() and rightOf(node) == 0
+        let boundName = symbolText(parser.lexer.names, leftOf(node))
+        if boundName != "" and not listHas(localNames, boundName)
+          listPush(edit localNames, boundName)
+        end
+      end
+    end
+    return ItemScanState(callerSymbol, callerNamespace, inTestBlock, calleeNodeIds, lambdaNodeIds, localNames)
+  end
+
+  private function nonCallReferenceKind(kind: ZoneSymbolKind) returns Option<ZoneReferenceKind>
+  do
+    return match kind
+      case ZoneSymbolFunction
+        Some(ZoneReferenceFunctionValue)
+      case ZoneSymbolVariant
+        Some(ZoneReferenceConstruct)
+      case ZoneSymbolValue
+        Some(ZoneReferenceCall)
+      case ZoneSymbolUnknown
+        Some(ZoneReferenceFunctionValue)
+      else
+        None
+    end
+  end
+
+  private function recordResolvedNode(
+    context: ReferenceScanContext,
+    cursor: NodeScanCursor,
+    edit references: List<ZoneReferenceSite>
+  )
+    effects [alloc]
+  do
+    let node = nodeAt(cursor.parser.tree, cursor.nodeId)
+    let tag = nodeTag(node)
+    let lineNumber = lineNumberAtOffset(context.sourceText, nodeOffset(node))
+    if tag == tagCall()
+      let calleeId = leftOf(node)
+      if calleeId <= 0
+        return
+      end
+      let calleeNode = nodeAt(cursor.parser.tree, calleeId)
+      if nodeTag(calleeNode) != tagName()
+        return
+      end
+      let isQualified = hasFlag(calleeNode, flagQualified())
+      let rawPath = nodePathSpelling(cursor.parser, calleeNode)
+      if not isQualified and listHas(cursor.state.localNames, rawPath)
+        return
+      end
+      match resolveTargetReference(context, ReferenceQuery(rawPath, isQualified, cursor.state.callerNamespace))
+        case None
+        case Some(target)
+          let referenceKind = if target.kind == ZoneSymbolRecord or target.kind == ZoneSymbolVariant
+            ZoneReferenceConstruct
+          else if setContains(cursor.state.lambdaNodeIds, cursor.nodeId)
+            ZoneReferenceFunctionValue
+          else
+            ZoneReferenceCall
+          end
+          listPush(edit references, ZoneReferenceSite(cursor.state.callerSymbol, cursor.state.callerNamespace, cursor.state.inTestBlock, target.qualifiedName, target.ownerName, target.kind, referenceKind, context.path, lineNumber))
+      end
+      return
+    end
+    if tag == tagName() and not setContains(cursor.state.calleeNodeIds, cursor.nodeId)
+      let isQualified = hasFlag(node, flagQualified())
+      let rawPath = nodePathSpelling(cursor.parser, node)
+      if not isQualified and listHas(cursor.state.localNames, rawPath)
+        return
+      end
+      match resolveTargetReference(context, ReferenceQuery(rawPath, isQualified, cursor.state.callerNamespace))
+        case None
+        case Some(target)
+          match nonCallReferenceKind(target.kind)
+            case None
+            case Some(referenceKind)
+              listPush(edit references, ZoneReferenceSite(cursor.state.callerSymbol, cursor.state.callerNamespace, cursor.state.inTestBlock, target.qualifiedName, target.ownerName, target.kind, referenceKind, context.path, lineNumber))
+          end
+      end
+      return
+    end
+    if tag == tagTypeName() or tag == tagPatternRecord() or tag == tagPatternVariant()
+      let isQualified = hasFlag(node, flagQualified())
+      let rawPath = nodePathSpelling(cursor.parser, node)
+      match resolveTargetReference(context, ReferenceQuery(rawPath, isQualified, cursor.state.callerNamespace))
+        case None
+        case Some(target)
+          listPush(edit references, ZoneReferenceSite(cursor.state.callerSymbol, cursor.state.callerNamespace, cursor.state.inTestBlock, target.qualifiedName, target.ownerName, target.kind, ZoneReferenceType, context.path, lineNumber))
+      end
+    end
+  end
+
+  function collectUnitZoneReferences(
+    policy: ZonePolicy,
+    table: ZoneSymbolTable,
+    sourceUnit: SourceUnit
+  ) returns List<ZoneReferenceSite>
+    effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFile(edit parser, sourceUnit.text, 0 as UInt32)
+    let items = scopedItems(parser, syntax)
+    var imports: List<ZoneImportEntry> = listNew()
+    for itemIndex in 0..listLength(items)
+      let item = listGet(items, itemIndex)
+      let node = nodeAt(parser.tree, item.node)
+      if nodeTag(node) == tagUse()
+        let scope = normalizeNamespaceKey(item.scope)
+        let target = normalizeNamespaceKey(pathSpelling(parser, leftOf(node)))
+        let alias = symbolText(parser.lexer.names, rightOf(node))
+        listPush(edit imports, ZoneImportEntry(scope, target, alias))
+      end
+    end
+    let context = ReferenceScanContext(policy, table, imports, normalizedRelativePath(sourceUnit.path), sourceUnit.text)
+    var references: List<ZoneReferenceSite> = listNew()
+    var nextNodeId = syntax.firstNode
+    for itemIndex in 0..listLength(items)
+      let item = listGet(items, itemIndex)
+      let itemNode = nodeAt(parser.tree, item.node)
+      if nodeTag(itemNode) != tagUse()
+        let state = buildItemScanState(parser, item, nextNodeId)
+        for nodeId in nextNodeId..item.node + 1
+          recordResolvedNode(context, NodeScanCursor(parser, state, nodeId), edit references)
+        end
+      end
+      nextNodeId = item.node + 1
+    end
+    return references
+  end
+end

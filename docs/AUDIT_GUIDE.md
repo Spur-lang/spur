@@ -1,13 +1,13 @@
 # SPUR Audit & Architecture Review Guide
 
 > **Mandatory first read for auditing, QA, and architecture-review agents.**
-> Read this alongside [`docs/TENETS.md`](TENETS.md), [`docs/RUST_BRAIN.md`](RUST_BRAIN.md), and [`docs/spec/SEMANTICS.md`](spec/SEMANTICS.md) before filing any issue or proposing design changes.
+> Read this alongside [`docs/TENETS.md`](TENETS.md), [`docs/ZONES.md`](ZONES.md), [`docs/RUST_BRAIN.md`](RUST_BRAIN.md), [`docs/spec/SEMANTICS.md`](spec/SEMANTICS.md), and [`CLA.md`](../CLA.md) before filing any issue or proposing design changes.
 
 **Subsystem Architecture Models (1-Page Ground Truth):**
 
 | Subsystem | Model Doc | Core Invariants |
 | --- | --- | --- |
-| **Frontend** | [`frontend/CHECKING_MODEL.md`](../frontend/CHECKING_MODEL.md) | Namespace-graph resolution, flat parser, MVS/linearity, 9 effects (`alloc`, `io`, `fs`, `proc`, `log`, `net`, `hw`, `ffi`, `concurrent`), `Secret<T>` flow, GPU uniformity, `spur_runtime_*` provenance. |
+| **Frontend** | [`frontend/CHECKING_MODEL.md`](../frontend/CHECKING_MODEL.md) | Namespace-graph resolution, package-sealed `private` visibility, flat parser, MVS/linearity, 9 effects (`alloc`, `io`, `fs`, `proc`, `log`, `net`, `hw`, `ffi`, `concurrent`), `Secret<T>` flow, GPU uniformity, `spur_runtime_*` provenance. |
 | **IR & Ownership** | [`ir/OWNERSHIP_MODEL.md`](../ir/OWNERSHIP_MODEL.md) | One shared IR semantic truth vs. per-backend idiomatic lowering; optional uniqueness facts (no forced LLVM hooks). |
 | **Prover** | [`prove/VERIFICATION_MODEL.md`](../prove/VERIFICATION_MODEL.md) | Fail-closed FIR prep, typed refinement keys, `--solver auto\|tier0\|z3\|bitwuzla\|cross\|lean`, single-pass elision, `CertifiedRawTable`. |
 | **Backends** | [`backends/BACKENDS_MODEL.md`](../backends/BACKENDS_MODEL.md) | 6 backend families (LLVM, VM, WASM/WASI, C11, 4 GPU shaders, 3 formal extractors), `compileDeviceModule` + barrier-safe GPU traps, tiered `SecretScrub`, C11 `--fault=flag` (8 KiB). |
@@ -94,7 +94,18 @@ SPUR strictly separates **internal SPUR-to-SPUR module linkage** from **untruste
 
 ---
 
-## 6. Mandatory Audit Hygiene Checklist
+## 6. Architectural Boundary Enforcement (`package.spur` Zones, `UnsafeForbid` & 9-Bit Effects)
+
+SPUR enforces supply-chain and call-graph boundaries across three complementary static gates (full guide: [`docs/ZONES.md`](ZONES.md)):
+
+- **Package-sealed `private` visibility (`frontend/flat_check/`):** `private` declarations and `private` record fields are visible only within their namespace subtree **inside the owning package**; external packages cannot reopen a namespace to bypass `private`, and top-level `private` items outside any `namespace` are strictly file-local.
+- **Non-transitive `package.spur` zones (`pkg/zone_manifest.spur`, `shell/check_report.spur`, `spur lsp`):** `zone` / `subzone` / `entry` / `allow A -> B` edges are strictly non-transitive (same-zone calls pass; subzones inherit parent outgoing edges only to external zones, never across sibling subzones). Mark privileged choke points `sealed` to forbid capturing their functions into escaping `Fn` closures (inherited by descendant subzones), `opaque` to block unauthorized `TypeRef` mentions, `allow_tests false` for black-box tests, and `strict_zones` to fail on unmatched project namespaces.
+- **`UnsafeForbid` + `[unsafe_hashes]` + 9-bit `effects [...]`:** Dependencies default to zero `unsafe` (opt-in `allow_unsafe [...]` must be SHA-256 pinned in `spur.lock`), and `pkg/effect_sandbox.spur` enforces declared dependency capability ceilings against the exact 9-bit effect mask.
+- **Contributor governance:** All 6 `Spur-lang/*` repositories and `sace-dev/sace` share one unified [`CLA.md`](../CLA.md) (v1.0).
+
+---
+
+## 7. Mandatory Audit Hygiene Checklist
 
 Complete every check before filing a finding:
 

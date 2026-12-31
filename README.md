@@ -76,6 +76,7 @@ spur pkg vendor                       # materialize locked packages into ./vendo
 
 - **Zero `node_modules/` in your repo:** packages live in a global, read-only, SHA-256 content-addressed store (`~/.cache/spur/pkg/<sha256>/`).
 - **`UnsafeForbid` + `[unsafe_hashes]` by default:** every dependency defaults to zero `unsafe`. Namespaces listed in `allow_unsafe [...]` must be cryptographically pinned in `spur.lock` (`spur check --audit --write-lock`), failing closed on any drift.
+- **Architectural zones + package-sealed `private`:** enforce non-transitive `zone` / `subzone` / `entry` / `allow` boundaries (plus `sealed` closure-escape locks) in `package.spur`, paired with package-sealed `private` namespaces so external packages cannot reopen a namespace to access private internals — see **[`docs/ZONES.md`](./docs/ZONES.md)**.
 - **Reachability-gated native linking:** FFI archives declared via `native_lib` / `native_archive` (such as `libspur_sqlite_ffi.a`) and their link flags are linked **only** when an `extern` in that namespace is reachable in emitted MIR — zero bloat for unused archives.
 
 See **[`docs/PACKAGES.md`](./docs/PACKAGES.md)** for the full `package.spur`, `spur.lock`, cache, unsafe-audit, and native-linking reference.
@@ -156,7 +157,7 @@ spur test --native --stdlib=stdlib                            # core stdlib test
 
 ## Further Reading & Field Guides
 
-- **Packages & Lockfiles:** [`docs/PACKAGES.md`](./docs/PACKAGES.md) · [`docs/INSTALL.md`](./docs/INSTALL.md) · [`docs/STDLIB.md`](./docs/STDLIB.md)
+- **Packages, Zones & Lockfiles:** [`docs/PACKAGES.md`](./docs/PACKAGES.md) · [`docs/ZONES.md`](./docs/ZONES.md) · [`docs/INSTALL.md`](./docs/INSTALL.md) · [`docs/STDLIB.md`](./docs/STDLIB.md)
 - **Brand & Design System:** [`docs/BRAND.md`](./docs/BRAND.md) · [`docs/DESIGN_SYSTEM.md`](./docs/DESIGN_SYSTEM.md)
 - **Coming from Another Language:** [`RUST_BRAIN.md`](./docs/RUST_BRAIN.md) · [`C_BRAIN.md`](./docs/C_BRAIN.md) · [`GO_BRAIN.md`](./docs/GO_BRAIN.md) · [`PYTHON_BRAIN.md`](./docs/PYTHON_BRAIN.md) · [`TS_BRAIN.md`](./docs/TS_BRAIN.md) · [`THINKING_IN_SPUR.md`](./docs/THINKING_IN_SPUR.md)
 - **AI Agents & Spec:** [`llms.txt`](./llms.txt) · [`docs/SPUR_AI_SPEC.md`](./docs/SPUR_AI_SPEC.md) · [`docs/SPUR_STDLIB_INDEX.md`](./docs/SPUR_STDLIB_INDEX.md)
@@ -164,4 +165,4 @@ spur test --native --stdlib=stdlib                            # core stdlib test
 
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE) · Contributions across all 6 Spur-lang repositories are covered by the single [`CLA.md`](./CLA.md) (v1.0).
