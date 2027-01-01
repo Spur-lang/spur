@@ -40,17 +40,19 @@ namespace shell.native_entry
     return acceptsNativeFilesWithStdlib(paths, "", strictImports)
   end
 
-  function acceptsNativeFilesForCommand(command: ShellCommand, strictImports: Bool) returns Bool effects [alloc, ffi]
+  -- Returns `0` if checking found errors or could not run, `1` if clean without `guarantees`
+  -- clauses, or `2` if clean with at least one `guarantees` clause.
+  private function nativeParallelCheckStatus(command: ShellCommand, strictImports: Bool) returns Int effects [alloc, ffi]
   do
     let sourcePlan = planCommandSources(command, listNew())
     if sourcePlan.hasDuplicatePath or sourcePlan.hasOriginDelimiter
-      return false
+      return 0
     end
     let paths = sourcePlan.workspace.sourcePaths
     let origins = sourcePlan.workspace.sourceOrigins
     let batch = nativeBeginCheck(listLength(paths))
     if batch == 0
-      return false
+      return 0
     end
     for index in 0..listLength(paths)
       let path = listGet(paths, index)
@@ -59,22 +61,13 @@ namespace shell.native_entry
       nativeQueuePath(batch, asStrSlice(path), index as UInt32)
       nativeQueueLogicalPath(batch, asStrSlice(tagged))
     end
-    if nativeParallelCheck(batch, strictImports) != 1
-      return false
-    end
-    for index in 0..listLength(paths)
-      let path = listGet(paths, index)
-      if listGet(origins, index) == OriginUser
-        let handle = nativeReadFile(asStrSlice(path))
-        if handle != 0
-          let text = nativeText(handle)
-          if util::text::containsText(text, "spur_runtime_") and util::text::containsText(text, "extern")
-            return false
-          end
-        end
-      end
-    end
-    return true
+    return nativeParallelCheck(batch, strictImports)
+  end
+
+  function acceptsNativeFilesForCommand(command: ShellCommand, strictImports: Bool) returns Bool effects [alloc, ffi]
+  do
+    let status = nativeParallelCheckStatus(command, strictImports)
+    return status == 1 or status == 2
   end
 
   function acceptsNativeFilesWithStdlib(paths: List<String>, stdlibRoot: String, strictImports: Bool) returns Bool
@@ -140,9 +133,16 @@ namespace shell.native_entry
   end
 
   -- With a cache directory, files that were accepted before are not checked again. `hints` gets the
-  -- hints for accepted files, encoded as in `native_hints`.
-  function nativeCachedCheck(command: ShellCommand, edit hints: String) returns Int effects [alloc, ffi, io]
+  -- hints for accepted files, encoded as in `native_hints`. `checksGuarantees` becomes `false` only
+  -- when `nativeParallelCheck` verified zero AST `guarantees` clauses across the whole program.
+  private function nativeCachedCheckWithGuarantees(
+    command: ShellCommand,
+    edit hints: String,
+    edit checksGuarantees: Bool
+  ) returns Int
+    effects [alloc, ffi, io]
   do
+    checksGuarantees = true
     let snapshot = if command.cacheDirectory != ""
       openSnapshot(command)
     else
@@ -164,19 +164,22 @@ namespace shell.native_entry
         end
       case None
     end
-    let isAccepted = if bodyChecked == 2
-      false
+    let parallelStatus = if bodyChecked == 2
+      0
     else
-      acceptsNativeFilesForCommand(command, command.strictImports)
+      nativeParallelCheckStatus(command, command.strictImports)
     end
-    if isAccepted
+    if parallelStatus == 1 or parallelStatus == 2
+      checksGuarantees = parallelStatus != 1
       hints = nativeText(nativeTakeHints())
-      match snapshot
-        case Some(known)
-          var accepted = known
-          accepted.hints = hints
-          publishSnapshot(accepted, command)
-        case None
+      if parallelStatus == 1
+        match snapshot
+          case Some(known)
+            var accepted = known
+            accepted.hints = hints
+            publishSnapshot(accepted, command)
+          case None
+        end
       end
       return 0
     end
@@ -191,6 +194,12 @@ namespace shell.native_entry
         end
         return 0
     end
+  end
+
+  function nativeCachedCheck(command: ShellCommand, edit hints: String) returns Int effects [alloc, ffi, io]
+  do
+    var checksGuarantees = true
+    return nativeCachedCheckWithGuarantees(command, edit hints, edit checksGuarantees)
   end
 
   private function nativeCheckGuarantees(command: ShellCommand) returns Int effects [alloc, ffi]
@@ -252,10 +261,11 @@ namespace shell.native_entry
       return nativeDiscardedCheck(command)
     end
     var hints = ""
-    if nativeCachedCheck(command, edit hints) != 0
+    var checksGuarantees = true
+    if nativeCachedCheckWithGuarantees(command, edit hints, edit checksGuarantees) != 0
       return 1
     end
-    if nativeCheckGuarantees(command) != 0
+    if checksGuarantees and nativeCheckGuarantees(command) != 0
       return 1
     end
     if command.showsAudit or command.writesLock
@@ -346,6 +356,7 @@ namespace shell.native_entry
   end
 
   -- The index for all workers, or an empty list if there may be errors.
+  -- A second entry signals that at least one function declares a `guarantees` clause.
   function nativeFinishJoin(edit state: List<ProgramJoin>) returns List<FlatIndex> effects [alloc]
   do
     var shared: List<FlatIndex> = listNew()
@@ -353,6 +364,9 @@ namespace shell.native_entry
     let index = finishJoin(edit join)
     if listLength(index.reports.keys) == 0 and hasCleanGraph(index)
       listPush(edit shared, index)
+      if indexHasGuarantees(index)
+        listPush(edit shared, index)
+      end
     end
     listPush(edit state, join)
     return shared
