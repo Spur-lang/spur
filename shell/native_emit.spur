@@ -21,6 +21,8 @@ namespace shell.native_entry
 
   use frontend::flat_check::program
 
+  use frontend::flat_check::table
+
   use ir::flat_lower
 
   use ir::lower_request
@@ -60,6 +62,47 @@ namespace shell.native_entry
   record EmitResult
     routines: List<LlvmRoutine>
     wrapper: String
+  end
+
+  private function finishEmitLower(edit program: CheckedFlatProgram, edit shared: EmitProgram) returns Int effects [alloc, ffi]
+  do
+    var entries: List<String> = listNew()
+    if shared.options.entryName != ""
+      listPush(edit entries, shared.options.entryName)
+    end
+    let verifyMode = parseVerifyMode(environmentText("SPUR_VERIFY_MIR"), VerifyStandard)
+    let targetCapabilities = capabilitiesForTriple(TargetLlvm, shared.options.triple)
+    let request = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take request)
+    if listLength(lowered.errors) > 0
+      return -1
+    end
+    if verifyMode != VerifyDisabled and not ir::verify::verifyNativeDeclarations(lowered.module)
+      return -1
+    end
+    let elidedResult = if shared.options.elideProved
+      let elideRequest = ReleaseElisionRequest(entries, targetCapabilities, lowered.module)
+      shell::symbol_parallel::elideReleaseModuleVerified(edit program, take elideRequest)
+    else
+      ElidedReleaseResult(lowered.module, ir::verify_raw::emptyCertifiedRawTable())
+    end
+    let module = elidedResult.module
+    writeEmittedExternsSidecar(module.externs)
+    var builder = freshBuilder()
+    builder.module.triple = shared.options.triple
+    builder.module.pointerBits = pointerBits(shared.options.triple)
+    let layouts = setLayouts(edit builder, module)
+    if listLength(builder.errors) > 0
+      return -1
+    end
+    let functions = flattenMirFunctions(module.functions)
+    builder.module.orderedFunctions = functions
+    ir::mir_util::indexName(edit builder.module.choiceStorage, "$cached_layouts", own(layouts))
+    ir::mir_util::indexName(edit builder.module.choiceStorage, "$verify_mode", own(verifyModeText(verifyMode)))
+    indexCertifiedRawTable(edit builder.module.choiceStorage, elidedResult.certificates)
+    shared.module = own(module)
+    shared.lookup = own(builder.module)
+    return listLength(functions)
   end
 
   function nativeEmitLower(edit session: List<HeaderRun>, edit shared: EmitProgram) returns Int effects [alloc, ffi]
@@ -103,57 +146,61 @@ namespace shell.native_entry
         found
     end
     var program = CheckedFlatProgram(index, bodies, listNew())
-    var entries: List<String> = listNew()
-    if shared.options.entryName != ""
-      listPush(edit entries, shared.options.entryName)
-    end
-    let verifyMode = parseVerifyMode(environmentText("SPUR_VERIFY_MIR"), VerifyStandard)
-    let targetCapabilities = capabilitiesForTriple(TargetLlvm, shared.options.triple)
-    let request = LowerRequest(listClone(entries), targetCapabilities, ExecutableMir)
-    let lowered = lowerFlatCheckedProgram(edit program, take request)
-    if listLength(lowered.errors) > 0
-      return -1
-    end
-    if verifyMode != VerifyDisabled and not ir::verify::verifyNativeDeclarations(lowered.module)
-      return -1
-    end
-    let elidedResult = if shared.options.elideProved
-      let elideRequest = ReleaseElisionRequest(entries, targetCapabilities, lowered.module)
-      shell::symbol_parallel::elideReleaseModuleVerified(edit program, take elideRequest)
-    else
-      ElidedReleaseResult(lowered.module, ir::verify_raw::emptyCertifiedRawTable())
-    end
-    let module = elidedResult.module
-    writeEmittedExternsSidecar(module.externs)
-    var builder = freshBuilder()
-    builder.module.triple = shared.options.triple
-    builder.module.pointerBits = pointerBits(shared.options.triple)
-    let layouts = setLayouts(edit builder, module)
-    if listLength(builder.errors) > 0
-      return -1
-    end
-    ir::mir_util::indexName(edit builder.module.choiceStorage, "$cached_layouts", own(layouts))
-    ir::mir_util::indexName(edit builder.module.choiceStorage, "$verify_mode", own(verifyModeText(verifyMode)))
-    indexCertifiedRawTable(edit builder.module.choiceStorage, elidedResult.certificates)
-    shared.module = own(module)
-    shared.lookup = own(builder.module)
-    return countFunctions(module.functions)
+    return finishEmitLower(edit program, edit shared)
   end
 
-  private function countFunctions(functions: MirSeq<MirFunction>) returns Int effects [alloc]
+  function nativeEmitBodyWorker(shared: List<FlatIndex>, workerSlot: Int, workerCount: Int) returns List<WorkerBodyResult>
+    effects [alloc]
   do
-    var cursor = functions
-    var count = 0
-    while true
-      match cursor
-        case MirNil
-          break
-        case MirCons(_, tail)
-          cursor = unbox(tail)
-          count = count + 1
-      end
+    var results: List<WorkerBodyResult> = listNew()
+    if listLength(shared) > 0
+      listPush(edit results, runBodyWorker(listGet(shared, 0), workerSlot, workerCount))
     end
-    return count
+    return results
+  end
+
+  function nativeEmitLowerChecked(
+    shared: List<FlatIndex>,
+    workerRuns: List<List<WorkerBodyResult>>,
+    edit program: EmitProgram
+  ) returns Int
+    effects [alloc, ffi]
+  do
+    if listLength(shared) == 0
+      return -1
+    end
+    var index = listGet(shared, 0)
+    let initialRows = listLength(index.types.rows)
+    let initialNames = listLength(index.types.names.rows)
+    let initialPaths = listLength(index.types.paths.rows)
+    var ordered: List<Option<WorkerBodyResult>> = listNew()
+    var needsSerial = false
+    for slot in 0..listLength(workerRuns)
+      let bucket = listGet(workerRuns, slot)
+      if listLength(bucket) == 0
+        return -1
+      end
+      let item = listGet(bucket, 0)
+      if item.hasErrors
+        return -1
+      end
+      if listLength(item.types.names.rows) != initialNames or listLength(item.types.paths.rows) != initialPaths
+        needsSerial = true
+      end
+      listPush(edit ordered, Some(item))
+    end
+    let bodies = if needsSerial
+      match serialCheckBodies(edit index)
+        case None
+          return -1
+        case Some(found)
+          found
+      end
+    else
+      mergeBodyResults(edit index, ordered, initialRows)
+    end
+    var checked = CheckedFlatProgram(index, bodies, listNew())
+    return finishEmitLower(edit checked, edit program)
   end
 
   private record RoutineRunContext
@@ -180,6 +227,21 @@ namespace shell.native_entry
   do
     result = EmitResult(listNew(), "")
     let context = buildRoutineRunContext(shared)
+    let functions = context.lookup.orderedFunctions
+    let total = listLength(functions)
+    if total > 0
+      let finish = if run.first + run.count < total
+        run.first + run.count
+      else
+        total
+      end
+      for position in run.first..finish
+        if not emitRoutine(context, listGet(functions, position), edit result)
+          return false
+        end
+      end
+      return true
+    end
     var cursor = unbox(shared.module).functions
     var position = 0
     while position < run.first + run.count

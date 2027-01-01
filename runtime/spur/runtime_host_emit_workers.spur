@@ -9,6 +9,8 @@ namespace runtime.spur.runtime_host_emit_workers
 
   use runtime::spur::runtime_host_check_flat
 
+  use runtime::spur::runtime_host_check_runs
+
   -- Pure-SPUR replacement for `spur_emit_workers.inc` and `spur_emit_pool.inc`.
 
   extern function malloc(size: UInt64) returns UInt64 effects [ffi]
@@ -35,12 +37,30 @@ namespace runtime.spur.runtime_host_emit_workers
 
   extern function spur_host_runtime_list_get(handle: Int64, index: Int64) returns Int64 effects [ffi]
 
+  extern function spur_host_runtime_list_new() returns Int64 effects [ffi]
+
+  extern function spur_host_runtime_list_push(handle: Int64, value: Int64) returns Int64 effects [ffi]
+
   extern function spur_host_runtime_own_data(handle: Int64) returns Int64 effects [ffi]
 
   extern function spur_host_runtime_has_arith_error() returns Int64 effects [ffi]
 
   extern function spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitLower(
     sessionSlot: UInt64,
+    programAddress: UInt64
+  ) returns Int64
+    effects [ffi]
+
+  extern function spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitBodyWorker(
+    shared: Int64,
+    workerSlot: Int64,
+    workerCount: Int64
+  ) returns Int64
+    effects [ffi]
+
+  extern function spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitLowerChecked(
+    shared: Int64,
+    workerRuns: Int64,
     programAddress: UInt64
   ) returns Int64
     effects [ffi]
@@ -282,6 +302,96 @@ namespace runtime.spur.runtime_host_emit_workers
     end
   end
 
+  private function emitBodyTask(paths: UInt64, index: UInt64) effects [ffi, hw]
+  do
+    if unsafe do
+      atomicLoad<UInt64>(wrappingAdd(paths, 104 as UInt64), Relaxed) != 0 as UInt64
+    end
+      return
+    end
+    let shared = unsafe do
+      ptrRead<Int64>(wrappingAdd(paths, 24 as UInt64))
+    end
+    let workers = unsafe do
+      ptrRead<UInt64>(wrappingAdd(paths, 72 as UInt64))
+    end
+    let result = spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitBodyWorker(shared, index as Int64, workers as Int64)
+    let runs = unsafe do
+      ptrRead<UInt64>(wrappingAdd(paths, 40 as UInt64))
+    end
+    unsafe do
+      ptrWrite(wrappingAdd(runs, wrappingMul(index, 8 as UInt64)), result)
+    end
+  end
+
+  private function lowerEmitSerial(paths: UInt64, batch: UInt64) returns Int64 effects [ffi, hw]
+  do
+    let session = hostParseFiles(paths)
+    if session == 0 as Int64
+      return -1 as Int64
+    end
+    let sessionSlot = calloc(1 as UInt64, 8 as UInt64)
+    if sessionSlot == 0 as UInt64
+      return -1 as Int64
+    end
+    unsafe do
+      ptrWrite(sessionSlot, session)
+    end
+    let count = spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitLower(sessionSlot, wrappingAdd(batch, 8 as UInt64))
+    let loweredSession = unsafe do
+      ptrRead<Int64>(sessionSlot)
+    end
+    hostTextDrop(loweredSession)
+    free(sessionSlot)
+    return count
+  end
+
+  private function lowerEmitParallel(paths: UInt64, batch: UInt64) returns Int64 effects [ffi, hw]
+  do
+    let finished = hostBuildFlatIndex(paths)
+    if finished == 0 as Int64
+      hostReleaseIndexBuffers(paths)
+      return -1 as Int64
+    end
+    let workers = unsafe do
+      ptrRead<UInt64>(wrappingAdd(paths, 72 as UInt64))
+    end
+    -- @sace-calls emitBodyTask
+    let bodyCallback = unsafe do
+      functionAddress(emitBodyTask)
+    end
+    let bodySucceeded = hostRunPhase(paths, HostPhaseSpec(bodyCallback, workers, true, true, true))
+    let bodyFailed = unsafe do
+      atomicLoad<UInt64>(wrappingAdd(paths, 104 as UInt64), Relaxed)
+    end
+    if not bodySucceeded or bodyFailed != 0 as UInt64
+      hostReleaseIndexBuffers(paths)
+      return -1 as Int64
+    end
+    let runs = unsafe do
+      ptrRead<UInt64>(wrappingAdd(paths, 40 as UInt64))
+    end
+    let workerRuns = spur_host_runtime_list_new()
+    var slot: UInt64 = 0 as UInt64
+    var packed = workerRuns != 0 as Int64
+    while slot < workers and packed
+      let item = unsafe do
+        ptrRead<Int64>(wrappingAdd(runs, wrappingMul(slot, 8 as UInt64)))
+      end
+      if spur_host_runtime_list_push(workerRuns, item) == 0 as Int64
+        packed = false
+      end
+      slot = wrappingAdd(slot, 1 as UInt64)
+    end
+    let count = if packed
+      spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitLowerChecked(finished, workerRuns, wrappingAdd(batch, 8 as UInt64))
+    else
+      -1 as Int64
+    end
+    hostReleaseIndexBuffers(paths)
+    return count
+  end
+
   function hostEmitProgram(batch: UInt64) returns Bool effects [ffi, hw]
   do
     let paths = unsafe do
@@ -293,28 +403,24 @@ namespace runtime.spur.runtime_host_emit_workers
       return false
     end
     hostKeepSlabsOnHeap()
-    let session = hostParseFiles(paths)
-    if session == 0 as Int64
-      return false
+    let workers = unsafe do
+      ptrRead<UInt64>(wrappingAdd(paths, 72 as UInt64))
     end
-    let sessionSlot = calloc(1 as UInt64, 8 as UInt64)
-    if sessionSlot == 0 as UInt64
-      return false
+    let fileCount = unsafe do
+      ptrRead<UInt64>(wrappingAdd(paths, 64 as UInt64))
     end
-    unsafe do
-      ptrWrite(sessionSlot, session)
+    let count = if workers > 1 as UInt64 and fileCount >= 16 as UInt64
+      lowerEmitParallel(paths, batch)
+    else
+      lowerEmitSerial(paths, batch)
     end
-    let count = spur_fn_shell_3a_3anative_5fentry_3a_3anativeEmitLower(sessionSlot, wrappingAdd(batch, 8 as UInt64))
-    let loweredSession = unsafe do
-      ptrRead<Int64>(sessionSlot)
-    end
-    hostTextDrop(loweredSession)
-    free(sessionSlot)
     if count < 0 as Int64 or spur_host_runtime_has_arith_error() != 0 as Int64
+      hostClosePool(paths)
       return false
     end
     let items = calloc(wrappingAdd(count as UInt64, 1 as UInt64), 64 as UInt64)
     if items == 0 as UInt64
+      hostClosePool(paths)
       return false
     end
     unsafe do
