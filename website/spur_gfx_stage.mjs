@@ -33,7 +33,20 @@ const PALETTE = {
   teal: [0.2784, 0.4980, 0.5686],        // #477F91
 };
 
-const MODE_NAMES = { astrolabe: 0, orbital: 0, spur: 0, lattice: 1, proof: 1, wireframe: 2, cad: 2 };
+const MODE_NAMES = {
+  studio: 0,
+  macro: 0,
+  tourbillon: 0,
+  astrolabe: 0,
+  orbital: 0,
+  spur: 0,
+  cutaway: 1,
+  sapphire: 1,
+  lattice: 1,
+  proof: 1,
+  wireframe: 2,
+  cad: 2,
+};
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -41,6 +54,17 @@ function clamp(v, lo, hi) {
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+// Analytical critically-damped harmonic spring integrator (unconditionally stable,
+// zero overshoot, tangible physical inertia and continuous velocity).
+function stepCriticallyDampedSpring(pos, vel, target, omega, dt) {
+  const delta = pos - target;
+  const exp = Math.exp(-omega * dt);
+  const coeff = vel + omega * delta;
+  const nextPos = target + (delta + coeff * dt) * exp;
+  const nextVel = (vel - omega * coeff * dt) * exp;
+  return [nextPos, nextVel];
 }
 
 function parseJsonSafe(raw) {
@@ -73,7 +97,7 @@ function readStageProps(source, el) {
   const direct = source?.props && typeof source.props === "object" ? source.props : null;
   const merged = { ...(fromEl || {}), ...(fromChunk || {}), ...(fromValue || {}), ...(direct || {}) };
   if (source && typeof source === "object") {
-    for (const k of ["visualMode", "mode", "theme", "heroFocus", "gpuFocus", "shaderBase", "forceBackend"]) {
+    for (const k of ["visualMode", "mode", "theme", "heroFocus", "quality", "shaderBase", "forceBackend", "preserveDrawingBuffer"]) {
       if (source[k] !== undefined && merged[k] === undefined) merged[k] = source[k];
     }
   }
@@ -99,13 +123,25 @@ function detectGlslUniformBlock(glslSource) {
   return m ? m[1] : DEFAULT_GLSL_BLOCK_NAME;
 }
 
-function resolveShaderUrl(base, filename) {
-  if (base instanceof URL) return new URL(filename, base).href;
-  if (typeof base === "string" && base.length > 0) {
+function resolveShaderUrl(base, filename, buildVersion = "") {
+  let href;
+  if (base instanceof URL) {
+    href = new URL(filename, base).href;
+  } else if (typeof base === "string" && base.length > 0) {
     const normalized = base.endsWith("/") ? base : `${base}/`;
-    return `${normalized}${filename}`;
+    href = `${normalized}${filename}`;
+  } else {
+    href = new URL(`./shaders/${filename}`, import.meta.url).href;
   }
-  return new URL(`./shaders/${filename}`, import.meta.url).href;
+  const v = typeof buildVersion === "string" && buildVersion.length > 0
+    ? buildVersion
+    : (typeof globalThis.window !== "undefined" && globalThis.window.__SPUR_BUILD_V
+      ? String(globalThis.window.__SPUR_BUILD_V)
+      : "");
+  if (v && !href.includes("?v=") && !href.includes("&v=")) {
+    href += (href.includes("?") ? "&v=" : "?v=") + encodeURIComponent(v);
+  }
+  return href;
 }
 
 async function fetchShaderText(fetchFn, url) {
@@ -308,12 +344,12 @@ function packFrameUniforms(out, st) {
   out[4] = st.scrollProgress;
   out[5] = st.pointerX;
   out[6] = st.pointerY;
-  out[7] = st.scrollVelocity;
+  out[7] = clamp(st.scrollVelocity, -4, 4);
 
-  // modeCtrl: (visualMode, heroFocus, gpuFocus, reducedMotion)
+  // modeCtrl: (visualMode, heroFocus, quality [0=1x fast/mobile, 1=2x RGSS desktop], reducedMotion)
   out[8] = st.visualMode;
   out[9] = st.heroFocus;
-  out[10] = st.gpuFocus;
+  out[10] = st.quality;
   out[11] = st.reducedMotion ? 1 : 0;
 
   // bgColor
@@ -364,6 +400,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
   let props = readStageProps(ctx, el);
   const shaderBase = ctx.shaderBase ?? props.shaderBase ?? null;
+  const buildVersion = ctx.buildVersion ?? props.buildVersion ?? (win?.__SPUR_BUILD_V ? String(win.__SPUR_BUILD_V) : "");
 
   const initialTheme = readDocumentTheme(doc, props.theme);
   const initialMode = parseModeValue(props.visualMode ?? props.mode, 0);
@@ -379,17 +416,21 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     loadReveal: 1,
     themeMix: initialTheme === "light" ? 1 : 0,
     targetThemeMix: initialTheme === "light" ? 1 : 0,
+    themeVel: 0,
     scrollProgress: 0,
     targetScroll: 0,
     scrollVelocity: 0,
     pointerX: 0,
     pointerY: 0,
+    pointerVelX: 0,
+    pointerVelY: 0,
     targetPointerX: 0,
     targetPointerY: 0,
     visualMode: initialMode,
     targetVisualMode: initialMode,
+    modeVel: 0,
     heroFocus: clamp(Number(props.heroFocus ?? 0) || 0, 0, 1),
-    gpuFocus: clamp(Number(props.gpuFocus ?? 0) || 0, 0, 1),
+    quality: 0,
     reducedMotion: Boolean(motionQuery?.matches),
   };
 
@@ -401,6 +442,14 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   let paused = Boolean(doc?.hidden);
   let renderedFrames = 0;
   let canvasRevealed = false;
+
+  function computeAdaptiveQuality() {
+    if (props.quality !== undefined && Number.isFinite(Number(props.quality))) {
+      return clamp(Number(props.quality), 0, 1);
+    }
+    const vw = Number(win?.innerWidth ?? 1280) || 1280;
+    return renderer?.backend === "webgpu" && vw >= 900 ? 1.0 : 0.0;
+  }
 
   function createCanvasElement() {
     const c = doc.createElement("canvas");
@@ -438,6 +487,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     st.height = pixH;
     st.dpr = dpr;
     st.aspect = pixW / pixH;
+    st.quality = computeAdaptiveQuality();
     return changed;
   }
 
@@ -476,7 +526,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       const probed = await probeWebGpuAsync(nav);
       if (probed && !disposed) {
         try {
-          const wgslSrc = await fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_frag.wgsl"));
+          const wgslSrc = await fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_frag.wgsl", buildVersion));
           if (disposed) { probed.device.destroy?.(); return null; }
           const gpuRenderer = await createWebGpuRenderer(canvas, probed, wgslSrc, uniforms, onError);
           if (gpuRenderer) return gpuRenderer;
@@ -496,8 +546,8 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     }
 
     const [vertSrc, fragSrc] = await Promise.all([
-      fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_vert.glsl")),
-      fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_frag.glsl")),
+      fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_vert.glsl", buildVersion)),
+      fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_frag.glsl", buildVersion)),
     ]);
     if (disposed) return null;
     const glRenderer = createWebGl2Renderer(canvas, vertSrc, fragSrc, uniforms, props.preserveDrawingBuffer);
@@ -512,6 +562,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     st.targetScroll = readScrollProgress();
     if (st.reducedMotion) {
       st.scrollProgress = st.targetScroll;
+      st.scrollVelocity = 0;
       renderFrameNow();
     }
   };
@@ -551,8 +602,15 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     if (st.reducedMotion) {
       st.loadReveal = 1;
       st.themeMix = st.targetThemeMix;
+      st.themeVel = 0;
       st.visualMode = st.targetVisualMode;
+      st.modeVel = 0;
       st.scrollProgress = st.targetScroll;
+      st.scrollVelocity = 0;
+      st.pointerX = st.targetPointerX;
+      st.pointerY = st.targetPointerY;
+      st.pointerVelX = 0;
+      st.pointerVelY = 0;
       if (rafId) { cancelRafFn(rafId); rafId = 0; }
       renderFrameNow();
     } else if (!paused && !disposed && !rafId) {
@@ -578,6 +636,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       st.targetThemeMix = t === "light" ? 1 : 0;
       if (st.reducedMotion) {
         st.themeMix = st.targetThemeMix;
+        st.themeVel = 0;
         renderFrameNow();
       }
     });
@@ -597,28 +656,63 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     rafId = 0;
     if (disposed || paused || st.reducedMotion) return;
     const now = nowFn();
-    const dt = clamp((now - lastMs) / 1000, 0, 0.08);
+    const dt = clamp((now - lastMs) / 1000, 0, 0.06);
     lastMs = now;
 
     st.time += dt;
     st.loadReveal = 1;
 
-    const prevScroll = st.scrollProgress;
-    const scrollFollow = 1 - Math.exp(-dt * 12);
-    st.scrollProgress = lerp(st.scrollProgress, st.targetScroll, scrollFollow);
-    const instVel = dt > 0.0001 ? (st.scrollProgress - prevScroll) / dt : 0;
-    st.scrollVelocity = lerp(st.scrollVelocity, clamp(instVel, -4, 4), 1 - Math.exp(-dt * 8));
+    // Silky critically-damped spring physics giving the titanium Tourbillon luxury hardware weight.
+    [st.scrollProgress, st.scrollVelocity] = stepCriticallyDampedSpring(
+      st.scrollProgress,
+      st.scrollVelocity,
+      st.targetScroll,
+      7.4,
+      dt,
+    );
+    if (Math.abs(st.scrollProgress - st.targetScroll) < 0.0001 && Math.abs(st.scrollVelocity) < 0.0005) {
+      st.scrollProgress = st.targetScroll;
+      st.scrollVelocity = 0;
+    }
 
-    const ptrFollow = 1 - Math.exp(-dt * 7);
-    st.pointerX = lerp(st.pointerX, st.targetPointerX, ptrFollow);
-    st.pointerY = lerp(st.pointerY, st.targetPointerY, ptrFollow);
+    [st.pointerX, st.pointerVelX] = stepCriticallyDampedSpring(
+      st.pointerX,
+      st.pointerVelX,
+      st.targetPointerX,
+      5.2,
+      dt,
+    );
+    [st.pointerY, st.pointerVelY] = stepCriticallyDampedSpring(
+      st.pointerY,
+      st.pointerVelY,
+      st.targetPointerY,
+      5.2,
+      dt,
+    );
 
-    const smoothFollow = 1 - Math.exp(-dt * 9);
-    st.themeMix = lerp(st.themeMix, st.targetThemeMix, smoothFollow);
-    if (Math.abs(st.themeMix - st.targetThemeMix) < 0.001) st.themeMix = st.targetThemeMix;
+    [st.themeMix, st.themeVel] = stepCriticallyDampedSpring(
+      st.themeMix,
+      st.themeVel,
+      st.targetThemeMix,
+      8.5,
+      dt,
+    );
+    if (Math.abs(st.themeMix - st.targetThemeMix) < 0.0005 && Math.abs(st.themeVel) < 0.001) {
+      st.themeMix = st.targetThemeMix;
+      st.themeVel = 0;
+    }
 
-    st.visualMode = lerp(st.visualMode, st.targetVisualMode, smoothFollow);
-    if (Math.abs(st.visualMode - st.targetVisualMode) < 0.001) st.visualMode = st.targetVisualMode;
+    [st.visualMode, st.modeVel] = stepCriticallyDampedSpring(
+      st.visualMode,
+      st.modeVel,
+      st.targetVisualMode,
+      9.0,
+      dt,
+    );
+    if (Math.abs(st.visualMode - st.targetVisualMode) < 0.0005 && Math.abs(st.modeVel) < 0.001) {
+      st.visualMode = st.targetVisualMode;
+      st.modeVel = 0;
+    }
 
     try {
       renderFrameNow();
@@ -636,12 +730,14 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       st.targetVisualMode = parseModeValue(next.visualMode ?? next.mode, st.targetVisualMode);
     }
     if (next.heroFocus !== undefined) st.heroFocus = clamp(Number(next.heroFocus) || 0, 0, 1);
-    if (next.gpuFocus !== undefined) st.gpuFocus = clamp(Number(next.gpuFocus) || 0, 0, 1);
+    if (next.quality !== undefined) st.quality = computeAdaptiveQuality();
     const nextTheme = readDocumentTheme(doc, props.theme);
     st.targetThemeMix = nextTheme === "light" ? 1 : 0;
     if (st.reducedMotion) {
       st.visualMode = st.targetVisualMode;
+      st.modeVel = 0;
       st.themeMix = st.targetThemeMix;
+      st.themeVel = 0;
       renderFrameNow();
     }
   }
@@ -675,6 +771,8 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     return { update() {}, unmount() {}, backend: "" };
   }
 
+  st.quality = computeAdaptiveQuality();
+
   // Publish live backend telemetry for UI badges.
   if (doc?.documentElement?.dataset) {
     doc.documentElement.dataset.spurGfxBackend = renderer.backend;
@@ -688,6 +786,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     canvas,
     visualMode: st.targetVisualMode,
     theme: st.targetThemeMix >= 0.5 ? "light" : "dark",
+    quality: st.quality,
   };
   if (typeof globalThis.CustomEvent === "function") {
     el?.dispatchEvent?.(new CustomEvent("spur-gfx-ready", { bubbles: true, detail }));

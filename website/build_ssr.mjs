@@ -3,6 +3,7 @@
 // Runs in Node 22+ with zero external dependencies.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,6 +12,7 @@ const websiteDir = path.resolve(process.env.SITE_DIR || path.dirname(new URL(imp
 const distDir = path.resolve(process.env.DIST_DIR || path.join(websiteDir, "dist"));
 const spurUiDir = path.resolve(process.env.SPUR_UI_DIR || path.resolve(websiteDir, "..", "..", "spur-ui"));
 const wasmPath = path.resolve(process.env.WASM_PATH || path.join(distDir, "app.wasm"));
+const shadersDir = process.env.SHADERS_DIR ? path.resolve(process.env.SHADERS_DIR) : "";
 const loaderPath = `${wasmPath}.mjs`;
 
 const runtimeDir = path.join(spurUiDir, "packages", "spur-ui-web");
@@ -147,12 +149,49 @@ const siteShellCss = [
   "</style>",
 ].join("");
 
+// Compute deterministic 10-char SHA-256 build hash across all versioned frontend/WASM/shader assets.
+function computeBuildVersion() {
+  const hash = crypto.createHash("sha256");
+  const candidates = [
+    ["app.wasm", wasmPath],
+    ["app.wasm.mjs", loaderPath],
+    ["site_boot.mjs", path.join(websiteDir, "site_boot.mjs")],
+    ["spur_gfx_stage.mjs", path.join(websiteDir, "spur_gfx_stage.mjs")],
+    ["spur-ui-web/apollo.css", path.join(runtimeDir, "apollo.css")],
+    ["spur-ui-web/apollo_theme.css", path.join(runtimeDir, "apollo_theme.css")],
+    ["spur-ui-web/app.mjs", path.join(runtimeDir, "app.mjs")],
+  ];
+  if (shadersDir && fs.existsSync(path.join(shadersDir, "spur_backdrop_frag.wgsl"))) {
+    candidates.push(
+      ["shaders/spur_backdrop_frag.wgsl", path.join(shadersDir, "spur_backdrop_frag.wgsl")],
+      ["shaders/spur_backdrop_frag.glsl", path.join(shadersDir, "spur_backdrop_frag.glsl")],
+      ["shaders/spur_backdrop_vert.glsl", path.join(shadersDir, "spur_backdrop_vert.glsl")],
+    );
+  } else {
+    candidates.push(
+      ["shaders/spur_backdrop_frag.spur", path.join(websiteDir, "shaders", "spur_backdrop_frag.spur")],
+      ["shaders/spur_backdrop_vert.spur", path.join(websiteDir, "shaders", "spur_backdrop_vert.spur")],
+    );
+  }
+  for (const [label, filePath] of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    hash.update(label);
+    hash.update("\0");
+    hash.update(fs.readFileSync(filePath));
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 10);
+}
+
+const BUILD_V = computeBuildVersion();
+
 const headHtml = [
+  `<script>window.__SPUR_BUILD_V="${BUILD_V}";</script>`,
   prePaintScript,
   siteShellCss,
-  '<link rel="preload" href="./shaders/spur_backdrop_frag.wgsl" as="fetch" crossorigin>',
-  '<link rel="modulepreload" href="./site_boot.mjs">',
-  '<link rel="modulepreload" href="./spur_gfx_stage.mjs">',
+  `<link rel="preload" href="./shaders/spur_backdrop_frag.wgsl?v=${BUILD_V}" as="fetch" crossorigin>`,
+  `<link rel="modulepreload" href="./site_boot.mjs?v=${BUILD_V}">`,
+  `<link rel="modulepreload" href="./spur_gfx_stage.mjs?v=${BUILD_V}">`,
 ].join("\n");
 
 const assets = [
@@ -167,10 +206,10 @@ const assets = [
 
 stageWebDist({
   outDir: distDir,
-  title: rootSsr.title || "Spur — C speed. Safer than Rust.",
+  title: rootSsr.title || "Spur: C speed. Safer than Rust.",
   base: "/",
   description:
-    "Bare-metal native binaries and GPU shaders with zero garbage collector and zero lifetime gymnastics. Built-in math proofs catch bugs before your code ever runs — checking 347K lines in 0.85s.",
+    "Bare-metal native binaries and GPU shaders with zero garbage collector and zero lifetime gymnastics. Built-in math proofs catch bugs before your code ever runs, checking 347K lines in 0.85s.",
   favicon: "assets/favicon.svg",
   wasmPath,
   loaderPath,
@@ -184,9 +223,9 @@ stageWebDist({
   appEntries: ["website::app::spurAppInit", "website::app::spurAppEvent"],
 });
 
-// 4. Inject #spur-gfx-root before #app and replace default inline boot <script> with single ./site_boot.mjs module.
+// 4. Inject #spur-gfx-root before #app, cache-bust runtime links, and replace default inline boot <script> with single ./site_boot.mjs?v=BUILD_V module.
 const inlineBootRe = /<script type="module">\s*import \{ mountSpurApp \} from "\.\/spur-ui-web\/[^"]+";[\s\S]*?<\/script>/;
-const singleBootTag = '<script type="module" src="./site_boot.mjs"></script>';
+const singleBootTag = `<script type="module" src="./site_boot.mjs?v=${BUILD_V}"></script>`;
 const appDivRe = /<div id="app"(?=[\s>])/;
 const gfxRootTag = '<div id="spur-gfx-root" aria-hidden="true"></div>\n';
 
@@ -195,11 +234,18 @@ for (const htmlFile of ["index.html", "404.html"]) {
   const before = fs.readFileSync(filePath, "utf8");
   assert.ok(inlineBootRe.test(before), `Expected default inline boot script in ${htmlFile}`);
   assert.ok(appDivRe.test(before), `Expected <div id="app"> in ${htmlFile}`);
-  const withGfxRoot = before.replace(appDivRe, `${gfxRootTag}<div id="app"`);
+  const withVersionedLinks = before
+    .replace('href="./spur-ui-web/apollo.css"', `href="./spur-ui-web/apollo.css?v=${BUILD_V}"`)
+    .replace('href="./spur-ui-web/app.mjs"', `href="./spur-ui-web/app.mjs?v=${BUILD_V}"`)
+    .replace('href="./app.wasm.mjs"', `href="./app.wasm.mjs?v=${BUILD_V}"`);
+  const withGfxRoot = withVersionedLinks.replace(appDivRe, `${gfxRootTag}<div id="app"`);
   const after = withGfxRoot.replace(inlineBootRe, singleBootTag);
   assert.ok(!after.includes("mountSpurApp({"), `Inline mountSpurApp still present in ${htmlFile}`);
+  assert.ok(!after.includes("—"), `Unexpected em dash in ${htmlFile}`);
+  assert.ok(after.includes(`<script>window.__SPUR_BUILD_V="${BUILD_V}";</script>`), `Missing __SPUR_BUILD_V in ${htmlFile}`);
+  assert.ok(after.includes(`href="./spur-ui-web/apollo.css?v=${BUILD_V}"`), `Missing cache-busted apollo.css in ${htmlFile}`);
   assert.ok(after.includes('<div id="spur-gfx-root" aria-hidden="true"></div>\n<div id="app"'), `Missing #spur-gfx-root before #app in ${htmlFile}`);
-  assert.ok(after.includes('href="./shaders/spur_backdrop_frag.wgsl"'), `Missing WGSL preload link in ${htmlFile}`);
+  assert.ok(after.includes(`href="./shaders/spur_backdrop_frag.wgsl?v=${BUILD_V}"`), `Missing cache-busted WGSL preload link in ${htmlFile}`);
   const bootCount = after.split(singleBootTag).length - 1;
   assert.equal(bootCount, 1, `Expected exactly 1 site_boot.mjs tag in ${htmlFile}, got ${bootCount}`);
   fs.writeFileSync(filePath, after, "utf8");
@@ -211,6 +257,6 @@ assert.ok(themeCss.includes("--spur-code-accent"), "Apollo 5-color syntax CSS mi
 assert.ok(themeCss.includes("--spur-code-teal"), "Apollo 5-color syntax CSS missing --spur-code-teal");
 
 console.log(
-  `    SSR + RC audit OK: spur_live_blocks() === ${lifecycle.liveBlocks}n (${lifecycle.transitionsRun} transitions), ` +
+  `    SSR + RC audit OK: buildV=${BUILD_V}, spur_live_blocks() === ${lifecycle.liveBlocks}n (${lifecycle.transitionsRun} transitions), ` +
     `ssrHtml=${rootSsr.html.length} chars, ssrCss=${rootSsr.css.length} chars`,
 );

@@ -1,0 +1,279 @@
+namespace docgen.render_guide
+  use util::text
+
+  use docgen::extract
+
+  use docgen::render_sig
+
+  -- Display-name formatting, functional module grouping, and the built-in
+  -- `#language` Syntax & Keywords guide for generated Spur API docs.
+  private record KeywordGroupSpec
+    title: String
+    wordsCsv: String
+    note: String
+  end
+
+  private record TourCardSpec
+    stepLabel: String
+    title: String
+    summary: String
+    snippet: String
+  end
+
+  function displayModuleName(name: String) returns String effects [alloc]
+  do
+    if startsWith(name, "stdlib.") and stringLength(name) > 7
+      return stringSlice(name, 7, stringLength(name))
+    end
+    return name
+  end
+
+  function moduleImportStatement(name: String) returns String effects [alloc]
+  do
+    let parts = splitText(name, ".")
+    return "use " + joinText(parts, "::")
+  end
+
+  function moduleGroupKey(name: String) returns String effects [alloc]
+  do
+    let shortName = displayModuleName(name)
+    if shortName == "text" or shortName == "utf8" or shortName == "regex" or shortName == "json" or shortName == "url"
+      return "text"
+    end
+    if shortName == "bytes" or shortName == "encoding" or shortName == "hash" or shortName == "uuid"
+      return "binary"
+    end
+    if shortName == "math" or shortName == "math.linalg" or shortName == "rand"
+      return "math"
+    end
+    if shortName == "args" or shortName == "path" or shortName == "platform.dynlib"
+      return "system"
+    end
+    return "other"
+  end
+
+  function moduleGroupTitle(groupKey: String, hasStdlibGroups: Bool) returns String
+  do
+    if groupKey == "text"
+      return "Text & Parsing"
+    end
+    if groupKey == "binary"
+      return "Binary & Data"
+    end
+    if groupKey == "math"
+      return "Math & Random"
+    end
+    if groupKey == "system"
+      return "CLI & System"
+    end
+    if hasStdlibGroups
+      return "Other"
+    end
+    return "Modules"
+  end
+
+  function moduleGroupRank(name: String) returns Int effects [alloc]
+  do
+    let shortName = displayModuleName(name)
+    if shortName == "text"
+      return 10
+    else if shortName == "utf8"
+      return 11
+    else if shortName == "regex"
+      return 12
+    else if shortName == "json"
+      return 13
+    else if shortName == "url"
+      return 14
+    else if shortName == "bytes"
+      return 20
+    else if shortName == "encoding"
+      return 21
+    else if shortName == "hash"
+      return 22
+    else if shortName == "uuid"
+      return 23
+    else if shortName == "math"
+      return 30
+    else if shortName == "math.linalg"
+      return 31
+    else if shortName == "rand"
+      return 32
+    else if shortName == "args"
+      return 40
+    else if shortName == "path"
+      return 41
+    else if shortName == "platform.dynlib"
+      return 42
+    end
+    return 100
+  end
+
+  function orderedGroupKeys() returns List<String> effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    listPush(edit keys, "text")
+    listPush(edit keys, "binary")
+    listPush(edit keys, "math")
+    listPush(edit keys, "system")
+    listPush(edit keys, "other")
+    return keys
+  end
+
+  function collectGroupIndices(modules: List<DocModule>, targetGroup: String) returns List<Int> effects [alloc]
+  do
+    var indices: List<Int> = listNew()
+    for moduleIndex in 0..listLength(modules)
+      let module = listGet(modules, moduleIndex)
+      if moduleGroupKey(module.name) == targetGroup
+        listPush(edit indices, moduleIndex)
+      end
+    end
+    let count = listLength(indices)
+    for outer in 1..count
+      let keyIndex = listGet(indices, outer)
+      let keyRank = moduleGroupRank(listGet(modules, keyIndex).name)
+      var cursor = outer
+      while cursor > 0
+        let prevIndex = listGet(indices, cursor - 1)
+        let prevRank = moduleGroupRank(listGet(modules, prevIndex).name)
+        if prevRank <= keyRank
+          break
+        end
+        listSet(edit indices, cursor, prevIndex)
+        cursor = cursor - 1
+      end
+      listSet(edit indices, cursor, keyIndex)
+    end
+    return indices
+  end
+
+  function renderModuleCard(module: DocModule, moduleId: String) returns String effects [alloc]
+  do
+    var fnCount = 0
+    var recCount = 0
+    var choiceCount = 0
+    var otherCount = 0
+    let total = listLength(module.items)
+    for index in 0..total
+      let item = listGet(module.items, index)
+      if item.kind == DocFunction or item.kind == DocGpuStage
+        fnCount = fnCount + 1
+      else if item.kind == DocRecord
+        recCount = recCount + 1
+      else if item.kind == DocChoice
+        choiceCount = choiceCount + 1
+      else
+        otherCount = otherCount + 1
+      end
+    end
+    let typeTotal = recCount + choiceCount + otherCount
+    var chips: List<String> = listNew()
+    if fnCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(fnCount) + " fn</span>")
+    end
+    if recCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(recCount) + " rec</span>")
+    end
+    if choiceCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(choiceCount) + " choice</span>")
+    end
+    if otherCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(otherCount) + " other</span>")
+    end
+    let descMarkup = if module.summary != ""
+      renderFirstParagraphHtml(module.summary)
+    else
+      ""
+    end
+    let symbolWord = if total == 1
+      " symbol"
+    else
+      " symbols"
+    end
+    let displayName = displayModuleName(module.name)
+    return "<a class=\"mod-card\" href=\"#" + escapeHtml(module.name) + "\" data-mod-nav=\"" + moduleId + "\" data-fn=\"" + integerText(fnCount) + "\" data-types=\"" + integerText(typeTotal) + "\"><div class=\"mod-card-head\"><span class=\"mod-card-name\">" + escapeHtml(displayName) + "</span><span class=\"mod-card-count\">" + integerText(total) + symbolWord + "</span></div>" + descMarkup + "<div class=\"mod-card-chips\">" + joinText(chips, "") + "</div></a>"
+  end
+
+  function reservedKeywordCount() returns Int
+  do
+    return 35
+  end
+
+  function renderLanguageHeroCard() returns String effects [alloc]
+  do
+    let kwTotal = integerText(reservedKeywordCount())
+    return "<a class=\"guide-hero-card\" href=\"#language\" data-mod-nav=\"language\">" + "<div class=\"guide-hero-body\">" + "<div class=\"guide-hero-eyebrow\"><span class=\"pill pill-fn\">Language Guide</span><span class=\"guide-hero-kw\">" + kwTotal + " reserved keywords</span></div>" + "<h2 class=\"guide-hero-title\">Learn Spur in 5 Minutes: Only " + kwTotal + " Keywords</h2>" + "<p class=\"guide-hero-desc\">Clean <code>do ... end</code> blocks, explicit <code>read</code> / <code>edit</code> / <code>take</code> ownership, compile-time contracts, and native GPU shaders. Zero semicolons and zero lifetime annotations.</p>" + "</div>" + "<span class=\"guide-hero-cta\">Syntax &amp; Keywords &rarr;</span>" + "</a>"
+  end
+
+  private function renderKeywordChips(words: List<String>, chipClass: String) returns String effects [alloc]
+  do
+    var items: List<String> = listNew()
+    for index in 0..listLength(words)
+      let word = listGet(words, index)
+      listPush(edit items, "<code class=\"" + chipClass + "\"><span class=\"tok-kw\">" + escapeHtml(word) + "</span></code>")
+    end
+    return joinText(items, "")
+  end
+
+  private function renderKeywordGroupCard(spec: KeywordGroupSpec) returns String effects [alloc]
+  do
+    let words = splitText(spec.wordsCsv, " ")
+    let countText = integerText(listLength(words))
+    let noteMarkup = if spec.note != ""
+      "<p class=\"kw-note\">" + spec.note + "</p>"
+    else
+      ""
+    end
+    return "<div class=\"kw-group\"><div class=\"kw-group-head\"><span class=\"kw-group-title\">" + escapeHtml(spec.title) + "</span><span class=\"group-count\">" + countText + "</span></div><div class=\"kw-chips\">" + renderKeywordChips(words, "kw-chip") + "</div>" + noteMarkup + "</div>"
+  end
+
+  private function renderVerificationAndGpuCard() returns String effects [alloc]
+  do
+    let reservedWords = splitText("requires ensures old", " ")
+    let contextualWords = splitText("gpu gpu_layout compute vertex fragment invariant decreases", " ")
+    return "<div class=\"kw-group\"><div class=\"kw-group-head\"><span class=\"kw-group-title\">Verification &amp; GPU</span><span class=\"group-count\">3 + contextual</span></div><div class=\"kw-chips\">" + renderKeywordChips(reservedWords, "kw-chip") + renderKeywordChips(contextualWords, "kw-chip kw-chip-ctx") + "</div><p class=\"kw-note\"><code>requires</code>, <code>ensures</code>, and <code>old</code> are reserved; GPU &amp; proof modifiers (dashed) are contextual.</p></div>"
+  end
+
+  private function renderTourCard(spec: TourCardSpec) returns String effects [alloc]
+  do
+    return "<article class=\"tour-card\">" + "<div class=\"tour-card-head\">" + "<div class=\"tour-title-wrap\"><span class=\"tour-num\">" + escapeHtml(spec.stepLabel) + "</span><h4 class=\"tour-title\">" + spec.title + "</h4></div>" + "<button class=\"icon-btn copy-code-btn\" type=\"button\" data-copy=\"" + escapeHtml(spec.snippet) + "\" title=\"Copy example\" aria-label=\"Copy example\">Copy</button>" + "</div>" + "<p class=\"tour-desc\">" + spec.summary + "</p>" + "<pre class=\"sig guide-code\"><code>" + highlightSpurCode(spec.snippet) + "</code></pre>" + "</article>"
+  end
+
+  private function renderSyntaxTourGrid() returns String effects [alloc]
+  do
+    let snippetBlocks = "-- Line comments use `--`; blocks end with `end`\n" + "function greet(name: String, excited: Bool) returns String effects [alloc]\n" + "do\n" + "  let suffix = if excited\n" + "    \"!\"\n" + "  else\n" + "    \".\"\n" + "  end\n" + "  return \"Hello, \" + name + suffix\n" + "end"
+    let snippetOwnership = "-- Parameter modes appear at both signature and call site\n" + "must record Lease\n" + "  slot: Int\n" + "end\n\n" + "function bump(edit count: Int, read step: Int)\n" + "do\n" + "  count = count + step\n" + "end\n\n" + "function release(take lease: Lease) returns Int\n" + "do\n" + "  let Lease(slot) = take lease\n" + "  return slot\n" + "end"
+    let snippetContracts = "-- Checked statically by Spur's built-in verification tiers\n" + "function clampPercent(value: Int) returns Int\n" + "  requires value >= 0\n" + "  ensures result >= 0 and result <= 100\n" + "do\n" + "  if value > 100\n" + "    return 100\n" + "  end\n" + "  return value\n" + "end"
+    let snippetGpu = "-- Shared CPU/GPU layout types with zero FFI glue\n" + "gpu_layout record ShadeUniform\n" + "  tint: Vec4f\n" + "  exposure: Float32\n" + "end\n\n" + "gpu fragment function shadeSurface(uniforms: Uniform<ShadeUniform>) returns Vec4f\n" + "do\n" + "  let config = uniformRead(uniforms)\n" + "  return config.tint * config.exposure\n" + "end"
+    let snippetEffects = "-- Pure by default; side effects are checked in signatures\n" + "record Point\n" + "  x: Int\n" + "  y: Int\n" + "end\n\n" + "choice LoadState\n" + "  Ready(point: Point)\n" + "  Failed(reason: String)\n" + "end\n\n" + "function report(state: LoadState) effects [alloc, io]\n" + "do\n" + "  match state\n" + "    case Ready(point)\n" + "      printText(\"ok: \" + integerText(point.x))\n" + "    case Failed(reason)\n" + "      printText(\"err: \" + reason)\n" + "  end\n" + "end"
+    var cards: List<String> = listNew()
+    listPush(edit cards, renderTourCard(TourCardSpec("01", "Clean <code>do ... end</code> blocks (zero semicolons, zero lifetime annotations)", "No braces, no semicolons, and no <code>'a</code> lifetime syntax. Expressions like <code>if</code> and <code>match</code> return values directly.", snippetBlocks)))
+    listPush(edit cards, renderTourCard(TourCardSpec("02", "Explicit ownership without borrow-checker fights", "Three modes replace borrow-checker puzzles: <code>read</code> (default immutable), <code>edit</code> (exclusive in-place mutation), and <code>take</code> (linear move for <code>must</code> records).", snippetOwnership)))
+    listPush(edit cards, renderTourCard(TourCardSpec("03", "Built-in compile-time contracts", "Preconditions (<code>requires</code>) and postconditions (<code>ensures</code>) live directly on functions and are discharged at compile time.", snippetContracts)))
+    listPush(edit cards, renderTourCard(TourCardSpec("04", "Native GPU shaders in the exact same language", "Mark shared structs with <code>gpu_layout record</code> and write <code>gpu compute</code>, <code>gpu vertex</code>, or <code>gpu fragment</code> stages right next to host code.", snippetGpu)))
+    listPush(edit cards, renderTourCard(TourCardSpec("05", "Declared effects &amp; algebraic data types", "Functions are pure unless they declare <code>effects [alloc, io, ...]</code>. Model domain states exhaustively with <code>record</code> and <code>choice</code>.", snippetEffects)))
+    return "<div class=\"tour-grid\">\n" + joinText(cards, "\n") + "\n</div>"
+  end
+
+  function renderLanguageGuideSection() returns String effects [alloc]
+  do
+    let kwTotal = integerText(reservedKeywordCount())
+    var kwCards: List<String> = listNew()
+    listPush(edit kwCards, renderKeywordGroupCard(KeywordGroupSpec("Structure", "function returns record choice unit extern do end let", "Declarations, immutable bindings, and <code>do ... end</code> blocks.")))
+    listPush(edit kwCards, renderKeywordGroupCard(KeywordGroupSpec("Control Flow", "if else match case while for break continue return try", "Exhaustive pattern matching, loops, and <code>try</code> propagation for <code>Result</code>.")))
+    listPush(edit kwCards, renderKeywordGroupCard(KeywordGroupSpec("Ownership & Effects", "read edit take must effects none mut", "<code>mut</code> is reserved only to reject <code>let mut</code>; mutable bindings use contextual <code>var</code>.")))
+    listPush(edit kwCards, renderVerificationAndGpuCard())
+    listPush(edit kwCards, renderKeywordGroupCard(KeywordGroupSpec("Literals & Logic", "true false and or not as", "Word boolean operators (no <code>&amp;&amp;</code>, <code>||</code>, or <code>!</code>) and explicit <code>as</code> casts.")))
+    var lines: List<String> = listNew()
+    listPush(edit lines, "<section class=\"doc-module doc-guide\" id=\"language\" data-module=\"language\" hidden>")
+    listPush(edit lines, "<div class=\"module-nav-top\"><div class=\"module-breadcrumb\"><button class=\"back-btn\" type=\"button\" data-action=\"all-modules\">&larr; All Modules</button><span class=\"crumb-sep\">/</span><span class=\"crumb-current\">Syntax &amp; Keywords</span></div></div>")
+    listPush(edit lines, "<div class=\"module-head\"><h2><a class=\"heading-anchor\" href=\"#language\">Syntax &amp; Keywords</a></h2><span class=\"pill pill-fn\">" + kwTotal + " reserved keywords</span></div>")
+    listPush(edit lines, "<div class=\"module-summary\"><p class=\"doc-prose\">Spur&rsquo;s entire lexer reserves only <strong>" + kwTotal + " keywords</strong>. Comments start with <code class=\"inline-code\">--</code>, statements end on newlines, and contextual words like <code class=\"inline-code\">namespace</code>, <code class=\"inline-code\">use</code>, <code class=\"inline-code\">var</code>, <code class=\"inline-code\">const</code>, <code class=\"inline-code\">type</code>, and <code class=\"inline-code\">gpu</code> stay available where unambiguous.</p></div>")
+    listPush(edit lines, "<div class=\"kind-group\"><h3 class=\"group-title\">Complete Reserved Keyword Table<span class=\"group-count\">" + kwTotal + "</span></h3><div class=\"kw-grid\">\n" + joinText(kwCards, "\n") + "\n</div></div>")
+    listPush(edit lines, "<div class=\"kind-group\"><h3 class=\"group-title\">5-Minute Syntax Tour<span class=\"group-count\">5</span></h3>\n" + renderSyntaxTourGrid() + "\n</div>")
+    listPush(edit lines, "<div class=\"guide-footer-cta\"><button class=\"back-btn\" type=\"button\" data-action=\"all-modules\">Browse Standard Library Modules &rarr;</button></div>")
+    listPush(edit lines, "</section>")
+    return joinText(lines, "\n")
+  end
+end

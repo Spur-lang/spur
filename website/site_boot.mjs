@@ -2,9 +2,8 @@
 // Boots the persistent #spur-gfx-root 3D GPU stage IMMEDIATELY in parallel with app.wasm,
 // and wires the spur-ui "spur-gfx-stage" island as a lightweight zero-DOM controller bridge.
 
-import { mountSpurApp } from "./spur-ui-web/app.mjs";
-import { instantiateSpur } from "./app.wasm.mjs";
-import { mountSpurGfxStage } from "./spur_gfx_stage.mjs";
+const BUILD_V = typeof window !== "undefined" && window.__SPUR_BUILD_V ? String(window.__SPUR_BUILD_V) : "";
+const V = BUILD_V ? "?v=" + encodeURIComponent(BUILD_V) : "";
 
 const THEME_META_COLOR = Object.freeze({ dark: "#171b20", light: "#f8f7f4" });
 const BACKEND_DISPLAY = Object.freeze({ webgpu: "WebGPU", webgl2: "WebGL2" });
@@ -65,9 +64,13 @@ let bgStage = null;
 let pendingStageNode = null;
 
 if (gfxRoot) {
-  mountSpurGfxStage(gfxRoot, {
-    chunk: JSON.stringify({ theme: initialTheme, mode: 0 }),
-  })
+  import("./spur_gfx_stage.mjs" + V)
+    .then(({ mountSpurGfxStage }) =>
+      mountSpurGfxStage(gfxRoot, {
+        chunk: JSON.stringify({ theme: initialTheme, mode: 0 }),
+        buildVersion: BUILD_V,
+      }),
+    )
     .then((stage) => {
       bgStage = stage;
       if (pendingStageNode !== null) {
@@ -129,8 +132,13 @@ async function boot() {
   if (!root) throw new Error("spur-lang.org: missing #app mount root");
   initBackendBadgeSync(root);
 
-  const wasmUrl = new URL("./app.wasm", document.baseURI).href;
-  const resp = await fetch(wasmUrl, { credentials: "same-origin" });
+  const wasmRel = "./app.wasm" + V;
+  const wasmUrl = new URL(wasmRel, document.baseURI).href;
+  const [{ mountSpurApp }, { instantiateSpur }, resp] = await Promise.all([
+    import("./spur-ui-web/app.mjs" + V),
+    import("./app.wasm.mjs" + V),
+    fetch(wasmUrl, { credentials: "same-origin" }),
+  ]);
   if (!resp.ok) {
     throw new Error(`spur-lang.org: failed to fetch app.wasm (HTTP ${resp.status})`);
   }
@@ -140,7 +148,8 @@ async function boot() {
   await mountSpurApp({
     root,
     spur: loaded,
-    manifestUrl: new URL("./web-manifest.json", document.baseURI).href,
+    wasmUrl: wasmRel,
+    manifestUrl: new URL("./web-manifest.json" + V, document.baseURI).href,
     islands: {
       "spur-gfx-stage": mountGfxStageBridge,
     },

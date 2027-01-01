@@ -130,22 +130,24 @@ if [[ "${SPUR_SKIP_WASM_OPT:-0}" != "1" ]] && command -v wasm-opt >/dev/null 2>&
   fi
 fi
 
-# 3. Stage SPA bundle + Zero-FOUC SSR + RC=0 verification + single site_boot.mjs wiring
+# 3. Emit live WGSL & GLSL ES 300 shaders directly from pure Spur shader sources before SSR hashing
+mkdir -p "$BUILD_TMP/shaders"
+"$SPUR3_BIN" emit wgsl --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$BUILD_TMP/shaders/spur_backdrop_frag.wgsl"
+"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$BUILD_TMP/shaders/spur_backdrop_frag.glsl"
+"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_vert.spur" -o "$BUILD_TMP/shaders/spur_backdrop_vert.glsl"
+echo "    emitted shaders: wgsl=$(file_bytes "$BUILD_TMP/shaders/spur_backdrop_frag.wgsl") B, glsl_frag=$(file_bytes "$BUILD_TMP/shaders/spur_backdrop_frag.glsl") B, glsl_vert=$(file_bytes "$BUILD_TMP/shaders/spur_backdrop_vert.glsl") B"
+
+# 4. Stage SPA bundle + Zero-FOUC SSR + RC=0 verification + atomic build-hash wiring
 rm -rf "$DIST_DIR"
-SITE_DIR="$SITE_DIR" DIST_DIR="$DIST_DIR" SPUR_UI_DIR="$SPUR_UI_ROOT" WASM_PATH="$BUILD_TMP/app.wasm" \
+SITE_DIR="$SITE_DIR" DIST_DIR="$DIST_DIR" SPUR_UI_DIR="$SPUR_UI_ROOT" WASM_PATH="$BUILD_TMP/app.wasm" SHADERS_DIR="$BUILD_TMP/shaders" \
   node "$SITE_DIR/build_ssr.mjs"
 
-# Copy generated TypeScript declarations alongside app.wasm.mjs if present
+# Copy emitted shaders and generated TypeScript declarations alongside app.wasm.mjs
+mkdir -p "$DIST_DIR/shaders" "$DIST_DIR/docs"
+cp "$BUILD_TMP/shaders/"* "$DIST_DIR/shaders/"
 if [[ -f "$BUILD_TMP/app.wasm.d.mts" ]]; then
   cp "$BUILD_TMP/app.wasm.d.mts" "$DIST_DIR/app.wasm.d.mts"
 fi
-
-# 4. Emit live WGSL & GLSL ES 300 shaders directly from pure Spur shader sources
-mkdir -p "$DIST_DIR/shaders" "$DIST_DIR/docs"
-"$SPUR3_BIN" emit wgsl --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$DIST_DIR/shaders/spur_backdrop_frag.wgsl"
-"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$DIST_DIR/shaders/spur_backdrop_frag.glsl"
-"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_vert.spur" -o "$DIST_DIR/shaders/spur_backdrop_vert.glsl"
-echo "    emitted shaders: wgsl=$(file_bytes "$DIST_DIR/shaders/spur_backdrop_frag.wgsl") B, glsl_frag=$(file_bytes "$DIST_DIR/shaders/spur_backdrop_frag.glsl") B, glsl_vert=$(file_bytes "$DIST_DIR/shaders/spur_backdrop_vert.glsl") B"
 
 # 5. Generate API docs with `spur doc` across pure-Spur stdlib modules
 doc_sources=()
@@ -211,7 +213,7 @@ theme_toggle_js = (
 out = [
     "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
     "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-    f"<title>{html.escape(title)} — Spur Docs</title>",
+    f"<title>{html.escape(title)} | Spur Docs</title>",
     "<link rel='icon' href='../assets/favicon.svg' type='image/svg+xml'>",
     theme_init,
     "<link rel='stylesheet' href='../tokens.css'><link rel='stylesheet' href='../styles.css'>",
