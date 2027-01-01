@@ -26,6 +26,41 @@ namespace docgen.contracts
     return stringSlice(text, index, total)
   end
 
+  private function trimOuterSpaces(text: String) returns String effects [alloc]
+  do
+    let total = stringLength(text)
+    var start = 0
+    while start < total and (byteAt(text, start) == 32 or byteAt(text, start) == 9 or byteAt(text, start) == 13)
+      start = start + 1
+    end
+    var finish = total
+    while finish > start and (byteAt(text, finish - 1) == 32 or byteAt(text, finish - 1) == 9 or byteAt(text, finish - 1) == 13)
+      finish = finish - 1
+    end
+    return stringSlice(text, start, finish)
+  end
+
+  private function joinTrimmedCommentLines(lines: List<String>) returns String effects [alloc]
+  do
+    let count = listLength(lines)
+    var first = 0
+    while first < count and listGet(lines, first) == ""
+      first = first + 1
+    end
+    var last = count
+    while last > first and listGet(lines, last - 1) == ""
+      last = last - 1
+    end
+    if first >= last
+      return ""
+    end
+    var cleaned: List<String> = listNew()
+    for index in first..last
+      listPush(edit cleaned, listGet(lines, index))
+    end
+    return joinText(cleaned, "\n")
+  end
+
   function extractLeadingDocComment(source: String, offset: Int) returns String effects [alloc]
   do
     var reversedLines: List<String> = listNew()
@@ -38,7 +73,7 @@ namespace docgen.contracts
       let previousStart = lineStartOffset(source, previousEnd)
       let trimmed = trimLeadingSpaces(stringSlice(source, previousStart, previousEnd))
       if startsWith(trimmed, "--")
-        listPush(edit reversedLines, trimLeadingSpaces(stringSlice(trimmed, 2, stringLength(trimmed))))
+        listPush(edit reversedLines, trimOuterSpaces(stringSlice(trimmed, 2, stringLength(trimmed))))
         cursor = previousStart
       else
         break
@@ -54,7 +89,110 @@ namespace docgen.contracts
       listPush(edit ordered, listGet(reversedLines, index))
       index = index - 1
     end
-    return joinText(ordered, "\n")
+    return joinTrimmedCommentLines(ordered)
+  end
+
+  private function nextLineEnd(source: String, startOffset: Int) returns Int
+  do
+    let total = stringLength(source)
+    var cursor = startOffset
+    while cursor < total and byteAt(source, cursor) != 10
+      cursor = cursor + 1
+    end
+    return cursor
+  end
+
+  private function extractPostNamespaceComment(source: String, afterNamespaceOffset: Int) returns String effects [alloc]
+  do
+    let total = stringLength(source)
+    var cursor = afterNamespaceOffset
+    while cursor < total
+      let endOffset = nextLineEnd(source, cursor)
+      let trimmed = trimOuterSpaces(stringSlice(source, cursor, endOffset))
+      let nextCursor = if endOffset < total
+        endOffset + 1
+      else
+        total
+      end
+      if trimmed == "" or startsWith(trimmed, "use ") or startsWith(trimmed, "use\t")
+        cursor = nextCursor
+      else if startsWith(trimmed, "--")
+        var collected: List<String> = listNew()
+        var scan = cursor
+        while scan < total
+          let lineEnd = nextLineEnd(source, scan)
+          let lineTrimmed = trimOuterSpaces(stringSlice(source, scan, lineEnd))
+          let afterLine = if lineEnd < total
+            lineEnd + 1
+          else
+            total
+          end
+          if startsWith(lineTrimmed, "--")
+            listPush(edit collected, trimOuterSpaces(stringSlice(lineTrimmed, 2, stringLength(lineTrimmed))))
+            scan = afterLine
+          else if lineTrimmed == ""
+            return joinTrimmedCommentLines(collected)
+          else
+            return ""
+          end
+        end
+        return joinTrimmedCommentLines(collected)
+      else
+        return ""
+      end
+    end
+    return ""
+  end
+
+  function extractModuleDocComment(source: String) returns String effects [alloc]
+  do
+    let total = stringLength(source)
+    var cursor = 0
+    while cursor < total
+      let endOffset = nextLineEnd(source, cursor)
+      let trimmed = trimOuterSpaces(stringSlice(source, cursor, endOffset))
+      let nextCursor = if endOffset < total
+        endOffset + 1
+      else
+        total
+      end
+      if startsWith(trimmed, "namespace ") or startsWith(trimmed, "namespace\t")
+        let leading = extractLeadingDocComment(source, cursor)
+        if leading != ""
+          return leading
+        end
+        return extractPostNamespaceComment(source, nextCursor)
+      end
+      cursor = nextCursor
+    end
+    return ""
+  end
+
+  record ModuleSummary
+    name: String
+    summary: String
+  end
+
+  function lookupModuleSummary(summaries: List<ModuleSummary>, name: String) returns String
+  do
+    for index in 0..listLength(summaries)
+      let entry = listGet(summaries, index)
+      if entry.name == name
+        return entry.summary
+      end
+    end
+    return ""
+  end
+
+  function recordModuleSummary(edit summaries: List<ModuleSummary>, name: String, sourceText: String) effects [alloc]
+  do
+    if lookupModuleSummary(summaries, name) != ""
+      return
+    end
+    let summary = extractModuleDocComment(sourceText)
+    if summary != ""
+      listPush(edit summaries, ModuleSummary(name, summary))
+    end
   end
 
   private function isWordByte(byte: Int) returns Bool

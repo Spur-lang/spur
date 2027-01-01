@@ -351,4 +351,97 @@ namespace docgen.docgen_tests
     assert(isSome(findArtifact(combined.artifacts, "API.md")))
     assert(isSome(findArtifact(combined.artifacts, "SPUR_STDLIB_INDEX.md")))
   end
+
+  test "docgen.extract captures module summaries across files and preserves item paragraph breaks" effects [alloc]
+  do
+    var sources: List<SourceFile> = listNew()
+    let firstFile = "-- Primary overview for `demo.multi`.\n-- Second line of overview.\nnamespace demo.multi\n  -- First paragraph with `Result<Int, String>` and <raw>.\n  --\n  -- Second paragraph details.\n  function alpha(first: Int, second: String) returns Bool\n    requires first >= 0\n  do\n    return first >= 0 and stringLength(second) >= 0\n  end\nend\n"
+    let secondFile = "-- Secondary comment that should not override the first.\nnamespace demo.multi\n  extern function c_helper(handle: UInt64, flags: Int32) returns Int32 effects [ffi]\nend\n"
+    let postNsFile = "namespace demo.post\n  -- Standalone module comment after namespace.\n\n  record Pair\n    left: Int\n    right: String\n  end\nend\n"
+    listPush(edit sources, SourceFile("demo/a_multi.spur", firstFile))
+    listPush(edit sources, SourceFile("demo/b_multi.spur", secondFile))
+    listPush(edit sources, SourceFile("demo/post.spur", postNsFile))
+    let site = extractDocumentation(sources, defaultDocExtractOptions("Spur Standard Library"))
+    assert(not site.hasErrors)
+    assertEq(listLength(site.modules), 2)
+    let multiMod = listGet(site.modules, 0)
+    assertEq(multiMod.name, "demo.multi")
+    assertEq(multiMod.summary, "Primary overview for `demo.multi`.\nSecond line of overview.")
+    let postMod = listGet(site.modules, 1)
+    assertEq(postMod.name, "demo.post")
+    assertEq(postMod.summary, "Standalone module comment after namespace.")
+    var sawAlpha = false
+    var sawExtern = false
+    for idx in 0..listLength(multiMod.items)
+      let item = listGet(multiMod.items, idx)
+      if item.shortName == "alpha"
+        sawAlpha = true
+        assert(containsText(item.docComment, "\n\nSecond paragraph details."))
+      end
+      if item.shortName == "c_helper"
+        sawExtern = true
+        assert(startsWith(item.signature, "extern function c_helper("))
+      end
+    end
+    assert(sawAlpha and sawExtern)
+  end
+
+  test "docgen.render emits mobile-safe header directory syntax highlighting members and FFI details" effects [alloc]
+  do
+    var sources: List<SourceFile> = listNew()
+    let modA = "-- Fast JSON helpers for `demo.alpha`.\nnamespace demo.alpha\n  -- Parses `input` with <safe> escaping.\n  --\n  -- Returns `true` when valid.\n  function parseEntry(input: String, maxDepth: Int) returns Bool\n    requires maxDepth > 0\n    ensures result == true or result == false\n  do\n    return stringLength(input) >= 0 and maxDepth > 0\n  end\n\n  record Entry\n    key: String\n    count: Int\n  end\n\n  choice EntryKind\n    Empty\n    Value(text: String)\n  end\n\n  extern function raw_dlopen(pathAddress: UInt64, flags: Int32) returns UInt64 effects [ffi]\nend\n"
+    let modB = "-- Second module for pager test.\nnamespace demo.beta\n  function ping() returns Int\n  do\n    return 1\n  end\nend\n"
+    listPush(edit sources, SourceFile("demo/alpha.spur", modA))
+    listPush(edit sources, SourceFile("demo/beta.spur", modB))
+    var args: List<String> = listNew()
+    listPush(edit args, "--title")
+    listPush(edit args, "Spur Standard Library")
+    listPush(edit args, "--format")
+    listPush(edit args, "html")
+    let outcome = executeDocCommand(args, sources)
+    assertEq(outcome.exitCode, 0)
+    let html = match findArtifact(outcome.artifacts, "index.html")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    let css = match findArtifact(outcome.artifacts, "style.css")
+      case Some(text)
+        text
+      case None
+        assert(false)
+        ""
+    end
+    assert(containsText(html, "<link rel=\"icon\" href=\"/assets/favicon.svg\""))
+    assert(containsText(html, "localStorage.getItem('spur-theme')"))
+    assert(containsText(html, "href=\"packages.html\""))
+    assert(containsText(html, "href=\"backend-matrix.html\""))
+    assert(containsText(html, "id=\"module-directory\""))
+    assert(containsText(html, "class=\"mod-card\""))
+    assert(containsText(html, "id=\"search-badge\""))
+    assert(containsText(html, "id=\"search-clear\""))
+    assert(containsText(html, "data-action=\"all-modules\""))
+    assert(containsText(html, "class=\"module-pager\""))
+    assert(containsText(html, "<code class=\"inline-code\">input</code>"))
+    assert(containsText(html, "&lt;safe&gt;"))
+    assert(containsText(html, "<p class=\"doc-prose\">Returns <code class=\"inline-code\">true</code> when valid.</p>"))
+    assert(containsText(html, "<span class=\"tok-kw\">function</span> <span class=\"tok-fn\">parseEntry</span><span class=\"tok-punc\">(</span>\n  input<span class=\"tok-punc\">:</span> <span class=\"tok-ty\">String</span><span class=\"tok-punc\">,</span>\n  maxDepth<span class=\"tok-punc\">:</span> <span class=\"tok-ty\">Int</span>\n<span class=\"tok-punc\">)</span> <span class=\"tok-kw\">returns</span> <span class=\"tok-ty\">Bool</span>"))
+    assert(not containsText(html, "<pre class=\"sig\"><code><span class=\"tok-kw\">function</span> <span class=\"tok-fn\">parseEntry</span><span class=\"tok-punc\">(</span>\n  input<span class=\"tok-punc\">:</span> <span class=\"tok-ty\">String</span><span class=\"tok-punc\">,</span>\n  maxDepth<span class=\"tok-punc\">:</span> <span class=\"tok-ty\">Int</span>\n<span class=\"tok-punc\">)</span> <span class=\"tok-kw\">returns</span> <span class=\"tok-ty\">Bool</span>\n  requires"))
+    assert(containsText(html, "class=\"icon-btn copy-sig-btn\""))
+    assert(containsText(html, "class=\"icon-btn copy-link-btn\""))
+    assert(containsText(html, "<div class=\"members-title\">Fields</div>"))
+    assert(containsText(html, "<div class=\"members-title\">Variants</div>"))
+    assert(containsText(html, "<details class=\"ffi-group\""))
+    assert(containsText(html, "Low-Level Platform FFI Externs (1)"))
+    assert(containsText(html, "b.style.overflow='hidden'"))
+    assert(containsText(css, "grid-template-rows:52px 48px"))
+    assert(containsText(css, "font-size:16px"))
+    assert(containsText(css, "scroll-padding-top:116px"))
+    assert(containsText(css, "--syn-kw:#E57249"))
+    assert(containsText(css, "--syn-ty:#66A3B8"))
+    assert(containsText(css, "--syn-num:#DCA54A"))
+    assert(containsText(css, "--syn-str:#6FA36B"))
+  end
 end

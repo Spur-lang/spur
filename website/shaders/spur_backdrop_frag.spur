@@ -1,0 +1,822 @@
+namespace spur.backdrop
+  -- ==========================================================================
+  -- spur-lang.org Live GPU Backdrop & Apollo Spur Astrolabe Showcase
+  --
+  -- Authored in 100% pure Spur and compiled directly by `spur3` to BOTH:
+  --   * WebGPU WGSL        (`spur3 emit wgsl --no-fault`)
+  --   * WebGL2 GLSL ES 300 (`spur3 emit glsl --es300 --no-fault`)
+  --
+  -- All uniform fields are std140-aligned `Vec4f`s (8 * 16 = 128 bytes) so
+  -- WebGPU and WebGL2 share the exact same `Float32Array(32)` layout.
+  -- ==========================================================================
+
+  gpu_layout record FrameUniform
+    -- (timeSec, aspectRatio, loadReveal [0..1], themeMix [0=dark, 1=light])
+    timeViewport: Vec4f
+    -- (scrollProgress [0..1], pointerX [-1..1], pointerY [-1..1], scrollVelocity)
+    scrollPointer: Vec4f
+    -- (visualMode [0..2], heroFocus [0..1], gpuFocus [0..1], reducedMotion [0|1])
+    modeCtrl: Vec4f
+    -- Apollo Slate #171B20 (dark) or Off-White #F8F7F4 (light)
+    bgColor: Vec4f
+    -- Elevated architectural surface color
+    surfaceColor: Vec4f
+    -- Brand Terracotta #D86036
+    terracottaColor: Vec4f
+    -- Brand Ochre #DCA54A
+    ochreColor: Vec4f
+    -- Brand Teal #477F91
+    tealColor: Vec4f
+  end
+
+  -- Compact SDF hit carrying signed distance and surface material identifier.
+  gpu_layout record SdfHit
+    dist: Float32
+    mat: Float32
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Scalar & Vector Math Helpers
+  -- --------------------------------------------------------------------------
+
+  private function clamp01(x: Float32) returns Float32
+  do
+    return f32Min(f32Max(x, 0.0), 1.0)
+  end
+
+  private function clampf(x: Float32, lo: Float32, hi: Float32) returns Float32
+  do
+    return f32Min(f32Max(x, lo), hi)
+  end
+
+  private function mixf(a: Float32, b: Float32, t: Float32) returns Float32
+  do
+    return a + (b - a) * t
+  end
+
+  -- Supports both ascending (edge0 < edge1) and descending (edge0 > edge1) ranges.
+  private function smoothstep(edge0: Float32, edge1: Float32, x: Float32) returns Float32
+  do
+    let diff = edge1 - edge0
+    if f32Abs(diff) < 0.00001
+      if x < edge0
+        return 0.0
+      end
+      return 1.0
+    end
+    let t = clamp01((x - edge0) / diff)
+    return t * t * (3.0 - 2.0 * t)
+  end
+
+  private function fractf(x: Float32) returns Float32
+  do
+    return x - f32Floor(x)
+  end
+
+  private function vec3Scale(v: Vec3f, s: Float32) returns Vec3f
+  do
+    return vec3fMul(v, vec3fSplat(s))
+  end
+
+  private function vec3Mix(a: Vec3f, b: Vec3f, t: Float32) returns Vec3f
+  do
+    return vec3fAdd(a, vec3Scale(vec3fSub(b, a), t))
+  end
+
+  private function vec3Clamp01(v: Vec3f) returns Vec3f
+  do
+    return vec3fNew(clamp01(vec3fGet(v, 0)), clamp01(vec3fGet(v, 1)), clamp01(vec3fGet(v, 2)))
+  end
+
+  private function rot2(x: Float32, y: Float32, angle: Float32) returns Vec2f
+  do
+    let c = f32Cos(angle)
+    let s = f32Sin(angle)
+    return vec2fNew(x * c - y * s, x * s + y * c)
+  end
+
+  private function rotateX(p: Vec3f, angle: Float32) returns Vec3f
+  do
+    let r = rot2(vec3fGet(p, 1), vec3fGet(p, 2), angle)
+    return vec3fNew(vec3fGet(p, 0), vec2fGet(r, 0), vec2fGet(r, 1))
+  end
+
+  private function rotateY(p: Vec3f, angle: Float32) returns Vec3f
+  do
+    let r = rot2(vec3fGet(p, 0), vec3fGet(p, 2), angle)
+    return vec3fNew(vec2fGet(r, 0), vec3fGet(p, 1), vec2fGet(r, 1))
+  end
+
+  private function rotateZ(p: Vec3f, angle: Float32) returns Vec3f
+  do
+    let r = rot2(vec3fGet(p, 0), vec3fGet(p, 1), angle)
+    return vec3fNew(vec2fGet(r, 0), vec2fGet(r, 1), vec3fGet(p, 2))
+  end
+
+  private function vec4Rgb(v: Vec4f) returns Vec3f
+  do
+    return vec3fNew(vec4fGet(v, 0), vec4fGet(v, 1), vec4fGet(v, 2))
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Signed Distance Primitives for the Apollo Spur Astrolabe
+  -- --------------------------------------------------------------------------
+
+  private function hitMin(a: SdfHit, b: SdfHit) returns SdfHit
+  do
+    if a.dist <= b.dist
+      return a
+    end
+    return b
+  end
+
+  private function sdTorusXY(p: Vec3f, majorR: Float32, minorR: Float32) returns Float32
+  do
+    let px = vec3fGet(p, 0)
+    let py = vec3fGet(p, 1)
+    let pz = vec3fGet(p, 2)
+    let radial = f32Sqrt(px * px + py * py) - majorR
+    return f32Sqrt(radial * radial + pz * pz) - minorR
+  end
+
+  -- Machined chamfered ring: crisp octagonal cross-section with beveled shoulders.
+  private function sdBeveledRingXY(p: Vec3f, majorR: Float32, halfW: Float32, halfD: Float32, bevel: Float32) returns Float32
+  do
+    let px = vec3fGet(p, 0)
+    let py = vec3fGet(p, 1)
+    let pz = vec3fGet(p, 2)
+    let qx = f32Abs(f32Sqrt(px * px + py * py) - majorR) - halfW
+    let qy = f32Abs(pz) - halfD
+    let ox = f32Max(qx, 0.0)
+    let oy = f32Max(qy, 0.0)
+    let boxDist = f32Sqrt(ox * ox + oy * oy) + f32Min(f32Max(qx, qy), 0.0)
+    let chamfer = (qx + qy) * 0.70710678 + bevel
+    return f32Max(boxDist, chamfer) - 0.006
+  end
+
+  -- 6-point faceted spur rowel core inspired directly by the S4-B Apollo Coin.
+  private function sdSpurRowel(p: Vec3f) returns Float32
+  do
+    let px = vec3fGet(p, 0)
+    let py = vec3fGet(p, 1)
+    let pz = vec3fGet(p, 2)
+    let r = f32Sqrt(px * px + py * py)
+    let angle = f32Atan2(py, px)
+
+    -- Fold into 6 identical 60-degree (PI / 3) rotational sectors.
+    let sector: Float32 = 1.04719755
+    let halfSector: Float32 = 0.52359878
+    let wrapped = angle - sector * f32Floor((angle + halfSector) / sector)
+    let folded = f32Abs(wrapped)
+
+    let fx = r * f32Cos(folded)
+    let fy = r * f32Sin(folded)
+
+    -- Tapered faceted spur tooth radiating from inner hub (0.17) to tip (0.48).
+    let t = clamp01((fx - 0.16) / 0.32)
+    let toothHalfW = mixf(0.090, 0.015, t)
+    let dxTip = fx - 0.48
+    let dyEdge = fy - toothHalfW
+    let tooth2D = f32Max(dyEdge, dxTip * 0.86 + fy * 0.51 - 0.014)
+
+    -- Blend tooth cleanly into the central circular hub (r = 0.248).
+    let hub2D = r - 0.248
+    let star2D = f32Min(hub2D, f32Max(tooth2D, 0.13 - fx))
+
+    -- Hollow precision center bore (r = 0.098).
+    let withBore = f32Max(star2D, 0.098 - r)
+
+    -- Faceted Z-ridge profile: thicker along the spine, tapering crisply to edges.
+    let ridgeTaper = f32Max(0.016, 0.072 - r * 0.075 - fy * 0.19)
+    let dz = f32Abs(pz) - ridgeTaper
+    let ox = f32Max(withBore, 0.0)
+    let oz = f32Max(dz, 0.0)
+    return f32Sqrt(ox * ox + oz * oz) + f32Min(f32Max(withBore, dz), 0.0) - 0.005
+  end
+
+  -- Complete 3D Apollo Spur Astrolabe SDF.
+  private function mapAstrolabe(p: Vec3f, t: Float32, scroll: Float32, revealScale: Float32) returns SdfHit
+  do
+    let q = vec3Scale(p, 1.0 / f32Max(revealScale, 0.08))
+
+    -- 1. Outer precision-machined beveled gimbal ring with recessed groove channel.
+    let outerP = rotateX(rotateY(q, t * 0.12), 0.14 * f32Sin(t * 0.22))
+    let dOuterBody = sdBeveledRingXY(outerP, 1.04, 0.064, 0.048, 0.018)
+    let dGroove = sdTorusXY(vec3fNew(vec3fGet(outerP, 0), vec3fGet(outerP, 1), f32Abs(vec3fGet(outerP, 2)) - 0.049), 1.04, 0.014)
+    let dOuter = f32Max(dOuterBody, -dGroove)
+    var best = SdfHit(dOuter, 1.0)
+
+    -- 2. Intersecting golden-ratio equatorial telemetry arcs (Ochre brass).
+    let arc1P = rotateX(rotateY(q, 0.62 + t * 0.21), 1.02 + scroll * 0.55)
+    let dArc1 = sdTorusXY(arc1P, 0.87, 0.021)
+    best = hitMin(best, SdfHit(dArc1, 2.0))
+
+    let arc2P = rotateY(rotateZ(q, -0.45 - t * 0.17), 1.18 - scroll * 0.42)
+    let dArc2 = sdTorusXY(arc2P, 0.74, 0.016)
+    best = hitMin(best, SdfHit(dArc2, 2.0))
+
+    -- Two orbiting telemetry calibration beads riding along arc1 and arc2.
+    let orb1Pos = vec3fNew(0.87 * f32Cos(t * 0.72), 0.87 * f32Sin(t * 0.72), 0.0)
+    let dOrb1 = vec3fLength(vec3fSub(arc1P, orb1Pos)) - 0.046
+    best = hitMin(best, SdfHit(dOrb1, 2.0))
+
+    let orb2Pos = vec3fNew(0.74 * f32Cos(-t * 0.58 + 1.8), 0.74 * f32Sin(-t * 0.58 + 1.8), 0.0)
+    let dOrb2 = vec3fLength(vec3fSub(arc2P, orb2Pos)) - 0.036
+    best = hitMin(best, SdfHit(dOrb2, 2.0))
+
+    -- 3. Recessed Teal Apollo collar canted at -25 degrees (-0.436 rad).
+    let collarP = rotateY(rotateX(q, -0.436), -0.28 + t * 0.14)
+    let dCollar = sdBeveledRingXY(collarP, 0.575, 0.029, 0.025, 0.009)
+    best = hitMin(best, SdfHit(dCollar, 4.0))
+
+    -- 4. Spinning 6-point faceted Terracotta spur rowel core.
+    let rowelP = rotateZ(q, t * 0.34 + scroll * 2.6)
+    let dRowel = sdSpurRowel(rowelP)
+    best = hitMin(best, SdfHit(dRowel, 3.0))
+
+    -- 5. Precision inner bushing ring framing the spur rowel hub.
+    let dHub = sdTorusXY(rowelP, 0.114, 0.022)
+    best = hitMin(best, SdfHit(dHub, 5.0))
+
+    return SdfHit(best.dist * revealScale, best.mat)
+  end
+
+  -- Fast 4-tap tetrahedral gradient normal.
+  private function calcNormal(p: Vec3f, t: Float32, scroll: Float32, revealScale: Float32) returns Vec3f
+  do
+    let e: Float32 = 0.0024
+    let k1 = vec3fNew(1.0, -1.0, -1.0)
+    let k2 = vec3fNew(-1.0, -1.0, 1.0)
+    let k3 = vec3fNew(-1.0, 1.0, -1.0)
+    let k4 = vec3fNew(1.0, 1.0, 1.0)
+
+    let h1 = mapAstrolabe(vec3fAdd(p, vec3Scale(k1, e)), t, scroll, revealScale).dist
+    let h2 = mapAstrolabe(vec3fAdd(p, vec3Scale(k2, e)), t, scroll, revealScale).dist
+    let h3 = mapAstrolabe(vec3fAdd(p, vec3Scale(k3, e)), t, scroll, revealScale).dist
+    let h4 = mapAstrolabe(vec3fAdd(p, vec3Scale(k4, e)), t, scroll, revealScale).dist
+
+    let sum = vec3fAdd(
+      vec3fAdd(vec3Scale(k1, h1), vec3Scale(k2, h2)),
+      vec3fAdd(vec3Scale(k3, h3), vec3Scale(k4, h4))
+    )
+    return vec3fNormalize(sum)
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Analytical Astrolabe Orbital Backdrop (Background Hairlines & Glows)
+  -- --------------------------------------------------------------------------
+
+  private function evalAstrolabeBackdrop(
+    p: Vec2f,
+    anchor: Vec2f,
+    t: Float32,
+    scroll: Float32,
+    reveal: Float32,
+    themeMix: Float32,
+    bg: Vec3f,
+    surface: Vec3f,
+    terracotta: Vec3f,
+    ochre: Vec3f,
+    teal: Vec3f
+  ) returns Vec3f
+  do
+    let rel = vec2fSub(p, anchor)
+    let r = vec2fLength(rel)
+    let angle = f32Atan2(vec2fGet(rel, 1), vec2fGet(rel, 0))
+
+    -- Subtle studio atmospheric gradient anchored behind the sculpture.
+    let radialLift = f32Exp(-r * r * 1.25)
+    var col = vec3Mix(bg, surface, radialLift * mixf(0.45, 0.36, themeMix))
+
+    -- Warm Terracotta upper-right key glow + cool Teal lower-left fill glow.
+    let keyOffset = vec2fSub(rel, vec2fNew(0.28, 0.24))
+    let fillOffset = vec2fSub(rel, vec2fNew(-0.36, -0.26))
+    let keyGlow = f32Exp(-vec2fDot(keyOffset, keyOffset) * 2.1) * reveal
+    let fillGlow = f32Exp(-vec2fDot(fillOffset, fillOffset) * 1.6) * reveal
+
+    col = vec3fAdd(col, vec3Scale(terracotta, keyGlow * mixf(0.11, 0.055, themeMix)))
+    col = vec3fAdd(col, vec3Scale(teal, fillGlow * mixf(0.095, 0.045, themeMix)))
+
+    -- Crisp concentric orbital drafting rings.
+    let r1 = smoothstep(0.0042, 0.0, f32Abs(r - 0.58 * reveal))
+    let r2 = smoothstep(0.0036, 0.0, f32Abs(r - 0.86 * reveal))
+    let r3 = smoothstep(0.0032, 0.0, f32Abs(r - 1.18 * reveal))
+    let ringMask = clamp01(r1 * 0.72 + r2 * 0.55 + r3 * 0.42)
+
+    -- Subtle 12-meridian polar spokes clipped between inner and outer rings.
+    let spokeWave = f32Abs(f32Sin(angle * 6.0))
+    let spokeLine = smoothstep(0.007, 0.0, spokeWave * f32Max(r, 0.15))
+    let spokeBand = smoothstep(0.44, 0.58, r) * (1.0 - smoothstep(1.12, 1.24, r))
+    let spokeMask = spokeLine * spokeBand * 0.40
+
+    -- Fine vernier degree ticks around the middle orbital ring (r = 0.86).
+    let tickWave = f32Abs(f32Sin(angle * 36.0))
+    let tickLine = smoothstep(0.011, 0.0, tickWave * f32Max(r, 0.2))
+    let tickBand = smoothstep(0.83, 0.84, r) * (1.0 - smoothstep(0.88, 0.89, r))
+    let tickMask = tickLine * tickBand * 0.45
+
+    -- Understated -25 deg Apollo diagonal datum hairline.
+    let diagDist = f32Abs(vec2fGet(rel, 0) * 0.4226 + vec2fGet(rel, 1) * 0.9063)
+    let diagLine = smoothstep(0.0028, 0.0, diagDist) * f32Exp(-r * 0.85) * 0.42
+
+    let inkDark = vec3fNew(0.66, 0.74, 0.82)
+    let inkLight = vec3fNew(0.14, 0.18, 0.24)
+    let lineInk = vec3Mix(inkDark, inkLight, themeMix)
+    let lineStrength = (ringMask + spokeMask + tickMask + diagLine) * mixf(0.18, 0.14, themeMix) * reveal
+    col = vec3Mix(col, lineInk, clamp01(lineStrength))
+
+    -- Mid-scroll (0.22..0.55): precision formal-verification wave pulses.
+    let verifyZone = smoothstep(0.16, 0.32, scroll) * (1.0 - smoothstep(0.50, 0.66, scroll))
+    if verifyZone > 0.005
+      let pulseR1 = fractf(t * 0.18) * 1.45
+      let pulseR2 = fractf(t * 0.18 + 0.5) * 1.45
+      let wave1 = smoothstep(0.014, 0.0, f32Abs(r - pulseR1)) * (1.0 - pulseR1 / 1.55)
+      let wave2 = smoothstep(0.014, 0.0, f32Abs(r - pulseR2)) * (1.0 - pulseR2 / 1.55)
+      col = vec3Mix(col, terracotta, clamp01(wave1 * verifyZone * mixf(0.42, 0.30, themeMix)))
+      col = vec3Mix(col, teal, clamp01(wave2 * verifyZone * mixf(0.36, 0.26, themeMix)))
+    end
+
+    -- Footer / Install chapter (0.80..1.00): serene warm Apollo horizon arc.
+    let footerZone = smoothstep(0.76, 0.94, scroll)
+    if footerZone > 0.005
+      let hy = vec2fGet(p, 1) + 0.88
+      let hx = vec2fGet(p, 0) * 0.48
+      let horizonGlow = f32Exp(-(hy * hy * 5.2 + hx * hx * 1.4))
+      let horizonTint = vec3Mix(terracotta, ochre, clamp01(0.45 + vec2fGet(p, 0) * 0.25))
+      col = vec3Mix(col, horizonTint, clamp01(horizonGlow * footerZone * mixf(0.24, 0.15, themeMix)))
+    end
+
+    -- Load reveal crystallization bloom peaking cleanly around reveal = 0.55.
+    let bloomEnv = f32Sin(reveal * 3.14159265) * (1.0 - reveal * 0.45)
+    let bloomRing = smoothstep(0.075, 0.0, f32Abs(r - 0.58 * reveal)) * bloomEnv
+    col = vec3fAdd(col, vec3Scale(vec3Mix(terracotta, ochre, 0.5), bloomRing * mixf(0.28, 0.16, themeMix)))
+
+    return col
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Mode 0: Apollo Spur Astrolabe (Raymarched 3D Sculpture + Studio Lighting)
+  -- --------------------------------------------------------------------------
+
+  private function renderAstrolabeMode(
+    p: Vec2f,
+    aspect: Float32,
+    t: Float32,
+    reveal: Float32,
+    themeMix: Float32,
+    scroll: Float32,
+    ptrX: Float32,
+    ptrY: Float32,
+    heroFocus: Float32,
+    gpuFocus: Float32,
+    bg: Vec3f,
+    surface: Vec3f,
+    terracotta: Vec3f,
+    ochre: Vec3f,
+    teal: Vec3f
+  ) returns Vec3f
+  do
+    -- Smooth scroll choreography weights across the four page chapters.
+    let wVerify = smoothstep(0.18, 0.34, scroll) * (1.0 - smoothstep(0.48, 0.62, scroll))
+    let wGpu = clamp01(smoothstep(0.50, 0.66, scroll) * (1.0 - smoothstep(0.80, 0.92, scroll)) + gpuFocus * 0.55)
+    let wFooter = smoothstep(0.80, 0.95, scroll)
+    let wHero = clamp01((1.0 - smoothstep(0.14, 0.30, scroll)) + heroFocus * 0.25)
+
+    -- Horizontal & vertical composition anchor (respecting narrow mobile viewports).
+    let wideScale = clamp01((aspect - 0.72) / 0.78)
+    let heroX = mixf(0.0, 0.42 * aspect, wideScale)
+    let verifyX = mixf(0.0, -0.32 * aspect, wideScale)
+    let gpuX = mixf(0.0, 0.24 * aspect, wideScale)
+
+    let anchorX = heroX * wHero + verifyX * wVerify + gpuX * wGpu
+    let anchorY = 0.04 * wHero - 0.02 * wVerify + 0.02 * wGpu - 0.16 * wFooter
+    let anchor = vec2fNew(anchorX, anchorY)
+
+    -- Analytical orbital backdrop layer.
+    var col = evalAstrolabeBackdrop(p, anchor, t, scroll, reveal, themeMix, bg, surface, terracotta, ochre, teal)
+
+    -- Camera setup: focal distance zooms in cleanly during GPU Showcase chapter.
+    let camDist = mixf(3.15, 2.52, wGpu) + 0.52 * wFooter
+    let localP = vec2fSub(p, anchor)
+    let ro0 = vec3fNew(0.0, 0.0, camDist)
+    let rd0 = vec3fNormalize(vec3fNew(vec2fGet(localP, 0), vec2fGet(localP, 1), -1.78))
+
+    -- Smooth 3D inspection angle driven by scroll choreography + pointer parallax.
+    let yaw = -0.36 * wHero + 0.54 * wVerify - 0.58 * wGpu + ptrX * 0.28 + 0.08 * f32Sin(t * 0.32)
+    let pitch = 0.24 * wHero + 0.42 * wVerify + 0.34 * wGpu - 0.12 * wFooter - ptrY * 0.22 + (1.0 - reveal) * 0.45
+
+    let ro = rotateY(rotateX(ro0, pitch), yaw)
+    let rd = rotateY(rotateX(rd0, pitch), yaw)
+
+    -- Eased load reveal scale (crystallizes smoothly from 0.18 -> 1.0).
+    let invR = 1.0 - reveal
+    let easedReveal = 1.0 - invR * invR * invR
+    let revealScale = mixf(0.18, 1.0, easedReveal)
+
+    -- Tight bounding sphere early-exit (r = 1.32 * revealScale) for 60fps everywhere.
+    let boundR = 1.32 * revealScale
+    let bTerm = vec3fDot(ro, rd)
+    let cTerm = vec3fDot(ro, ro) - boundR * boundR
+    let disc = bTerm * bTerm - cTerm
+
+    if disc > 0.0
+      let root = f32Sqrt(disc)
+      var distT = f32Max(0.05, -bTerm - root)
+      let maxT = -bTerm + root
+      var hitMat: Float32 = 0.0
+      var hitPos = vec3fSplat(0.0)
+
+      var step: Int32 = 0
+      while step < 34
+        let sampleP = vec3fAdd(ro, vec3Scale(rd, distT))
+        let h = mapAstrolabe(sampleP, t, scroll, revealScale)
+        if h.dist < 0.0020
+          hitMat = h.mat
+          hitPos = sampleP
+          break
+        end
+        distT = distT + h.dist * 0.94
+        if distT > maxT
+          break
+        end
+        step = step + 1
+      end
+
+      if hitMat > 0.5
+        let n = calcNormal(hitPos, t, scroll, revealScale)
+        let viewDir = vec3Scale(rd, -1.0)
+        let ndv = clamp01(vec3fDot(n, viewDir))
+
+        -- 2-tap local ambient occlusion for crisp bevel & tooth crevice depth.
+        let ao1 = clamp01(mapAstrolabe(vec3fAdd(hitPos, vec3Scale(n, 0.075)), t, scroll, revealScale).dist / 0.075)
+        let ao2 = clamp01(mapAstrolabe(vec3fAdd(hitPos, vec3Scale(n, 0.19)), t, scroll, revealScale).dist / 0.19)
+        let ao = clampf(0.30 + 0.70 * (0.6 * ao1 + 0.4 * ao2), 0.26, 1.0)
+
+        -- Material palette adapting cleanly between Dark Slate and Light Off-White.
+        var albedo = vec3Mix(vec3fNew(0.16, 0.19, 0.24), vec3fNew(0.70, 0.67, 0.62), themeMix)
+        var rough: Float32 = 0.30
+        var metallic: Float32 = 0.80
+
+        if hitMat > 1.5 and hitMat < 2.5
+          -- Ochre brass telemetry arcs & calibration beads.
+          albedo = vec3Mix(ochre, vec3Scale(ochre, 0.88), themeMix)
+          rough = 0.22
+          metallic = 0.88
+        else if hitMat > 2.5 and hitMat < 3.5
+          -- Anodized Terracotta 6-point spur rowel.
+          albedo = vec3Mix(terracotta, vec3Scale(terracotta, 0.92), themeMix)
+          rough = 0.25
+          metallic = 0.65
+        else if hitMat > 3.5 and hitMat < 4.5
+          -- Apollo Teal collar ring.
+          albedo = vec3Mix(teal, vec3Scale(teal, 0.82), themeMix)
+          rough = 0.28
+          metallic = 0.70
+        else if hitMat > 4.5
+          -- Precision cream / slate center hub bushing.
+          albedo = vec3Mix(vec3fNew(0.957, 0.922, 0.851), vec3fNew(0.15, 0.18, 0.23), themeMix)
+          rough = 0.20
+          metallic = 0.40
+        end
+
+        -- 3-point Apollo studio lighting rig (Terracotta key, Ochre rim, Teal fill).
+        let keyDir = vec3fNormalize(vec3fNew(0.66, 0.62, 0.42))
+        let rimDir = vec3fNormalize(vec3fNew(-0.64, 0.56, -0.52))
+        let fillDir = vec3fNormalize(vec3fNew(-0.56, -0.42, 0.71))
+
+        let ndlKey = clamp01(vec3fDot(n, keyDir))
+        let ndlRim = clamp01(vec3fDot(n, rimDir))
+        let ndlFill = clamp01(vec3fDot(n, fillDir))
+
+        let halfKey = vec3fNormalize(vec3fAdd(keyDir, viewDir))
+        let halfRim = vec3fNormalize(vec3fAdd(rimDir, viewDir))
+        let specExp = mixf(58.0, 14.0, rough)
+        let specKey = f32Pow(f32Max(vec3fDot(n, halfKey), 0.0001), specExp)
+        let specRim = f32Pow(f32Max(vec3fDot(n, halfRim), 0.0001), specExp * 0.65)
+
+        let fresnel = f32Pow(f32Max(1.0 - ndv, 0.0001), 3.4)
+        let rimBoost = mixf(1.0, 1.55, wGpu)
+
+        -- Warm key, luminous ochre rim, architectural teal fill.
+        let keyTint = vec3Mix(vec3fNew(1.0, 0.93, 0.86), terracotta, 0.24)
+        let ambient = vec3Mix(vec3fNew(0.11, 0.14, 0.19), vec3fNew(0.32, 0.31, 0.29), themeMix)
+        let specTint = vec3Mix(vec3fSplat(1.0), albedo, metallic * 0.65)
+
+        var lit = vec3fMul(albedo, vec3Scale(ambient, ao * mixf(0.85, 1.05, themeMix)))
+        lit = vec3fAdd(lit, vec3fMul(albedo, vec3Scale(keyTint, ndlKey * mixf(1.05, 0.85, themeMix) * ao)))
+        lit = vec3fAdd(lit, vec3fMul(albedo, vec3Scale(teal, ndlFill * mixf(0.48, 0.32, themeMix) * ao)))
+        lit = vec3fAdd(lit, vec3fMul(specTint, vec3Scale(keyTint, specKey * mixf(0.95, 0.65, themeMix))))
+        lit = vec3fAdd(lit, vec3Scale(ochre, specRim * 0.60 * rimBoost))
+
+        -- Grazing Fresnel rim combining Ochre and Terracotta accents.
+        let rimColor = vec3Mix(ochre, terracotta, 0.42)
+        let rimLight = fresnel * (0.38 + 0.62 * ndlRim) * rimBoost * mixf(0.95, 0.42, themeMix)
+        lit = vec3fAdd(lit, vec3Scale(rimColor, rimLight))
+
+        -- Subtle Teal bottom-edge grazing bounce.
+        let bottomBounce = fresnel * clamp01(-vec3fGet(n, 1) * 0.5 + 0.5) * mixf(0.36, 0.18, themeMix)
+        lit = vec3fAdd(lit, vec3Scale(teal, bottomBounce))
+
+        -- Soft highlight compression + reveal blend.
+        let mapped = vec3fDiv(lit, vec3fAdd(lit, vec3fSplat(0.68)))
+        let finalLit = vec3Mix(lit, vec3Scale(mapped, 1.56), 0.52)
+        col = vec3Mix(col, vec3Clamp01(finalLit), smoothstep(0.02, 0.25, reveal))
+      end
+    end
+
+    -- Silky hero left-side readability veil so headline typography stays spotless.
+    let leftFade = smoothstep(0.18 * aspect, -0.62 * aspect, vec2fGet(p, 0)) * wHero * wideScale
+    col = vec3Mix(col, bg, leftFade * mixf(0.55, 0.48, themeMix))
+
+    return col
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Mode 1: Verification Lattice (3D Isometric Formal-Proof Wave Field)
+  -- --------------------------------------------------------------------------
+
+  private function renderLatticeMode(
+    p: Vec2f,
+    t: Float32,
+    reveal: Float32,
+    themeMix: Float32,
+    scroll: Float32,
+    ptrX: Float32,
+    ptrY: Float32,
+    bg: Vec3f,
+    surface: Vec3f,
+    terracotta: Vec3f,
+    ochre: Vec3f,
+    teal: Vec3f
+  ) returns Vec3f
+  do
+    -- Perspective ray onto a tilted architectural proof plane.
+    let ro = vec3fNew(ptrX * 0.45, 1.48 - scroll * 0.22, 2.35 - scroll * 0.35)
+    let rd = vec3fNormalize(vec3fNew(vec2fGet(p, 0), vec2fGet(p, 1) - 0.16, -1.65))
+    let rdy = vec3fGet(rd, 1)
+
+    var col = vec3Mix(bg, surface, clamp01(0.35 - vec2fGet(p, 1) * 0.32) * mixf(0.7, 0.45, themeMix))
+
+    if rdy < -0.025
+      let hitT = (-0.82 - vec3fGet(ro, 1)) / rdy
+      if hitT > 0.0 and hitT < 26.0
+        let wx = vec3fGet(ro, 0) + vec3fGet(rd, 0) * hitT
+        let wz = vec3fGet(ro, 2) + vec3fGet(rd, 2) * hitT
+
+        -- Slight isometric rotation (30 degrees) for architectural elegance.
+        let iso = rot2(wx, wz, 0.5236 + ptrX * 0.08)
+        let gx = vec2fGet(iso, 0) * 1.45
+        let gz = vec2fGet(iso, 1) * 1.45
+
+        -- Propagating formal-verification harmonic wave fronts.
+        let radial = f32Sqrt(gx * gx + gz * gz)
+        let waveA = f32Sin(radial * 2.4 - t * 1.65)
+        let waveB = f32Cos((gx - gz) * 1.35 + t * 1.05)
+        let proofCrest = smoothstep(0.62, 0.98, waveA)
+        let invariantBand = smoothstep(0.55, 0.96, waveB)
+
+        -- Pointer-reactive inspection lens on the lattice plane.
+        let ptrWorldX = ptrX * 2.6
+        let ptrWorldZ = -ptrY * 2.2 - 1.2
+        let ptrDist = f32Sqrt((wx - ptrWorldX) * (wx - ptrWorldX) + (wz - ptrWorldZ) * (wz - ptrWorldZ))
+        let ptrPulse = f32Exp(-ptrDist * ptrDist * 0.55)
+
+        -- Crisp primary lattice lines + fine sub-grid + glowing intersection nodes.
+        let cellX = f32Abs(fractf(gx + 0.5) - 0.5)
+        let cellZ = f32Abs(fractf(gz + 0.5) - 0.5)
+        let lineW = 0.024 + hitT * 0.0028
+        let gridX = smoothstep(lineW, 0.0, cellX)
+        let gridZ = smoothstep(lineW, 0.0, cellZ)
+        let grid = f32Max(gridX, gridZ)
+
+        let subX = smoothstep(0.018 + hitT * 0.002, 0.0, f32Abs(fractf(gx * 2.0 + 0.5) - 0.5))
+        let subZ = smoothstep(0.018 + hitT * 0.002, 0.0, f32Abs(fractf(gz * 2.0 + 0.5) - 0.5))
+        let subGrid = f32Max(subX, subZ) * 0.30
+
+        let nodeDist = f32Sqrt(cellX * cellX + cellZ * cellZ)
+        let nodeDot = smoothstep(0.095, 0.035, nodeDist)
+
+        -- Distance horizon fade for smooth atmospheric depth.
+        let fog = f32Exp(-hitT * 0.135) * reveal
+
+        let baseGridCol = vec3Mix(teal, vec3Scale(teal, 0.78), themeMix)
+        var latticeCol = vec3Mix(baseGridCol, terracotta, clamp01(proofCrest * 0.88 + ptrPulse * 0.45))
+        latticeCol = vec3Mix(latticeCol, ochre, clamp01(nodeDot * (0.55 + 0.45 * proofCrest) + invariantBand * 0.25))
+
+        let gridAlpha = clamp01((grid * 0.78 + subGrid + nodeDot * 0.95) * fog * mixf(0.92, 0.76, themeMix))
+        col = vec3Mix(col, latticeCol, gridAlpha)
+
+        -- Subtle warm crest sheen across verified cells.
+        let cellGlow = (proofCrest * 0.14 + ptrPulse * 0.18) * fog * mixf(1.0, 0.48, themeMix)
+        col = vec3Mix(col, vec3Mix(terracotta, ochre, 0.45), clamp01(cellGlow))
+      end
+    end
+
+    -- Subtle upper telemetry horizon line.
+    let horizonBand = f32Exp(-f32Abs(vec2fGet(p, 1) - 0.14) * 18.0) * reveal
+    col = vec3Mix(col, vec3Mix(teal, ochre, 0.35), horizonBand * mixf(0.26, 0.16, themeMix))
+    return col
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Mode 2: Shader Wireframe (3D Aerospace CAD Contours & Polar Telemetry)
+  -- --------------------------------------------------------------------------
+
+  private function renderWireframeMode(
+    p: Vec2f,
+    aspect: Float32,
+    t: Float32,
+    reveal: Float32,
+    themeMix: Float32,
+    scroll: Float32,
+    ptrX: Float32,
+    ptrY: Float32,
+    bg: Vec3f,
+    surface: Vec3f,
+    terracotta: Vec3f,
+    ochre: Vec3f,
+    teal: Vec3f
+  ) returns Vec3f
+  do
+    let wideScale = clamp01((aspect - 0.72) / 0.78)
+    let anchor = vec2fNew(mixf(0.0, 0.28 * aspect, wideScale), 0.02)
+    let rel = vec2fSub(p, anchor)
+    let r = vec2fLength(rel)
+    let angle = f32Atan2(vec2fGet(rel, 1), vec2fGet(rel, 0))
+
+    -- Crisp drafting backdrop with subtle Cartesian engineering micro-grid.
+    var col = vec3Mix(bg, surface, f32Exp(-r * r * 0.95) * mixf(0.40, 0.30, themeMix))
+    let gx = smoothstep(0.012, 0.0, f32Abs(fractf(vec2fGet(p, 0) * 4.0 + 0.5) - 0.5))
+    let gy = smoothstep(0.012, 0.0, f32Abs(fractf(vec2fGet(p, 1) * 4.0 + 0.5) - 0.5))
+    let microGrid = f32Max(gx, gy) * mixf(0.09, 0.075, themeMix)
+    let inkCol = vec3Mix(vec3fNew(0.60, 0.72, 0.82), vec3fNew(0.14, 0.19, 0.25), themeMix)
+    col = vec3Mix(col, inkCol, microGrid)
+
+    -- Polar aerospace telemetry range rings, 6-axis star alignment & degree ticks.
+    let starAxis = smoothstep(0.006, 0.0, f32Abs(f32Sin((angle - t * 0.18) * 3.0)) * f32Max(r, 0.14))
+    let starClip = smoothstep(0.09, 0.15, r) * (1.0 - smoothstep(0.95, 1.08, r))
+    let ticks = smoothstep(0.010, 0.0, f32Abs(f32Sin(angle * 36.0)) * f32Max(r, 0.2)) * smoothstep(0.68, 0.70, r) * (1.0 - smoothstep(0.75, 0.77, r))
+
+    let range1 = smoothstep(0.0038, 0.0, f32Abs(r - 0.44 * reveal))
+    let range2 = smoothstep(0.0038, 0.0, f32Abs(r - 0.71 * reveal))
+    let range3 = smoothstep(0.0034, 0.0, f32Abs(r - 0.98 * reveal))
+
+    col = vec3Mix(col, teal, clamp01((range2 * 0.58 + range3 * 0.40 + ticks * 0.65) * reveal * mixf(0.85, 0.75, themeMix)))
+    col = vec3Mix(col, ochre, clamp01((starAxis * starClip * 0.55 + range1 * 0.62) * reveal * mixf(0.85, 0.72, themeMix)))
+
+    -- 3D raymarched aerospace wireframe of the live Apollo Spur Astrolabe.
+    let ro0 = vec3fNew(0.0, 0.0, 2.95)
+    let rd0 = vec3fNormalize(vec3fNew(vec2fGet(rel, 0), vec2fGet(rel, 1), -1.78))
+    let yaw = -0.38 + ptrX * 0.34 + scroll * 0.9 + 0.12 * f32Sin(t * 0.35)
+    let pitch = 0.28 - ptrY * 0.26 + 0.08 * f32Cos(t * 0.28)
+    let ro = rotateY(rotateX(ro0, pitch), yaw)
+    let rd = rotateY(rotateX(rd0, pitch), yaw)
+    let revealScale = f32Max(reveal, 0.18)
+
+    let boundR = 1.32 * revealScale
+    let bTerm = vec3fDot(ro, rd)
+    let cTerm = vec3fDot(ro, ro) - boundR * boundR
+    let disc = bTerm * bTerm - cTerm
+
+    if disc > 0.0
+      let root = f32Sqrt(disc)
+      var distT = f32Max(0.05, -bTerm - root)
+      let maxT = -bTerm + root
+      var hitMat: Float32 = 0.0
+      var hitPos = vec3fSplat(0.0)
+      var minD: Float32 = 9.0
+
+      var step: Int32 = 0
+      while step < 30
+        let sampleP = vec3fAdd(ro, vec3Scale(rd, distT))
+        let h = mapAstrolabe(sampleP, t, scroll, revealScale)
+        if h.dist < minD
+          minD = h.dist
+        end
+        if h.dist < 0.0024
+          hitMat = h.mat
+          hitPos = sampleP
+          break
+        end
+        distT = distT + h.dist * 0.95
+        if distT > maxT
+          break
+        end
+        step = step + 1
+      end
+
+      -- Exterior silhouette halo contour around every 3D ring & spur tooth.
+      let edgeHalo = smoothstep(0.022, 0.0, minD) * reveal
+      col = vec3Mix(col, teal, clamp01(edgeHalo * mixf(0.45, 0.35, themeMix)))
+
+      if hitMat > 0.5
+        let n = calcNormal(hitPos, t, scroll, revealScale)
+        let viewDir = vec3Scale(rd, -1.0)
+        let ndv = clamp01(vec3fDot(n, viewDir))
+        let silhouetteRim = f32Pow(f32Max(1.0 - ndv, 0.0001), 2.1)
+
+        -- Precision 3D CAD surface contour slices carved across hitPos.
+        let sliceX = smoothstep(0.075, 0.0, f32Abs(fractf(vec3fGet(hitPos, 0) * 7.5 + 0.5) - 0.5))
+        let sliceY = smoothstep(0.075, 0.0, f32Abs(fractf(vec3fGet(hitPos, 1) * 7.5 + 0.5) - 0.5))
+        let sliceZ = smoothstep(0.075, 0.0, f32Abs(fractf(vec3fGet(hitPos, 2) * 7.5 + 0.5) - 0.5))
+        let wireLines = f32Max(f32Max(sliceX, sliceY), sliceZ)
+
+        var wireCol = teal
+        if hitMat > 1.5 and hitMat < 2.5
+          wireCol = ochre
+        else if hitMat > 2.5 and hitMat < 3.5
+          wireCol = terracotta
+        else if hitMat > 4.5
+          wireCol = vec3Mix(ochre, terracotta, 0.5)
+        end
+
+        -- Translucent CAD surface fill + glowing wireframe contours + sharp silhouette edge.
+        let fillAlpha = mixf(0.16, 0.12, themeMix)
+        col = vec3Mix(col, wireCol, fillAlpha)
+        let wireStrength = clamp01(wireLines * 0.58 + silhouetteRim * 0.92)
+        col = vec3Mix(col, wireCol, clamp01(wireStrength * mixf(0.95, 0.85, themeMix)))
+      end
+    end
+
+    -- Glowing spur star center intersection reticle.
+    let coreGlow = f32Exp(-r * r * 42.0) * reveal
+    col = vec3Mix(col, vec3Mix(terracotta, ochre, 0.5), clamp01(coreGlow * mixf(0.58, 0.36, themeMix)))
+
+    return col
+  end
+
+  -- --------------------------------------------------------------------------
+  -- Fragment Entry Point
+  -- --------------------------------------------------------------------------
+
+  gpu fragment function backdropFragment(frame: Uniform<FrameUniform>, uv: Vec2f) returns Vec4f
+  do
+    let u = uniformRead(frame)
+
+    let rawTime = vec4fGet(u.timeViewport, 0)
+    let aspect = f32Max(vec4fGet(u.timeViewport, 1), 0.25)
+    let loadReveal = clamp01(vec4fGet(u.timeViewport, 2))
+    let themeMix = clamp01(vec4fGet(u.timeViewport, 3))
+
+    let scroll = clamp01(vec4fGet(u.scrollPointer, 0))
+    let ptrX = clampf(vec4fGet(u.scrollPointer, 1), -1.0, 1.0)
+    let ptrY = clampf(vec4fGet(u.scrollPointer, 2), -1.0, 1.0)
+
+    let visualMode = clampf(vec4fGet(u.modeCtrl, 0), 0.0, 2.0)
+    let heroFocus = clamp01(vec4fGet(u.modeCtrl, 1))
+    let gpuFocus = clamp01(vec4fGet(u.modeCtrl, 2))
+    let reducedMotion = clamp01(vec4fGet(u.modeCtrl, 3))
+
+    -- When reducedMotion is active, freeze time at an elegant hero pose.
+    let t = mixf(rawTime, 1.35, reducedMotion)
+    let reveal = mixf(loadReveal, 1.0, reducedMotion)
+
+    let bg = vec4Rgb(u.bgColor)
+    let surface = vec4Rgb(u.surfaceColor)
+    let terracotta = vec4Rgb(u.terracottaColor)
+    let ochre = vec4Rgb(u.ochreColor)
+    let teal = vec4Rgb(u.tealColor)
+
+    -- Aspect-corrected centered screen coordinates: y in [-1, 1], x in [-aspect, aspect].
+    let p = vec2fNew(
+      (vec2fGet(uv, 0) * 2.0 - 1.0) * aspect,
+      vec2fGet(uv, 1) * 2.0 - 1.0
+    )
+
+    -- Continuous mode weights: only evaluate active modes for maximum FPS.
+    let w0 = clamp01(1.0 - f32Abs(visualMode))
+    let w1 = clamp01(1.0 - f32Abs(visualMode - 1.0))
+    let w2 = clamp01(1.0 - f32Abs(visualMode - 2.0))
+
+    var color = vec3fSplat(0.0)
+    if w0 > 0.001
+      let c0 = renderAstrolabeMode(
+        p, aspect, t, reveal, themeMix, scroll, ptrX, ptrY,
+        heroFocus, gpuFocus, bg, surface, terracotta, ochre, teal
+      )
+      color = vec3fAdd(color, vec3Scale(c0, w0))
+    end
+    if w1 > 0.001
+      let c1 = renderLatticeMode(
+        p, t, reveal, themeMix, scroll, ptrX, ptrY,
+        bg, surface, terracotta, ochre, teal
+      )
+      color = vec3fAdd(color, vec3Scale(c1, w1))
+    end
+    if w2 > 0.001
+      let c2 = renderWireframeMode(
+        p, aspect, t, reveal, themeMix, scroll, ptrX, ptrY,
+        bg, surface, terracotta, ochre, teal
+      )
+      color = vec3fAdd(color, vec3Scale(c2, w2))
+    end
+
+    -- Subtle optical studio vignette to anchor screen edges cleanly.
+    let vigX = vec2fGet(uv, 0) * 2.0 - 1.0
+    let vigY = vec2fGet(uv, 1) * 2.0 - 1.0
+    let vig = clamp01(1.0 - (vigX * vigX * 0.22 + vigY * vigY * 0.26) * mixf(0.45, 0.22, themeMix))
+    color = vec3Mix(bg, color, vig)
+
+    return vec4fNew(vec3fGet(color, 0), vec3fGet(color, 1), vec3fGet(color, 2), 1.0)
+  end
+end

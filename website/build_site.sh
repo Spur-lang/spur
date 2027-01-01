@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Reproducible static site build for https://spur-lang.org.
-# Compiles website/app/*.spur -> website/dist/spur_site.wasm, optionally runs
-# wasm-opt -Oz with Node RC verification, runs `spur doc` for stdlib API docs,
-# renders PACKAGES.md & BACKEND_MATRIX.md, and copies assets.
+# Compiles website/app/*.spur on spur-ui -> app.wasm (tree-shaken with --release --size --entry),
+# runs Zero-FOUC SSR + RC=0 verification via website/build_ssr.mjs, compiles live WGSL & GLSL
+# shaders via spur3 emit, generates stdlib API docs + responsive Markdown reference pages.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +30,20 @@ resolve_spur3() {
   return 1
 }
 
+resolve_spur_ui() {
+  if [[ -n "${SPUR_UI_DIR:-}" && -d "${SPUR_UI_DIR}/src/ui" ]]; then
+    printf '%s\n' "$SPUR_UI_DIR"
+    return 0
+  fi
+  for candidate in "$REPO_ROOT/spur-ui" "$REPO_ROOT/../spur-ui"; do
+    if [[ -d "$candidate/src/ui" ]]; then
+      (cd "$candidate" && pwd)
+      return 0
+    fi
+  done
+  return 1
+}
+
 file_bytes() {
   wc -c < "$1" | tr -d ' '
 }
@@ -42,86 +56,39 @@ gzip_bytes() {
   fi
 }
 
-verify_wasm_in_node() {
-  local wasm_path="$1"
-  node --input-type=module - "$wasm_path" <<'NODE_EOF'
-import fs from "node:fs";
-
-const wasmPath = process.argv[2];
-const bytes = fs.readFileSync(wasmPath);
-const decoder = new TextDecoder("utf-8");
-let raw = null;
-const env = {
-  print_text: (s, n) => raw && console.log(decoder.decode(new Uint8Array(raw.memory.buffer, s, n))),
-  print_int: (v) => console.log(String(v)),
-};
-const { instance } = await WebAssembly.instantiate(bytes, { env });
-raw = instance.exports;
-const call = (name, ...args) => raw["website::app::" + name](...args);
-const readStr = (handle) => {
-  if (!handle) return "";
-  const view = new DataView(raw.memory.buffer);
-  const len = view.getUint32(handle + 12, true);
-  const text = decoder.decode(new Uint8Array(raw.memory.buffer, handle + 16, len));
-  if (typeof raw.spur_release === "function") raw.spur_release(handle);
-  return text;
-};
-const assertNonEmpty = (label, text) => {
-  if (typeof text !== "string" || text.length === 0) {
-    throw new Error(`Expected non-empty output for ${label}`);
-  }
-};
-
-let state = call("createSiteState", BigInt(bytes.byteLength));
-const transition = (name, ...args) => {
-  const next = call(name, state, ...args);
-  if (typeof raw.spur_release === "function") raw.spur_release(state);
-  state = next;
-};
-
-assertNonEmpty("badge", readStr(call("renderWasmLiveBadge", state)));
-assertNonEmpty("proof", readStr(call("renderProofWalkthrough", state)));
-assertNonEmpty("target", readStr(call("renderTargetInspector", state)));
-assertNonEmpty("package", readStr(call("renderPackageExplorer", state)));
-
-transition("selectProofStep", 1n);
-assertNonEmpty("proof[1]", readStr(call("renderProofWalkthrough", state)));
-assertNonEmpty("proofCopy", readStr(call("proofCopyText", call("currentProofStep", state))));
-
-transition("selectTarget", 1n);
-assertNonEmpty("target[1]", readStr(call("renderTargetInspector", state)));
-
-transition("selectPackage", 2n);
-assertNonEmpty("package[2]", readStr(call("renderPackageExplorer", state)));
-const pkgIdx = call("currentPackageIndex", state);
-assertNonEmpty("manifestCopy", readStr(call("packageManifestCopyText", pkgIdx)));
-assertNonEmpty("commandsCopy", readStr(call("packageCommandsCopyText", pkgIdx)));
-
-transition("pingLiveBadge");
-assertNonEmpty("ping", readStr(call("renderWasmLiveBadge", state)));
-
-transition("resetSite");
-assertNonEmpty("reset", readStr(call("renderWasmLiveBadge", state)));
-
-if (typeof raw.spur_release === "function") raw.spur_release(state);
-const liveBlocks = typeof raw.spur_live_blocks === "function" ? raw.spur_live_blocks() : 0n;
-if (liveBlocks !== 0n) {
-  throw new Error(`Expected liveBlocks === 0n after release, got ${liveBlocks}`);
-}
-NODE_EOF
-}
-
 SPUR3_BIN="$(resolve_spur3 || true)"
 if [[ -z "$SPUR3_BIN" ]]; then
   echo "error: spur3 compiler not found (set SPUR3=/path/to/spur3 or put spur3 on PATH)" >&2
   exit 1
 fi
 
-echo "==> Building spur-lang.org into $DIST_DIR using $SPUR3_BIN"
-rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR/assets" "$DIST_DIR/docs"
+SPUR_UI_ROOT="$(resolve_spur_ui || true)"
+if [[ -z "$SPUR_UI_ROOT" ]]; then
+  echo "error: spur-ui repo not found (set SPUR_UI_DIR=/path/to/spur-ui)" >&2
+  exit 1
+fi
 
-# 1. Compile Spur interactive site UI -> website/dist/spur_site.wasm (exclude *_tests.spur)
+if ! command -v node >/dev/null 2>&1; then
+  echo "error: node (22+) is required for Zero-FOUC SSR staging" >&2
+  exit 1
+fi
+
+echo "==> Building spur-lang.org into $DIST_DIR"
+echo "    spur3:   $SPUR3_BIN"
+echo "    spur-ui: $SPUR_UI_ROOT"
+
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/spur-site-build.XXXXXX")"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+
+# 1. Collect spur-ui library sources + website app sources (exclude *_tests.spur)
+ui_sources=()
+for f in "$SPUR_UI_ROOT"/src/ui/*.spur; do
+  case "$(basename "$f")" in
+    *_tests.spur|*_test.spur|tests.spur) continue ;;
+  esac
+  ui_sources+=("$f")
+done
+
 app_sources=()
 for f in "$SITE_DIR"/app/*.spur; do
   case "$(basename "$f")" in
@@ -129,64 +96,58 @@ for f in "$SITE_DIR"/app/*.spur; do
   esac
   app_sources+=("$f")
 done
-if [[ "${#app_sources[@]}" -eq 0 ]]; then
-  echo "error: no Spur app sources found under $SITE_DIR/app/" >&2
+
+if [[ "${#ui_sources[@]}" -eq 0 || "${#app_sources[@]}" -eq 0 ]]; then
+  echo "error: missing spur-ui or website/app Spur sources" >&2
   exit 1
 fi
 
-# Exact website/app/site_exports.spur roots invoked by website/spur_site_host.mjs.
-site_entries=(
-  website::app::createSiteState
-  website::app::selectProofStep
-  website::app::selectTarget
-  website::app::selectPackage
-  website::app::pingLiveBadge
-  website::app::resetSite
-  website::app::currentProofStep
-  website::app::currentPackageIndex
-  website::app::renderWasmLiveBadge
-  website::app::renderProofWalkthrough
-  website::app::renderTargetInspector
-  website::app::renderPackageExplorer
-  website::app::proofCopyText
-  website::app::packageManifestCopyText
-  website::app::packageCommandsCopyText
-)
-entry_args=()
-for entry in "${site_entries[@]}"; do
-  entry_args+=(--entry "$entry")
-done
+# 2. Compile tree-shaken Spur WASM app -> $BUILD_TMP/app.wasm (+ .wasm.mjs + .wasm.d.mts)
+"$SPUR3_BIN" build \
+  --target wasm \
+  --release \
+  --size \
+  --stdlib="$REPO_ROOT/stdlib" \
+  --dts \
+  --entry website::app::spurAppInit \
+  --entry website::app::spurAppEvent \
+  -o "$BUILD_TMP/app.wasm" \
+  "${ui_sources[@]}" \
+  "${app_sources[@]}"
 
-"$SPUR3_BIN" build --target wasm --release --size --dts "${entry_args[@]}" -o "$DIST_DIR/spur_site.wasm" "${app_sources[@]}"
-compiled_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
-echo "    compiled spur_site.wasm (${compiled_bytes} B)"
+compiled_bytes="$(file_bytes "$BUILD_TMP/app.wasm")"
+echo "    compiled app.wasm (${compiled_bytes} B)"
 
 if [[ "${SPUR_SKIP_WASM_OPT:-0}" != "1" ]] && command -v wasm-opt >/dev/null 2>&1; then
-  opt_tmp="$DIST_DIR/spur_site.opt.wasm"
-  if wasm-opt -Oz "$DIST_DIR/spur_site.wasm" -o "$opt_tmp"; then
-    if command -v node >/dev/null 2>&1; then
-      if verify_wasm_in_node "$opt_tmp"; then
-        mv "$opt_tmp" "$DIST_DIR/spur_site.wasm"
-        opt_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
-        echo "    wasm-opt -Oz: ${compiled_bytes} B -> ${opt_bytes} B (verified in Node: liveBlocks === 0n)"
-      else
-        rm -f "$opt_tmp"
-        echo "    warning: wasm-opt -Oz failed Node verification; keeping unoptimized spur_site.wasm" >&2
-      fi
-    else
-      mv "$opt_tmp" "$DIST_DIR/spur_site.wasm"
-      opt_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
-      echo "    wasm-opt -Oz: ${compiled_bytes} B -> ${opt_bytes} B (node not found; skipped RC verification)"
-    fi
+  opt_tmp="$BUILD_TMP/app.opt.wasm"
+  if wasm-opt -Oz "$BUILD_TMP/app.wasm" -o "$opt_tmp"; then
+    mv "$opt_tmp" "$BUILD_TMP/app.wasm"
+    opt_bytes="$(file_bytes "$BUILD_TMP/app.wasm")"
+    echo "    wasm-opt -Oz: ${compiled_bytes} B -> ${opt_bytes} B"
   else
     rm -f "$opt_tmp"
-    echo "    warning: wasm-opt -Oz failed; keeping unoptimized spur_site.wasm" >&2
+    echo "    warning: wasm-opt -Oz failed; keeping unoptimized app.wasm" >&2
   fi
-else
-  echo "    wasm-opt not found on PATH; skipping optional -Oz pass"
 fi
 
-# 2. Generate API docs with `spur doc` across pure-Spur stdlib modules
+# 3. Stage SPA bundle + Zero-FOUC SSR + RC=0 verification + single site_boot.mjs wiring
+rm -rf "$DIST_DIR"
+SITE_DIR="$SITE_DIR" DIST_DIR="$DIST_DIR" SPUR_UI_DIR="$SPUR_UI_ROOT" WASM_PATH="$BUILD_TMP/app.wasm" \
+  node "$SITE_DIR/build_ssr.mjs"
+
+# Copy generated TypeScript declarations alongside app.wasm.mjs if present
+if [[ -f "$BUILD_TMP/app.wasm.d.mts" ]]; then
+  cp "$BUILD_TMP/app.wasm.d.mts" "$DIST_DIR/app.wasm.d.mts"
+fi
+
+# 4. Emit live WGSL & GLSL ES 300 shaders directly from pure Spur shader sources
+mkdir -p "$DIST_DIR/shaders" "$DIST_DIR/docs"
+"$SPUR3_BIN" emit wgsl --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$DIST_DIR/shaders/spur_backdrop_frag.wgsl"
+"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$DIST_DIR/shaders/spur_backdrop_frag.glsl"
+"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_vert.spur" -o "$DIST_DIR/shaders/spur_backdrop_vert.glsl"
+echo "    emitted shaders: wgsl=$(file_bytes "$DIST_DIR/shaders/spur_backdrop_frag.wgsl") B, glsl_frag=$(file_bytes "$DIST_DIR/shaders/spur_backdrop_frag.glsl") B, glsl_vert=$(file_bytes "$DIST_DIR/shaders/spur_backdrop_vert.glsl") B"
+
+# 5. Generate API docs with `spur doc` across pure-Spur stdlib modules
 doc_sources=()
 for mod in args bytes encoding hash json math path platform rand regex text url utf8 uuid; do
   [[ -d "$REPO_ROOT/stdlib/$mod" ]] || continue
@@ -208,33 +169,75 @@ if [[ "${#doc_sources[@]}" -gt 0 ]]; then
   fi
 fi
 
-# 3. Render docs/PACKAGES.md & docs/BACKEND_MATRIX.md into website/dist/docs/
+# 6. Render docs/PACKAGES.md & docs/BACKEND_MATRIX.md with responsive mobile nav + shared spur-theme toggle
 render_md_page() {
   local src_md="$1" out_html="$2" page_title="$3"
   [[ -f "$src_md" ]] || return 0
   cp "$src_md" "$DIST_DIR/docs/$(basename "$src_md")"
   if command -v python3 >/dev/null 2>&1; then
     python3 - "$src_md" "$out_html" "$page_title" <<'PY_EOF'
-import html, re, sys
+import html, posixpath, re, sys
 src_path, out_path, title = sys.argv[1], sys.argv[2], sys.argv[3]
 lines = open(src_path, encoding="utf-8").read().splitlines()
+doc_css = (
+    "<style>"
+    ".doc-nav-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.65rem;padding-top:0.7rem;padding-bottom:0.7rem;min-height:var(--header-h)}"
+    ".doc-nav-links{display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem 1rem;font-size:0.9rem}"
+    ".doc-nav-links a{color:var(--muted);font-weight:550;white-space:nowrap;padding:0.25rem 0}"
+    ".doc-nav-links a:hover{color:var(--text);text-decoration:none}"
+    ".doc-nav-right{display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap}"
+    ".doc-main{padding:clamp(1.75rem,4vw,3rem) 0 4rem;overflow-wrap:anywhere}"
+    ".doc-main h1{font-size:clamp(1.75rem,5vw,2.5rem);margin-bottom:0.85rem}"
+    ".doc-main h2{margin-top:2rem;margin-bottom:0.6rem}"
+    ".doc-main hr{border:0;border-top:1px solid var(--border);margin:1.75rem 0}"
+    ".doc-main pre.code-block{border:1px solid var(--border);border-radius:var(--radius-sm);margin:1rem 0}"
+    "@media(max-width:640px){.doc-nav-row{gap:0.5rem;padding:0.6rem 16px}.doc-nav-links{width:100%;order:3;padding-top:0.45rem;border-top:1px solid var(--border);gap:0.35rem 0.9rem;font-size:0.86rem}}"
+    "</style>"
+)
+theme_init = (
+    "<script>(function(){try{var t=localStorage.getItem('spur-theme');"
+    "if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;document.documentElement.setAttribute('data-spur-theme',t);}"
+    "}catch(e){}})();</script>"
+)
+theme_toggle_js = (
+    "<script>(function(){var b=document.getElementById('doc-theme-btn');if(!b)return;"
+    "var sync=function(){var light=document.documentElement.dataset.theme==='light';"
+    "b.setAttribute('aria-label',light?'Switch to dark theme':'Switch to light theme');"
+    "b.textContent=light?'Dark':'Light';};sync();"
+    "b.addEventListener('click',function(){var next=document.documentElement.dataset.theme==='light'?'dark':'light';"
+    "document.documentElement.dataset.theme=next;document.documentElement.setAttribute('data-spur-theme',next);"
+    "try{localStorage.setItem('spur-theme',next);}catch(e){}sync();});})();</script>"
+)
 out = [
     "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
     "<meta name='viewport' content='width=device-width,initial-scale=1'>",
     f"<title>{html.escape(title)} — Spur Docs</title>",
     "<link rel='icon' href='../assets/favicon.svg' type='image/svg+xml'>",
-    "<script>(function(){try{var t=localStorage.getItem('spur-theme');if(t==='light'||t==='dark'){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>",
-    "<link rel='stylesheet' href='../tokens.css'><link rel='stylesheet' href='../styles.css'></head><body>",
-    "<header class='site-header'><div class='container nav-row'>",
+    theme_init,
+    "<link rel='stylesheet' href='../tokens.css'><link rel='stylesheet' href='../styles.css'>",
+    doc_css,
+    "</head><body>",
+    "<header class='site-header'><div class='container doc-nav-row'>",
     "<a class='brand' href='../' aria-label='Spur home'><img class='brand-lockup brand-lockup-dark' src='../assets/spur-lockup-dark.svg' alt='Spur' height='28'><img class='brand-lockup brand-lockup-light' src='../assets/spur-lockup-light.svg' alt='Spur' height='28'></a>",
-    "<nav class='nav-desktop'><a href='../'>Home</a><a href='index.html'>Stdlib API</a><a href='packages.html'>Packages</a><a href='backend-matrix.html'>Backend Matrix</a></nav>",
-    "</div></header><main class='section'><div class='container'>",
+    "<nav class='doc-nav-links' aria-label='Documentation'><a href='../'>Home</a><a href='index.html'>Stdlib API</a><a href='packages.html'>Packages</a><a href='backend-matrix.html'>Backend Matrix</a></nav>",
+    "<div class='doc-nav-right'><button id='doc-theme-btn' type='button' class='copy-btn'>Light</button></div>",
+    "</div></header><main class='doc-main'><div class='container'>",
 ]
+def resolve_link(m):
+    label, href = m.group(1), m.group(2)
+    if re.match(r"^https?://", href):
+        return f"<a href='{href}' target='_blank' rel='noopener noreferrer'>{label}</a>"
+    if href.startswith("#"):
+        return f"<a href='{href}'>{label}</a>"
+    repo_rel = posixpath.normpath(posixpath.join("docs", href))
+    gh_url = f"https://github.com/Spur-lang/spur/blob/main/{repo_rel}"
+    return f"<a href='{gh_url}' target='_blank' rel='noopener noreferrer'>{label}</a>"
+
 def inline_fmt(s):
     s = html.escape(s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
-    s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"<a href='\2'>\1</a>", s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", resolve_link, s)
     return s
 in_code = False
 in_table = False
@@ -260,7 +263,8 @@ for line in lines:
         continue
     if in_table:
         out.append("</tbody></table></div>"); in_table = False
-    if line.startswith("### "): out.append(f"<h3>{inline_fmt(line[4:])}</h3>")
+    if re.fullmatch(r"\s*-{3,}\s*", line): out.append("<hr>")
+    elif line.startswith("### "): out.append(f"<h3>{inline_fmt(line[4:])}</h3>")
     elif line.startswith("## "): out.append(f"<h2>{inline_fmt(line[3:])}</h2>")
     elif line.startswith("# "): out.append(f"<h1>{inline_fmt(line[2:])}</h1>")
     elif line.startswith("- "): out.append(f"<p>&bull; {inline_fmt(line[2:])}</p>")
@@ -268,7 +272,7 @@ for line in lines:
     elif line.strip(): out.append(f"<p>{inline_fmt(line)}</p>")
 if in_code: out.append("</code></pre>")
 if in_table: out.append("</tbody></table></div>")
-out.append("</div></main></body></html>")
+out.append(f"</div></main>{theme_toggle_js}</body></html>")
 open(out_path, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PY_EOF
   fi
@@ -280,23 +284,16 @@ if [[ "$docgen_ok" -eq 0 && -f "$DIST_DIR/docs/packages.html" ]]; then
   cp "$DIST_DIR/docs/packages.html" "$DIST_DIR/docs/index.html"
 fi
 
-# 4. Copy static site files, Apollo tokens, assets, installers, and GitHub Pages metadata
-for file in index.html styles.css spur_app.css spur_site_host.mjs install.sh install.ps1; do
-  cp "$SITE_DIR/$file" "$DIST_DIR/$file"
-done
-if [[ -f "$SITE_DIR/tokens.css" ]]; then
-  cp "$SITE_DIR/tokens.css" "$DIST_DIR/tokens.css"
-fi
-cp -R "$SITE_DIR/assets/." "$DIST_DIR/assets/"
+# 7. GitHub Pages metadata
 printf 'spur-lang.org\n' > "$DIST_DIR/CNAME"
 : > "$DIST_DIR/.nojekyll"
 
-wasm_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm")"
-wasm_gz="$(gzip_bytes "$DIST_DIR/spur_site.wasm")"
-echo "    spur_site.wasm:     ${wasm_bytes} B raw / ${wasm_gz} B gzip"
-if [[ -f "$DIST_DIR/spur_site.wasm.mjs" ]]; then
-  mjs_bytes="$(file_bytes "$DIST_DIR/spur_site.wasm.mjs")"
-  mjs_gz="$(gzip_bytes "$DIST_DIR/spur_site.wasm.mjs")"
-  echo "    spur_site.wasm.mjs: ${mjs_bytes} B raw / ${mjs_gz} B gzip"
+wasm_bytes="$(file_bytes "$DIST_DIR/app.wasm")"
+wasm_gz="$(gzip_bytes "$DIST_DIR/app.wasm")"
+echo "    app.wasm:     ${wasm_bytes} B raw / ${wasm_gz} B gzip"
+if [[ -f "$DIST_DIR/app.wasm.mjs" ]]; then
+  mjs_bytes="$(file_bytes "$DIST_DIR/app.wasm.mjs")"
+  mjs_gz="$(gzip_bytes "$DIST_DIR/app.wasm.mjs")"
+  echo "    app.wasm.mjs: ${mjs_bytes} B raw / ${mjs_gz} B gzip"
 fi
-echo "==> Done: $DIST_DIR ready ($(find "$DIST_DIR" -type f | wc -l | tr -d ' ') files, spur_site.wasm=${wasm_bytes} B raw / ${wasm_gz} B gzip)"
+echo "==> Done: $DIST_DIR ready ($(find "$DIST_DIR" -type f | wc -l | tr -d ' ') files, app.wasm=${wasm_bytes} B raw / ${wasm_gz} B gzip)"

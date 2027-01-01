@@ -1,0 +1,712 @@
+// Zero-dependency ES2022 live GPU backdrop stage for spur-lang.org.
+// WebGPU-first (deferred probe, zero canvas lockout) with automatic WebGL2 fallback.
+// Executes pure Spur-authored shaders compiled via `spur3 emit wgsl` & `spur3 emit glsl --es300`.
+
+const UNIFORM_FLOATS = 32;
+const UNIFORM_BYTES = UNIFORM_FLOATS * 4;
+
+const DEFAULT_WGSL_FRAG_ENTRY = "spur_ns_4spur8backdrop16backdropFragment";
+const DEFAULT_GLSL_BLOCK_NAME = "spur_block_spur_ns_4spur8backdrop16backdropFragment_frame";
+
+const WGSL_FULLSCREEN_VERT = `
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  let x = select(-1.0, 3.0, vid == 1u);
+  let y = select(-1.0, 3.0, vid == 2u);
+  return VsOut(vec4<f32>(x, y, 0.0, 1.0), vec2<f32>(x * 0.5 + 0.5, y * 0.5 + 0.5));
+}
+`;
+
+// Canonical Apollo palette RGB values (matching website/tokens.css).
+const PALETTE = {
+  darkBg: [0.0902, 0.1059, 0.1255],      // #171B20
+  lightBg: [0.9725, 0.9686, 0.9569],     // #F8F7F4
+  darkSurface: [0.1333, 0.1569, 0.1922], // #222831
+  lightSurface: [0.9373, 0.9255, 0.8941],// #EFECE4
+  terracotta: [0.8471, 0.3765, 0.2118],  // #D86036
+  darkOchre: [0.8627, 0.6471, 0.2902],   // #DCA54A
+  lightOchre: [0.7882, 0.5843, 0.2118],  // #C99536
+  teal: [0.2784, 0.4980, 0.5686],        // #477F91
+};
+
+const MODE_NAMES = { astrolabe: 0, orbital: 0, spur: 0, lattice: 1, proof: 1, wireframe: 2, cad: 2 };
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function parseJsonSafe(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseModeValue(val, fallback) {
+  if (typeof val === "number" && Number.isFinite(val)) return clamp(val, 0, 2);
+  if (typeof val === "string") {
+    const key = val.trim().toLowerCase();
+    if (Object.hasOwn(MODE_NAMES, key)) return MODE_NAMES[key];
+    const num = Number(key);
+    if (Number.isFinite(num)) return clamp(num, 0, 2);
+  }
+  return fallback;
+}
+
+function readStageProps(source, el) {
+  const fromEl = parseJsonSafe(el?.getAttribute?.("data-spur-props") ?? "");
+  const fromChunk = parseJsonSafe(source?.chunk);
+  const fromValue = parseJsonSafe(source?.value);
+  const direct = source?.props && typeof source.props === "object" ? source.props : null;
+  const merged = { ...(fromEl || {}), ...(fromChunk || {}), ...(fromValue || {}), ...(direct || {}) };
+  if (source && typeof source === "object") {
+    for (const k of ["visualMode", "mode", "theme", "heroFocus", "gpuFocus", "shaderBase", "forceBackend"]) {
+      if (source[k] !== undefined && merged[k] === undefined) merged[k] = source[k];
+    }
+  }
+  return merged;
+}
+
+function readDocumentTheme(doc, propTheme) {
+  if (propTheme === "light" || propTheme === "dark") return propTheme;
+  const root = doc?.documentElement;
+  const attr = root?.getAttribute?.("data-spur-theme") || root?.getAttribute?.("data-theme") || "";
+  if (attr.toLowerCase() === "light") return "light";
+  if (attr.toLowerCase() === "dark") return "dark";
+  return "dark";
+}
+
+function detectWgslFragmentEntry(wgslSource) {
+  const m = /@fragment\s+fn\s+([A-Za-z0-9_]+)/.exec(wgslSource);
+  return m ? m[1] : DEFAULT_WGSL_FRAG_ENTRY;
+}
+
+function detectGlslUniformBlock(glslSource) {
+  const m = /layout\s*\(\s*std140\s*\)\s*uniform\s+([A-Za-z0-9_]+)/.exec(glslSource);
+  return m ? m[1] : DEFAULT_GLSL_BLOCK_NAME;
+}
+
+function resolveShaderUrl(base, filename) {
+  if (base instanceof URL) return new URL(filename, base).href;
+  if (typeof base === "string" && base.length > 0) {
+    const normalized = base.endsWith("/") ? base : `${base}/`;
+    return `${normalized}${filename}`;
+  }
+  return new URL(`./shaders/${filename}`, import.meta.url).href;
+}
+
+async function fetchShaderText(fetchFn, url) {
+  const resp = await fetchFn(url);
+  if (!resp || !resp.ok) {
+    throw new Error(`spur-gfx-stage: failed to fetch shader ${url} (HTTP ${resp?.status ?? 0})`);
+  }
+  return resp.text();
+}
+
+// Deferred WebGPU probe matching spur-gfx/packages/spur-web/gpu_webgl2.mjs:
+// acquires adapter + device BEFORE touching any HTMLCanvasElement context.
+async function probeWebGpuAsync(navigatorLike) {
+  const gpu = navigatorLike?.gpu;
+  if (!gpu || typeof gpu.requestAdapter !== "function") return null;
+  try {
+    const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter || typeof adapter.requestDevice !== "function") return null;
+    const device = await adapter.requestDevice();
+    if (!device) return null;
+    const preferredFormat = typeof gpu.getPreferredCanvasFormat === "function"
+      ? gpu.getPreferredCanvasFormat()
+      : "bgra8unorm";
+    return { gpu, adapter, device, preferredFormat };
+  } catch {
+    return null;
+  }
+}
+
+async function createWebGpuRenderer(canvas, probed, wgslFragSource, uniformData, onError) {
+  const { device, preferredFormat } = probed;
+  const context = canvas.getContext("webgpu");
+  if (!context) {
+    device.destroy?.();
+    return null;
+  }
+
+  try {
+    context.configure({ device, format: preferredFormat, alphaMode: "opaque" });
+  } catch {
+    context.configure({ device, format: preferredFormat, alphaMode: "premultiplied" });
+  }
+
+  const vertModule = device.createShaderModule({ code: WGSL_FULLSCREEN_VERT });
+  const fragModule = device.createShaderModule({ code: wgslFragSource });
+
+  for (const [label, mod] of [["vertex", vertModule], ["fragment", fragModule]]) {
+    const info = await mod.getCompilationInfo?.();
+    const errs = (info?.messages ?? []).filter((m) => m.type === "error");
+    if (errs.length > 0) {
+      throw new Error(`spur-gfx-stage: WebGPU ${label} WGSL error: ${errs.map((e) => e.message).join("; ")}`);
+    }
+  }
+
+  const fragEntry = detectWgslFragmentEntry(wgslFragSource);
+  const uniformBuffer = device.createBuffer({
+    size: UNIFORM_BYTES,
+    usage: 0x0040 | 0x0008, // GPUBufferUsage.UNIFORM | COPY_DST
+  });
+
+  const bindGroupLayout = device.createBindGroupLayout({
+    entries: [{ binding: 0, visibility: 0x2, buffer: { type: "uniform" } }], // GPUShaderStage.FRAGMENT
+  });
+  const bindGroup = device.createBindGroup({
+    layout: bindGroupLayout,
+    entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
+  });
+
+  const createPipeline = device.createRenderPipelineAsync ?? device.createRenderPipeline;
+  const pipeline = await createPipeline.call(device, {
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] }),
+    vertex: { module: vertModule, entryPoint: "vs_main" },
+    fragment: { module: fragModule, entryPoint: fragEntry, targets: [{ format: preferredFormat }] },
+    primitive: { topology: "triangle-list" },
+  });
+
+  let lost = false;
+  device.lost?.then((info) => {
+    lost = true;
+    if (info?.reason !== "destroyed") onError?.(new Error(`spur-gfx-stage: WebGPU device lost (${info?.message ?? "unknown"})`));
+  });
+
+  const colorAttachment = {
+    view: null,
+    loadOp: "clear",
+    storeOp: "store",
+    clearValue: { r: 0.0902, g: 0.1059, b: 0.1255, a: 1 },
+  };
+  const passDesc = { colorAttachments: [colorAttachment] };
+
+  return {
+    backend: "webgpu",
+    render() {
+      if (lost) return;
+      const queue = device.queue;
+      queue.writeBuffer(uniformBuffer, 0, uniformData.buffer, uniformData.byteOffset, UNIFORM_BYTES);
+      const texture = context.getCurrentTexture();
+      colorAttachment.view = texture.createView();
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass(passDesc);
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+      pass.end();
+      queue.submit([encoder.finish()]);
+      colorAttachment.view = null;
+    },
+    dispose() {
+      lost = true;
+      try { uniformBuffer.destroy?.(); } catch { /* ignore */ }
+      try { context.unconfigure?.(); } catch { /* ignore */ }
+      try { device.destroy?.(); } catch { /* ignore */ }
+    },
+  };
+}
+
+function createWebGl2Renderer(canvas, glslVertSource, glslFragSource, uniformData, preserveDrawingBuffer) {
+  const gl = canvas.getContext("webgl2", {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    premultipliedAlpha: false,
+    preserveDrawingBuffer: Boolean(preserveDrawingBuffer),
+    powerPreference: "high-performance",
+  });
+  if (!gl) return null;
+
+  const compile = (type, label, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader) || "unknown GLSL compile error";
+      gl.deleteShader(shader);
+      throw new Error(`spur-gfx-stage: WebGL2 ${label} shader compile failed: ${log}`);
+    }
+    return shader;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, "vertex", glslVertSource);
+  const fs = compile(gl.FRAGMENT_SHADER, "fragment", glslFragSource);
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(program) || "unknown GLSL link error";
+    gl.deleteProgram(program);
+    throw new Error(`spur-gfx-stage: WebGL2 program link failed: ${log}`);
+  }
+
+  const blockName = detectGlslUniformBlock(glslFragSource);
+  const blockIndex = gl.getUniformBlockIndex(program, blockName);
+  if (blockIndex === gl.INVALID_INDEX) {
+    gl.deleteProgram(program);
+    throw new Error(`spur-gfx-stage: WebGL2 uniform block not found: ${blockName}`);
+  }
+  gl.uniformBlockBinding(program, blockIndex, 0);
+
+  const ubo = gl.createBuffer();
+  gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+  gl.bufferData(gl.UNIFORM_BUFFER, UNIFORM_BYTES, gl.DYNAMIC_DRAW);
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, ubo);
+
+  const vao = gl.createVertexArray();
+
+  return {
+    backend: "webgl2",
+    render(width, height) {
+      if (gl.isContextLost?.()) return;
+      gl.viewport(0, 0, width, height);
+      gl.useProgram(program);
+      gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, uniformData);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindVertexArray(null);
+    },
+    dispose() {
+      try { gl.deleteVertexArray(vao); } catch { /* ignore */ }
+      try { gl.deleteBuffer(ubo); } catch { /* ignore */ }
+      try { gl.deleteProgram(program); } catch { /* ignore */ }
+    },
+  };
+}
+
+function packFrameUniforms(out, st) {
+  const tm = st.themeMix;
+
+  // timeViewport: (timeSec, aspect, loadReveal, themeMix)
+  out[0] = st.time;
+  out[1] = st.aspect;
+  out[2] = st.loadReveal;
+  out[3] = tm;
+
+  // scrollPointer: (scrollProgress, pointerX, pointerY, scrollVelocity)
+  out[4] = st.scrollProgress;
+  out[5] = st.pointerX;
+  out[6] = st.pointerY;
+  out[7] = st.scrollVelocity;
+
+  // modeCtrl: (visualMode, heroFocus, gpuFocus, reducedMotion)
+  out[8] = st.visualMode;
+  out[9] = st.heroFocus;
+  out[10] = st.gpuFocus;
+  out[11] = st.reducedMotion ? 1 : 0;
+
+  // bgColor
+  out[12] = lerp(PALETTE.darkBg[0], PALETTE.lightBg[0], tm);
+  out[13] = lerp(PALETTE.darkBg[1], PALETTE.lightBg[1], tm);
+  out[14] = lerp(PALETTE.darkBg[2], PALETTE.lightBg[2], tm);
+  out[15] = 1.0;
+
+  // surfaceColor
+  out[16] = lerp(PALETTE.darkSurface[0], PALETTE.lightSurface[0], tm);
+  out[17] = lerp(PALETTE.darkSurface[1], PALETTE.lightSurface[1], tm);
+  out[18] = lerp(PALETTE.darkSurface[2], PALETTE.lightSurface[2], tm);
+  out[19] = 1.0;
+
+  // terracottaColor
+  out[20] = PALETTE.terracotta[0];
+  out[21] = PALETTE.terracotta[1];
+  out[22] = PALETTE.terracotta[2];
+  out[23] = 1.0;
+
+  // ochreColor
+  out[24] = lerp(PALETTE.darkOchre[0], PALETTE.lightOchre[0], tm);
+  out[25] = lerp(PALETTE.darkOchre[1], PALETTE.lightOchre[1], tm);
+  out[26] = lerp(PALETTE.darkOchre[2], PALETTE.lightOchre[2], tm);
+  out[27] = 1.0;
+
+  // tealColor
+  out[28] = PALETTE.teal[0];
+  out[29] = PALETTE.teal[1];
+  out[30] = PALETTE.teal[2];
+  out[31] = 1.0;
+}
+
+/**
+ * Mount the Spur-authored live GPU backdrop inside `el`.
+ * Compatible with `mountSpurApp({ islands: { "spur-gfx-stage": mountSpurGfxStage } })`.
+ * Never adds `.spur-gpu-stage` so page scrolling is never locked.
+ */
+export async function mountSpurGfxStage(el, ctx = {}) {
+  const doc = el?.ownerDocument ?? ctx.doc ?? globalThis.document;
+  const win = doc?.defaultView ?? globalThis.window;
+  const nav = ctx.env?.navigator ?? win?.navigator ?? globalThis.navigator;
+  const fetchFn = ctx.env?.fetch ?? globalThis.fetch?.bind(globalThis);
+  const onError = ctx.env?.onError ?? ctx.onError ?? null;
+  const rafFn = ctx.env?.requestAnimationFrame ?? win?.requestAnimationFrame?.bind(win) ?? ((cb) => setTimeout(() => cb(performance.now()), 16));
+  const cancelRafFn = ctx.env?.cancelAnimationFrame ?? win?.cancelAnimationFrame?.bind(win) ?? clearTimeout;
+  const nowFn = ctx.env?.now ?? (() => (globalThis.performance ? performance.now() : Date.now()));
+
+  let props = readStageProps(ctx, el);
+  const shaderBase = ctx.shaderBase ?? props.shaderBase ?? null;
+
+  const initialTheme = readDocumentTheme(doc, props.theme);
+  const initialMode = parseModeValue(props.visualMode ?? props.mode, 0);
+
+  const motionQuery = win?.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+
+  const st = {
+    time: 0,
+    aspect: 16 / 9,
+    width: 1,
+    height: 1,
+    dpr: 1,
+    loadReveal: motionQuery?.matches ? 1 : 0,
+    themeMix: initialTheme === "light" ? 1 : 0,
+    targetThemeMix: initialTheme === "light" ? 1 : 0,
+    scrollProgress: 0,
+    targetScroll: 0,
+    scrollVelocity: 0,
+    pointerX: 0,
+    pointerY: 0,
+    targetPointerX: 0,
+    targetPointerY: 0,
+    visualMode: initialMode,
+    targetVisualMode: initialMode,
+    heroFocus: clamp(Number(props.heroFocus ?? 0) || 0, 0, 1),
+    gpuFocus: clamp(Number(props.gpuFocus ?? 0) || 0, 0, 1),
+    reducedMotion: Boolean(motionQuery?.matches),
+  };
+
+  const uniforms = new Float32Array(UNIFORM_FLOATS);
+  let canvas = null;
+  let renderer = null;
+  let rafId = 0;
+  let disposed = false;
+  let paused = Boolean(doc?.hidden);
+
+  function createCanvasElement() {
+    const c = doc.createElement("canvas");
+    c.className = "spur-gfx-backdrop-canvas";
+    c.setAttribute("aria-hidden", "true");
+    c.style.display = "block";
+    c.style.width = "100%";
+    c.style.height = "100%";
+    c.style.pointerEvents = "none";
+    if (canvas && canvas.parentNode === el) el.replaceChild(c, canvas);
+    else el.appendChild(c);
+    canvas = c;
+    return c;
+  }
+
+  function syncCanvasSize() {
+    if (!canvas) return false;
+    const isMobile = (win?.innerWidth ?? 1280) < 768 || Boolean(win?.matchMedia?.("(pointer: coarse)")?.matches);
+    const maxDpr = isMobile ? 1.5 : 2.0;
+    const dpr = clamp(Number(win?.devicePixelRatio ?? 1) || 1, 1, maxDpr);
+    const rect = el.getBoundingClientRect?.();
+    const cssW = Math.max(1, Math.round(rect?.width || el.clientWidth || win?.innerWidth || 1280));
+    const cssH = Math.max(1, Math.round(rect?.height || el.clientHeight || win?.innerHeight || 720));
+    const pixW = Math.max(1, Math.round(cssW * dpr));
+    const pixH = Math.max(1, Math.round(cssH * dpr));
+    const changed = canvas.width !== pixW || canvas.height !== pixH;
+    if (canvas.width !== pixW) canvas.width = pixW;
+    if (canvas.height !== pixH) canvas.height = pixH;
+    st.width = pixW;
+    st.height = pixH;
+    st.dpr = dpr;
+    st.aspect = pixW / pixH;
+    return changed;
+  }
+
+  function readScrollProgress() {
+    if (!win || !doc) return 0;
+    const docEl = doc.documentElement;
+    const scrollY = Number(win.scrollY ?? win.pageYOffset ?? docEl?.scrollTop ?? 0) || 0;
+    const scrollH = Number(docEl?.scrollHeight ?? doc.body?.scrollHeight ?? 0) || 0;
+    const viewH = Number(win.innerHeight ?? docEl?.clientHeight ?? 1) || 1;
+    const maxScroll = Math.max(1, scrollH - viewH);
+    return clamp(scrollY / maxScroll, 0, 1);
+  }
+
+  st.targetScroll = readScrollProgress();
+  st.scrollProgress = st.targetScroll;
+
+  function renderFrameNow() {
+    if (disposed || !renderer || !canvas) return;
+    syncCanvasSize();
+    packFrameUniforms(uniforms, st);
+    renderer.render(st.width, st.height);
+  }
+
+  // Open backend: WebGPU first (deferred probe before canvas context creation), WebGL2 fallback.
+  async function openBackend() {
+    const force = props.forceBackend;
+    createCanvasElement();
+    syncCanvasSize();
+
+    if (force !== "webgl2") {
+      const probed = await probeWebGpuAsync(nav);
+      if (probed && !disposed) {
+        try {
+          const wgslSrc = await fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_frag.wgsl"));
+          if (disposed) { probed.device.destroy?.(); return null; }
+          const gpuRenderer = await createWebGpuRenderer(canvas, probed, wgslSrc, uniforms, onError);
+          if (gpuRenderer) return gpuRenderer;
+        } catch (err) {
+          onError?.(err);
+          try { probed.device.destroy?.(); } catch { /* ignore */ }
+          if (disposed) return null;
+          // Fresh canvas so WebGL2 is never blocked by an earlier WebGPU context lock.
+          createCanvasElement();
+          syncCanvasSize();
+        }
+      }
+    }
+
+    if (force === "webgpu") {
+      throw new Error("spur-gfx-stage: WebGPU backend requested but unavailable");
+    }
+
+    const [vertSrc, fragSrc] = await Promise.all([
+      fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_vert.glsl")),
+      fetchShaderText(fetchFn, resolveShaderUrl(shaderBase, "spur_backdrop_frag.glsl")),
+    ]);
+    if (disposed) return null;
+    const glRenderer = createWebGl2Renderer(canvas, vertSrc, fragSrc, uniforms, props.preserveDrawingBuffer);
+    if (!glRenderer) {
+      throw new Error("spur-gfx-stage: neither WebGPU nor WebGL2 is available");
+    }
+    return glRenderer;
+  }
+
+  // Event listeners & observers.
+  const onScroll = () => {
+    st.targetScroll = readScrollProgress();
+    if (st.reducedMotion) {
+      st.scrollProgress = st.targetScroll;
+      renderFrameNow();
+    }
+  };
+
+  const updatePointer = (clientX, clientY) => {
+    const vw = Math.max(1, Number(win?.innerWidth ?? 1));
+    const vh = Math.max(1, Number(win?.innerHeight ?? 1));
+    st.targetPointerX = clamp((Number(clientX) / vw) * 2 - 1, -1, 1);
+    st.targetPointerY = clamp(1 - (Number(clientY) / vh) * 2, -1, 1);
+  };
+
+  const onPointerMove = (e) => {
+    if (!st.reducedMotion) updatePointer(e.clientX, e.clientY);
+  };
+
+  const onTouchMove = (e) => {
+    if (!st.reducedMotion && e.touches?.length > 0) {
+      updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+    }
+  };
+
+  const onResize = () => {
+    syncCanvasSize();
+    if (st.reducedMotion) renderFrameNow();
+  };
+
+  const onVisibilityChange = () => {
+    paused = Boolean(doc?.hidden);
+    if (!paused && !st.reducedMotion && !disposed && !rafId) {
+      lastMs = nowFn();
+      rafId = rafFn(tick);
+    }
+  };
+
+  const onMotionChange = (e) => {
+    st.reducedMotion = Boolean(e?.matches);
+    if (st.reducedMotion) {
+      st.loadReveal = 1;
+      st.themeMix = st.targetThemeMix;
+      st.visualMode = st.targetVisualMode;
+      st.scrollProgress = st.targetScroll;
+      if (rafId) { cancelRafFn(rafId); rafId = 0; }
+      renderFrameNow();
+    } else if (!paused && !disposed && !rafId) {
+      lastMs = nowFn();
+      rafId = rafFn(tick);
+    }
+  };
+
+  let resizeObserver = null;
+  if (typeof globalThis.ResizeObserver === "function" && el) {
+    resizeObserver = new globalThis.ResizeObserver(() => {
+      syncCanvasSize();
+      if (st.reducedMotion) renderFrameNow();
+    });
+    resizeObserver.observe(el);
+  }
+
+  let themeObserver = null;
+  if (typeof globalThis.MutationObserver === "function" && doc?.documentElement) {
+    themeObserver = new globalThis.MutationObserver(() => {
+      const t = readDocumentTheme(doc, null);
+      props.theme = undefined;
+      st.targetThemeMix = t === "light" ? 1 : 0;
+      if (st.reducedMotion) {
+        st.themeMix = st.targetThemeMix;
+        renderFrameNow();
+      }
+    });
+    themeObserver.observe(doc.documentElement, { attributes: true, attributeFilter: ["data-spur-theme", "data-theme"] });
+  }
+
+  win?.addEventListener?.("scroll", onScroll, { passive: true });
+  win?.addEventListener?.("pointermove", onPointerMove, { passive: true });
+  win?.addEventListener?.("touchmove", onTouchMove, { passive: true });
+  win?.addEventListener?.("resize", onResize, { passive: true });
+  doc?.addEventListener?.("visibilitychange", onVisibilityChange);
+  motionQuery?.addEventListener?.("change", onMotionChange);
+
+  const revealDurationSec = 1.2;
+  let revealElapsed = st.reducedMotion ? revealDurationSec : 0;
+  let lastMs = nowFn();
+
+  function tick() {
+    rafId = 0;
+    if (disposed || paused || st.reducedMotion) return;
+    const now = nowFn();
+    const dt = clamp((now - lastMs) / 1000, 0, 0.08);
+    lastMs = now;
+
+    st.time += dt;
+    if (revealElapsed < revealDurationSec) {
+      revealElapsed = Math.min(revealDurationSec, revealElapsed + dt);
+      const u = revealElapsed / revealDurationSec;
+      st.loadReveal = 1 - Math.pow(1 - u, 3);
+    } else {
+      st.loadReveal = 1;
+    }
+
+    const prevScroll = st.scrollProgress;
+    const scrollFollow = 1 - Math.exp(-dt * 12);
+    st.scrollProgress = lerp(st.scrollProgress, st.targetScroll, scrollFollow);
+    const instVel = dt > 0.0001 ? (st.scrollProgress - prevScroll) / dt : 0;
+    st.scrollVelocity = lerp(st.scrollVelocity, clamp(instVel, -4, 4), 1 - Math.exp(-dt * 8));
+
+    const ptrFollow = 1 - Math.exp(-dt * 7);
+    st.pointerX = lerp(st.pointerX, st.targetPointerX, ptrFollow);
+    st.pointerY = lerp(st.pointerY, st.targetPointerY, ptrFollow);
+
+    const smoothFollow = 1 - Math.exp(-dt * 9);
+    st.themeMix = lerp(st.themeMix, st.targetThemeMix, smoothFollow);
+    if (Math.abs(st.themeMix - st.targetThemeMix) < 0.001) st.themeMix = st.targetThemeMix;
+
+    st.visualMode = lerp(st.visualMode, st.targetVisualMode, smoothFollow);
+    if (Math.abs(st.visualMode - st.targetVisualMode) < 0.001) st.visualMode = st.targetVisualMode;
+
+    try {
+      renderFrameNow();
+    } catch (err) {
+      onError?.(err);
+      return;
+    }
+    rafId = rafFn(tick);
+  }
+
+  function applyNextProps(nextNode) {
+    const next = readStageProps(nextNode, el);
+    props = { ...props, ...next };
+    if (next.visualMode !== undefined || next.mode !== undefined) {
+      st.targetVisualMode = parseModeValue(next.visualMode ?? next.mode, st.targetVisualMode);
+    }
+    if (next.heroFocus !== undefined) st.heroFocus = clamp(Number(next.heroFocus) || 0, 0, 1);
+    if (next.gpuFocus !== undefined) st.gpuFocus = clamp(Number(next.gpuFocus) || 0, 0, 1);
+    const nextTheme = readDocumentTheme(doc, props.theme);
+    st.targetThemeMix = nextTheme === "light" ? 1 : 0;
+    if (st.reducedMotion) {
+      st.visualMode = st.targetVisualMode;
+      st.themeMix = st.targetThemeMix;
+      renderFrameNow();
+    }
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (rafId) { cancelRafFn(rafId); rafId = 0; }
+    resizeObserver?.disconnect?.();
+    themeObserver?.disconnect?.();
+    win?.removeEventListener?.("scroll", onScroll);
+    win?.removeEventListener?.("pointermove", onPointerMove);
+    win?.removeEventListener?.("touchmove", onTouchMove);
+    win?.removeEventListener?.("resize", onResize);
+    doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
+    motionQuery?.removeEventListener?.("change", onMotionChange);
+    renderer?.dispose?.();
+    renderer = null;
+    canvas?.remove?.();
+    canvas = null;
+  }
+
+  try {
+    renderer = await openBackend();
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+  if (disposed || !renderer) {
+    dispose();
+    return { update() {}, unmount() {}, backend: "" };
+  }
+
+  // Publish live backend telemetry for UI badges.
+  if (doc?.documentElement?.dataset) {
+    doc.documentElement.dataset.spurGfxBackend = renderer.backend;
+  }
+
+  // Render first frame immediately so there is zero blank flash.
+  renderFrameNow();
+
+  const detail = {
+    backend: renderer.backend,
+    canvas,
+    visualMode: st.targetVisualMode,
+    theme: st.targetThemeMix >= 0.5 ? "light" : "dark",
+  };
+  if (typeof globalThis.CustomEvent === "function") {
+    el?.dispatchEvent?.(new CustomEvent("spur-gfx-ready", { bubbles: true, detail }));
+    win?.dispatchEvent?.(new CustomEvent("spur-gfx-ready", { detail }));
+  }
+
+  if (!st.reducedMotion && !paused) {
+    lastMs = nowFn();
+    rafId = rafFn(tick);
+  }
+
+  return {
+    get backend() { return renderer?.backend ?? ""; },
+    get canvas() { return canvas; },
+    uniforms,
+    state: st,
+    renderOnce: renderFrameNow,
+    update(nextNode) {
+      if (!disposed) applyNextProps(nextNode);
+    },
+    unmount: dispose,
+    dispose,
+  };
+}
+
+export default mountSpurGfxStage;

@@ -3,30 +3,15 @@ namespace docgen.render_html
 
   use docgen::extract
 
-  -- Renders responsive Spur Apollo HTML documentation and embedded stylesheet.
-  function escapeHtml(text: String) returns String effects [alloc]
-  do
-    var output = bytesNew()
-    let total = stringLength(text)
-    for index in 0..total
-      let byte = byteAt(text, index)
-      if byte == 38
-        bytesAppend(edit output, bytesFromString("&amp;"))
-      else if byte == 60
-        bytesAppend(edit output, bytesFromString("&lt;"))
-      else if byte == 62
-        bytesAppend(edit output, bytesFromString("&gt;"))
-      else if byte == 34
-        bytesAppend(edit output, bytesFromString("&quot;"))
-      else if byte == 39
-        bytesAppend(edit output, bytesFromString("&#39;"))
-      else
-        bytesPush(edit output, byte as UInt8)
-      end
-    end
-    return bytesToString(output)
-  end
+  use docgen::render_css
 
+  use docgen::render_js
+
+  use docgen::render_sig
+
+  -- Renders responsive Spur Apollo HTML documentation with a Module Directory
+  -- landing view, focused single-module view, ranked global search, and syntax
+  -- highlighted multi-line signatures.
   function itemAnchor(item: DocItem) returns String effects [alloc]
   do
     let joined = docKindLabel(item.kind) + "-" + item.moduleName + "-" + item.shortName
@@ -41,6 +26,11 @@ namespace docgen.render_html
       end
     end
     return asciiLower(bytesToString(output))
+  end
+
+  function renderApolloStylesheet() returns String effects [alloc]
+  do
+    return renderApolloCss()
   end
 
   private function kindPillLabel(kind: DocItemKind) returns String
@@ -123,9 +113,30 @@ namespace docgen.render_html
     end
   end
 
-  private function apolloEmblemMarkup() returns String
+  private function kindFilterCategory(kind: DocItemKind) returns String
   do
-    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" width=\"26\" height=\"26\" aria-hidden=\"true\"><g transform=\"translate(16 16) scale(0.10460526) translate(-178 -205)\"><circle cx=\"178\" cy=\"205\" r=\"152\" fill=\"#171B20\"/><defs><clipPath id=\"s4b-doc-bands\"><circle cx=\"178\" cy=\"205\" r=\"152\"/></clipPath></defs><g clip-path=\"url(#s4b-doc-bands)\"><g transform=\"translate(178 205) rotate(-25)\"><path fill=\"#D86036\" d=\"M-250 -244.5 H250 V-76.5 H-250 Z\"/><path fill=\"#DCA54A\" d=\"M-250 -65.5 H250 V3.5 H-250 Z\"/><path fill=\"#477F91\" d=\"M-250 14.5 H250 V244.5 H-250 Z\"/></g></g><g transform=\"translate(178 205) scale(1.103 1.06) translate(-178 -205)\"><path fill=\"#F4EBD9\" stroke=\"#171B20\" stroke-width=\"28\" paint-order=\"stroke fill\" stroke-linejoin=\"round\" d=\"M259 161.1 H214.8 C216.6 143.3 207.6 134.1 188.9 134.1 C171.4 134.1 160 144.8 160 159.6 C160 192.2 248.9 178 248.9 240.8 C248.9 281.3 216.3 310.8 165.4 310.8 C117.8 310.8 92.7 288.8 96.8 246.8 H140.3 C139.3 263.5 149.3 273.2 169.9 273.2 C188.5 273.2 202.9 262.2 202.9 247.8 C202.9 212.5 114 229.6 114 165.3 C114 126.7 146.7 98.7 192.4 98.7 C237.8 98.7 263.3 121.7 259 161.1 Z\"/><path fill=\"#D86036\" stroke=\"#171B20\" stroke-width=\"16\" paint-order=\"stroke fill\" stroke-linejoin=\"round\" d=\"M173 200.4 185.455 225.8273 213.7032 223.9 197.91 247.4 213.7032 270.9 185.455 268.9727 173 294.4 160.545 268.9727 132.2968 270.9 148.09 247.4 132.2968 223.9 160.545 225.8273Z\"/></g></g></svg>"
+    if kind == DocFunction or kind == DocGpuStage
+      return "functions"
+    end
+    return "types"
+  end
+
+  private function isExternItem(item: DocItem) returns Bool
+  do
+    return item.kind == DocFunction and startsWith(item.signature, "extern function ")
+  end
+
+  private function firstLineOf(text: String) returns String effects [alloc]
+  do
+    let lines = splitText(text, "\n")
+    if listLength(lines) == 0
+      return ""
+    end
+    let first = listGet(lines, 0)
+    if stringLength(first) > 140
+      return stringSlice(first, 0, 137) + "..."
+    end
+    return first
   end
 
   private function renderContractLine(clause: String) returns String effects [alloc]
@@ -133,23 +144,56 @@ namespace docgen.render_html
     let total = stringLength(clause)
     if startsWith(clause, "requires ")
       let expression = stringSlice(clause, 9, total)
-      return "    <li class=\"contract contract-requires\"><span class=\"contract-tag\">requires</span><code>" + escapeHtml(expression) + "</code></li>"
+      return "    <li class=\"contract contract-requires\"><span class=\"contract-tag\">requires</span><code>" + highlightSpurCode(expression) + "</code></li>"
     end
     if startsWith(clause, "ensures ")
       let expression = stringSlice(clause, 8, total)
-      return "    <li class=\"contract contract-ensures\"><span class=\"contract-tag\">ensures</span><code>" + escapeHtml(expression) + "</code></li>"
+      return "    <li class=\"contract contract-ensures\"><span class=\"contract-tag\">ensures</span><code>" + highlightSpurCode(expression) + "</code></li>"
     end
-    return "    <li class=\"contract\"><code>" + escapeHtml(clause) + "</code></li>"
+    return "    <li class=\"contract\"><code>" + highlightSpurCode(clause) + "</code></li>"
+  end
+
+  private function renderMembersHtml(item: DocItem) returns String effects [alloc]
+  do
+    if item.kind != DocRecord and item.kind != DocChoice
+      return ""
+    end
+    let count = listLength(item.members)
+    if count == 0
+      return ""
+    end
+    let heading = if item.kind == DocRecord
+      "Fields"
+    else
+      "Variants"
+    end
+    var rows: List<String> = listNew()
+    for index in 0..count
+      let member = listGet(item.members, index)
+      if item.kind == DocRecord
+        listPush(edit rows, "    <li><code class=\"member-name\">" + escapeHtml(member.name) + "</code><span class=\"member-sep\">:</span> <code class=\"member-type\">" + highlightSpurCode(member.typeText) + "</code></li>")
+      else if member.typeText != ""
+        listPush(edit rows, "    <li><code class=\"member-name\">" + escapeHtml(member.name) + "</code><code class=\"member-type\">" + highlightSpurCode(member.typeText) + "</code></li>")
+      else
+        listPush(edit rows, "    <li><code class=\"member-name\">" + escapeHtml(member.name) + "</code></li>")
+      end
+    end
+    return "  <div class=\"members-box\"><div class=\"members-title\">" + heading + "</div><ul class=\"members-list\">\n" + joinText(rows, "\n") + "\n  </ul></div>"
   end
 
   private function renderItemHtml(item: DocItem) returns String effects [alloc]
   do
     let anchor = itemAnchor(item)
+    let qname = item.moduleName + "." + item.shortName
     let contractsText = joinText(item.contracts, " ")
-    let searchText = item.qualifiedName + " " + item.signature + " " + item.effectsLabel + " " + contractsText + " " + item.docComment
+    let searchText = item.qualifiedName + " " + item.moduleName + " " + item.signature + " " + item.effectsLabel + " " + contractsText + " " + item.docComment
+    let pillCls = kindPillClass(item.kind)
+    let pillLbl = kindPillLabel(item.kind)
+    let sigLine = firstLineOf(item.signature)
+    let docShort = firstLineOf(item.docComment)
     var lines: List<String> = listNew()
-    listPush(edit lines, "<article class=\"doc-item\" id=\"" + anchor + "\" data-search=\"" + escapeHtml(asciiLower(searchText)) + "\">")
-    var badges = "<span class=\"pill " + kindPillClass(item.kind) + "\">" + kindPillLabel(item.kind) + "</span>"
+    listPush(edit lines, "<article class=\"doc-item\" id=\"" + anchor + "\" data-module=\"" + escapeHtml(item.moduleName) + "\" data-mod-lower=\"" + escapeHtml(asciiLower(item.moduleName)) + "\" data-name=\"" + escapeHtml(item.shortName) + "\" data-name-lower=\"" + escapeHtml(asciiLower(item.shortName)) + "\" data-qname=\"" + escapeHtml(qname) + "\" data-pill-class=\"" + pillCls + "\" data-pill-label=\"" + pillLbl + "\" data-sig-line=\"" + escapeHtml(sigLine) + "\" data-doc-short=\"" + escapeHtml(docShort) + "\" data-search=\"" + escapeHtml(asciiLower(searchText)) + "\">")
+    var badges = "<span class=\"pill " + pillCls + "\">" + pillLbl + "</span>"
     if item.gpuStageLabel != ""
       badges = badges + "<span class=\"pill pill-gpu\">gpu:" + escapeHtml(item.gpuStageLabel) + "</span>"
     end
@@ -158,32 +202,46 @@ namespace docgen.render_html
     else if item.effectsLabel == "none"
       badges = badges + "<span class=\"pill pill-pure\" title=\"effects none\">pure</span>"
     end
-    listPush(edit lines, "  <div class=\"item-head\"><h4 class=\"item-title\"><code>" + escapeHtml(item.shortName) + "</code><a class=\"anchor-link\" href=\"#" + anchor + "\" aria-label=\"Link to " + escapeHtml(item.shortName) + "\">#</a></h4><div class=\"item-pills\">" + badges + "</div></div>")
-    var codeBlock = item.signature
-    for contractIndex in 0..listLength(item.contracts)
-      codeBlock = codeBlock + "\n  " + listGet(item.contracts, contractIndex)
-    end
-    listPush(edit lines, "  <pre class=\"sig\"><code>" + escapeHtml(codeBlock) + "</code></pre>")
+    let copyActions = "<div class=\"item-actions\"><button class=\"icon-btn copy-sig-btn\" type=\"button\" data-sig=\"" + escapeHtml(item.signature) + "\" title=\"Copy signature\" aria-label=\"Copy signature\">Copy</button><button class=\"icon-btn copy-link-btn\" type=\"button\" data-link=\"#" + escapeHtml(qname) + "\" title=\"Copy permalink\" aria-label=\"Copy link\">#</button></div>"
+    listPush(edit lines, "  <div class=\"item-head\"><h4 class=\"item-title\"><code>" + escapeHtml(item.shortName) + "</code><a class=\"anchor-link\" href=\"#" + anchor + "\" aria-label=\"Link to " + escapeHtml(item.shortName) + "\">#</a></h4><div class=\"item-right\"><div class=\"item-pills\">" + badges + "</div>" + copyActions + "</div></div>")
+    let formattedSig = formatSignatureMultiline(item.signature)
+    listPush(edit lines, "  <pre class=\"sig\"><code>" + highlightSpurCode(formattedSig) + "</code></pre>")
     if item.docComment != ""
-      listPush(edit lines, "  <p class=\"doc-prose\">" + escapeHtml(item.docComment) + "</p>")
+      listPush(edit lines, "  " + renderDocProseHtml(item.docComment))
+    end
+    let membersMarkup = renderMembersHtml(item)
+    if membersMarkup != ""
+      listPush(edit lines, membersMarkup)
     end
     if listLength(item.contracts) > 0
-      listPush(edit lines, "  <ul class=\"contracts\">")
+      listPush(edit lines, "  <div class=\"contracts-box\"><div class=\"contracts-title\">Contracts</div><ul class=\"contracts\">")
       for contractIndex in 0..listLength(item.contracts)
         listPush(edit lines, renderContractLine(listGet(item.contracts, contractIndex)))
       end
-      listPush(edit lines, "  </ul>")
+      listPush(edit lines, "  </ul></div>")
     end
     listPush(edit lines, "</article>")
     return joinText(lines, "\n")
   end
 
-  private function filterItemsByKind(items: List<DocItem>, kind: DocItemKind) returns List<DocItem> effects [alloc]
+  private function filterSafeItemsByKind(items: List<DocItem>, kind: DocItemKind) returns List<DocItem> effects [alloc]
   do
     var matched: List<DocItem> = listNew()
     for index in 0..listLength(items)
       let item = listGet(items, index)
-      if item.kind == kind
+      if item.kind == kind and not isExternItem(item)
+        listPush(edit matched, item)
+      end
+    end
+    return matched
+  end
+
+  private function filterExternItems(items: List<DocItem>) returns List<DocItem> effects [alloc]
+  do
+    var matched: List<DocItem> = listNew()
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      if isExternItem(item)
         listPush(edit matched, item)
       end
     end
@@ -203,14 +261,41 @@ namespace docgen.render_html
     return order
   end
 
-  private function renderModuleHtml(module: DocModule, moduleId: String) returns String effects [alloc]
+  private function filterButtonsMarkup() returns String
   do
+    return "<div class=\"filter-bar\" role=\"group\" aria-label=\"Filter by symbol kind\"><button class=\"filter-pill is-active\" type=\"button\" data-filter=\"all\">All</button><button class=\"filter-pill\" type=\"button\" data-filter=\"functions\">Functions</button><button class=\"filter-pill\" type=\"button\" data-filter=\"types\">Types</button></div>"
+  end
+
+  private function renderModulePager(modules: List<DocModule>, moduleIndex: Int) returns String effects [alloc]
+  do
+    let total = listLength(modules)
+    if total <= 1
+      return ""
+    end
+    var parts: List<String> = listNew()
+    if moduleIndex > 0
+      let prevMod = listGet(modules, moduleIndex - 1)
+      let prevId = "mod-" + integerText(moduleIndex - 1)
+      listPush(edit parts, "<a class=\"pager-btn\" href=\"#" + escapeHtml(prevMod.name) + "\" data-mod-nav=\"" + prevId + "\"><span class=\"pager-label\">&larr; Previous</span><span class=\"pager-name\">" + escapeHtml(prevMod.name) + "</span></a>")
+    end
+    if moduleIndex + 1 < total
+      let nextMod = listGet(modules, moduleIndex + 1)
+      let nextId = "mod-" + integerText(moduleIndex + 1)
+      listPush(edit parts, "<a class=\"pager-btn pager-next\" href=\"#" + escapeHtml(nextMod.name) + "\" data-mod-nav=\"" + nextId + "\"><span class=\"pager-label\">Next &rarr;</span><span class=\"pager-name\">" + escapeHtml(nextMod.name) + "</span></a>")
+    end
+    return "<nav class=\"module-pager\" aria-label=\"Module navigation\">" + joinText(parts, "") + "</nav>"
+  end
+
+  private function renderModuleHtml(modules: List<DocModule>, moduleIndex: Int) returns String effects [alloc]
+  do
+    let module = listGet(modules, moduleIndex)
+    let moduleId = "mod-" + integerText(moduleIndex)
     let kinds = orderedDocKinds()
     var jumpLinks: List<String> = listNew()
     var groups: List<String> = listNew()
     for kindIndex in 0..listLength(kinds)
       let kind = listGet(kinds, kindIndex)
-      let groupItems = filterItemsByKind(module.items, kind)
+      let groupItems = filterSafeItemsByKind(module.items, kind)
       let groupCount = listLength(groupItems)
       if groupCount == 0
         continue
@@ -219,7 +304,7 @@ namespace docgen.render_html
       let title = kindGroupTitle(kind)
       listPush(edit jumpLinks, "<a class=\"jump-pill\" href=\"#" + groupId + "\">" + title + " <span>" + integerText(groupCount) + "</span></a>")
       var groupLines: List<String> = listNew()
-      listPush(edit groupLines, "<div class=\"kind-group\" id=\"" + groupId + "\">")
+      listPush(edit groupLines, "<div class=\"kind-group\" id=\"" + groupId + "\" data-cat=\"" + kindFilterCategory(kind) + "\">")
       listPush(edit groupLines, "<h3 class=\"group-title\">" + title + "<span class=\"group-count\">" + integerText(groupCount) + "</span></h3>")
       listPush(edit groupLines, "<div class=\"card-list\">")
       for itemIndex in 0..groupCount
@@ -228,6 +313,19 @@ namespace docgen.render_html
       listPush(edit groupLines, "</div></div>")
       listPush(edit groups, joinText(groupLines, "\n"))
     end
+    let externItems = filterExternItems(module.items)
+    let externCount = listLength(externItems)
+    if externCount > 0
+      var ffiLines: List<String> = listNew()
+      listPush(edit ffiLines, "<details class=\"ffi-group\" id=\"" + moduleId + "-ffi\">")
+      listPush(edit ffiLines, "<summary class=\"ffi-summary\"><span>Low-Level Platform FFI Externs (" + integerText(externCount) + ")</span><span class=\"group-count\">" + integerText(externCount) + "</span></summary>")
+      listPush(edit ffiLines, "<div class=\"card-list\">")
+      for extIndex in 0..externCount
+        listPush(edit ffiLines, renderItemHtml(listGet(externItems, extIndex)))
+      end
+      listPush(edit ffiLines, "</div></details>")
+      listPush(edit groups, joinText(ffiLines, "\n"))
+    end
     let itemCount = listLength(module.items)
     let unitWord = if itemCount == 1
       " symbol"
@@ -235,57 +333,89 @@ namespace docgen.render_html
       " symbols"
     end
     var lines: List<String> = listNew()
-    listPush(edit lines, "<section class=\"doc-module\" id=\"" + moduleId + "\">")
-    listPush(edit lines, "<div class=\"module-head\"><h2><a class=\"heading-anchor\" href=\"#" + moduleId + "\"><code>" + escapeHtml(module.name) + "</code></a></h2><span class=\"module-count\">" + integerText(itemCount) + unitWord + "</span></div>")
-    if listLength(jumpLinks) > 1
-      listPush(edit lines, "<div class=\"kind-toc\" aria-label=\"Module sections\">" + joinText(jumpLinks, "") + "</div>")
+    listPush(edit lines, "<section class=\"doc-module\" id=\"" + moduleId + "\" data-module=\"" + escapeHtml(module.name) + "\" hidden>")
+    listPush(edit lines, "<div class=\"module-nav-top\"><button class=\"back-btn\" type=\"button\" data-action=\"all-modules\">&larr; All Modules</button></div>")
+    listPush(edit lines, "<div class=\"module-head\"><h2><a class=\"heading-anchor\" href=\"#" + escapeHtml(module.name) + "\"><code>" + escapeHtml(module.name) + "</code></a></h2><span class=\"module-count\">" + integerText(itemCount) + unitWord + "</span></div>")
+    if module.summary != ""
+      listPush(edit lines, "<div class=\"module-summary\">" + renderDocProseHtml(module.summary) + "</div>")
     end
+    var controls = "<div class=\"module-controls\">" + filterButtonsMarkup()
+    if listLength(jumpLinks) > 1
+      controls = controls + "<div class=\"kind-toc\" aria-label=\"Module sections\">" + joinText(jumpLinks, "") + "</div>"
+    end
+    controls = controls + "</div>"
+    listPush(edit lines, controls)
     listPush(edit lines, joinText(groups, "\n"))
+    let pager = renderModulePager(modules, moduleIndex)
+    if pager != ""
+      listPush(edit lines, pager)
+    end
     listPush(edit lines, "</section>")
     return joinText(lines, "\n")
   end
 
-  private function themeTokensStylesheet() returns String effects [alloc]
+  private function renderModuleCard(module: DocModule, moduleId: String) returns String effects [alloc]
   do
-    let darkTokens = "--bg:#171B20;--sidebar:#13171C;--card:#1E242B;--code-bg:#12161B;--border:#2B343E;--fg:#F4EBD9;--muted:#A9A194;--terracotta:#D86036;--ochre:#DCA54A;--teal:#477F91;--link:#6FB0C4;--code:#EFE7D6;--hover:rgba(244,235,217,.06);--shadow:0 1px 2px rgba(0,0,0,.28);--pill-fn-bg:rgba(216,96,54,.16);--pill-fn-bd:rgba(216,96,54,.44);--pill-fn-fg:#F28B66;--pill-rec-bg:rgba(220,165,74,.15);--pill-rec-bd:rgba(220,165,74,.42);--pill-rec-fg:#E8BC6B;--pill-ch-bg:rgba(71,127,145,.2);--pill-ch-bd:rgba(111,176,196,.42);--pill-ch-fg:#8CC6D8;--pill-eff-bg:rgba(220,165,74,.12);--pill-eff-bd:rgba(220,165,74,.34);--pill-eff-fg:#DCA54A;--req-bg:rgba(216,96,54,.1);--req-bd:#D86036;--req-fg:#F28B66;--ens-bg:rgba(71,127,145,.14);--ens-bd:#477F91;--ens-fg:#8CC6D8"
-    let lightTokens = "--bg:#F8F7F4;--sidebar:#EFECE4;--card:#FFFFFF;--code-bg:#F2EFE8;--border:#D9D2C5;--fg:#171B20;--muted:#545E69;--terracotta:#D86036;--ochre:#C99536;--teal:#356878;--link:#356878;--code:#171B20;--hover:rgba(23,27,32,.05);--shadow:0 1px 2px rgba(23,27,32,.06);--pill-fn-bg:rgba(216,96,54,.12);--pill-fn-bd:rgba(216,96,54,.4);--pill-fn-fg:#B2441E;--pill-rec-bg:rgba(201,149,54,.14);--pill-rec-bd:rgba(201,149,54,.42);--pill-rec-fg:#8B6215;--pill-ch-bg:rgba(53,104,120,.12);--pill-ch-bd:rgba(53,104,120,.38);--pill-ch-fg:#265260;--pill-eff-bg:rgba(201,149,54,.12);--pill-eff-bd:rgba(201,149,54,.36);--pill-eff-fg:#8B6215;--req-bg:rgba(216,96,54,.08);--req-bd:#D86036;--req-fg:#B2441E;--ens-bg:rgba(53,104,120,.09);--ens-bd:#356878;--ens-fg:#265260"
-    return ":root{--sans:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--mono:'JetBrains Mono',ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;" + darkTokens + "}\n" + "@media (prefers-color-scheme: dark){:root{" + darkTokens + "}}\n" + "@media (prefers-color-scheme: light){:root{" + lightTokens + "}}\n" + ":root[data-theme=\"dark\"],body[data-theme=\"dark\"]{" + darkTokens + "}\n" + ":root[data-theme=\"light\"],body[data-theme=\"light\"]{" + lightTokens + "}\n"
-  end
-
-  private function layoutStylesheet() returns String effects [alloc]
-  do
-    return "*,*::before,*::after{box-sizing:border-box}\n" + "html,body{margin:0;padding:0;overflow-x:clip;background:var(--bg);color:var(--fg);font-family:var(--sans);line-height:1.6;-webkit-text-size-adjust:100%}\n" + "html{scroll-behavior:smooth;scroll-padding-top:116px}\n" + "a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}\n" + "code,pre{font-family:var(--mono)}\n" + ".topbar{position:sticky;top:0;z-index:40;background:var(--sidebar);border-bottom:1px solid var(--border);display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-rows:56px auto;align-items:center;column-gap:.65rem;padding:0 .85rem .65rem}\n" + ".brand{display:inline-flex;align-items:center;gap:.55rem;min-width:0;color:var(--fg);font-weight:700;font-size:.95rem;letter-spacing:-.01em;text-decoration:none}\n" + ".brand:hover{text-decoration:none;color:var(--terracotta)}\n" + ".brand svg{width:26px;height:26px;flex-shrink:0;display:block}\n" + ".brand-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}\n" + ".menu-btn,.theme-btn,.close-btn{display:inline-flex;align-items:center;justify-content:center;gap:.38rem;min-height:40px;padding:0 .75rem;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--fg);font:inherit;font-size:.84rem;font-weight:500;cursor:pointer;white-space:nowrap;transition:border-color .15s ease}\n" + ".menu-btn:hover,.theme-btn:hover,.close-btn:hover{border-color:var(--terracotta)}\n" + ".close-btn{width:40px;height:40px;padding:0;font-size:1.15rem}\n" + ".search-wrap{grid-column:1 / -1;position:relative;min-width:0}\n" + ".search-icon{position:absolute;left:.75rem;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--muted);pointer-events:none}\n" + "#spur-search{width:100%;height:38px;padding:0 .85rem 0 2.25rem;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font:inherit;font-size:.9rem;outline:none;transition:border-color .15s ease,box-shadow .15s ease}\n" + "#spur-search::placeholder{color:var(--muted)}\n" + "#spur-search:focus{border-color:var(--terracotta);box-shadow:0 0 0 2px rgba(216,96,54,.2)}\n" + ".layout{display:block;min-width:0}\n" + ".sidebar-backdrop{position:fixed;inset:0;z-index:45;background:rgba(10,13,17,.65);opacity:0;pointer-events:none;transition:opacity .2s ease}\n" + "nav.sidebar{position:fixed;top:0;left:0;bottom:0;width:min(300px,86vw);z-index:50;background:var(--sidebar);border-right:1px solid var(--border);padding:1rem .85rem 2rem;overflow-y:auto;transform:translateX(-100%);transition:transform .22s ease}\n" + "body.nav-open nav.sidebar{transform:translateX(0);box-shadow:8px 0 32px rgba(0,0,0,.45)}\n" + "body.nav-open .sidebar-backdrop{opacity:1;pointer-events:auto}\n" + ".sidebar-head{display:flex;align-items:center;justify-content:space-between;padding:.2rem .4rem .8rem;margin-bottom:.5rem;border-bottom:1px solid var(--border)}\n" + ".sidebar-title{font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}\n" + ".sidebar-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.2rem}\n" + ".sidebar-link{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.48rem .65rem;border-radius:7px;color:var(--fg);font-family:var(--mono);font-size:.82rem;line-height:1.35;min-width:0}\n" + ".sidebar-link span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}\n" + ".sidebar-link:hover{background:var(--hover);color:var(--terracotta);text-decoration:none}\n" + ".sidebar-count{font-family:var(--sans);font-variant-numeric:tabular-nums;font-size:.72rem;color:var(--muted);background:var(--card);border:1px solid var(--border);border-radius:999px;padding:.05rem .45rem;flex-shrink:0}\n" + "main.content{min-width:0;width:100%;max-width:860px;margin:0 auto;padding:1.25rem 1rem 3.5rem}\n" + "@media (min-width: 900px){html{scroll-padding-top:76px}.topbar{height:56px;padding:0 1.5rem;grid-template-columns:minmax(0,1fr) minmax(240px,380px) auto;grid-template-rows:56px;column-gap:1.25rem}.menu-btn,.sidebar-backdrop,.close-btn{display:none}.search-wrap{grid-column:auto}.layout{display:grid;grid-template-columns:260px minmax(0,1fr);min-height:calc(100vh - 56px)}nav.sidebar{position:sticky;top:56px;height:calc(100vh - 56px);width:auto;transform:none;z-index:10;transition:none;box-shadow:none;padding:1.25rem .85rem 2.5rem}.sidebar-head{border-bottom:none;padding-bottom:.4rem;margin-bottom:.35rem}main.content{padding:2rem 2.5rem 4rem}}\n"
-  end
-
-  private function cardsStylesheet() returns String effects [alloc]
-  do
-    return ".doc-hero{padding-bottom:1.5rem;margin-bottom:2.25rem;border-bottom:1px solid var(--border)}\n" + ".doc-hero h1{margin:0 0 .55rem;font-size:clamp(1.5rem,3vw,2rem);line-height:1.2;letter-spacing:-.02em}\n" + ".hero-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem .85rem;font-size:.875rem;font-variant-numeric:tabular-nums;color:var(--muted)}\n" + ".meta-dot{opacity:.5}\n" + ".home-pill{display:inline-flex;align-items:center;padding:.15rem .6rem;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--link);font-size:.78rem;font-weight:500}\n" + ".home-pill:hover{border-color:var(--link);text-decoration:none}\n" + ".search-status{color:var(--ochre);font-weight:500}\n" + ".search-empty{margin-top:1.25rem;padding:1rem 1.25rem;border-radius:10px;border:1px dashed var(--border);background:var(--card);color:var(--muted);font-size:.92rem}\n" + ".doc-module{margin-bottom:3rem;min-width:0}\n" + ".module-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.5rem 1rem;padding-bottom:.65rem;margin-bottom:1rem;border-bottom:1px solid var(--border)}\n" + ".module-head h2{margin:0;font-size:1.35rem;line-height:1.3;min-width:0;overflow-wrap:anywhere}\n" + ".heading-anchor{color:var(--fg);text-decoration:none}.heading-anchor:hover{color:var(--terracotta);text-decoration:none}\n" + ".module-count{font-size:.8rem;font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap}\n" + ".kind-toc{display:flex;flex-wrap:wrap;gap:.45rem;margin:0 0 1.25rem}\n" + ".jump-pill{display:inline-flex;align-items:center;gap:.35rem;padding:.24rem .62rem;border-radius:999px;border:1px solid var(--border);background:var(--card);color:var(--fg);font-size:.78rem;font-weight:500}\n" + ".jump-pill span{color:var(--muted);font-size:.74rem}\n" + ".jump-pill:hover{border-color:var(--terracotta);color:var(--terracotta);text-decoration:none}\n" + ".kind-group{margin-top:1.5rem;min-width:0}\n" + ".group-title{display:flex;align-items:center;gap:.5rem;margin:0 0 .85rem;font-size:.78rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}\n" + ".group-count{font-size:.72rem;font-weight:600;font-variant-numeric:tabular-nums;padding:.05rem .45rem;border-radius:999px;border:1px solid var(--border);background:var(--card)}\n" + ".card-list{display:flex;flex-direction:column;gap:1.1rem;min-width:0}\n" + "article.doc-item{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:1.1rem 1.25rem;box-shadow:var(--shadow);min-width:0;max-width:100%}\n" + "article.doc-item:target{border-color:var(--terracotta);box-shadow:0 0 0 2px rgba(216,96,54,.22)}\n" + ".item-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem .75rem;margin-bottom:.8rem;min-width:0}\n" + ".item-title{display:inline-flex;align-items:center;gap:.4rem;margin:0;font-size:1.02rem;line-height:1.35;min-width:0;overflow-wrap:anywhere}\n" + ".anchor-link{color:var(--muted);font-family:var(--mono);font-size:.88rem;opacity:.55;padding:0 .2rem}\n" + ".anchor-link:hover{color:var(--terracotta);opacity:1;text-decoration:none}\n" + ".item-pills{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem}\n" + ".pill{display:inline-flex;align-items:center;font-family:var(--mono);font-size:.72rem;font-weight:600;line-height:1.2;padding:.2rem .55rem;border-radius:999px;border:1px solid var(--border);color:var(--muted);background:var(--bg);white-space:nowrap}\n" + ".pill-fn,.pill-gpu{background:var(--pill-fn-bg);border-color:var(--pill-fn-bd);color:var(--pill-fn-fg)}\n" + ".pill-record{background:var(--pill-rec-bg);border-color:var(--pill-rec-bd);color:var(--pill-rec-fg)}\n" + ".pill-choice{background:var(--pill-ch-bg);border-color:var(--pill-ch-bd);color:var(--pill-ch-fg)}\n" + ".pill-effect{background:var(--pill-eff-bg);border-color:var(--pill-eff-bd);color:var(--pill-eff-fg)}\n" + ".pill-pure{opacity:.78}\n" + "pre.sig{margin:0;padding:.85rem 1rem;border-radius:8px;border:1px solid var(--border);background:var(--code-bg);color:var(--code);font-size:.875rem;line-height:1.55;overflow-x:auto;max-width:100%;-webkit-overflow-scrolling:touch}\n" + "pre.sig code{white-space:pre}\n" + ".doc-prose{margin:.85rem 0 0;max-width:68ch;line-height:1.65;color:var(--fg);opacity:.92;overflow-wrap:anywhere}\n" + ".contracts{list-style:none;margin:.85rem 0 0;padding:.75rem 0 0;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:.45rem;min-width:0}\n" + ".contract{display:flex;align-items:baseline;gap:.55rem;padding:.45rem .7rem;border-radius:6px;border-left:3px solid var(--border);background:var(--code-bg);font-size:.84rem;min-width:0;overflow-x:auto}\n" + ".contract code{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--code)}\n" + ".contract-requires{border-left-color:var(--req-bd);background:var(--req-bg)}\n" + ".contract-ensures{border-left-color:var(--ens-bd);background:var(--ens-bg)}\n" + ".contract-tag{font-family:var(--mono);font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;flex-shrink:0}\n" + ".contract-requires .contract-tag{color:var(--req-fg)}\n" + ".contract-ensures .contract-tag{color:var(--ens-fg)}\n"
-  end
-
-  function renderApolloStylesheet() returns String effects [alloc]
-  do
-    return themeTokensStylesheet() + layoutStylesheet() + cardsStylesheet()
-  end
-
-  private function renderClientScript() returns String
-  do
-    return "<script>(()=>{const d=document,b=d.body,r=d.documentElement,box=d.getElementById('spur-search'),status=d.getElementById('search-status'),empty=d.getElementById('search-empty'),themeBtn=d.getElementById('theme-toggle'),menuBtn=d.getElementById('menu-toggle'),closeBtn=d.getElementById('menu-close'),backdrop=d.getElementById('sidebar-backdrop');const activeTheme=()=>b.dataset.theme||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');const setTheme=mode=>{r.dataset.theme=mode;b.dataset.theme=mode;themeBtn.textContent=mode==='dark'?'Light':'Dark';try{localStorage.setItem('spur-doc-theme',mode);}catch(_){}};try{const saved=localStorage.getItem('spur-doc-theme');if(saved==='light'||saved==='dark'){setTheme(saved);}else{themeBtn.textContent=activeTheme()==='dark'?'Light':'Dark';}}catch(_){themeBtn.textContent=activeTheme()==='dark'?'Light':'Dark';}themeBtn.addEventListener('click',()=>setTheme(activeTheme()==='dark'?'light':'dark'));const closeNav=()=>{b.classList.remove('nav-open');menuBtn.setAttribute('aria-expanded','false');};menuBtn.addEventListener('click',()=>{const open=b.classList.toggle('nav-open');menuBtn.setAttribute('aria-expanded',open?'true':'false');});closeBtn.addEventListener('click',closeNav);backdrop.addEventListener('click',closeNav);d.querySelectorAll('nav.sidebar a').forEach(link=>link.addEventListener('click',closeNav));d.addEventListener('keydown',ev=>{if(ev.key==='Escape')closeNav();if(ev.key==='/'&&d.activeElement!==box&&!/INPUT|TEXTAREA/.test(d.activeElement.tagName)){ev.preventDefault();box.focus();}});box.addEventListener('input',()=>{const raw=box.value.trim().toLowerCase(),parts=raw?raw.split(/\\s+/):[];let shown=0;d.querySelectorAll('section.doc-module').forEach(section=>{let modVisible=0;section.querySelectorAll('.kind-group').forEach(group=>{let grpVisible=0;group.querySelectorAll('article.doc-item').forEach(card=>{const ok=!parts.length||parts.every(p=>card.dataset.search.includes(p));card.style.display=ok?'':'none';if(ok){grpVisible++;modVisible++;shown++;}});group.style.display=grpVisible?'':'none';});section.style.display=modVisible?'':'none';const navItem=d.querySelector('nav.sidebar li[data-mod=\"'+section.id+'\"]');if(navItem)navItem.style.display=modVisible?'':'none';});status.textContent=raw?(shown+' matching symbol'+(shown===1?'':'s')):'';empty.hidden=!raw||shown>0;});})();</script>"
+    var fnCount = 0
+    var recCount = 0
+    var choiceCount = 0
+    var otherCount = 0
+    let total = listLength(module.items)
+    for index in 0..total
+      let item = listGet(module.items, index)
+      if item.kind == DocFunction or item.kind == DocGpuStage
+        fnCount = fnCount + 1
+      else if item.kind == DocRecord
+        recCount = recCount + 1
+      else if item.kind == DocChoice
+        choiceCount = choiceCount + 1
+      else
+        otherCount = otherCount + 1
+      end
+    end
+    let typeTotal = recCount + choiceCount + otherCount
+    var chips: List<String> = listNew()
+    if fnCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(fnCount) + " fn</span>")
+    end
+    if recCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(recCount) + " rec</span>")
+    end
+    if choiceCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(choiceCount) + " choice</span>")
+    end
+    if otherCount > 0
+      listPush(edit chips, "<span class=\"mod-chip\">" + integerText(otherCount) + " other</span>")
+    end
+    let descMarkup = if module.summary != ""
+      renderFirstParagraphHtml(module.summary)
+    else
+      ""
+    end
+    let symbolWord = if total == 1
+      " symbol"
+    else
+      " symbols"
+    end
+    return "<a class=\"mod-card\" href=\"#" + escapeHtml(module.name) + "\" data-mod-nav=\"" + moduleId + "\" data-fn=\"" + integerText(fnCount) + "\" data-types=\"" + integerText(typeTotal) + "\"><div class=\"mod-card-head\"><span class=\"mod-card-name\">" + escapeHtml(module.name) + "</span><span class=\"mod-card-count\">" + integerText(total) + symbolWord + "</span></div>" + descMarkup + "<div class=\"mod-card-chips\">" + joinText(chips, "") + "</div></a>"
   end
 
   function renderApolloHtmlIndex(site: DocSite) returns String effects [alloc]
   do
     var sidebarLinks: List<String> = listNew()
+    var dirCards: List<String> = listNew()
     var bodySections: List<String> = listNew()
     var totalSymbols = 0
-    for moduleIndex in 0..listLength(site.modules)
+    let moduleCount = listLength(site.modules)
+    for moduleIndex in 0..moduleCount
       let module = listGet(site.modules, moduleIndex)
       let moduleId = "mod-" + integerText(moduleIndex)
       let count = listLength(module.items)
       totalSymbols = totalSymbols + count
-      listPush(edit sidebarLinks, "<li data-mod=\"" + moduleId + "\"><a class=\"sidebar-link\" href=\"#" + moduleId + "\"><span>" + escapeHtml(module.name) + "</span><span class=\"sidebar-count\">" + integerText(count) + "</span></a></li>")
-      listPush(edit bodySections, renderModuleHtml(module, moduleId))
+      listPush(edit sidebarLinks, "<li data-mod=\"" + moduleId + "\"><a class=\"sidebar-link\" href=\"#" + escapeHtml(module.name) + "\" data-mod-id=\"" + moduleId + "\" data-mod-nav=\"" + moduleId + "\"><span>" + escapeHtml(module.name) + "</span><span class=\"sidebar-count\">" + integerText(count) + "</span></a></li>")
+      listPush(edit dirCards, renderModuleCard(module, moduleId))
+      listPush(edit bodySections, renderModuleHtml(site.modules, moduleIndex))
     end
-    let moduleCount = listLength(site.modules)
     let moduleLabel = if moduleCount == 1
       " module"
     else
@@ -297,11 +427,13 @@ namespace docgen.render_html
       " symbols"
     end
     let escapedTitle = escapeHtml(site.title)
+    let navLinks = "<a href=\"/\">Home</a><a href=\"packages.html\">Packages</a><a href=\"backend-matrix.html\">Backend Matrix</a><a href=\"https://github.com/Spur-lang/spur\" target=\"_blank\" rel=\"noopener\">GitHub</a>"
     let menuIcon = "<svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M2.5 4h11M2.5 8h11M2.5 12h11\"/></svg>"
     let searchIcon = "<svg class=\"search-icon\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" aria-hidden=\"true\"><circle cx=\"7\" cy=\"7\" r=\"4.5\"/><path d=\"M10.5 10.5L14 14\"/></svg>"
-    let headerMarkup = "<header class=\"topbar\"><button id=\"menu-toggle\" class=\"menu-btn\" type=\"button\" aria-label=\"Toggle modules menu\" aria-expanded=\"false\" aria-controls=\"doc-sidebar\">" + menuIcon + "<span>Modules</span></button><a class=\"brand\" href=\"/\">" + apolloEmblemMarkup() + "<span class=\"brand-name\">" + escapedTitle + "</span></a><div class=\"search-wrap\">" + searchIcon + "<input id=\"spur-search\" type=\"search\" placeholder=\"Search symbols, effects, contracts...\" autocomplete=\"off\"></div><button id=\"theme-toggle\" class=\"theme-btn\" type=\"button\" aria-label=\"Toggle light or dark theme\">Light</button></header>"
-    let sidebarMarkup = "<div id=\"sidebar-backdrop\" class=\"sidebar-backdrop\"></div><nav id=\"doc-sidebar\" class=\"sidebar\" aria-label=\"Modules\"><div class=\"sidebar-head\"><span class=\"sidebar-title\">Modules (" + integerText(moduleCount) + ")</span><button id=\"menu-close\" class=\"close-btn\" type=\"button\" aria-label=\"Close modules menu\">&times;</button></div><ul class=\"sidebar-list\">" + joinText(sidebarLinks, "") + "</ul></nav>"
-    let heroMarkup = "<div class=\"doc-hero\"><h1>" + escapedTitle + "</h1><div class=\"hero-meta\"><span>" + integerText(moduleCount) + moduleLabel + "</span><span class=\"meta-dot\">&middot;</span><span>" + integerText(totalSymbols) + symbolLabel + "</span><a class=\"home-pill\" href=\"/\">Home</a><span id=\"search-status\" class=\"search-status\" aria-live=\"polite\"></span></div><div id=\"search-empty\" class=\"search-empty\" hidden>No matching symbols found. Try clearing your filter.</div></div>"
-    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>" + escapedTitle + "</title>\n<link rel=\"stylesheet\" href=\"style.css\">\n</head>\n<body>\n" + headerMarkup + "\n<div class=\"layout\">" + sidebarMarkup + "<main class=\"content\">" + heroMarkup + "\n" + joinText(bodySections, "\n") + "</main></div>\n" + renderClientScript() + "\n</body>\n</html>\n"
+    let headerMarkup = "<header class=\"topbar\"><button id=\"menu-toggle\" class=\"menu-btn\" type=\"button\" aria-label=\"Toggle modules menu\" aria-expanded=\"false\" aria-controls=\"doc-sidebar\">" + menuIcon + "<span>Modules</span></button><a class=\"brand\" href=\"#\" data-action=\"all-modules\">" + apolloEmblemMarkup() + "<span class=\"brand-name\">" + escapedTitle + "</span></a><button id=\"theme-toggle\" class=\"theme-btn\" type=\"button\" aria-label=\"Toggle light or dark theme\">Light</button><nav class=\"desktop-nav\" aria-label=\"Site navigation\">" + navLinks + "</nav><div class=\"search-wrap\">" + searchIcon + "<input id=\"spur-search\" type=\"search\" placeholder=\"Search all " + integerText(totalSymbols) + " symbols...\" autocomplete=\"off\" aria-label=\"Search symbols\"><div class=\"search-controls\"><span id=\"search-badge\" class=\"search-badge\" hidden>0</span><button id=\"search-clear\" class=\"search-clear\" type=\"button\" aria-label=\"Clear search\" hidden>&times;</button></div></div></header>"
+    let sidebarMarkup = "<div id=\"sidebar-backdrop\" class=\"sidebar-backdrop\"></div><nav id=\"doc-sidebar\" class=\"sidebar\" aria-label=\"Modules\"><div class=\"sidebar-head\"><span class=\"sidebar-title\">Modules (" + integerText(moduleCount) + ")</span><button id=\"menu-close\" class=\"close-btn\" type=\"button\" aria-label=\"Close modules menu\">&times;</button></div><button id=\"sidebar-all\" class=\"sidebar-all-btn is-active\" type=\"button\" data-action=\"all-modules\"><span>All Modules</span><span class=\"sidebar-count\">" + integerText(moduleCount) + "</span></button><ul class=\"sidebar-list\">" + joinText(sidebarLinks, "") + "</ul><div class=\"sidebar-site-links\">" + navLinks + "</div></nav>"
+    let directoryMarkup = "<section id=\"module-directory\" class=\"module-directory\"><div class=\"doc-hero\"><h1>" + escapedTitle + "</h1><div class=\"hero-meta\"><span>" + integerText(moduleCount) + moduleLabel + "</span><span class=\"meta-dot\">&middot;</span><span>" + integerText(totalSymbols) + symbolLabel + "</span></div>" + filterButtonsMarkup() + "</div><div class=\"module-grid\">" + joinText(dirCards, "\n") + "</div></section>"
+    let searchMarkup = "<section id=\"search-results\" class=\"search-results\" hidden><div class=\"search-head\"><p id=\"search-summary\" class=\"search-summary\" aria-live=\"polite\"></p><button class=\"back-btn\" type=\"button\" data-action=\"all-modules\">Clear search</button></div><div id=\"search-list\" class=\"search-list\"></div><div id=\"search-empty\" class=\"search-empty\" hidden>No matching symbols found. Try a shorter name or clear your search.</div></section>"
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>" + escapedTitle + "</title>\n<link rel=\"icon\" href=\"/assets/favicon.svg\" type=\"image/svg+xml\">\n" + renderPrePaintThemeScript() + "\n<link rel=\"stylesheet\" href=\"style.css\">\n</head>\n<body>\n" + headerMarkup + "\n<div class=\"layout\">" + sidebarMarkup + "<main class=\"content\">" + directoryMarkup + "\n" + searchMarkup + "\n" + joinText(bodySections, "\n") + "</main></div>\n" + renderClientScript() + "\n</body>\n</html>\n"
   end
 end

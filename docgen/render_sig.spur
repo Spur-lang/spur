@@ -1,0 +1,387 @@
+namespace docgen.render_sig
+  use util::text
+
+  -- HTML escaping, inline-code prose rendering, multi-line signature formatting,
+  -- and Apollo 5-color lexical syntax highlighting for Spur API signatures.
+  function escapeHtml(text: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    let total = stringLength(text)
+    for index in 0..total
+      let byte = byteAt(text, index)
+      if byte == 38
+        bytesAppend(edit output, bytesFromString("&amp;"))
+      else if byte == 60
+        bytesAppend(edit output, bytesFromString("&lt;"))
+      else if byte == 62
+        bytesAppend(edit output, bytesFromString("&gt;"))
+      else if byte == 34
+        bytesAppend(edit output, bytesFromString("&quot;"))
+      else if byte == 39
+        bytesAppend(edit output, bytesFromString("&#39;"))
+      else
+        bytesPush(edit output, byte as UInt8)
+      end
+    end
+    return bytesToString(output)
+  end
+
+  private function findByteFrom(text: String, startOffset: Int, targetByte: Int) returns Int
+  do
+    let total = stringLength(text)
+    var index = startOffset
+    while index < total
+      if byteAt(text, index) == targetByte
+        return index
+      end
+      index = index + 1
+    end
+    return -1
+  end
+
+  function renderInlineCodeHtml(text: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    let total = stringLength(text)
+    var cursor = 0
+    while cursor < total
+      let tick = findByteFrom(text, cursor, 96)
+      if tick < 0
+        bytesAppend(edit output, bytesFromString(escapeHtml(stringSlice(text, cursor, total))))
+        break
+      end
+      if tick > cursor
+        bytesAppend(edit output, bytesFromString(escapeHtml(stringSlice(text, cursor, tick))))
+      end
+      let closeTick = findByteFrom(text, tick + 1, 96)
+      if closeTick > tick + 1
+        let inner = stringSlice(text, tick + 1, closeTick)
+        bytesAppend(edit output, bytesFromString("<code class=\"inline-code\">" + escapeHtml(inner) + "</code>"))
+        cursor = closeTick + 1
+      else
+        bytesAppend(edit output, bytesFromString("`"))
+        cursor = tick + 1
+      end
+    end
+    return bytesToString(output)
+  end
+
+  private function isBulletLine(line: String) returns Bool
+  do
+    return startsWith(line, "- ") or startsWith(line, "* ")
+  end
+
+  private function renderParagraphLines(lines: List<String>, className: String) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      let rendered = renderInlineCodeHtml(line)
+      if index == 0
+        listPush(edit parts, rendered)
+      else
+        let previous = listGet(lines, index - 1)
+        let prevLen = stringLength(previous)
+        let endsColon = prevLen > 0 and byteAt(previous, prevLen - 1) == 58
+        if isBulletLine(line) or endsColon
+          listPush(edit parts, "<br>" + rendered)
+        else
+          listPush(edit parts, " " + rendered)
+        end
+      end
+    end
+    return "<p class=\"" + className + "\">" + joinText(parts, "") + "</p>"
+  end
+
+  function renderDocProseHtml(text: String) returns String effects [alloc]
+  do
+    if text == ""
+      return ""
+    end
+    let lines = splitText(text, "\n")
+    var paragraphs: List<String> = listNew()
+    var current: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if line == ""
+        if listLength(current) > 0
+          listPush(edit paragraphs, renderParagraphLines(current, "doc-prose"))
+          current = listNew()
+        end
+      else
+        listPush(edit current, line)
+      end
+    end
+    if listLength(current) > 0
+      listPush(edit paragraphs, renderParagraphLines(current, "doc-prose"))
+    end
+    return joinText(paragraphs, "\n")
+  end
+
+  function renderFirstParagraphHtml(text: String) returns String effects [alloc]
+  do
+    if text == ""
+      return ""
+    end
+    let lines = splitText(text, "\n")
+    var current: List<String> = listNew()
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      if line == ""
+        if listLength(current) > 0
+          break
+        end
+      else
+        listPush(edit current, line)
+      end
+    end
+    if listLength(current) == 0
+      return ""
+    end
+    return renderParagraphLines(current, "mod-card-desc")
+  end
+
+  private function findMatchingParen(text: String, openOffset: Int) returns Int
+  do
+    let total = stringLength(text)
+    var depth = 0
+    for index in openOffset..total
+      let byte = byteAt(text, index)
+      if byte == 40
+        depth = depth + 1
+      else if byte == 41
+        depth = depth - 1
+        if depth == 0
+          return index
+        end
+      end
+    end
+    return -1
+  end
+
+  private function splitTopLevelParams(text: String) returns List<String> effects [alloc]
+  do
+    var params: List<String> = listNew()
+    let total = stringLength(text)
+    if total == 0
+      return params
+    end
+    var start = 0
+    var depth = 0
+    for index in 0..total
+      let byte = byteAt(text, index)
+      if byte == 40 or byte == 60 or byte == 91
+        depth = depth + 1
+      else if (byte == 41 or byte == 62 or byte == 93) and depth > 0
+        depth = depth - 1
+      else if byte == 44 and depth == 0
+        let piece = stringSlice(text, start, index)
+        var trimStart = 0
+        while trimStart < stringLength(piece) and byteAt(piece, trimStart) == 32
+          trimStart = trimStart + 1
+        end
+        listPush(edit params, stringSlice(piece, trimStart, stringLength(piece)))
+        start = index + 1
+      end
+    end
+    let lastPiece = stringSlice(text, start, total)
+    var trimStart = 0
+    while trimStart < stringLength(lastPiece) and byteAt(lastPiece, trimStart) == 32
+      trimStart = trimStart + 1
+    end
+    let cleaned = stringSlice(lastPiece, trimStart, stringLength(lastPiece))
+    if cleaned != ""
+      listPush(edit params, cleaned)
+    end
+    return params
+  end
+
+  private function splitEffectsTail(tail: String) returns String effects [alloc]
+  do
+    if stringLength(tail) <= 48 or not containsText(tail, " effects ")
+      return tail
+    end
+    let parts = splitText(tail, " effects ")
+    if listLength(parts) < 2
+      return tail
+    end
+    return listGet(parts, 0) + "\n  effects " + listGet(parts, 1)
+  end
+
+  function formatSignatureMultiline(signature: String) returns String effects [alloc]
+  do
+    if containsText(signature, "\n")
+      return signature
+    end
+    let isFunctionLike = startsWith(signature, "function ") or startsWith(signature, "extern function ") or startsWith(signature, "gpu ")
+    if not isFunctionLike
+      return signature
+    end
+    let openParen = findByteFrom(signature, 0, 40)
+    if openParen < 0
+      return signature
+    end
+    let closeParen = findMatchingParen(signature, openParen)
+    if closeParen < 0
+      return signature
+    end
+    let head = stringSlice(signature, 0, openParen)
+    let inner = stringSlice(signature, openParen + 1, closeParen)
+    let tail = stringSlice(signature, closeParen + 1, stringLength(signature))
+    let params = splitTopLevelParams(inner)
+    let paramCount = listLength(params)
+    if paramCount >= 2 or paramCount == 1 and stringLength(signature) > 52
+      var lines: List<String> = listNew()
+      listPush(edit lines, head + "(")
+      for index in 0..paramCount
+        let suffix = if index + 1 < paramCount
+          ","
+        else
+          ""
+        end
+        listPush(edit lines, "  " + listGet(params, index) + suffix)
+      end
+      listPush(edit lines, ")" + splitEffectsTail(tail))
+      return joinText(lines, "\n")
+    end
+    if stringLength(signature) > 52 and containsText(tail, " effects ")
+      return head + "(" + inner + ")" + splitEffectsTail(tail)
+    end
+    return signature
+  end
+
+  private function isIdentStart(byte: Int) returns Bool
+  do
+    return byte >= 97 and byte <= 122 or byte >= 65 and byte <= 90 or byte == 95
+  end
+
+  private function isIdentContinue(byte: Int) returns Bool
+  do
+    return isIdentStart(byte) or byte >= 48 and byte <= 57
+  end
+
+  private function isDigitByte(byte: Int) returns Bool
+  do
+    return byte >= 48 and byte <= 57
+  end
+
+  private function isNumberContinue(byte: Int) returns Bool
+  do
+    return isDigitByte(byte) or byte == 95 or byte == 46 or byte == 120 or byte == 88 or byte >= 97 and byte <= 102 or byte >= 65 and byte <= 70
+  end
+
+  private function isSpaceByte(byte: Int) returns Bool
+  do
+    return byte == 32 or byte == 9 or byte == 10 or byte == 13
+  end
+
+  private function isSpurKeyword(word: String) returns Bool
+  do
+    if word == "function" or word == "record" or word == "choice" or word == "returns" or word == "effects"
+      return true
+    end
+    if word == "read" or word == "edit" or word == "take" or word == "extern" or word == "end"
+      return true
+    end
+    if word == "gpu" or word == "compute" or word == "vertex" or word == "fragment" or word == "none"
+      return true
+    end
+    if word == "const" or word == "type" or word == "unit" or word == "private" or word == "must"
+      return true
+    end
+    return word == "compact" or word == "c_layout" or word == "gpu_layout" or word == "requires" or word == "ensures" or word == "decreases"
+  end
+
+  function highlightSpurCode(code: String) returns String effects [alloc]
+  do
+    var output = bytesNew()
+    let total = stringLength(code)
+    var cursor = 0
+    var nextDeclKind = 0
+    while cursor < total
+      let byte = byteAt(code, cursor)
+      if isSpaceByte(byte)
+        bytesPush(edit output, byte as UInt8)
+        cursor = cursor + 1
+      else if byte == 34
+        var finish = cursor + 1
+        var escaped = false
+        while finish < total
+          let ch = byteAt(code, finish)
+          finish = finish + 1
+          if escaped
+            escaped = false
+          else if ch == 92
+            escaped = true
+          else if ch == 34
+            break
+          end
+        end
+        let literal = escapeHtml(stringSlice(code, cursor, finish))
+        bytesAppend(edit output, bytesFromString("<span class=\"tok-str\">" + literal + "</span>"))
+        nextDeclKind = 0
+        cursor = finish
+      else if byte == 45 and cursor + 1 < total and byteAt(code, cursor + 1) == 45
+        var finish = cursor + 2
+        while finish < total and byteAt(code, finish) != 10
+          finish = finish + 1
+        end
+        let comment = escapeHtml(stringSlice(code, cursor, finish))
+        bytesAppend(edit output, bytesFromString("<span class=\"tok-cm\">" + comment + "</span>"))
+        nextDeclKind = 0
+        cursor = finish
+      else if isDigitByte(byte)
+        var finish = cursor + 1
+        while finish < total and isNumberContinue(byteAt(code, finish))
+          finish = finish + 1
+        end
+        let literal = escapeHtml(stringSlice(code, cursor, finish))
+        bytesAppend(edit output, bytesFromString("<span class=\"tok-num\">" + literal + "</span>"))
+        nextDeclKind = 0
+        cursor = finish
+      else if isIdentStart(byte)
+        var finish = cursor + 1
+        while finish < total and isIdentContinue(byteAt(code, finish))
+          finish = finish + 1
+        end
+        let word = stringSlice(code, cursor, finish)
+        let escapedWord = escapeHtml(word)
+        if isSpurKeyword(word)
+          bytesAppend(edit output, bytesFromString("<span class=\"tok-kw\">" + escapedWord + "</span>"))
+          if word == "function" or word == "const"
+            nextDeclKind = 1
+          else if word == "record" or word == "choice" or word == "type" or word == "unit"
+            nextDeclKind = 2
+          end
+        else if nextDeclKind == 1
+          bytesAppend(edit output, bytesFromString("<span class=\"tok-fn\">" + escapedWord + "</span>"))
+          nextDeclKind = 0
+        else if nextDeclKind == 2 or byte >= 65 and byte <= 90
+          bytesAppend(edit output, bytesFromString("<span class=\"tok-ty\">" + escapedWord + "</span>"))
+          nextDeclKind = 0
+        else
+          bytesAppend(edit output, bytesFromString(escapedWord))
+          nextDeclKind = 0
+        end
+        cursor = finish
+      else
+        var finish = cursor + 1
+        while finish < total
+          let next = byteAt(code, finish)
+          if isSpaceByte(next) or isIdentStart(next) or isDigitByte(next) or next == 34
+            break
+          end
+          if next == 45 and finish + 1 < total and byteAt(code, finish + 1) == 45
+            break
+          end
+          finish = finish + 1
+        end
+        let punct = escapeHtml(stringSlice(code, cursor, finish))
+        bytesAppend(edit output, bytesFromString("<span class=\"tok-punc\">" + punct + "</span>"))
+        nextDeclKind = 0
+        cursor = finish
+      end
+    end
+    return bytesToString(output)
+  end
+end
