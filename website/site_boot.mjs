@@ -426,54 +426,35 @@ function mountGfxControlsIsland(el) {
   };
 }
 
-function initSectionScrollReveal(appRoot) {
-  if (!appRoot || typeof IntersectionObserver !== "function") return;
-  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
-  const ids = ["ai", "proof", "gpu", "ecosystem", "install"];
-  const vh = window.innerHeight || document.documentElement?.clientHeight || 900;
-  const pending = [];
-  for (const id of ids) {
-    const el = appRoot.querySelector(`[data-spur-id="${id}"]`);
-    if (!el) continue;
-    const rect = el.getBoundingClientRect();
-    // Only tag below-the-fold sections not yet visible so SSR first-paint and mobile top never flash.
-    if (rect.top >= vh * 0.96) {
-      el.classList.add("spur-reveal-init");
-      pending.push(el);
-    }
-  }
-  if (pending.length === 0) return;
-  let remaining = pending.length;
-  const io = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        const target = entry.target;
-        target.classList.remove("spur-reveal-init");
-        target.classList.add("spur-reveal-in");
-        io.unobserve(target);
-        remaining -= 1;
-        if (remaining <= 0) io.disconnect();
-      }
-    },
-    { rootMargin: "0px 0px -6% 0px", threshold: 0.01 },
-  );
-  for (const el of pending) io.observe(el);
-}
-
 function initUiDomSync(appRoot) {
   applyBackendBadge(appRoot);
   applyChapterStatusBadge(appRoot);
-  if (appRoot && typeof MutationObserver === "function") {
+  if (!appRoot) return;
+  if (typeof MutationObserver === "function") {
+    // Observe direct childList only (zero subtree/characterData churn during scroll or badge updates).
     const syncObserver = new MutationObserver(() => {
       applyBackendBadge(appRoot);
       applyChapterStatusBadge(appRoot);
-      if (activeUniformToken) {
-        highlightUniformLine(activeUniformToken);
-      }
     });
-    syncObserver.observe(appRoot, { childList: true, subtree: true, characterData: true });
+    syncObserver.observe(appRoot, { childList: true });
   }
+  appRoot.addEventListener("click", (ev) => {
+    const target = ev.target?.closest?.("[data-spur-id]");
+    const id = target?.getAttribute?.("data-spur-id") || "";
+    if (!id) return;
+    if (id.startsWith("btn-shader-")) {
+      requestAnimationFrame(() => {
+        applyBackendBadge(appRoot);
+        applyChapterStatusBadge(appRoot);
+        if (activeUniformToken) highlightUniformLine(activeUniformToken);
+      });
+    } else if (id === "btn-theme" || id.startsWith("btn-gpu-")) {
+      requestAnimationFrame(() => {
+        applyBackendBadge(appRoot);
+        applyChapterStatusBadge(appRoot);
+      });
+    }
+  });
 }
 
 async function boot() {
@@ -516,7 +497,8 @@ async function boot() {
     },
   });
 
-  initSectionScrollReveal(root);
+  applyBackendBadge(root);
+  applyChapterStatusBadge(root);
 }
 
 boot().catch((err) => {
