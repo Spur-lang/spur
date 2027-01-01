@@ -62,6 +62,12 @@ function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
+function smoothstep(edge0, edge1, x) {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 // Analytical critically-damped harmonic spring integrator (unconditionally stable,
 // zero overshoot, tangible physical inertia and continuous velocity).
 function stepCriticallyDampedSpring(pos, vel, target, omega, dt) {
@@ -347,20 +353,61 @@ function createSceneControls(st, el, win, render) {
   const targets = { ...LIVE_DEFAULTS, jetMix: 0, gridMix: 0 };
   const keys = Object.keys(targets);
   const speeds = Object.fromEntries(keys.map(key => [key, 0]));
-  function select(chapter, mode = st.mode) {
-    if (chapter === st.chapter && mode === st.mode) return;
-    const initial = !st.chapter;
-    const autoMode = mode === -1;
-    const scene = autoMode ? CHAPTER_SCENES[chapter] : mode;
-    const activeScene = SCENES[scene];
-    targets.jetMix = scene === 1 ? 1 : 0;
-    targets.gridMix = scene === 2 ? 1 : autoMode && chapter === "ecosystem" ? 0.18 : 0;
-    Object.assign(st, { mode, chapter, autoMode, activeScene, visualMode: scene });
-    if (initial || st.reducedMotion) advance(0, true);
+  const autoState = { chapter: "hero", gridMix: 0, jetMix: 0, scene: 0 };
+  let initialized = false;
+  let lastDispatched = "";
+
+  function emitChapter(chapter, autoMode, activeScene) {
+    const sig = `${chapter}|${autoMode ? 1 : 0}|${activeScene}`;
+    if (sig === lastDispatched) return;
+    lastDispatched = sig;
     if (typeof win?.CustomEvent === "function") {
       const detail = { chapter, autoMode, activeScene };
       const target = el.isConnected ? el : win;
       target.dispatchEvent(new win.CustomEvent("spur-gfx-chapter", { bubbles: true, detail }));
+    }
+  }
+
+  function applyTargets(chapter, mode, gridTarget, jetTarget, scene) {
+    const autoMode = mode === -1;
+    const activeScene = SCENES[scene];
+    targets.gridMix = clamp(gridTarget, 0, 1);
+    targets.jetMix = clamp(jetTarget, 0, 1);
+    Object.assign(st, { mode, chapter, autoMode, activeScene, visualMode: scene });
+    if (!initialized || st.reducedMotion) {
+      advance(0, true);
+      initialized = true;
+    }
+    emitChapter(chapter, autoMode, activeScene);
+  }
+
+  function updateAutoBlend(chapter, gridMix, jetMix) {
+    const g = clamp(gridMix, 0, 1);
+    const j = clamp(jetMix, 0, 1);
+    const scene = j >= 0.5 ? 1 : g >= 0.5 ? 2 : 0;
+    autoState.chapter = chapter;
+    autoState.gridMix = g;
+    autoState.jetMix = j;
+    autoState.scene = scene;
+    if (st.mode === -1) {
+      applyTargets(chapter, -1, g, j, scene);
+    } else if (!initialized) {
+      setMode(st.mode);
+    }
+  }
+
+  function setMode(mode) {
+    const nextMode = clamp(Math.round(mode), -1, 2);
+    if (nextMode === -1) {
+      applyTargets(autoState.chapter, -1, autoState.gridMix, autoState.jetMix, autoState.scene);
+    } else {
+      applyTargets(
+        autoState.chapter || st.chapter || "hero",
+        nextMode,
+        nextMode === 2 ? 1 : 0,
+        nextMode === 1 ? 1 : 0,
+        nextMode,
+      );
     }
   }
 
@@ -370,7 +417,7 @@ function createSceneControls(st, el, win, render) {
         st[key] = targets[key];
         speeds[key] = 0;
       } else {
-        const omega = key === "jetMix" || key === "gridMix" ? 9 : 58;
+        const omega = key === "jetMix" || key === "gridMix" ? 4.6 : 12.0;
         [st[key], speeds[key]] = stepCriticallyDampedSpring(st[key], speeds[key], targets[key], omega, dt);
       }
     }
@@ -387,28 +434,31 @@ function createSceneControls(st, el, win, render) {
   }
 
   return {
-    select, advance, setLiveUniforms,
+    updateAutoBlend,
+    setMode,
+    advance,
+    setLiveUniforms,
     resetLiveUniforms: () => setLiveUniforms(LIVE_DEFAULTS),
     getLiveUniforms: () => ({ lensing: targets.lensing, doppler: targets.doppler, exposure: targets.exposure }),
+    getTargets: () => ({ gridMix: targets.gridMix, jetMix: targets.jetMix }),
   };
 }
 
-// Cache document-space boxes on layout changes. During scroll only translate
-// those boxes by the sampled scroll offset, without querying layout again.
+// Cache document-space section Y positions and boxes on layout changes only
+// (mount, ResizeObserver, window.resize). Inside tick(), compute continuous
+// smoothstep chapter blend weights purely from scrollY + cachedViewH * 0.44
+// with zero per-frame layout reads.
 function createChapterLayout({ doc, win, st, controls, render }) {
-  let observer;
-  let observedHeight = 0;
   let chapters = [];
+  let bands = { hasProof: false, hasGpu: false, hasEco: false, b1s: 0, b1e: 1, b2s: 0, b2e: 1, b3s: 0, b3e: 1 };
   let primary;
   let adjacent;
   let fallback;
   let sampledOffset;
-  let disposed = false;
   let override = null;
   let initialized = false;
   let height = 1;
   let maxScroll = 1;
-
 
   function measure(width, viewHeight, scrollLimit) {
     height = viewHeight;
@@ -419,6 +469,7 @@ function createChapterLayout({ doc, win, st, controls, render }) {
     const copy = find("hero-copy");
     const card = find("glass-gpu-card");
     const next = [];
+    const byName = Object.create(null);
     for (const name of Object.keys(CHAPTER_SCENES)) {
       const node = find(name) || (name === "hero" && copy);
       if (!node) continue;
@@ -432,29 +483,51 @@ function createChapterLayout({ doc, win, st, controls, render }) {
       const right = hero ? Math.max(mobile ? 0.97 : 0.54, copy ? box.right / width : 0)
         : name === "gpu" && !card && !mobile ? 0.58 : box.right / width;
       const bottom = hero && !copy && mobile ? Math.min(box.bottom, box.top + height * 0.53) : box.bottom;
-      next.push({ name, node, top: bounds.top + offset, rect: [left, box.top + offset, right, bottom + offset] });
+      const topY = bounds.top + offset;
+      const bottomY = bounds.bottom + offset;
+      const entry = {
+        name,
+        node,
+        top: topY,
+        bottom: bottomY,
+        center: (topY + bottomY) * 0.5,
+        height: bounds.height,
+        rect: [left, box.top + offset, right, bottom + offset],
+      };
+      next.push(entry);
+      byName[name] = entry;
     }
 
-    // The activation band is in pixels. Percentage root margins would be
-    // relative to the viewport width, changing the trigger on narrow screens.
-    if (observedHeight !== height || chapters.length !== next.length ||
-        next.some((item, index) => item.node !== chapters[index].node)) {
-      observer?.disconnect();
-      observedHeight = height;
-      if (win.IntersectionObserver) {
-        const line = Math.round(height * 0.42);
-        observer = new win.IntersectionObserver(() => {
-          if (disposed) return;
-          select(win.scrollY || 0);
-          if (st.reducedMotion) render();
-        }, { rootMargin: `-${line}px 0px -${Math.max(0, height - line - 2)}px 0px` });
-        for (const { node } of next) observer.observe(node);
-      }
-    }
     chapters = next;
     const metrics = find("glass-metric-0")?.parentElement?.getBoundingClientRect();
-    const proof = next.find(item => item.name === "proof");
+    const proof = byName.proof;
     if (metrics?.height && proof) proof.rect[1] = Math.min(proof.rect[1], metrics.top + offset);
+
+    const hero = byName.hero;
+    const gpu = byName.gpu;
+    const eco = byName.ecosystem || byName.install;
+    const b1s = hero ? Math.max(hero.bottom * 0.90, height * 0.50) : height * 0.50;
+    const b1e = proof ? Math.max(b1s + 140, proof.top + Math.min(proof.height * 0.25, height * 0.22)) : b1s + 600;
+    const b2s = proof ? Math.max(b1e + 80, lerp(proof.center, proof.bottom, 0.15)) : b1e + 300;
+    const b2e = gpu ? Math.max(b2s + 140, gpu.top + Math.min(gpu.height * 0.28, height * 0.24)) : b2s + 600;
+    const b3s = gpu ? Math.max(b2e + 80, lerp(gpu.center, gpu.bottom, 0.20)) : b2e + 300;
+    let b3e = eco ? Math.max(b3s + 140, eco.top + Math.min(eco.height * 0.52, height * 0.48)) : b3s + 600;
+    const maxProbe = maxScroll + height * 0.44;
+    if (maxScroll > 1 && b3e > maxProbe && maxProbe > b3s + 120) {
+      b3e = maxProbe;
+    }
+    bands = {
+      hasProof: Boolean(proof),
+      hasGpu: Boolean(gpu),
+      hasEco: Boolean(eco),
+      b1s,
+      b1e,
+      b2s,
+      b2e,
+      b3s,
+      b3e,
+    };
+
     sampledOffset = undefined;
     select(offset);
     if (!initialized || st.reducedMotion) advance(0, true);
@@ -464,10 +537,11 @@ function createChapterLayout({ doc, win, st, controls, render }) {
   function select(offset) {
     if (sampledOffset === offset) return;
     sampledOffset = offset;
+    const probeY = offset + height * 0.44;
     let active = chapters[0]?.name === "hero" ? chapters[0] : null;
     for (const item of chapters) {
       const atEnd = item.name === "install" && maxScroll > 1 && offset >= maxScroll - 2;
-      if (atEnd || item.top <= offset + height * 0.42) active = item;
+      if (atEnd || item.top <= probeY) active = item;
     }
 
     // Reuse the incoming band's current position instead of sliding a mask
@@ -486,7 +560,14 @@ function createChapterLayout({ doc, win, st, controls, render }) {
         adjacent = rect;
       }
     }
-    controls.select(active?.name ?? "hero");
+
+    const gridIn = bands.hasProof ? smoothstep(bands.b1s, bands.b1e, probeY) : 0;
+    const proofToGpu = bands.hasGpu ? smoothstep(bands.b2s, bands.b2e, probeY) : 0;
+    const gpuToEco = bands.hasEco ? smoothstep(bands.b3s, bands.b3e, probeY) : 0;
+    const gridTarget = gridIn * (1 - proofToGpu);
+    const jetTarget = proofToGpu * (1 - gpuToEco);
+
+    controls.updateAutoBlend(active?.name ?? "hero", gridTarget, jetTarget);
   }
 
   function project(box, index) {
@@ -511,8 +592,7 @@ function createChapterLayout({ doc, win, st, controls, render }) {
     }
   }
   function dispose() {
-    disposed = true;
-    observer?.disconnect();
+    chapters = [];
   }
   return { measure, select, advance, setSafeRect, dispose };
 }
@@ -621,6 +701,15 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     targetPointerX: 0,
     targetPointerY: 0,
     mode: initialMode,
+    autoMode: initialMode === -1,
+    chapter: "hero",
+    visualMode: initialMode === -1 ? 0 : initialMode,
+    activeScene: SCENES[initialMode === -1 ? 0 : initialMode],
+    jetMix: initialMode === 1 ? 1 : 0,
+    gridMix: initialMode === 2 ? 1 : 0,
+    lensing: LIVE_DEFAULTS.lensing,
+    doppler: LIVE_DEFAULTS.doppler,
+    exposure: LIVE_DEFAULTS.exposure,
     safeRect: [0, 0, 0, 0],
     adjacentRect: [0, 0, 0, 0],
     heroFocus: clamp(Number(props.heroFocus ?? 0) || 0, 0, 1),
@@ -920,7 +1009,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       st.themeMix,
       st.themeVel,
       st.targetThemeMix,
-      8.5,
+      6.2,
       dt,
     );
     if (Math.abs(st.themeMix - st.targetThemeMix) < 0.0005 && Math.abs(st.themeVel) < 0.001) {
@@ -944,7 +1033,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     const next = readStageProps(nextNode, el);
     props = { ...props, ...next };
     if (next.visualMode !== undefined || next.mode !== undefined) {
-      controls.select(st.chapter, parseModeValue(next.mode ?? next.visualMode, st.mode));
+      controls.setMode(parseModeValue(next.mode ?? next.visualMode, st.mode));
     }
     if (next.heroFocus !== undefined) st.heroFocus = clamp(Number(next.heroFocus) || 0, 0, 1);
     if (next.quality !== undefined) st.quality = computeAdaptiveQuality();
@@ -1023,6 +1112,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     setLiveUniforms: controls.setLiveUniforms,
     resetLiveUniforms: controls.resetLiveUniforms,
     getLiveUniforms: controls.getLiveUniforms,
+    getTargets: controls.getTargets,
     setSafeRect: layout.setSafeRect,
     update(nextNode) {
       if (!disposed) applyNextProps(nextNode);

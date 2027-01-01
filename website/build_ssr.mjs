@@ -83,7 +83,7 @@ const ssrMap = await prerenderWasmRoutes({
 });
 const rootSsr = ssrMap.get("/");
 assert.ok(rootSsr && rootSsr.html.length > 1000, "Expected populated SSR #app markup");
-assert.ok(rootSsr.html.includes("C speed."), "SSR HTML missing hero headline line 1");
+assert.ok(rootSsr.html.includes("Fast as C. Compiles faster than Go."), "SSR HTML missing hero headline line 1");
 assert.ok(rootSsr.html.includes("Safer than Rust."), "SSR HTML missing hero headline line 2");
 assert.ok(rootSsr.html.includes("Memory-safe code can still be wrong."), "SSR HTML missing Rust vs Spur proof card");
 assert.ok(rootSsr.html.includes("Built for AI agents. Verified by math."), "SSR HTML missing AI strip");
@@ -105,38 +105,40 @@ const siteShellCss = [
   ':root,[data-spur-preset="apollo"],[data-spur-preset="apollo"][data-spur-theme="dark"],[data-spur-preset="apollo"] [data-spur-theme="dark"]{--spur-bg:#0e131a;--spur-fg:#FFF6E7;--spur-body:#D6DEE9;--spur-fg-muted:#C5D1DE;--spur-accent:#FFB48F;--spur-warn:#FFD181;--spur-success:#92EDB1;--spur-info:#8CDEF7;--spur-danger:#FF949B;--spur-primary:#FF9267;--spur-on-primary:#201108;--spur-focus:#FFD181;--spur-code-accent:#FFB48F;--spur-code-teal:#8CDEF7;--spur-code-ochre:#FFD181;--spur-code-success:#92EDB1;--spur-code-danger:#FF949B;--spur-code-muted:#C5D1DE}',
   ':root[data-spur-theme="light"],:root[data-theme="light"],[data-spur-preset="apollo"][data-spur-theme="light"],[data-spur-preset="apollo"] [data-spur-theme="light"]{--spur-bg:#f8f6f0;--spur-fg:#161C24;--spur-body:#303C48;--spur-fg-muted:#394553;--spur-accent:#802B12;--spur-warn:#603900;--spur-success:#114B29;--spur-info:#094659;--spur-danger:#8E1B24;--spur-primary:#913014;--spur-on-primary:#FFF8EE;--spur-focus:#094659;--spur-code-accent:#802B12;--spur-code-teal:#094659;--spur-code-ochre:#603900;--spur-code-success:#114B29;--spur-code-danger:#8E1B24;--spur-code-muted:#394553}',
   "html{scroll-behavior:smooth;scroll-padding-top:80px;overflow-x:clip}",
-  "body{margin:0;background:var(--spur-bg,#0e131a);color:var(--spur-body,#D6DEE9);overflow-x:clip;transition:background-color 320ms ease,color 220ms ease}",
-  "h1,h2,h3,h4{color:var(--spur-fg,#FFF6E7)}",
-  "#spur-gfx-root{position:fixed;top:0;left:0;width:100%;height:100vh;height:100lvh;z-index:0;pointer-events:none;overflow:hidden;transform:translate3d(0,0,0);contain:strict;background:radial-gradient(circle at 70% 48%,rgba(216,96,54,0.14),rgba(71,127,145,0.08) 32%,transparent 62%);transition:background 320ms ease}",
-  ':root[data-spur-theme="light"] #spur-gfx-root,:root[data-theme="light"] #spur-gfx-root{background:radial-gradient(circle at 70% 48%,rgba(216,96,54,0.11),rgba(71,127,145,0.07) 34%,transparent 64%)}',
-  '@media (max-width:767px){#spur-gfx-root{background:radial-gradient(circle at 50% 68%,rgba(216,96,54,0.16),rgba(71,127,145,0.09) 34%,transparent 64%)}:root[data-spur-theme="light"] #spur-gfx-root,:root[data-theme="light"] #spur-gfx-root{background:radial-gradient(circle at 50% 68%,rgba(216,96,54,0.12),rgba(71,127,145,0.08) 36%,transparent 66%)}}',
+  "body{margin:0;background-color:var(--spur-bg,#0e131a);color:var(--spur-body,#D6DEE9);overflow-x:clip;transition:background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1)}",
+  "h1,h2,h3,h4{color:var(--spur-fg,#FFF6E7);transition:color 420ms cubic-bezier(0.22,1,0.36,1)}",
+  "#spur-gfx-root{position:fixed;top:0;left:0;width:100%;height:100vh;height:100lvh;z-index:0;pointer-events:none;overflow:hidden;transform:translate3d(0,0,0);contain:strict;background-color:var(--spur-bg,#0e131a);background-image:radial-gradient(circle at 70% 48%,rgba(216,96,54,0.14),rgba(71,127,145,0.08) 32%,transparent 62%);transition:background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1)}",
+  ':root[data-spur-theme="light"] #spur-gfx-root,:root[data-theme="light"] #spur-gfx-root{background-color:var(--spur-bg,#f8f6f0);background-image:radial-gradient(circle at 70% 48%,rgba(216,96,54,0.11),rgba(71,127,145,0.07) 34%,transparent 64%)}',
+  '@media (max-width:767px){#spur-gfx-root{background-image:radial-gradient(circle at 50% 68%,rgba(216,96,54,0.16),rgba(71,127,145,0.09) 34%,transparent 64%)}:root[data-spur-theme="light"] #spur-gfx-root,:root[data-theme="light"] #spur-gfx-root{background-image:radial-gradient(circle at 50% 68%,rgba(216,96,54,0.12),rgba(71,127,145,0.08) 36%,transparent 66%)}}',
   "#app,.spur-root{position:relative;z-index:1;background:transparent;min-height:100vh}",
   '[data-spur-island="spur-gfx-stage"]{position:fixed;width:0;height:0;overflow:hidden;pointer-events:none}',
   ".spur-link,.spur-link:hover{text-decoration:none}",
   ".spur-btn{min-height:unset}",
   /* Layout & style containment for smooth 60 FPS scrolling across glass cards and code wells */
   '#app [data-spur-id^="glass-"],#app [data-spur-id^="code-win-"],#app .spur-gfx-controls-panel{contain:layout style}',
-  /* Dark Obsidian Optical Glass (WCAG AAA calibrated, crisp subtle edge shadows) */
-  '#app [data-spur-id^="glass-"],#app [data-spur-id="btn-theme"],#app [data-spur-id="btn-menu"],#app .spur-gfx-controls-panel{background:linear-gradient(135deg,rgba(14,19,26,0.88) 0%,rgba(11,15,21,0.82) 55%,rgba(15,20,28,0.86) 100%);-webkit-backdrop-filter:blur(16px) saturate(115%);backdrop-filter:blur(16px) saturate(115%);border:1px solid rgba(255,255,255,0.22);box-shadow:inset 0 1px 0 rgba(255,255,255,0.28),inset 0 -1px 0 rgba(216,96,54,0.14),0 8px 22px rgba(0,0,0,0.18);transition:background-color 320ms ease,border-color 220ms ease,box-shadow 240ms ease,transform 240ms cubic-bezier(0.22,1,0.36,1)}',
-  '#app [data-spur-id="site-header"],#app [data-spur-id="site-footer"]{background:linear-gradient(135deg,rgba(14,19,26,0.88) 0%,rgba(11,15,21,0.82) 55%,rgba(15,20,28,0.86) 100%);-webkit-backdrop-filter:blur(16px) saturate(115%);backdrop-filter:blur(16px) saturate(115%);border-bottom:1px solid rgba(255,255,255,0.22);box-shadow:inset 0 1px 0 rgba(255,255,255,0.28),inset 0 -1px 0 rgba(216,96,54,0.14),0 6px 18px rgba(0,0,0,0.16);transition:background-color 320ms ease,border-color 220ms ease}',
+  /* Dark Obsidian Optical Glass (WCAG AAA calibrated, synchronized 420ms theme cross-fade) */
+  '#app [data-spur-id^="glass-"],#app [data-spur-id="btn-theme"],#app [data-spur-id="btn-menu"],#app .spur-gfx-controls-panel{background-color:rgba(13,18,24,0.87);background-image:linear-gradient(135deg,rgba(255,255,255,0.04) 0%,rgba(0,0,0,0.04) 55%,rgba(255,255,255,0.02) 100%);-webkit-backdrop-filter:blur(16px) saturate(115%);backdrop-filter:blur(16px) saturate(115%);border:1px solid rgba(255,255,255,0.22);box-shadow:inset 0 1px 0 rgba(255,255,255,0.28),inset 0 -1px 0 rgba(216,96,54,0.14),0 8px 22px rgba(0,0,0,0.18);transition:background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1),transform 240ms cubic-bezier(0.22,1,0.36,1)}',
+  '#app [data-spur-id="site-header"],#app [data-spur-id="site-footer"]{background-color:rgba(13,18,24,0.87);background-image:linear-gradient(135deg,rgba(255,255,255,0.04) 0%,rgba(0,0,0,0.04) 55%,rgba(255,255,255,0.02) 100%);-webkit-backdrop-filter:blur(16px) saturate(115%);backdrop-filter:blur(16px) saturate(115%);border-bottom:1px solid rgba(255,255,255,0.22);box-shadow:inset 0 1px 0 rgba(255,255,255,0.28),inset 0 -1px 0 rgba(216,96,54,0.14),0 6px 18px rgba(0,0,0,0.16);transition:background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1)}',
   '#app [data-spur-id="site-footer"]{border-bottom:none;border-top:1px solid rgba(255,255,255,0.22)}',
   '#app [data-spur-id^="glass-eco-"]:hover,#app [data-spur-id="glass-eyebrow"]:hover,#app [data-spur-id="btn-theme"]:hover,#app [data-spur-id="btn-menu"]:hover{border-color:rgba(255,146,103,0.62);box-shadow:inset 0 1px 0 rgba(255,255,255,0.36),inset 0 -1px 0 rgba(216,96,54,0.22),0 10px 26px rgba(0,0,0,0.22);transform:translateY(-2px)}',
   /* Dark Obsidian Code Wells */
-  '#app [data-spur-id^="code-win-"],#app [data-spur-id="gpu-code-panel"],#app [data-spur-id="install-cmd-panel"]{background:rgba(9,13,19,0.93);-webkit-backdrop-filter:blur(12px) saturate(110%);backdrop-filter:blur(12px) saturate(110%);border:1px solid rgba(255,255,255,0.16);box-shadow:inset 0 1px 0 rgba(255,255,255,0.16),0 8px 20px rgba(0,0,0,0.18);transition:background-color 320ms ease,border-color 220ms ease}',
-  "#app .spur-code{background:transparent;border:none;color:var(--spur-body,#D6DEE9)}",
+  '#app [data-spur-id^="code-win-"],#app [data-spur-id="gpu-code-panel"],#app [data-spur-id="install-cmd-panel"]{background-color:rgba(9,13,19,0.93);-webkit-backdrop-filter:blur(12px) saturate(110%);backdrop-filter:blur(12px) saturate(110%);border:1px solid rgba(255,255,255,0.16);box-shadow:inset 0 1px 0 rgba(255,255,255,0.16),0 8px 20px rgba(0,0,0,0.18);transition:background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1)}',
+  "#app .spur-code{background:transparent;border:none;color:var(--spur-body,#D6DEE9);transition:color 420ms cubic-bezier(0.22,1,0.36,1)}",
   /* Light Alabaster Optical Glass & Code Wells */
-  ':root[data-spur-theme="light"] #app [data-spur-id^="glass-"],:root[data-theme="light"] #app [data-spur-id^="glass-"],:root[data-spur-theme="light"] #app [data-spur-id="btn-theme"],:root[data-theme="light"] #app [data-spur-id="btn-theme"],:root[data-spur-theme="light"] #app [data-spur-id="btn-menu"],:root[data-theme="light"] #app [data-spur-id="btn-menu"],:root[data-spur-theme="light"] #app .spur-gfx-controls-panel,:root[data-theme="light"] #app .spur-gfx-controls-panel{background:linear-gradient(135deg,rgba(253,251,246,0.92) 0%,rgba(248,246,240,0.88) 100%);-webkit-backdrop-filter:blur(16px) saturate(105%);backdrop-filter:blur(16px) saturate(105%);border:1px solid rgba(255,255,255,0.88);box-shadow:inset 0 1px 0 rgba(255,255,255,0.96),0 4px 16px rgba(23,27,32,0.06)}',
-  ':root[data-spur-theme="light"] #app [data-spur-id="site-header"],:root[data-theme="light"] #app [data-spur-id="site-header"],:root[data-spur-theme="light"] #app [data-spur-id="site-footer"],:root[data-theme="light"] #app [data-spur-id="site-footer"]{background:linear-gradient(135deg,rgba(253,251,246,0.92) 0%,rgba(248,246,240,0.88) 100%);-webkit-backdrop-filter:blur(16px) saturate(105%);backdrop-filter:blur(16px) saturate(105%);border-bottom:1px solid rgba(23,27,32,0.12);box-shadow:inset 0 1px 0 rgba(255,255,255,0.96),0 4px 14px rgba(23,27,32,0.05)}',
+  ':root[data-spur-theme="light"] #app [data-spur-id^="glass-"],:root[data-theme="light"] #app [data-spur-id^="glass-"],:root[data-spur-theme="light"] #app [data-spur-id="btn-theme"],:root[data-theme="light"] #app [data-spur-id="btn-theme"],:root[data-spur-theme="light"] #app [data-spur-id="btn-menu"],:root[data-theme="light"] #app [data-spur-id="btn-menu"],:root[data-spur-theme="light"] #app .spur-gfx-controls-panel,:root[data-theme="light"] #app .spur-gfx-controls-panel{background-color:rgba(251,249,244,0.91);background-image:linear-gradient(135deg,rgba(255,255,255,0.22) 0%,rgba(248,246,240,0.0) 100%);-webkit-backdrop-filter:blur(16px) saturate(105%);backdrop-filter:blur(16px) saturate(105%);border:1px solid rgba(255,255,255,0.88);box-shadow:inset 0 1px 0 rgba(255,255,255,0.96),0 4px 16px rgba(23,27,32,0.06)}',
+  ':root[data-spur-theme="light"] #app [data-spur-id="site-header"],:root[data-theme="light"] #app [data-spur-id="site-header"],:root[data-spur-theme="light"] #app [data-spur-id="site-footer"],:root[data-theme="light"] #app [data-spur-id="site-footer"]{background-color:rgba(251,249,244,0.91);background-image:linear-gradient(135deg,rgba(255,255,255,0.22) 0%,rgba(248,246,240,0.0) 100%);-webkit-backdrop-filter:blur(16px) saturate(105%);backdrop-filter:blur(16px) saturate(105%);border-bottom:1px solid rgba(23,27,32,0.12);box-shadow:inset 0 1px 0 rgba(255,255,255,0.96),0 4px 14px rgba(23,27,32,0.05)}',
   ':root[data-spur-theme="light"] #app [data-spur-id="site-footer"],:root[data-theme="light"] #app [data-spur-id="site-footer"]{border-bottom:none;border-top:1px solid rgba(23,27,32,0.12)}',
   ':root[data-spur-theme="light"] #app [data-spur-id^="glass-eco-"]:hover,:root[data-theme="light"] #app [data-spur-id^="glass-eco-"]:hover,:root[data-spur-theme="light"] #app [data-spur-id="glass-eyebrow"]:hover,:root[data-theme="light"] #app [data-spur-id="glass-eyebrow"]:hover{border-color:rgba(145,48,20,0.55);box-shadow:inset 0 1px 0 rgba(255,255,255,0.98),0 8px 20px rgba(23,27,32,0.09)}',
-  ':root[data-spur-theme="light"] #app [data-spur-id^="code-win-"],:root[data-theme="light"] #app [data-spur-id^="code-win-"],:root[data-spur-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-spur-theme="light"] #app [data-spur-id="install-cmd-panel"],:root[data-theme="light"] #app [data-spur-id="install-cmd-panel"]{background:rgba(252,250,245,0.96);-webkit-backdrop-filter:blur(12px) saturate(105%);backdrop-filter:blur(12px) saturate(105%);border:1px solid rgba(23,27,32,0.12);box-shadow:inset 0 1px 0 rgba(255,255,255,0.92),0 4px 16px rgba(23,27,32,0.06)}',
+  ':root[data-spur-theme="light"] #app [data-spur-id^="code-win-"],:root[data-theme="light"] #app [data-spur-id^="code-win-"],:root[data-spur-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-spur-theme="light"] #app [data-spur-id="install-cmd-panel"],:root[data-theme="light"] #app [data-spur-id="install-cmd-panel"]{background-color:rgba(252,250,245,0.96);-webkit-backdrop-filter:blur(12px) saturate(105%);backdrop-filter:blur(12px) saturate(105%);border:1px solid rgba(23,27,32,0.12);box-shadow:inset 0 1px 0 rgba(255,255,255,0.92),0 4px 16px rgba(23,27,32,0.06)}',
+  /* Zero layout-jump tab panels on desktop */
+  '@media (min-width:768px){#app [data-spur-id="proof-panel"] [data-spur-id^="code-win-"]{min-height:376px}#app [data-spur-id="gpu-code-panel"]{min-height:390px}#app [data-spur-id="install-cmd-panel"]{min-height:92px}}',
   /* Live GPU Uniform Instrument Island + Uniform Code Line Highlight */
   ".spur-gfx-controls-panel{border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:12px}",
   ".spur-gfx-controls-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}",
   ".spur-gfx-controls-title-wrap{display:flex;flex-wrap:wrap;align-items:center;gap:8px}",
   ".spur-gfx-controls-title{font:700 12px/1.2 var(--spur-mono);letter-spacing:0.06em;text-transform:uppercase;color:var(--spur-warn,#FFD181)}",
   ".spur-gfx-controls-sub{font:500 11px/1.2 var(--spur-mono);color:var(--spur-fg-muted,#C5D1DE)}",
-  ".spur-gfx-reset-btn{appearance:none;border:1px solid rgba(255,255,255,0.22);border-radius:8px;background:rgba(255,255,255,0.06);color:var(--spur-fg,#FFF6E7);font:600 12px/1 var(--spur-font);padding:7px 12px;min-height:32px;cursor:pointer;transition:border-color 160ms ease,background-color 160ms ease,transform 160ms ease}",
+  ".spur-gfx-reset-btn{appearance:none;border:1px solid rgba(255,255,255,0.22);border-radius:8px;background:rgba(255,255,255,0.06);color:var(--spur-fg,#FFF6E7);font:600 12px/1 var(--spur-font);padding:7px 12px;min-height:32px;cursor:pointer;transition:border-color 240ms cubic-bezier(0.22,1,0.36,1),background-color 240ms cubic-bezier(0.22,1,0.36,1),color 240ms cubic-bezier(0.22,1,0.36,1),transform 240ms cubic-bezier(0.22,1,0.36,1)}",
   ".spur-gfx-reset-btn:hover{border-color:var(--spur-primary,#FF9267);transform:translateY(-1px)}",
   ".spur-gfx-reset-btn:focus-visible{outline:2px solid var(--spur-focus,#FFD181);outline-offset:2px}",
   ':root[data-spur-theme="light"] .spur-gfx-reset-btn,:root[data-theme="light"] .spur-gfx-reset-btn{border-color:rgba(23,27,32,0.18);background:rgba(23,27,32,0.04);color:#161C24}',
@@ -157,31 +159,33 @@ const siteShellCss = [
   '@media (max-width:767px){#app [data-spur-id="glass-gpu-bar"]{margin-top:clamp(160px,24svh,235px);margin-left:auto;margin-right:auto}#app [data-spur-id^="btn-copy-"]{min-height:44px;min-width:44px;padding:8px 14px}#app [data-spur-id^="glass-"],#app [data-spur-id="btn-theme"],#app [data-spur-id="btn-menu"],#app [data-spur-id="site-header"],#app [data-spur-id="site-footer"],#app [data-spur-id^="code-win-"],#app [data-spur-id="gpu-code-panel"],#app [data-spur-id="install-cmd-panel"],#app .spur-gfx-controls-panel{-webkit-backdrop-filter:blur(10px) saturate(110%);backdrop-filter:blur(10px) saturate(110%)}:root[data-spur-theme="light"] #app [data-spur-id^="glass-"],:root[data-theme="light"] #app [data-spur-id^="glass-"],:root[data-spur-theme="light"] #app [data-spur-id="btn-theme"],:root[data-theme="light"] #app [data-spur-id="btn-theme"],:root[data-spur-theme="light"] #app [data-spur-id="btn-menu"],:root[data-theme="light"] #app [data-spur-id="btn-menu"],:root[data-spur-theme="light"] #app [data-spur-id="site-header"],:root[data-theme="light"] #app [data-spur-id="site-header"],:root[data-spur-theme="light"] #app [data-spur-id="site-footer"],:root[data-theme="light"] #app [data-spur-id="site-footer"],:root[data-spur-theme="light"] #app [data-spur-id^="code-win-"],:root[data-theme="light"] #app [data-spur-id^="code-win-"],:root[data-spur-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-spur-theme="light"] #app [data-spur-id="install-cmd-panel"],:root[data-theme="light"] #app [data-spur-id="install-cmd-panel"],:root[data-spur-theme="light"] #app .spur-gfx-controls-panel,:root[data-theme="light"] #app .spur-gfx-controls-panel{-webkit-backdrop-filter:blur(10px) saturate(105%);backdrop-filter:blur(10px) saturate(105%)}}',
   '@media (min-width:960px){#app [data-spur-id="glass-gpu-bar"]{margin-left:auto}}',
   /* Crisp spring-eased interactive controls */
-  '.spur-btn,[role="tab"]{transition:background-color 220ms cubic-bezier(0.22,1,0.36,1),color 200ms ease,border-color 220ms ease,transform 180ms cubic-bezier(0.22,1,0.36,1),box-shadow 220ms ease}',
+  '.spur-btn,[role="tab"]{transition:background-color 240ms cubic-bezier(0.22,1,0.36,1),color 240ms cubic-bezier(0.22,1,0.36,1),border-color 240ms cubic-bezier(0.22,1,0.36,1),transform 240ms cubic-bezier(0.22,1,0.36,1),box-shadow 240ms cubic-bezier(0.22,1,0.36,1)}',
   '.spur-btn:hover,[role="tab"]:hover{transform:translateY(-1px)}',
   '.spur-btn:active,[role="tab"]:active{transform:scale(0.97)}',
-  /* Calibrated Obsidian / Alabaster Mobile Drawer + Spring Animations */
-  "@keyframes spurDrawerIn{from{transform:translateX(100%);opacity:0.65}to{transform:translateX(0);opacity:1}}",
-  "@keyframes spurDrawerBackdropIn{from{opacity:0}to{opacity:1}}",
-  "@keyframes spurDrawerLinkIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}",
-  "@keyframes spurPanelSwap{from{opacity:0.45;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}",
-  "#nav-drawer{position:fixed;inset:0 0 0 auto;margin:0;height:100dvh;max-height:100dvh;width:min(320px,86vw);border-radius:18px 0 0 18px;background:linear-gradient(135deg,rgba(14,19,26,0.94) 0%,rgba(11,15,21,0.90) 55%,rgba(15,20,28,0.93) 100%);-webkit-backdrop-filter:blur(16px) saturate(115%);backdrop-filter:blur(16px) saturate(115%);color:var(--spur-fg,#FFF6E7);border:1px solid rgba(255,255,255,0.22);border-right:none;box-shadow:inset 1px 0 0 rgba(255,255,255,0.28),inset 0 1px 0 rgba(255,255,255,0.22),-10px 0 28px rgba(0,0,0,0.24);transform:translateX(100%);opacity:0;transition:transform 220ms cubic-bezier(0.22,1,0.36,1),opacity 200ms ease,display 220ms allow-discrete,overlay 220ms allow-discrete}",
-  ':root[data-spur-theme="light"] #nav-drawer,:root[data-theme="light"] #nav-drawer{background:linear-gradient(135deg,rgba(253,251,246,0.96) 0%,rgba(248,246,240,0.93) 100%);-webkit-backdrop-filter:blur(16px) saturate(105%);backdrop-filter:blur(16px) saturate(105%);border:1px solid rgba(255,255,255,0.88);border-right:none;box-shadow:inset 1px 0 0 rgba(255,255,255,0.96),-8px 0 24px rgba(23,27,32,0.08)}',
+  /* Subtle zero-jank section scroll-reveal (SSR starts opacity:1; JS tags below-the-fold sections only) */
+  '#app [data-spur-id="ai"],#app [data-spur-id="proof"],#app [data-spur-id="gpu"],#app [data-spur-id="ecosystem"],#app [data-spur-id="install"]{transition:opacity 480ms cubic-bezier(0.22,1,0.36,1),transform 480ms cubic-bezier(0.22,1,0.36,1)}',
+  "#app .spur-reveal-init{opacity:0.92;transform:translateY(10px)}",
+  "#app .spur-reveal-in{opacity:1;transform:translateY(0)}",
+  /* Calibrated Obsidian / Alabaster Mobile Drawer + Refined Micro-Animations */
+  "@keyframes spurDrawerLinkIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}",
+  "@keyframes spurPanelSwap{from{opacity:0.76;transform:translateY(3px)}to{opacity:1;transform:translateY(0)}}",
+  "#nav-drawer{position:fixed;inset:0 0 0 auto;margin:0;height:100dvh;max-height:100dvh;width:min(320px,86vw);border-radius:18px 0 0 18px;background-color:rgba(13,18,24,0.94);background-image:linear-gradient(135deg,rgba(255,255,255,0.04) 0%,rgba(0,0,0,0.03) 55%,rgba(255,255,255,0.02) 100%);-webkit-backdrop-filter:blur(16px) saturate(115%);backdrop-filter:blur(16px) saturate(115%);color:var(--spur-fg,#FFF6E7);border:1px solid rgba(255,255,255,0.22);border-right:none;box-shadow:inset 1px 0 0 rgba(255,255,255,0.28),inset 0 1px 0 rgba(255,255,255,0.22),-10px 0 28px rgba(0,0,0,0.24);transform:translateX(100%);opacity:0;transition:transform 220ms cubic-bezier(0.22,1,0.36,1),opacity 220ms cubic-bezier(0.22,1,0.36,1),background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1),display 220ms allow-discrete,overlay 220ms allow-discrete}",
+  ':root[data-spur-theme="light"] #nav-drawer,:root[data-theme="light"] #nav-drawer{background-color:rgba(251,249,244,0.96);background-image:linear-gradient(135deg,rgba(255,255,255,0.24) 0%,rgba(248,246,240,0.0) 100%);-webkit-backdrop-filter:blur(16px) saturate(105%);backdrop-filter:blur(16px) saturate(105%);border:1px solid rgba(255,255,255,0.88);border-right:none;box-shadow:inset 1px 0 0 rgba(255,255,255,0.96),-8px 0 24px rgba(23,27,32,0.08)}',
   "@media (max-width:767px){#nav-drawer[open]{-webkit-backdrop-filter:blur(10px) saturate(110%);backdrop-filter:blur(10px) saturate(110%)}:root[data-spur-theme=\"light\"] #nav-drawer[open],:root[data-theme=\"light\"] #nav-drawer[open]{-webkit-backdrop-filter:blur(10px) saturate(105%);backdrop-filter:blur(10px) saturate(105%)}}",
-  "#nav-drawer[open]{transform:translateX(0);opacity:1;animation:spurDrawerIn 320ms cubic-bezier(0.22,1,0.36,1)}",
-  "#nav-drawer::backdrop{background:rgba(10,12,15,0.56);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);opacity:0;transition:opacity 220ms ease,display 220ms allow-discrete,overlay 220ms allow-discrete}",
-  "#nav-drawer[open]::backdrop{opacity:1;animation:spurDrawerBackdropIn 260ms ease}",
+  "#nav-drawer[open]{transform:translateX(0);opacity:1;transition:transform 300ms cubic-bezier(0.22,1,0.36,1),opacity 300ms cubic-bezier(0.22,1,0.36,1),background-color 420ms cubic-bezier(0.22,1,0.36,1),color 420ms cubic-bezier(0.22,1,0.36,1),border-color 420ms cubic-bezier(0.22,1,0.36,1),box-shadow 420ms cubic-bezier(0.22,1,0.36,1),display 300ms allow-discrete,overlay 300ms allow-discrete}",
+  "#nav-drawer::backdrop{background:rgba(10,12,15,0.56);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);opacity:0;transition:opacity 220ms cubic-bezier(0.22,1,0.36,1),display 220ms allow-discrete,overlay 220ms allow-discrete}",
+  "#nav-drawer[open]::backdrop{opacity:1;transition:opacity 300ms cubic-bezier(0.22,1,0.36,1),display 300ms allow-discrete,overlay 300ms allow-discrete}",
   "@starting-style{#nav-drawer[open]{transform:translateX(100%);opacity:0}#nav-drawer[open]::backdrop{opacity:0}}",
-  "#nav-drawer[open] .spur-col>a{animation:spurDrawerLinkIn 260ms cubic-bezier(0.22,1,0.36,1) both}",
-  "#nav-drawer[open] .spur-col>a:nth-child(1){animation-delay:30ms}",
-  "#nav-drawer[open] .spur-col>a:nth-child(2){animation-delay:60ms}",
-  "#nav-drawer[open] .spur-col>a:nth-child(3){animation-delay:90ms}",
-  "#nav-drawer[open] .spur-col>a:nth-child(4){animation-delay:120ms}",
-  "#nav-drawer[open] .spur-col>a:nth-child(5){animation-delay:150ms}",
-  "#nav-drawer[open] .spur-col>a:nth-child(6){animation-delay:180ms}",
-  "#nav-drawer[open] .spur-col>a:nth-child(7){animation-delay:210ms}",
-  '[data-spur-id="proof-panel"],[data-spur-id="gpu-code-panel"],[data-spur-id="install-cmd-panel"]{animation:spurPanelSwap 260ms cubic-bezier(0.22,1,0.36,1)}',
-  "@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}#nav-drawer,#nav-drawer[open],#nav-drawer::backdrop,#nav-drawer[open]::backdrop,#nav-drawer[open] .spur-col>a,[data-spur-id=\"proof-panel\"],[data-spur-id=\"gpu-code-panel\"],[data-spur-id=\"install-cmd-panel\"],.spur-btn,[role=\"tab\"],#app [data-spur-id^=\"glass-\"],body,#spur-gfx-root{animation:none!important;transition:none!important}.spur-btn:hover,.spur-btn:active,[role=\"tab\"]:hover,[role=\"tab\"]:active,#app [data-spur-id^=\"glass-eco-\"]:hover,#app [data-spur-id=\"glass-eyebrow\"]:hover,.spur-gfx-reset-btn:hover{transform:none!important}}",
+  "#nav-drawer[open] .spur-col>a{animation:spurDrawerLinkIn 240ms cubic-bezier(0.22,1,0.36,1) both}",
+  "#nav-drawer[open] .spur-col>a:nth-child(1){animation-delay:25ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(2){animation-delay:50ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(3){animation-delay:75ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(4){animation-delay:100ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(5){animation-delay:125ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(6){animation-delay:150ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(7){animation-delay:175ms}",
+  '[data-spur-id="proof-panel"],[data-spur-id="gpu-code-panel"],[data-spur-id="install-cmd-panel"]{animation:spurPanelSwap 240ms cubic-bezier(0.22,1,0.36,1)}',
+  "@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}#nav-drawer,#nav-drawer[open],#nav-drawer::backdrop,#nav-drawer[open]::backdrop,#nav-drawer[open] .spur-col>a,[data-spur-id=\"proof-panel\"],[data-spur-id=\"gpu-code-panel\"],[data-spur-id=\"install-cmd-panel\"],.spur-btn,[role=\"tab\"],#app [data-spur-id^=\"glass-\"],#app [data-spur-id=\"site-header\"],#app [data-spur-id=\"site-footer\"],#app [data-spur-id^=\"code-win-\"],#app [data-spur-id=\"ai\"],#app [data-spur-id=\"proof\"],#app [data-spur-id=\"gpu\"],#app [data-spur-id=\"ecosystem\"],#app [data-spur-id=\"install\"],h1,h2,h3,h4,body,#spur-gfx-root{animation:none!important;transition:none!important}#app .spur-reveal-init{opacity:1!important;transform:none!important}.spur-btn:hover,.spur-btn:active,[role=\"tab\"]:hover,[role=\"tab\"]:active,#app [data-spur-id^=\"glass-eco-\"]:hover,#app [data-spur-id=\"glass-eyebrow\"]:hover,.spur-gfx-reset-btn:hover{transform:none!important}}",
   "</style>",
 ].join("");
 
@@ -225,6 +229,8 @@ const headHtml = [
   `<script>window.__SPUR_BUILD_V="${BUILD_V}";</script>`,
   prePaintScript,
   siteShellCss,
+  '<link rel="preload" href="./assets/spur-lockup-dark.svg" as="image">',
+  '<link rel="preload" href="./assets/spur-lockup-light.svg" as="image">',
   `<link rel="preload" href="./shaders/spur_backdrop_frag.wgsl?v=${BUILD_V}" as="fetch" crossorigin>`,
   `<link rel="modulepreload" href="./site_boot.mjs?v=${BUILD_V}">`,
   `<link rel="modulepreload" href="./spur_gfx_stage.mjs?v=${BUILD_V}">`,
@@ -242,10 +248,10 @@ const assets = [
 
 const staged = stageWebDist({
   outDir: distDir,
-  title: rootSsr.title || "Spur: C speed. Safer than Rust.",
+  title: rootSsr.title || "Spur: Fast as C. Compiles faster than Go. Safer than Rust.",
   base: "/",
   description:
-    "Native binaries and GPU shaders with zero garbage collector and zero lifetime fights. 35 keywords and compile-time math proofs built for humans and AI agents.",
+    "Write it once in one clean language and ship it everywhere natively: web, iOS, Android, desktop, backends, firmware, and the GPU, with zero rewrites. Backed by more built-in proof machinery than virtually any general-purpose language, where the more you prove, the faster and smaller your binaries get.",
   favicon: "assets/favicon.svg",
   wasmPath,
   loaderPath,
@@ -290,6 +296,8 @@ for (const htmlFile of ["index.html", "404.html"]) {
   assert.ok(after.includes(`href="${assetMap["spur-ui.min.mjs"]}"`), `Missing fingerprinted JS modulepreload in ${htmlFile}`);
   assert.ok(after.includes(`href="${assetMap["app.wasm.mjs"]}"`), `Missing fingerprinted loader modulepreload in ${htmlFile}`);
   assert.ok(after.includes('<div id="spur-gfx-root" aria-hidden="true"></div>\n<div id="app"'), `Missing #spur-gfx-root before #app in ${htmlFile}`);
+  assert.ok(after.includes('href="./assets/spur-lockup-dark.svg" as="image"'), `Missing dark lockup preload link in ${htmlFile}`);
+  assert.ok(after.includes('href="./assets/spur-lockup-light.svg" as="image"'), `Missing light lockup preload link in ${htmlFile}`);
   assert.ok(after.includes(`href="./shaders/spur_backdrop_frag.wgsl?v=${BUILD_V}"`), `Missing cache-busted WGSL preload link in ${htmlFile}`);
   const bootCount = after.split(singleBootTag).length - 1;
   assert.equal(bootCount, 1, `Expected exactly 1 site_boot.mjs tag in ${htmlFile}, got ${bootCount}`);

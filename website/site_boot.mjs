@@ -228,6 +228,7 @@ if (gfxRoot) {
     )
     .then((stage) => {
       bgStage = stage;
+      if (typeof window !== "undefined") window.__SPUR_GFX_STAGE__ = stage;
       if (pendingStageNode !== null) {
         stage.update?.(pendingStageNode);
         pendingStageNode = null;
@@ -425,6 +426,41 @@ function mountGfxControlsIsland(el) {
   };
 }
 
+function initSectionScrollReveal(appRoot) {
+  if (!appRoot || typeof IntersectionObserver !== "function") return;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+  const ids = ["ai", "proof", "gpu", "ecosystem", "install"];
+  const vh = window.innerHeight || document.documentElement?.clientHeight || 900;
+  const pending = [];
+  for (const id of ids) {
+    const el = appRoot.querySelector(`[data-spur-id="${id}"]`);
+    if (!el) continue;
+    const rect = el.getBoundingClientRect();
+    // Only tag below-the-fold sections not yet visible so SSR first-paint and mobile top never flash.
+    if (rect.top >= vh * 0.96) {
+      el.classList.add("spur-reveal-init");
+      pending.push(el);
+    }
+  }
+  if (pending.length === 0) return;
+  let remaining = pending.length;
+  const io = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const target = entry.target;
+        target.classList.remove("spur-reveal-init");
+        target.classList.add("spur-reveal-in");
+        io.unobserve(target);
+        remaining -= 1;
+        if (remaining <= 0) io.disconnect();
+      }
+    },
+    { rootMargin: "0px 0px -6% 0px", threshold: 0.01 },
+  );
+  for (const el of pending) io.observe(el);
+}
+
 function initUiDomSync(appRoot) {
   applyBackendBadge(appRoot);
   applyChapterStatusBadge(appRoot);
@@ -479,6 +515,8 @@ async function boot() {
       kvPrefix: "",
     },
   });
+
+  initSectionScrollReveal(root);
 }
 
 boot().catch((err) => {
