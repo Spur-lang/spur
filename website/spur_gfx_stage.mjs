@@ -447,6 +447,15 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   let paused = Boolean(doc?.hidden);
   let renderedFrames = 0;
   let canvasRevealed = false;
+  let lastCssW = 0;
+  let lastCssH = 0;
+  let cachedViewW = Math.max(1, Number(win?.innerWidth ?? doc?.documentElement?.clientWidth ?? 1280) || 1280);
+  let cachedViewH = Math.max(1, Number(win?.innerHeight ?? doc?.documentElement?.clientHeight ?? 720) || 720);
+  let cachedMaxScroll = 1;
+
+  function isMobileViewport() {
+    return (win?.innerWidth ?? 1280) < 768 || Boolean(win?.matchMedia?.("(pointer: coarse)")?.matches);
+  }
 
   function computeAdaptiveQuality() {
     if (props.quality !== undefined && Number.isFinite(Number(props.quality))) {
@@ -475,14 +484,20 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     return c;
   }
 
-  function syncCanvasSize() {
+  function syncCanvasSize(force = false) {
     if (!canvas) return false;
-    const isMobile = (win?.innerWidth ?? 1280) < 768 || Boolean(win?.matchMedia?.("(pointer: coarse)")?.matches);
-    const maxDpr = isMobile ? 1.5 : 2.0;
+    const isMobile = isMobileViewport();
+    const maxDpr = isMobile ? 1.0 : 2.0;
     const dpr = clamp(Number(win?.devicePixelRatio ?? 1) || 1, 1, maxDpr);
     const rect = el.getBoundingClientRect?.();
     const cssW = Math.max(1, Math.round(rect?.width || el.clientWidth || win?.innerWidth || 1280));
     const cssH = Math.max(1, Math.round(rect?.height || el.clientHeight || win?.innerHeight || 720));
+    // On mobile/touch devices, skip tiny vertical-only height deltas from Safari's collapsing URL bar.
+    if (!force && lastCssW > 0 && isMobile && cssW === lastCssW && Math.abs(cssH - lastCssH) < 140) {
+      return false;
+    }
+    lastCssW = cssW;
+    lastCssH = cssH;
     const pixW = Math.max(1, Math.round(cssW * dpr));
     const pixH = Math.max(1, Math.round(cssH * dpr));
     const changed = canvas.width !== pixW || canvas.height !== pixH;
@@ -496,22 +511,33 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     return changed;
   }
 
-  function readScrollProgress() {
-    if (!win || !doc) return 0;
+  function syncScrollMetrics(force = false) {
+    if (!win || !doc) return;
     const docEl = doc.documentElement;
-    const scrollY = Number(win.scrollY ?? win.pageYOffset ?? docEl?.scrollTop ?? 0) || 0;
+    const isMobile = isMobileViewport();
+    const nextViewW = Math.max(1, Number(win.innerWidth ?? docEl?.clientWidth ?? 1280) || 1280);
+    const nextViewH = Math.max(1, Number(win.innerHeight ?? docEl?.clientHeight ?? 720) || 720);
+    // Keep cachedViewH stable mid-scroll on mobile when only Safari's URL bar shifts height.
+    if (force || !isMobile || nextViewW !== cachedViewW || Math.abs(nextViewH - cachedViewH) >= 140) {
+      cachedViewW = nextViewW;
+      cachedViewH = nextViewH;
+    }
     const scrollH = Number(docEl?.scrollHeight ?? doc.body?.scrollHeight ?? 0) || 0;
-    const viewH = Number(win.innerHeight ?? docEl?.clientHeight ?? 1) || 1;
-    const maxScroll = Math.max(1, scrollH - viewH);
-    return clamp(scrollY / maxScroll, 0, 1);
+    cachedMaxScroll = Math.max(1, scrollH - cachedViewH);
   }
 
+  function readScrollProgress() {
+    if (!win || !doc) return 0;
+    const scrollY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
+    return clamp(scrollY / cachedMaxScroll, 0, 1);
+  }
+
+  syncScrollMetrics(true);
   st.targetScroll = readScrollProgress();
   st.scrollProgress = st.targetScroll;
 
   function renderFrameNow() {
     if (disposed || !renderer || !canvas) return;
-    syncCanvasSize();
     packFrameUniforms(uniforms, st);
     renderer.render(st.width, st.height);
     renderedFrames += 1;
@@ -525,7 +551,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   async function openBackend() {
     const force = props.forceBackend;
     createCanvasElement();
-    syncCanvasSize();
+    syncCanvasSize(true);
 
     if (force !== "webgl2") {
       const probed = await probeWebGpuAsync(nav);
@@ -541,7 +567,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
           if (disposed) return null;
           // Fresh canvas so WebGL2 is never blocked by an earlier WebGPU context lock.
           createCanvasElement();
-          syncCanvasSize();
+          syncCanvasSize(true);
         }
       }
     }
@@ -564,34 +590,34 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
   // Event listeners & observers.
   const onScroll = () => {
+    if (!st.reducedMotion) return;
     st.targetScroll = readScrollProgress();
-    if (st.reducedMotion) {
-      st.scrollProgress = st.targetScroll;
-      st.scrollVelocity = 0;
-      renderFrameNow();
-    }
+    st.scrollProgress = st.targetScroll;
+    st.scrollVelocity = 0;
+    renderFrameNow();
   };
 
   const updatePointer = (clientX, clientY) => {
-    const vw = Math.max(1, Number(win?.innerWidth ?? 1));
-    const vh = Math.max(1, Number(win?.innerHeight ?? 1));
+    const vw = Math.max(1, cachedViewW);
+    const vh = Math.max(1, cachedViewH);
     st.targetPointerX = clamp((Number(clientX) / vw) * 2 - 1, -1, 1);
     st.targetPointerY = clamp(1 - (Number(clientY) / vh) * 2, -1, 1);
   };
 
   const onPointerMove = (e) => {
+    if (e?.pointerType === "touch") return;
     if (!st.reducedMotion) updatePointer(e.clientX, e.clientY);
-  };
-
-  const onTouchMove = (e) => {
-    if (!st.reducedMotion && e.touches?.length > 0) {
-      updatePointer(e.touches[0].clientX, e.touches[0].clientY);
-    }
   };
 
   const onResize = () => {
     syncCanvasSize();
-    if (st.reducedMotion) renderFrameNow();
+    syncScrollMetrics();
+    if (st.reducedMotion) {
+      st.targetScroll = readScrollProgress();
+      st.scrollProgress = st.targetScroll;
+      st.scrollVelocity = 0;
+      renderFrameNow();
+    }
   };
 
   const onVisibilityChange = () => {
@@ -610,6 +636,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       st.themeVel = 0;
       st.visualMode = st.targetVisualMode;
       st.modeVel = 0;
+      st.targetScroll = readScrollProgress();
       st.scrollProgress = st.targetScroll;
       st.scrollVelocity = 0;
       st.pointerX = st.targetPointerX;
@@ -633,6 +660,20 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     resizeObserver.observe(el);
   }
 
+  let bodyResizeObserver = null;
+  if (typeof globalThis.ResizeObserver === "function" && doc?.body) {
+    bodyResizeObserver = new globalThis.ResizeObserver(() => {
+      syncScrollMetrics();
+      if (st.reducedMotion) {
+        st.targetScroll = readScrollProgress();
+        st.scrollProgress = st.targetScroll;
+        st.scrollVelocity = 0;
+        renderFrameNow();
+      }
+    });
+    bodyResizeObserver.observe(doc.body);
+  }
+
   let themeObserver = null;
   if (typeof globalThis.MutationObserver === "function" && doc?.documentElement) {
     themeObserver = new globalThis.MutationObserver(() => {
@@ -650,7 +691,6 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
   win?.addEventListener?.("scroll", onScroll, { passive: true });
   win?.addEventListener?.("pointermove", onPointerMove, { passive: true });
-  win?.addEventListener?.("touchmove", onTouchMove, { passive: true });
   win?.addEventListener?.("resize", onResize, { passive: true });
   doc?.addEventListener?.("visibilitychange", onVisibilityChange);
   motionQuery?.addEventListener?.("change", onMotionChange);
@@ -667,12 +707,15 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     st.time += dt;
     st.loadReveal = 1;
 
+    // Sample scroll directly inside rAF so input is frame-aligned with zero event-timing jitter.
+    st.targetScroll = readScrollProgress();
+
     // Silky critically-damped spring physics for smooth orbital camera and mode transitions.
     [st.scrollProgress, st.scrollVelocity] = stepCriticallyDampedSpring(
       st.scrollProgress,
       st.scrollVelocity,
       st.targetScroll,
-      7.4,
+      14.0,
       dt,
     );
     if (Math.abs(st.scrollProgress - st.targetScroll) < 0.0001 && Math.abs(st.scrollVelocity) < 0.0005) {
@@ -752,10 +795,10 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     disposed = true;
     if (rafId) { cancelRafFn(rafId); rafId = 0; }
     resizeObserver?.disconnect?.();
+    bodyResizeObserver?.disconnect?.();
     themeObserver?.disconnect?.();
     win?.removeEventListener?.("scroll", onScroll);
     win?.removeEventListener?.("pointermove", onPointerMove);
-    win?.removeEventListener?.("touchmove", onTouchMove);
     win?.removeEventListener?.("resize", onResize);
     doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
     motionQuery?.removeEventListener?.("change", onMotionChange);
