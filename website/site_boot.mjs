@@ -595,7 +595,7 @@ function mountGfxControlsIsland(el) {
       if (!Number.isFinite(val)) return;
       state[spec.key] = val;
       const formatted = spec.format(val);
-      out.textContent = formatted;
+      if (out.textContent !== formatted) out.textContent = formatted;
       input.setAttribute("aria-valuetext", formatted);
       pushLiveUniforms();
       highlightUniformLine(spec.token);
@@ -622,7 +622,7 @@ function mountGfxControlsIsland(el) {
     for (const { spec, input, out } of controls.values()) {
       input.value = String(spec.defaultValue);
       const formatted = spec.format(spec.defaultValue);
-      out.textContent = formatted;
+      if (out.textContent !== formatted) out.textContent = formatted;
       input.setAttribute("aria-valuetext", formatted);
     }
     pendingLiveUniforms = null;
@@ -649,6 +649,17 @@ function initUiDomSync(appRoot) {
   applyChapterStatusBadge(appRoot);
   syncAccessibilityAttributes(appRoot);
   if (!appRoot) return;
+  const markInteracted = () => {
+    if (appRoot.dataset.spurInteracted !== "1") {
+      appRoot.dataset.spurInteracted = "1";
+    }
+    appRoot.removeEventListener("pointerdown", markInteracted);
+    appRoot.removeEventListener("click", markInteracted);
+    appRoot.removeEventListener("keydown", markInteracted);
+  };
+  appRoot.addEventListener("pointerdown", markInteracted, { passive: true, once: true });
+  appRoot.addEventListener("click", markInteracted, { passive: true, once: true });
+  appRoot.addEventListener("keydown", markInteracted, { passive: true, once: true });
   if (typeof MutationObserver === "function") {
     // Observe direct childList only (zero subtree/characterData churn during scroll or badge updates).
     const syncObserver = new MutationObserver(() => {

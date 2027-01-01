@@ -746,7 +746,6 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   let canvas = null;
   let renderer = null;
   let rafId = 0;
-  let revealTimer = 0;
   let disposed = false;
   let paused = Boolean(doc?.hidden);
   let renderedFrames = 0;
@@ -769,18 +768,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     return renderer?.backend === "webgpu" && vw >= 900 ? 1.0 : 0.0;
   }
 
-  function releaseRevealLayer(targetCanvas) {
-    if (revealTimer) {
-      clearTimeout(revealTimer);
-      revealTimer = 0;
-    }
-    if (targetCanvas && targetCanvas.style.willChange !== "auto") {
-      targetCanvas.style.willChange = "auto";
-    }
-  }
-
   function createCanvasElement() {
-    releaseRevealLayer(canvas);
     const c = doc.createElement("canvas");
     c.className = "spur-gfx-backdrop-canvas";
     c.setAttribute("aria-hidden", "true");
@@ -790,7 +778,6 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     c.style.pointerEvents = "none";
     c.style.opacity = "0";
     c.style.transition = st.reducedMotion ? "none" : "opacity 650ms cubic-bezier(0.22, 1, 0.36, 1)";
-    c.style.willChange = st.reducedMotion ? "auto" : "opacity";
     renderedFrames = 0;
     canvasRevealed = false;
     if (canvas && canvas.parentNode === el) el.replaceChild(c, canvas);
@@ -802,7 +789,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   function syncCanvasSize(force = false) {
     if (!canvas) return false;
     const isMobile = isMobileViewport();
-    const maxDpr = isMobile ? 1.0 : 2.0;
+    const maxDpr = isMobile ? 1.0 : 1.5;
     const dpr = clamp(Number(win?.devicePixelRatio ?? 1) || 1, 1, maxDpr);
     const rect = el.getBoundingClientRect?.();
     const cssW = Math.max(1, Math.round(rect?.width || el.clientWidth || win?.innerWidth || 1280));
@@ -864,22 +851,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     renderedFrames += 1;
     if (!canvasRevealed && (renderedFrames >= 2 || st.reducedMotion)) {
       canvasRevealed = true;
-      const revealedCanvas = canvas;
-      revealedCanvas.style.opacity = "1";
-      if (st.reducedMotion) {
-        releaseRevealLayer(revealedCanvas);
-      } else {
-        const onRevealEnd = (ev) => {
-          if (ev && ev.propertyName && ev.propertyName !== "opacity") return;
-          revealedCanvas.removeEventListener?.("transitionend", onRevealEnd);
-          releaseRevealLayer(revealedCanvas);
-        };
-        revealedCanvas.addEventListener?.("transitionend", onRevealEnd);
-        revealTimer = setTimeout(() => {
-          revealedCanvas.removeEventListener?.("transitionend", onRevealEnd);
-          releaseRevealLayer(revealedCanvas);
-        }, 760);
-      }
+      canvas.style.opacity = "1";
     }
   }
 
@@ -1133,7 +1105,6 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     if (disposed) return;
     disposed = true;
     if (rafId) { cancelRafFn(rafId); rafId = 0; }
-    releaseRevealLayer(canvas);
     resizeObserver?.disconnect?.();
     layout.dispose();
     themeObserver?.disconnect?.();
