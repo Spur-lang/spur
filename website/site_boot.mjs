@@ -85,6 +85,23 @@ function initThemeObserver() {
 let detectedBackendLabel = "";
 let latestChapterDetail = null;
 let activeUniformToken = "";
+let cachedAppRoot = null;
+let cachedBackendEl = null;
+let cachedSceneStatusPrimary = null;
+let cachedSceneStatusNodes = [];
+let lastChapterSig = "";
+let chapterBadgeTimer = 0;
+let lastScrollActivityMs = 0;
+
+const CHAPTER_BADGE_DEBOUNCE_MS = 120;
+const PANEL_CONTROL_SELECTOR =
+  '[role="tab"], [data-spur-id^="btn-proof-"], [data-spur-id^="btn-shader-"], [data-spur-id^="btn-install-"]';
+
+const liveControlsState = {
+  lensing: UNIFORM_DEFAULTS.lensing,
+  doppler: UNIFORM_DEFAULTS.doppler,
+  exposure: UNIFORM_DEFAULTS.exposure,
+};
 
 const UNIFORM_MATCH_META = Object.freeze({
   lensStrength: Object.freeze({ idx: 0, swizzle: "x" }),
@@ -113,39 +130,89 @@ const TABLIST_SPECS = Object.freeze([
 let observedDrawerEl = null;
 let drawerObserver = null;
 
+function refreshStatusElementCache(appRoot) {
+  cachedAppRoot = appRoot || null;
+  if (!appRoot) {
+    cachedBackendEl = null;
+    cachedSceneStatusPrimary = null;
+    cachedSceneStatusNodes = [];
+    return;
+  }
+  cachedBackendEl = appRoot.querySelector('[data-spur-id="gpu-backend-label"]');
+  cachedSceneStatusPrimary = appRoot.querySelector('[data-spur-id="gpu-scene-status"], #gpu-scene-status');
+  cachedSceneStatusNodes = Array.from(
+    appRoot.querySelectorAll('[data-spur-id="gpu-scene-status"], [data-spur-id="gpu-scene-status-card"]'),
+  );
+  ensureLiveRegionAttributes(appRoot);
+}
+
 function applyBackendBadge(appRoot) {
   const key = (detectedBackendLabel || document.documentElement.dataset.spurGfxBackend || "").toLowerCase();
   const label = BACKEND_DISPLAY[key] || (key ? key.toUpperCase() : "");
   if (!label) return;
-  const el = appRoot?.querySelector('[data-spur-id="gpu-backend-label"]');
-  if (el && el.textContent !== label) {
-    el.textContent = label;
+  if (appRoot && (appRoot !== cachedAppRoot || !cachedBackendEl || !cachedBackendEl.isConnected)) {
+    cachedBackendEl = appRoot.querySelector('[data-spur-id="gpu-backend-label"]');
+  }
+  if (cachedBackendEl && cachedBackendEl.textContent !== label) {
+    cachedBackendEl.textContent = label;
   }
 }
 
 function ensureLiveRegionAttributes(appRoot) {
   if (!appRoot) return;
-  const primaryStatus = appRoot.querySelector('[data-spur-id="gpu-scene-status"], #gpu-scene-status');
-  if (primaryStatus) {
-    if (primaryStatus.getAttribute("aria-live") !== "polite") {
-      primaryStatus.setAttribute("aria-live", "polite");
+  if (appRoot !== cachedAppRoot || !cachedSceneStatusPrimary || !cachedSceneStatusPrimary.isConnected) {
+    cachedSceneStatusPrimary = appRoot.querySelector('[data-spur-id="gpu-scene-status"], #gpu-scene-status');
+  }
+  if (cachedSceneStatusPrimary) {
+    if (cachedSceneStatusPrimary.getAttribute("aria-live") !== "polite") {
+      cachedSceneStatusPrimary.setAttribute("aria-live", "polite");
     }
-    if (primaryStatus.getAttribute("aria-atomic") !== "true") {
-      primaryStatus.setAttribute("aria-atomic", "true");
+    if (cachedSceneStatusPrimary.getAttribute("aria-atomic") !== "true") {
+      cachedSceneStatusPrimary.setAttribute("aria-atomic", "true");
     }
   }
 }
 
 function applyChapterStatusBadge(appRoot) {
-  ensureLiveRegionAttributes(appRoot);
-  if (!latestChapterDetail || !appRoot) return;
+  const root = appRoot || cachedAppRoot;
+  if (!latestChapterDetail || !root) return;
+  if (
+    root !== cachedAppRoot ||
+    cachedSceneStatusNodes.length === 0 ||
+    cachedSceneStatusNodes.some((n) => !n.isConnected)
+  ) {
+    refreshStatusElementCache(root);
+  }
   const scene = String(latestChapterDetail.activeScene || "Accretion");
   const prefix = latestChapterDetail.autoMode ? "Auto" : "Locked";
   const text = `${prefix} · ${scene}`;
-  const nodes = appRoot.querySelectorAll('[data-spur-id="gpu-scene-status"], [data-spur-id="gpu-scene-status-card"]');
-  for (const el of nodes) {
+  for (const el of cachedSceneStatusNodes) {
     if (el.textContent !== text) el.textContent = text;
   }
+}
+
+function flushChapterStatusBadge() {
+  chapterBadgeTimer = 0;
+  const elapsed = performance.now() - lastScrollActivityMs;
+  if (lastScrollActivityMs > 0 && elapsed < CHAPTER_BADGE_DEBOUNCE_MS) {
+    chapterBadgeTimer = setTimeout(flushChapterStatusBadge, Math.ceil(CHAPTER_BADGE_DEBOUNCE_MS - elapsed));
+    return;
+  }
+  applyChapterStatusBadge(cachedAppRoot || document.querySelector("#app"));
+}
+
+function scheduleChapterStatusBadge(appRoot, immediate = false) {
+  if (appRoot) cachedAppRoot = appRoot;
+  if (!latestChapterDetail) return;
+  if (chapterBadgeTimer) {
+    clearTimeout(chapterBadgeTimer);
+    chapterBadgeTimer = 0;
+  }
+  if (immediate || lastScrollActivityMs === 0) {
+    applyChapterStatusBadge(cachedAppRoot || document.querySelector("#app"));
+    return;
+  }
+  chapterBadgeTimer = setTimeout(flushChapterStatusBadge, CHAPTER_BADGE_DEBOUNCE_MS);
 }
 
 function syncMenuExpanded(appRoot) {
@@ -411,21 +478,38 @@ function highlightUniformLine(token) {
   }
 }
 
+window.addEventListener(
+  "scroll",
+  () => {
+    lastScrollActivityMs = performance.now();
+    if (chapterBadgeTimer) {
+      clearTimeout(chapterBadgeTimer);
+      chapterBadgeTimer = setTimeout(flushChapterStatusBadge, CHAPTER_BADGE_DEBOUNCE_MS);
+    }
+  },
+  { passive: true },
+);
+
 // Register early so we never miss GPU lifecycle events even when GPU boots faster than app.wasm.
 window.addEventListener("spur-gfx-ready", (ev) => {
   detectedBackendLabel = String(ev?.detail?.backend ?? "").toLowerCase();
-  applyBackendBadge(document.querySelector("#app"));
+  applyBackendBadge(cachedAppRoot || document.querySelector("#app"));
 });
 
 window.addEventListener("spur-gfx-chapter", (ev) => {
   const detail = ev?.detail;
   if (!detail || typeof detail !== "object") return;
+  const autoMode = Boolean(detail.autoMode);
+  const activeScene = String(detail.activeScene || "Accretion");
+  const sig = `${autoMode ? 1 : 0}|${activeScene}`;
   latestChapterDetail = {
     chapter: detail.chapter,
-    autoMode: Boolean(detail.autoMode),
-    activeScene: String(detail.activeScene || "Accretion"),
+    autoMode,
+    activeScene,
   };
-  applyChapterStatusBadge(document.querySelector("#app"));
+  if (sig === lastChapterSig) return;
+  lastChapterSig = sig;
+  scheduleChapterStatusBadge(cachedAppRoot || document.querySelector("#app"), !autoMode);
 });
 
 // 1. Boot the persistent 3D GPU backdrop IMMEDIATELY at top-level (parallel with app.wasm).
@@ -455,9 +539,9 @@ if (gfxRoot) {
         stage.setLiveUniforms?.(pendingLiveUniforms);
         pendingLiveUniforms = null;
       }
-      const appRoot = document.querySelector("#app");
+      const appRoot = cachedAppRoot || document.querySelector("#app");
       applyBackendBadge(appRoot);
-      applyChapterStatusBadge(appRoot);
+      scheduleChapterStatusBadge(appRoot, true);
     })
     .catch((err) => {
       console.error("[spur-gfx-stage]", err);
@@ -501,11 +585,22 @@ function mountGfxStageBridge(_el, ctx) {
 
 // Zero-WASM 60 FPS Live Uniform Instrument mounted into [data-spur-island="spur-gfx-controls"].
 function mountGfxControlsIsland(el) {
-  const state = {
-    lensing: UNIFORM_DEFAULTS.lensing,
-    doppler: UNIFORM_DEFAULTS.doppler,
-    exposure: UNIFORM_DEFAULTS.exposure,
-  };
+  if (!el) {
+    return { update() {}, unmount() {} };
+  }
+  if (el.__spurGfxControlsMounted && el.querySelector(".spur-gfx-controls-panel")) {
+    return {
+      update() {
+        // Uniform slider values remain local for zero-WASM 60 FPS interaction.
+      },
+      unmount() {
+        el.__spurGfxControlsMounted = false;
+        el.replaceChildren();
+      },
+    };
+  }
+
+  const state = liveControlsState;
 
   const panel = document.createElement("div");
   panel.className = "spur-gfx-controls-panel";
@@ -574,7 +669,8 @@ function mountGfxControlsIsland(el) {
     out.className = "spur-gfx-slider-val";
     out.setAttribute("for", spec.id);
     out.setAttribute("data-spur-id", `gpu-val-${spec.key}`);
-    out.textContent = spec.format(spec.defaultValue);
+    const initialVal = state[spec.key];
+    out.textContent = spec.format(initialVal);
 
     meta.appendChild(label);
     meta.appendChild(out);
@@ -586,9 +682,9 @@ function mountGfxControlsIsland(el) {
     input.min = String(spec.min);
     input.max = String(spec.max);
     input.step = String(spec.step);
-    input.value = String(spec.defaultValue);
+    input.value = String(initialVal);
     input.setAttribute("aria-label", `${spec.label} (${spec.token})`);
-    input.setAttribute("aria-valuetext", spec.format(spec.defaultValue));
+    input.setAttribute("aria-valuetext", spec.format(initialVal));
 
     input.addEventListener("input", () => {
       const val = Number.parseFloat(input.value);
@@ -633,36 +729,54 @@ function mountGfxControlsIsland(el) {
   panel.appendChild(head);
   panel.appendChild(grid);
   el.replaceChildren(panel);
+  el.__spurGfxControlsMounted = true;
 
   return {
     update() {
       // Uniform slider values remain local for zero-WASM 60 FPS interaction.
     },
     unmount() {
+      el.__spurGfxControlsMounted = false;
       el.replaceChildren();
     },
   };
 }
 
 function initUiDomSync(appRoot) {
+  refreshStatusElementCache(appRoot);
   applyBackendBadge(appRoot);
-  applyChapterStatusBadge(appRoot);
+  scheduleChapterStatusBadge(appRoot, true);
   syncAccessibilityAttributes(appRoot);
   if (!appRoot) return;
-  const markInteracted = () => {
-    if (appRoot.dataset.spurInteracted !== "1") {
-      appRoot.dataset.spurInteracted = "1";
+  const markInteractedOnClick = (ev) => {
+    if (appRoot.dataset.spurInteracted === "1") {
+      appRoot.removeEventListener("click", markInteractedOnClick);
+      appRoot.removeEventListener("keydown", markInteractedOnKeydown);
+      return;
     }
-    appRoot.removeEventListener("pointerdown", markInteracted);
-    appRoot.removeEventListener("click", markInteracted);
-    appRoot.removeEventListener("keydown", markInteracted);
+    if (!ev.target?.closest?.(PANEL_CONTROL_SELECTOR)) return;
+    appRoot.dataset.spurInteracted = "1";
+    appRoot.removeEventListener("click", markInteractedOnClick);
+    appRoot.removeEventListener("keydown", markInteractedOnKeydown);
   };
-  appRoot.addEventListener("pointerdown", markInteracted, { passive: true, once: true });
-  appRoot.addEventListener("click", markInteracted, { passive: true, once: true });
-  appRoot.addEventListener("keydown", markInteracted, { passive: true, once: true });
+  const markInteractedOnKeydown = (ev) => {
+    if (appRoot.dataset.spurInteracted === "1") {
+      appRoot.removeEventListener("click", markInteractedOnClick);
+      appRoot.removeEventListener("keydown", markInteractedOnKeydown);
+      return;
+    }
+    if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") return;
+    if (!ev.target?.closest?.(PANEL_CONTROL_SELECTOR)) return;
+    appRoot.dataset.spurInteracted = "1";
+    appRoot.removeEventListener("click", markInteractedOnClick);
+    appRoot.removeEventListener("keydown", markInteractedOnKeydown);
+  };
+  appRoot.addEventListener("click", markInteractedOnClick, { passive: true });
+  appRoot.addEventListener("keydown", markInteractedOnKeydown, { passive: true });
   if (typeof MutationObserver === "function") {
     // Observe direct childList only (zero subtree/characterData churn during scroll or badge updates).
     const syncObserver = new MutationObserver(() => {
+      refreshStatusElementCache(appRoot);
       applyBackendBadge(appRoot);
       applyChapterStatusBadge(appRoot);
       syncAccessibilityAttributes(appRoot);
@@ -740,6 +854,11 @@ function initUiDomSync(appRoot) {
 async function boot() {
   const root = document.querySelector("#app");
   if (!root) throw new Error("spur-lang.org: missing #app mount root");
+  // Pre-mount Live Uniform Instrument synchronously on SSR host before app.wasm loads.
+  const ssrControlsHost = root.querySelector('[data-spur-id="spur-gfx-controls-host"]');
+  if (ssrControlsHost) {
+    mountGfxControlsIsland(ssrControlsHost);
+  }
   initUiDomSync(root);
 
   const assetMap =
@@ -777,8 +896,13 @@ async function boot() {
     },
   });
 
+  const hydratedControlsHost = root.querySelector('[data-spur-id="spur-gfx-controls-host"]');
+  if (hydratedControlsHost && !hydratedControlsHost.__spurGfxControlsMounted) {
+    mountGfxControlsIsland(hydratedControlsHost);
+  }
+  refreshStatusElementCache(root);
   applyBackendBadge(root);
-  applyChapterStatusBadge(root);
+  scheduleChapterStatusBadge(root, true);
   syncAccessibilityAttributes(root);
 }
 

@@ -366,7 +366,7 @@ function createSceneControls(st, el, win, render) {
   let lastDispatched = "";
 
   function emitChapter(chapter, autoMode, activeScene) {
-    const sig = `${chapter}|${autoMode ? 1 : 0}|${activeScene}`;
+    const sig = `${autoMode ? 1 : 0}|${activeScene}`;
     if (sig === lastDispatched) return;
     lastDispatched = sig;
     if (typeof win?.CustomEvent === "function") {
@@ -746,10 +746,13 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   let canvas = null;
   let renderer = null;
   let rafId = 0;
+  let resizeRafId = 0;
   let disposed = false;
   let paused = Boolean(doc?.hidden);
   let renderedFrames = 0;
   let canvasRevealed = false;
+  let lastScrollMs = -Infinity;
+  let scrollFrameSkip = false;
   let lastCssW = 0;
   let lastCssH = 0;
   let cachedViewW = Math.max(1, Number(win?.innerWidth ?? doc?.documentElement?.clientWidth ?? 1280) || 1280);
@@ -789,8 +792,8 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   function syncCanvasSize(force = false) {
     if (!canvas) return false;
     const isMobile = isMobileViewport();
-    const maxDpr = isMobile ? 1.0 : 1.5;
-    const dpr = clamp(Number(win?.devicePixelRatio ?? 1) || 1, 1, maxDpr);
+    const maxDpr = (win?.innerWidth ?? 1280) < 768 ? 0.8 : 1.0;
+    const dpr = clamp(Number(win?.devicePixelRatio ?? 1) || 1, 0.5, maxDpr);
     const rect = el.getBoundingClientRect?.();
     const cssW = Math.max(1, Math.round(rect?.width || el.clientWidth || win?.innerWidth || 1280));
     const cssH = Math.max(1, Math.round(rect?.height || el.clientHeight || win?.innerHeight || 720));
@@ -898,9 +901,11 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     return glRenderer;
   }
 
+  // Track scroll timestamps for ~30 FPS shader pacing during active scroll.
   // Under prefers-reduced-motion: reduce, only re-render on discrete chapter/scene changes,
   // never on every scroll pixel.
   const onScroll = () => {
+    lastScrollMs = nowFn();
     if (!st.reducedMotion) return;
     st.targetScroll = readScrollProgress();
     const chapterChanged = layout.select(st.scrollY);
@@ -923,7 +928,8 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     if (!st.reducedMotion) updatePointer(e.clientX, e.clientY);
   };
 
-  const onResize = () => {
+  const flushResize = () => {
+    resizeRafId = 0;
     if (disposed) return;
     const canvasChanged = syncCanvasSize();
     const metricsChanged = syncScrollMetrics();
@@ -937,6 +943,11 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       controls.advance(0, true);
       renderFrameNow();
     }
+  };
+
+  const onResize = () => {
+    if (disposed || resizeRafId) return;
+    resizeRafId = rafFn(flushResize);
   };
 
   const onVisibilityChange = () => {
@@ -1060,11 +1071,24 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
     controls.advance(dt);
 
-    try {
-      renderFrameNow();
-    } catch (err) {
-      onError?.(err);
-      return;
+    // Pace GPU shader submissions to ~30 FPS during active scroll to free tile-raster bandwidth,
+    // seamlessly resuming 60 FPS the instant scroll settles.
+    const scrollingActive = (now - lastScrollMs) < 160 || Math.abs(st.scrollVelocity) > 0.15;
+    let shouldRender = true;
+    if (scrollingActive && canvasRevealed) {
+      scrollFrameSkip = !scrollFrameSkip;
+      if (scrollFrameSkip) shouldRender = false;
+    } else {
+      scrollFrameSkip = false;
+    }
+
+    if (shouldRender) {
+      try {
+        renderFrameNow();
+      } catch (err) {
+        onError?.(err);
+        return;
+      }
     }
     rafId = rafFn(tick);
   }
@@ -1105,6 +1129,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     if (disposed) return;
     disposed = true;
     if (rafId) { cancelRafFn(rafId); rafId = 0; }
+    if (resizeRafId) { cancelRafFn(resizeRafId); resizeRafId = 0; }
     resizeObserver?.disconnect?.();
     layout.dispose();
     themeObserver?.disconnect?.();
