@@ -123,11 +123,23 @@ function highlightUniformLine(token) {
   const fullText = codeEl.textContent || "";
   const lines = fullText.split("\n");
   let matchLineIdx = -1;
+  // Prefer the calculation line using the uniform (`= ... <token>`) over struct field declarations.
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line.includes(activeUniformToken) && !line.trimStart().startsWith("--") && !line.trimStart().startsWith("//")) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith("--") || trimmed.startsWith("//")) continue;
+    if (line.includes(activeUniformToken) && line.includes("=")) {
       matchLineIdx = i;
       break;
+    }
+  }
+  if (matchLineIdx < 0) {
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.includes(activeUniformToken) && !line.trimStart().startsWith("--") && !line.trimStart().startsWith("//")) {
+        matchLineIdx = i;
+        break;
+      }
     }
   }
   if (matchLineIdx < 0) {
