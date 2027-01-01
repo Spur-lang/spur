@@ -34,16 +34,21 @@ const PALETTE = {
 };
 
 const MODE_NAMES = {
+  accretion: 0,
   studio: 0,
   macro: 0,
   tourbillon: 0,
   astrolabe: 0,
   orbital: 0,
   spur: 0,
+  polar: 1,
+  "polar jet": 1,
+  jet: 1,
   cutaway: 1,
   sapphire: 1,
   lattice: 1,
   proof: 1,
+  geodesic: 2,
   wireframe: 2,
   cad: 2,
 };
@@ -662,7 +667,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     st.time += dt;
     st.loadReveal = 1;
 
-    // Silky critically-damped spring physics giving the titanium Tourbillon luxury hardware weight.
+    // Silky critically-damped spring physics for smooth orbital camera and mode transitions.
     [st.scrollProgress, st.scrollVelocity] = stepCriticallyDampedSpring(
       st.scrollProgress,
       st.scrollVelocity,
