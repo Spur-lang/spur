@@ -376,7 +376,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     width: 1,
     height: 1,
     dpr: 1,
-    loadReveal: motionQuery?.matches ? 1 : 0,
+    loadReveal: 1,
     themeMix: initialTheme === "light" ? 1 : 0,
     targetThemeMix: initialTheme === "light" ? 1 : 0,
     scrollProgress: 0,
@@ -399,6 +399,8 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   let rafId = 0;
   let disposed = false;
   let paused = Boolean(doc?.hidden);
+  let renderedFrames = 0;
+  let canvasRevealed = false;
 
   function createCanvasElement() {
     const c = doc.createElement("canvas");
@@ -408,6 +410,11 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     c.style.width = "100%";
     c.style.height = "100%";
     c.style.pointerEvents = "none";
+    c.style.opacity = "0";
+    c.style.transition = st.reducedMotion ? "none" : "opacity 650ms cubic-bezier(0.22, 1, 0.36, 1)";
+    c.style.willChange = "opacity";
+    renderedFrames = 0;
+    canvasRevealed = false;
     if (canvas && canvas.parentNode === el) el.replaceChild(c, canvas);
     else el.appendChild(c);
     canvas = c;
@@ -452,6 +459,11 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     syncCanvasSize();
     packFrameUniforms(uniforms, st);
     renderer.render(st.width, st.height);
+    renderedFrames += 1;
+    if (!canvasRevealed && (renderedFrames >= 2 || st.reducedMotion)) {
+      canvasRevealed = true;
+      canvas.style.opacity = "1";
+    }
   }
 
   // Open backend: WebGPU first (deferred probe before canvas context creation), WebGL2 fallback.
@@ -579,8 +591,6 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   doc?.addEventListener?.("visibilitychange", onVisibilityChange);
   motionQuery?.addEventListener?.("change", onMotionChange);
 
-  const revealDurationSec = 1.2;
-  let revealElapsed = st.reducedMotion ? revealDurationSec : 0;
   let lastMs = nowFn();
 
   function tick() {
@@ -591,13 +601,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     lastMs = now;
 
     st.time += dt;
-    if (revealElapsed < revealDurationSec) {
-      revealElapsed = Math.min(revealDurationSec, revealElapsed + dt);
-      const u = revealElapsed / revealDurationSec;
-      st.loadReveal = 1 - Math.pow(1 - u, 3);
-    } else {
-      st.loadReveal = 1;
-    }
+    st.loadReveal = 1;
 
     const prevScroll = st.scrollProgress;
     const scrollFollow = 1 - Math.exp(-dt * 12);

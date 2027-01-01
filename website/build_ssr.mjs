@@ -78,7 +78,8 @@ const ssrMap = await prerenderWasmRoutes({
 });
 const rootSsr = ssrMap.get("/");
 assert.ok(rootSsr && rootSsr.html.length > 1000, "Expected populated SSR #app markup");
-assert.ok(rootSsr.html.includes("Prove it once."), "SSR HTML missing hero headline");
+assert.ok(rootSsr.html.includes("C speed."), "SSR HTML missing hero headline line 1");
+assert.ok(rootSsr.html.includes("Safer than Rust."), "SSR HTML missing hero headline line 2");
 assert.ok(rootSsr.html.includes('data-spur-island="spur-gfx-stage"'), "SSR HTML missing spur-gfx-stage island");
 assert.ok(rootSsr.html.includes("spur-code"), "SSR HTML missing highlighted code blocks");
 assert.ok(rootSsr.html.includes("spur-tone-accent"), "SSR HTML missing 5-color syntax spans");
@@ -91,20 +92,65 @@ const prePaintScript = [
 ].join("");
 
 const siteShellCss = [
-  "<style>",
+  '<style data-spur-ssr-styles="1">',
   "html{scroll-behavior:smooth;scroll-padding-top:80px;overflow-x:clip}",
-  "body{margin:0;background:var(--spur-bg,#171b20);color:var(--spur-fg,#f4ebd9);overflow-x:clip}",
-  ".spur-root{background:transparent;min-height:100vh}",
-  '[data-spur-island="spur-gfx-stage"]{pointer-events:none}',
+  "body{margin:0;background:var(--spur-bg,#171b20);color:var(--spur-fg,#f4ebd9);overflow-x:clip;transition:background-color 320ms ease,color 220ms ease}",
+  "#spur-gfx-root{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden;background:radial-gradient(circle at 72% 45%,rgba(216,96,54,0.14),rgba(71,127,145,0.08) 32%,transparent 62%);transition:background 320ms ease}",
+  ':root[data-spur-theme="light"] #spur-gfx-root,:root[data-theme="light"] #spur-gfx-root{background:radial-gradient(circle at 72% 45%,rgba(216,96,54,0.11),rgba(71,127,145,0.07) 34%,transparent 64%)}',
+  "@media (max-width:767px){#spur-gfx-root{background:radial-gradient(circle at 50% 24%,rgba(216,96,54,0.16),rgba(71,127,145,0.09) 34%,transparent 64%)}:root[data-spur-theme=\"light\"] #spur-gfx-root,:root[data-theme=\"light\"] #spur-gfx-root{background:radial-gradient(circle at 50% 24%,rgba(216,96,54,0.12),rgba(71,127,145,0.08) 36%,transparent 66%)}}",
+  "#app,.spur-root{position:relative;z-index:1;background:transparent;min-height:100vh}",
+  '[data-spur-island="spur-gfx-stage"]{position:fixed;width:0;height:0;overflow:hidden;pointer-events:none}',
   ".spur-link,.spur-link:hover{text-decoration:none}",
   ".spur-btn{min-height:unset}",
-  ".spur-dialog{background:var(--spur-surface);color:var(--spur-fg);border:1px solid var(--spur-border)}",
+  /* Apple VisionOS / Liquid Glass optical surfaces (Dark mode default) */
+  '#app [data-spur-id^="glass-"],#app [data-spur-id="btn-theme"],#app [data-spur-id="btn-menu"]{background:linear-gradient(135deg,rgba(255,255,255,0.095) 0%,rgba(23,27,32,0.32) 48%,rgba(255,255,255,0.05) 100%);-webkit-backdrop-filter:blur(24px) saturate(185%) brightness(1.08);backdrop-filter:blur(24px) saturate(185%) brightness(1.08);border:1px solid rgba(255,255,255,0.18);box-shadow:inset 0 1px 0 rgba(255,255,255,0.26),inset 0 1px 18px rgba(255,255,255,0.05),inset 0 -1px 0 rgba(216,96,54,0.14),0 16px 44px rgba(0,0,0,0.34);transition:background-color 320ms ease,border-color 220ms ease,box-shadow 240ms ease,transform 240ms cubic-bezier(0.22,1,0.36,1)}',
+  '#app [data-spur-id="site-header"],#app [data-spur-id="site-footer"]{background:linear-gradient(180deg,rgba(255,255,255,0.07) 0%,rgba(23,27,32,0.44) 100%);-webkit-backdrop-filter:blur(24px) saturate(185%) brightness(1.06);backdrop-filter:blur(24px) saturate(185%) brightness(1.06);border-bottom:1px solid rgba(255,255,255,0.14);box-shadow:inset 0 -1px 0 rgba(255,255,255,0.08),0 8px 28px rgba(0,0,0,0.22);transition:background-color 320ms ease,border-color 220ms ease}',
+  '#app [data-spur-id="site-footer"]{border-bottom:none;border-top:1px solid rgba(255,255,255,0.14);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14)}',
+  '#app [data-spur-id^="glass-eco-"]:hover,#app [data-spur-id="glass-eyebrow"]:hover,#app [data-spur-id="btn-theme"]:hover,#app [data-spur-id="btn-menu"]:hover{border-color:rgba(255,255,255,0.30);box-shadow:inset 0 1px 0 rgba(255,255,255,0.36),inset 0 1px 20px rgba(255,255,255,0.07),inset 0 -1px 0 rgba(216,96,54,0.22),0 20px 50px rgba(0,0,0,0.40);transform:translateY(-2px)}',
+  /* Smoked crystal code wells (Dark mode) */
+  '#app [data-spur-id^="code-win-"],#app [data-spur-id="gpu-code-panel"],#app [data-spur-id="install-cmd-panel"]{background:rgba(12,15,20,0.46);-webkit-backdrop-filter:blur(18px) saturate(165%);backdrop-filter:blur(18px) saturate(165%);border:1px solid rgba(255,255,255,0.14);box-shadow:inset 0 1px 0 rgba(255,255,255,0.14),0 14px 36px rgba(0,0,0,0.28);transition:background-color 320ms ease,border-color 220ms ease}',
+  "#app .spur-code{background:transparent;border:none}",
+  /* Light mode Liquid Glass & Smoked Crystal overrides */
+  ':root[data-spur-theme="light"] #app [data-spur-id^="glass-"],:root[data-theme="light"] #app [data-spur-id^="glass-"],:root[data-spur-theme="light"] #app [data-spur-id="btn-theme"],:root[data-theme="light"] #app [data-spur-id="btn-theme"],:root[data-spur-theme="light"] #app [data-spur-id="btn-menu"],:root[data-theme="light"] #app [data-spur-id="btn-menu"]{background:linear-gradient(135deg,rgba(255,255,255,0.68) 0%,rgba(248,247,244,0.42) 55%,rgba(255,255,255,0.56) 100%);-webkit-backdrop-filter:blur(24px) saturate(175%) brightness(1.03);backdrop-filter:blur(24px) saturate(175%) brightness(1.03);border:1px solid rgba(255,255,255,0.78);box-shadow:inset 0 1px 0 rgba(255,255,255,0.92),inset 0 -1px 0 rgba(23,27,32,0.06),0 12px 36px rgba(23,27,32,0.10)}',
+  ':root[data-spur-theme="light"] #app [data-spur-id="site-header"],:root[data-theme="light"] #app [data-spur-id="site-header"],:root[data-spur-theme="light"] #app [data-spur-id="site-footer"],:root[data-theme="light"] #app [data-spur-id="site-footer"]{background:linear-gradient(180deg,rgba(255,255,255,0.72) 0%,rgba(248,247,244,0.54) 100%);-webkit-backdrop-filter:blur(24px) saturate(175%) brightness(1.02);backdrop-filter:blur(24px) saturate(175%) brightness(1.02);border-bottom:1px solid rgba(23,27,32,0.09);box-shadow:inset 0 -1px 0 rgba(255,255,255,0.75),0 6px 24px rgba(23,27,32,0.06)}',
+  ':root[data-spur-theme="light"] #app [data-spur-id^="glass-eco-"]:hover,:root[data-theme="light"] #app [data-spur-id^="glass-eco-"]:hover,:root[data-spur-theme="light"] #app [data-spur-id="glass-eyebrow"]:hover,:root[data-theme="light"] #app [data-spur-id="glass-eyebrow"]:hover{border-color:rgba(216,96,54,0.45);box-shadow:inset 0 1px 0 rgba(255,255,255,0.98),0 16px 40px rgba(23,27,32,0.14)}',
+  ':root[data-spur-theme="light"] #app [data-spur-id^="code-win-"],:root[data-theme="light"] #app [data-spur-id^="code-win-"],:root[data-spur-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-theme="light"] #app [data-spur-id="gpu-code-panel"],:root[data-spur-theme="light"] #app [data-spur-id="install-cmd-panel"],:root[data-theme="light"] #app [data-spur-id="install-cmd-panel"]{background:rgba(244,239,229,0.58);-webkit-backdrop-filter:blur(18px) saturate(155%);backdrop-filter:blur(18px) saturate(155%);border:1px solid rgba(23,27,32,0.10);box-shadow:inset 0 1px 0 rgba(255,255,255,0.85),0 10px 28px rgba(23,27,32,0.08)}',
+  /* Portrait Mobile Hero: unobstructed upper 3D Astrolabe window + seamless borderless feathered gradient blend */
+  '#app [data-spur-id="glass-eyebrow"]{align-items:center}',
+  ':root:not([data-spur-theme="light"]):not([data-theme="light"]) #app [role="region"]>p,:root:not([data-spur-theme="light"]):not([data-theme="light"]) #app h1,:root:not([data-spur-theme="light"]):not([data-theme="light"]) #app h2{text-shadow:0 2px 18px rgba(12,15,20,0.82)}',
+  '@media (max-width:767px){#app [data-spur-id="hero-copy"]{margin:0 -20px;padding:230px 20px 20px 20px;background:linear-gradient(to bottom,transparent 0%,rgba(23,27,32,0.0) 138px,rgba(23,27,32,0.72) 222px,rgba(23,27,32,0.90) 310px,rgba(23,27,32,0.76) 100%)}:root[data-spur-theme="light"] #app [data-spur-id="hero-copy"],:root[data-theme="light"] #app [data-spur-id="hero-copy"]{background:linear-gradient(to bottom,transparent 0%,rgba(248,247,244,0.0) 138px,rgba(248,247,244,0.76) 222px,rgba(248,247,244,0.92) 310px,rgba(248,247,244,0.80) 100%)}}',
+  '@media (min-width:960px){#app [data-spur-id="glass-gpu-bar"]{margin-left:auto}}',
+  /* Crisp spring-eased interactive controls */
+  '.spur-btn,[role="tab"]{transition:background-color 220ms cubic-bezier(0.22,1,0.36,1),color 200ms ease,border-color 220ms ease,transform 180ms cubic-bezier(0.22,1,0.36,1),box-shadow 220ms ease}',
+  '.spur-btn:hover,[role="tab"]:hover{transform:translateY(-1px)}',
+  '.spur-btn:active,[role="tab"]:active{transform:scale(0.97)}',
+  /* Liquid Glass Mobile Drawer + Spring Animations */
+  "@keyframes spurDrawerIn{from{transform:translateX(100%);opacity:0.65}to{transform:translateX(0);opacity:1}}",
+  "@keyframes spurDrawerBackdropIn{from{opacity:0}to{opacity:1}}",
+  "@keyframes spurDrawerLinkIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}",
+  "@keyframes spurPanelSwap{from{opacity:0.45;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}",
+  "#nav-drawer{position:fixed;inset:0 0 0 auto;margin:0;height:100dvh;max-height:100dvh;width:min(320px,86vw);border-radius:18px 0 0 18px;background:linear-gradient(155deg,rgba(255,255,255,0.12) 0%,rgba(20,24,30,0.52) 45%,rgba(23,27,32,0.64) 100%);-webkit-backdrop-filter:blur(28px) saturate(190%) brightness(1.06);backdrop-filter:blur(28px) saturate(190%) brightness(1.06);color:var(--spur-fg);border:1px solid rgba(255,255,255,0.22);border-right:none;box-shadow:inset 1px 0 0 rgba(255,255,255,0.28),inset 0 1px 0 rgba(255,255,255,0.20),-16px 0 48px rgba(0,0,0,0.44);transform:translateX(100%);opacity:0;transition:transform 220ms cubic-bezier(0.22,1,0.36,1),opacity 200ms ease,display 220ms allow-discrete,overlay 220ms allow-discrete}",
+  ':root[data-spur-theme="light"] #nav-drawer,:root[data-theme="light"] #nav-drawer{background:linear-gradient(155deg,rgba(255,255,255,0.78) 0%,rgba(248,247,244,0.58) 55%,rgba(255,255,255,0.72) 100%);-webkit-backdrop-filter:blur(28px) saturate(180%) brightness(1.03);backdrop-filter:blur(28px) saturate(180%) brightness(1.03);border:1px solid rgba(255,255,255,0.84);border-right:none;box-shadow:inset 1px 0 0 rgba(255,255,255,0.95),-16px 0 42px rgba(23,27,32,0.14)}',
+  "#nav-drawer[open]{transform:translateX(0);opacity:1;animation:spurDrawerIn 320ms cubic-bezier(0.22,1,0.36,1)}",
+  "#nav-drawer::backdrop{background:rgba(10,12,15,0.52);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);opacity:0;transition:opacity 220ms ease,display 220ms allow-discrete,overlay 220ms allow-discrete}",
+  "#nav-drawer[open]::backdrop{opacity:1;animation:spurDrawerBackdropIn 260ms ease}",
+  "@starting-style{#nav-drawer[open]{transform:translateX(100%);opacity:0}#nav-drawer[open]::backdrop{opacity:0}}",
+  "#nav-drawer[open] .spur-col>a{animation:spurDrawerLinkIn 260ms cubic-bezier(0.22,1,0.36,1) both}",
+  "#nav-drawer[open] .spur-col>a:nth-child(1){animation-delay:30ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(2){animation-delay:60ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(3){animation-delay:90ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(4){animation-delay:120ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(5){animation-delay:150ms}",
+  "#nav-drawer[open] .spur-col>a:nth-child(6){animation-delay:180ms}",
+  '[data-spur-id="proof-panel"],[data-spur-id="gpu-code-panel"],[data-spur-id="install-cmd-panel"]{animation:spurPanelSwap 260ms cubic-bezier(0.22,1,0.36,1)}',
+  "@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}#nav-drawer,#nav-drawer[open],#nav-drawer::backdrop,#nav-drawer[open]::backdrop,#nav-drawer[open] .spur-col>a,[data-spur-id=\"proof-panel\"],[data-spur-id=\"gpu-code-panel\"],[data-spur-id=\"install-cmd-panel\"],.spur-btn,[role=\"tab\"],#app [data-spur-id^=\"glass-\"],body,#spur-gfx-root{animation:none!important;transition:none!important}.spur-btn:hover,.spur-btn:active,[role=\"tab\"]:hover,[role=\"tab\"]:active,#app [data-spur-id^=\"glass-eco-\"]:hover,#app [data-spur-id=\"glass-eyebrow\"]:hover{transform:none!important}}",
   "</style>",
 ].join("");
 
 const headHtml = [
   prePaintScript,
   siteShellCss,
+  '<link rel="preload" href="./shaders/spur_backdrop_frag.wgsl" as="fetch" crossorigin>',
   '<link rel="modulepreload" href="./site_boot.mjs">',
   '<link rel="modulepreload" href="./spur_gfx_stage.mjs">',
 ].join("\n");
@@ -121,10 +167,10 @@ const assets = [
 
 stageWebDist({
   outDir: distDir,
-  title: rootSsr.title || "Spur — Prove it once. Ship everywhere.",
+  title: rootSsr.title || "Spur — C speed. Safer than Rust.",
   base: "/",
   description:
-    "Mutable value semantics without a garbage collector. Built-in Z3 & Lean 4 proofs. Compile one codebase to native LLVM, 1.9 KB WASM, C11, and 4 GPU shader targets.",
+    "Bare-metal native binaries and GPU shaders with zero garbage collector and zero lifetime gymnastics. Built-in math proofs catch bugs before your code ever runs — checking 347K lines in 0.85s.",
   favicon: "assets/favicon.svg",
   wasmPath,
   loaderPath,
@@ -138,16 +184,22 @@ stageWebDist({
   appEntries: ["website::app::spurAppInit", "website::app::spurAppEvent"],
 });
 
-// 4. Replace stageWebDist's default inline boot <script> with single ./site_boot.mjs module script.
+// 4. Inject #spur-gfx-root before #app and replace default inline boot <script> with single ./site_boot.mjs module.
 const inlineBootRe = /<script type="module">\s*import \{ mountSpurApp \} from "\.\/spur-ui-web\/[^"]+";[\s\S]*?<\/script>/;
 const singleBootTag = '<script type="module" src="./site_boot.mjs"></script>';
+const appDivRe = /<div id="app"(?=[\s>])/;
+const gfxRootTag = '<div id="spur-gfx-root" aria-hidden="true"></div>\n';
 
 for (const htmlFile of ["index.html", "404.html"]) {
   const filePath = path.join(distDir, htmlFile);
   const before = fs.readFileSync(filePath, "utf8");
   assert.ok(inlineBootRe.test(before), `Expected default inline boot script in ${htmlFile}`);
-  const after = before.replace(inlineBootRe, singleBootTag);
+  assert.ok(appDivRe.test(before), `Expected <div id="app"> in ${htmlFile}`);
+  const withGfxRoot = before.replace(appDivRe, `${gfxRootTag}<div id="app"`);
+  const after = withGfxRoot.replace(inlineBootRe, singleBootTag);
   assert.ok(!after.includes("mountSpurApp({"), `Inline mountSpurApp still present in ${htmlFile}`);
+  assert.ok(after.includes('<div id="spur-gfx-root" aria-hidden="true"></div>\n<div id="app"'), `Missing #spur-gfx-root before #app in ${htmlFile}`);
+  assert.ok(after.includes('href="./shaders/spur_backdrop_frag.wgsl"'), `Missing WGSL preload link in ${htmlFile}`);
   const bootCount = after.split(singleBootTag).length - 1;
   assert.equal(bootCount, 1, `Expected exactly 1 site_boot.mjs tag in ${htmlFile}, got ${bootCount}`);
   fs.writeFileSync(filePath, after, "utf8");

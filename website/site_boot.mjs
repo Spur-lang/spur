@@ -1,5 +1,6 @@
-// Single-mount browser boot for spur-lang.org.
-// Wires spur-ui's WASM app, Apollo theme/meta sync, and the live spur-gfx 3D backdrop island.
+// Single-mount parallel browser boot for spur-lang.org.
+// Boots the persistent #spur-gfx-root 3D GPU stage IMMEDIATELY in parallel with app.wasm,
+// and wires the spur-ui "spur-gfx-stage" island as a lightweight zero-DOM controller bridge.
 
 import { mountSpurApp } from "./spur-ui-web/app.mjs";
 import { instantiateSpur } from "./app.wasm.mjs";
@@ -8,10 +9,15 @@ import { mountSpurGfxStage } from "./spur_gfx_stage.mjs";
 const THEME_META_COLOR = Object.freeze({ dark: "#171b20", light: "#f8f7f4" });
 const BACKEND_DISPLAY = Object.freeze({ webgpu: "WebGPU", webgl2: "WebGL2" });
 
-function syncThemeAttributes() {
+function readCurrentTheme() {
   const root = document.documentElement;
   const raw = root.getAttribute("data-spur-theme") || root.dataset.theme || "dark";
-  const theme = raw === "light" ? "light" : "dark";
+  return raw === "light" ? "light" : "dark";
+}
+
+function syncThemeAttributes() {
+  const root = document.documentElement;
+  const theme = readCurrentTheme();
   if (root.dataset.theme !== theme) root.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
@@ -34,31 +40,91 @@ function initThemeObserver() {
   });
 }
 
-function initBackendBadgeSync(appRoot) {
-  let detectedLabel = "";
+let detectedBackendLabel = "";
+function applyBackendBadge(appRoot) {
+  const key = (detectedBackendLabel || document.documentElement.dataset.spurGfxBackend || "").toLowerCase();
+  const label = BACKEND_DISPLAY[key] || (key ? key.toUpperCase() : "");
+  if (!label) return;
+  const el = appRoot?.querySelector('[data-spur-id="gpu-backend-label"]');
+  if (el && el.textContent !== label) {
+    el.textContent = label;
+  }
+}
 
-  const applyLabel = () => {
-    if (!detectedLabel) return;
-    const el = appRoot?.querySelector('[data-spur-id="gpu-backend-label"]');
-    if (el && el.textContent !== detectedLabel) {
-      el.textContent = detectedLabel;
+// Register early so we never miss spur-gfx-ready even when GPU boots faster than app.wasm.
+window.addEventListener("spur-gfx-ready", (ev) => {
+  detectedBackendLabel = String(ev?.detail?.backend ?? "").toLowerCase();
+  applyBackendBadge(document.querySelector("#app"));
+});
+
+// 1. Boot the persistent 3D GPU backdrop IMMEDIATELY at top-level (parallel with app.wasm).
+initThemeObserver();
+const initialTheme = readCurrentTheme();
+const gfxRoot = document.getElementById("spur-gfx-root");
+let bgStage = null;
+let pendingStageNode = null;
+
+if (gfxRoot) {
+  mountSpurGfxStage(gfxRoot, {
+    chunk: JSON.stringify({ theme: initialTheme, mode: 0 }),
+  })
+    .then((stage) => {
+      bgStage = stage;
+      if (pendingStageNode !== null) {
+        stage.update?.(pendingStageNode);
+        pendingStageNode = null;
+      }
+      applyBackendBadge(document.querySelector("#app"));
+    })
+    .catch((err) => {
+      console.error("[spur-gfx-stage]", err);
+    });
+}
+
+function parseModeOnly(rawChunk) {
+  if (typeof rawChunk !== "string") return null;
+  try {
+    const parsed = JSON.parse(rawChunk);
+    if (parsed && typeof parsed === "object" && parsed.mode !== undefined) {
+      return { mode: parsed.mode };
     }
+  } catch {
+    // Ignore malformed chunk JSON.
+  }
+  return null;
+}
+
+// Zero-DOM controller bridge: forwards state updates to the single persistent bgStage.
+function mountGfxStageBridge(_el, ctx) {
+  const forward = (payload) => {
+    if (!payload) return;
+    if (bgStage) bgStage.update?.(payload);
+    else pendingStageNode = payload;
   };
 
-  window.addEventListener("spur-gfx-ready", (ev) => {
-    const key = String(ev?.detail?.backend ?? "").toLowerCase();
-    detectedLabel = BACKEND_DISPLAY[key] || (key ? key.toUpperCase() : "");
-    applyLabel();
-  });
+  // On initial mount, preserve pre-paint theme until KV load-theme / user toggle settles.
+  const modeOnly = parseModeOnly(ctx?.chunk);
+  if (modeOnly) forward({ props: modeOnly });
 
+  return {
+    update(node) {
+      forward(node);
+    },
+    unmount() {
+      // Never tear down the persistent #spur-gfx-root GPU pipeline on hydration/re-render.
+    },
+  };
+}
+
+function initBackendBadgeSync(appRoot) {
+  applyBackendBadge(appRoot);
   if (appRoot && typeof MutationObserver === "function") {
-    const badgeObserver = new MutationObserver(() => applyLabel());
+    const badgeObserver = new MutationObserver(() => applyBackendBadge(appRoot));
     badgeObserver.observe(appRoot, { childList: true, subtree: true, characterData: true });
   }
 }
 
 async function boot() {
-  initThemeObserver();
   const root = document.querySelector("#app");
   if (!root) throw new Error("spur-lang.org: missing #app mount root");
   initBackendBadgeSync(root);
@@ -76,7 +142,7 @@ async function boot() {
     spur: loaded,
     manifestUrl: new URL("./web-manifest.json", document.baseURI).href,
     islands: {
-      "spur-gfx-stage": mountSpurGfxStage,
+      "spur-gfx-stage": mountGfxStageBridge,
     },
     cmdOptions: {
       kvPrefix: "",
