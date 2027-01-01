@@ -236,6 +236,7 @@ def resolve_link(m):
     return f"<a href='{gh_url}' target='_blank' rel='noopener noreferrer'>{label}</a>"
 
 def inline_fmt(s):
+    s = s.replace(" \u2014 ", ": ").replace("\u2014", " - ")
     s = html.escape(s)
     s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
@@ -290,12 +291,49 @@ fi
 printf 'spur-lang.org\n' > "$DIST_DIR/CNAME"
 : > "$DIST_DIR/.nojekyll"
 
-wasm_bytes="$(file_bytes "$DIST_DIR/app.wasm")"
-wasm_gz="$(gzip_bytes "$DIST_DIR/app.wasm")"
-echo "    app.wasm:     ${wasm_bytes} B raw / ${wasm_gz} B gzip"
-if [[ -f "$DIST_DIR/app.wasm.mjs" ]]; then
-  mjs_bytes="$(file_bytes "$DIST_DIR/app.wasm.mjs")"
-  mjs_gz="$(gzip_bytes "$DIST_DIR/app.wasm.mjs")"
-  echo "    app.wasm.mjs: ${mjs_bytes} B raw / ${mjs_gz} B gzip"
-fi
-echo "==> Done: $DIST_DIR ready ($(find "$DIST_DIR" -type f | wc -l | tr -d ' ') files, app.wasm=${wasm_bytes} B raw / ${wasm_gz} B gzip)"
+# 8. Verify manifest + fingerprinted bundle artifacts and report sizes
+node - "$DIST_DIR" <<'NODE_EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+
+const distDir = process.argv[2];
+const manifestPath = path.join(distDir, "web-manifest.json");
+assert.ok(fs.existsSync(manifestPath), "Missing dist/web-manifest.json");
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const map = manifest.asset_map || {};
+
+const resolveRel = (key, fallback) => {
+  const val = map[key] || fallback;
+  return val.replace(/^\.\//, "");
+};
+
+const targets = [
+  ["app.wasm", resolveRel("app.wasm", manifest.app?.wasm || "app.wasm")],
+  ["app.wasm.mjs", resolveRel("app.wasm.mjs", manifest.app?.loader || "app.wasm.mjs")],
+  ["spur-ui.min.mjs", resolveRel("spur-ui.min.mjs", "spur-ui-web/spur-ui.min.mjs")],
+  ["spur-ui.min.css", resolveRel("spur-ui.min.css", "spur-ui-web/spur-ui.min.css")],
+];
+
+let wasmSummary = "";
+for (const [label, rel] of targets) {
+  const abs = path.join(distDir, rel);
+  assert.ok(fs.existsSync(abs), `Missing manifest asset ${label} -> ${rel}`);
+  const buf = fs.readFileSync(abs);
+  assert.ok(buf.length > 0, `Empty manifest asset ${label} -> ${rel}`);
+  const gz = zlib.gzipSync(buf, { level: 9 }).length;
+  console.log(`    ${label.padEnd(16)} ${rel} (${buf.length} B raw / ${gz} B gzip)`);
+  if (label === "app.wasm") {
+    wasmSummary = `${rel}=${buf.length} B raw / ${gz} B gzip`;
+  }
+}
+const countFiles = (dir) => {
+  let n = 0;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    n += ent.isDirectory() ? countFiles(path.join(dir, ent.name)) : 1;
+  }
+  return n;
+};
+console.log(`==> Done: ${distDir} ready (${countFiles(distDir)} files, ${wasmSummary})`);
+NODE_EOF

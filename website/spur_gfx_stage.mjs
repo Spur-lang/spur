@@ -2,7 +2,7 @@
 // WebGPU-first (deferred probe, zero canvas lockout) with automatic WebGL2 fallback.
 // Executes pure Spur-authored shaders compiled via `spur3 emit wgsl` & `spur3 emit glsl --es300`.
 
-const UNIFORM_FLOATS = 32;
+const UNIFORM_FLOATS = 40;
 const UNIFORM_BYTES = UNIFORM_FLOATS * 4;
 
 const DEFAULT_WGSL_FRAG_ENTRY = "spur_ns_4spur8backdrop16backdropFragment";
@@ -34,6 +34,7 @@ const PALETTE = {
 };
 
 const MODE_NAMES = {
+  auto: -1,
   accretion: 0,
   studio: 0,
   macro: 0,
@@ -85,12 +86,12 @@ function parseJsonSafe(raw) {
 }
 
 function parseModeValue(val, fallback) {
-  if (typeof val === "number" && Number.isFinite(val)) return clamp(val, 0, 2);
+  if (typeof val === "number" && Number.isFinite(val)) return clamp(Math.round(val), -1, 2);
   if (typeof val === "string") {
     const key = val.trim().toLowerCase();
     if (Object.hasOwn(MODE_NAMES, key)) return MODE_NAMES[key];
     const num = Number(key);
-    if (Number.isFinite(num)) return clamp(num, 0, 2);
+    if (Number.isFinite(num)) return clamp(Math.round(num), -1, 2);
   }
   return fallback;
 }
@@ -336,6 +337,186 @@ function createWebGl2Renderer(canvas, glslVertSource, glslFragSource, uniformDat
   };
 }
 
+const CHAPTER_SCENES = { hero: 0, proof: 2, gpu: 1, ecosystem: 0, install: 0 };
+const SCENES = ["Accretion", "Polar jet", "Geodesic"];
+const LIVE_DEFAULTS = { lensing: 0.385, doppler: 0.73, exposure: 1 };
+const LIVE_RANGES = { lensing: [0.05, 0.75], doppler: [-0.9, 0.9], exposure: [0.35, 2] };
+const LIVE_KEYS = Object.keys(LIVE_DEFAULTS);
+
+function createSceneControls(st, el, win, render) {
+  const targets = { ...LIVE_DEFAULTS, jetMix: 0, gridMix: 0 };
+  const keys = Object.keys(targets);
+  const speeds = Object.fromEntries(keys.map(key => [key, 0]));
+  function select(chapter, mode = st.mode) {
+    if (chapter === st.chapter && mode === st.mode) return;
+    const initial = !st.chapter;
+    const autoMode = mode === -1;
+    const scene = autoMode ? CHAPTER_SCENES[chapter] : mode;
+    const activeScene = SCENES[scene];
+    targets.jetMix = scene === 1 ? 1 : 0;
+    targets.gridMix = scene === 2 ? 1 : autoMode && chapter === "ecosystem" ? 0.18 : 0;
+    Object.assign(st, { mode, chapter, autoMode, activeScene, visualMode: scene });
+    if (initial || st.reducedMotion) advance(0, true);
+    if (typeof win?.CustomEvent === "function") {
+      const detail = { chapter, autoMode, activeScene };
+      const target = el.isConnected ? el : win;
+      target.dispatchEvent(new win.CustomEvent("spur-gfx-chapter", { bubbles: true, detail }));
+    }
+  }
+
+  function advance(dt, snap = false) {
+    for (const key of keys) {
+      if (snap || (Math.abs(st[key] - targets[key]) < 0.0001 && Math.abs(speeds[key]) < 0.001)) {
+        st[key] = targets[key];
+        speeds[key] = 0;
+      } else {
+        const omega = key === "jetMix" || key === "gridMix" ? 9 : 58;
+        [st[key], speeds[key]] = stepCriticallyDampedSpring(st[key], speeds[key], targets[key], omega, dt);
+      }
+    }
+  }
+
+  function setLiveUniforms(values = {}) {
+    for (const key of LIVE_KEYS) {
+      if (Number.isFinite(values[key])) targets[key] = clamp(values[key], ...LIVE_RANGES[key]);
+    }
+    if (st.reducedMotion) {
+      advance(0, true);
+      render();
+    }
+  }
+
+  return {
+    select, advance, setLiveUniforms,
+    resetLiveUniforms: () => setLiveUniforms(LIVE_DEFAULTS),
+    getLiveUniforms: () => ({ lensing: targets.lensing, doppler: targets.doppler, exposure: targets.exposure }),
+  };
+}
+
+// Cache document-space boxes on layout changes. During scroll only translate
+// those boxes by the sampled scroll offset, without querying layout again.
+function createChapterLayout({ doc, win, st, controls, render }) {
+  let observer;
+  let observedHeight = 0;
+  let chapters = [];
+  let primary;
+  let adjacent;
+  let fallback;
+  let sampledOffset;
+  let disposed = false;
+  let override = null;
+  let initialized = false;
+  let height = 1;
+  let maxScroll = 1;
+
+
+  function measure(width, viewHeight, scrollLimit) {
+    height = viewHeight;
+    maxScroll = scrollLimit;
+    const offset = win.scrollY || 0;
+    fallback = width < 960 ? [0.03, 0.05, 0.97, 0.53] : [0.04, 0.06, 0.54, 0.77];
+    const find = id => doc.querySelector?.(`#${id}, [data-spur-id="${id}"]`);
+    const copy = find("hero-copy");
+    const card = find("glass-gpu-card");
+    const next = [];
+    for (const name of Object.keys(CHAPTER_SCENES)) {
+      const node = find(name) || (name === "hero" && copy);
+      if (!node) continue;
+      const bounds = node.getBoundingClientRect();
+      if (!bounds.height) continue;
+      const column = name === "hero" ? copy : name === "gpu" ? card : null;
+      const box = column?.getBoundingClientRect() ?? bounds;
+      const hero = name === "hero";
+      const mobile = width < 960;
+      const left = hero ? (mobile ? 0.03 : 0.04) : box.left / width;
+      const right = hero ? Math.max(mobile ? 0.97 : 0.54, copy ? box.right / width : 0)
+        : name === "gpu" && !card && !mobile ? 0.58 : box.right / width;
+      const bottom = hero && !copy && mobile ? Math.min(box.bottom, box.top + height * 0.53) : box.bottom;
+      next.push({ name, node, top: bounds.top + offset, rect: [left, box.top + offset, right, bottom + offset] });
+    }
+
+    // The activation band is in pixels. Percentage root margins would be
+    // relative to the viewport width, changing the trigger on narrow screens.
+    if (observedHeight !== height || chapters.length !== next.length ||
+        next.some((item, index) => item.node !== chapters[index].node)) {
+      observer?.disconnect();
+      observedHeight = height;
+      if (win.IntersectionObserver) {
+        const line = Math.round(height * 0.42);
+        observer = new win.IntersectionObserver(() => {
+          if (disposed) return;
+          select(win.scrollY || 0);
+          if (st.reducedMotion) render();
+        }, { rootMargin: `-${line}px 0px -${Math.max(0, height - line - 2)}px 0px` });
+        for (const { node } of next) observer.observe(node);
+      }
+    }
+    chapters = next;
+    const metrics = find("glass-metric-0")?.parentElement?.getBoundingClientRect();
+    const proof = next.find(item => item.name === "proof");
+    if (metrics?.height && proof) proof.rect[1] = Math.min(proof.rect[1], metrics.top + offset);
+    sampledOffset = undefined;
+    select(offset);
+    if (!initialized || st.reducedMotion) advance(0, true);
+    initialized = true;
+  }
+
+  function select(offset) {
+    if (sampledOffset === offset) return;
+    sampledOffset = offset;
+    let active = chapters[0]?.name === "hero" ? chapters[0] : null;
+    for (const item of chapters) {
+      const atEnd = item.name === "install" && maxScroll > 1 && offset >= maxScroll - 2;
+      if (atEnd || item.top <= offset + height * 0.42) active = item;
+    }
+
+    // Reuse the incoming band's current position instead of sliding a mask
+    // across empty space as two visible chapters exchange roles.
+    if (active && !override && active.rect === adjacent) {
+      [st.safeRect, st.adjacentRect] = [st.adjacentRect, st.safeRect];
+    }
+    primary = active?.rect;
+    adjacent = null;
+    let coverage = 0;
+    for (const { rect } of chapters) {
+      if (rect === primary) continue;
+      const overlap = Math.min(offset + height, rect[3]) - Math.max(offset, rect[1]);
+      if (overlap > coverage) {
+        coverage = overlap;
+        adjacent = rect;
+      }
+    }
+    controls.select(active?.name ?? "hero");
+  }
+
+  function project(box, index) {
+    return clamp(index % 2 ? (box[index] - sampledOffset) / height : box[index], 0, 1);
+  }
+
+  function advance(dt, snap = false) {
+    const factor = snap ? 1 : 1 - Math.exp(-42 * dt);
+    for (let index = 0; index < 4; index++) {
+      const target = override ? override[index] : primary ? project(primary, index) : fallback[index];
+      st.safeRect[index] = lerp(st.safeRect[index], target, factor);
+      st.adjacentRect[index] = !override && adjacent ? project(adjacent, index) : 0;
+    }
+  }
+
+  function setSafeRect(left, top, right, bottom) {
+    const values = [left, top, right, bottom];
+    override = values.every(Number.isFinite) ? values.map(value => clamp(value, 0, 1)) : null;
+    if (st.reducedMotion) {
+      advance(0, true);
+      render();
+    }
+  }
+  function dispose() {
+    disposed = true;
+    observer?.disconnect();
+  }
+  return { measure, select, advance, setSafeRect, dispose };
+}
+
 function packFrameUniforms(out, st) {
   const tm = st.themeMix;
 
@@ -351,8 +532,8 @@ function packFrameUniforms(out, st) {
   out[6] = st.pointerY;
   out[7] = clamp(st.scrollVelocity, -4, 4);
 
-  // modeCtrl: (visualMode, heroFocus, quality [0=1x fast/mobile, 1=2x RGSS desktop], reducedMotion)
-  out[8] = st.visualMode;
+  // modeCtrl: (jetMix, heroFocus, quality [0=1x fast/mobile, 1=2x RGSS desktop], reducedMotion)
+  out[8] = st.jetMix;
   out[9] = st.heroFocus;
   out[10] = st.quality;
   out[11] = st.reducedMotion ? 1 : 0;
@@ -361,31 +542,39 @@ function packFrameUniforms(out, st) {
   out[12] = lerp(PALETTE.darkBg[0], PALETTE.lightBg[0], tm);
   out[13] = lerp(PALETTE.darkBg[1], PALETTE.lightBg[1], tm);
   out[14] = lerp(PALETTE.darkBg[2], PALETTE.lightBg[2], tm);
-  out[15] = 1.0;
+  // The shader reads palette RGB only. Use its padding for an 80 CSS px
+  // feather and a second visible column (metrics or neighboring chapter).
+  out[15] = 80 * st.dpr / st.height;
 
   // surfaceColor
   out[16] = lerp(PALETTE.darkSurface[0], PALETTE.lightSurface[0], tm);
   out[17] = lerp(PALETTE.darkSurface[1], PALETTE.lightSurface[1], tm);
   out[18] = lerp(PALETTE.darkSurface[2], PALETTE.lightSurface[2], tm);
-  out[19] = 1.0;
+  out[19] = st.adjacentRect[0];
 
   // terracottaColor
   out[20] = PALETTE.terracotta[0];
   out[21] = PALETTE.terracotta[1];
   out[22] = PALETTE.terracotta[2];
-  out[23] = 1.0;
+  out[23] = st.adjacentRect[1];
 
   // ochreColor
   out[24] = lerp(PALETTE.darkOchre[0], PALETTE.lightOchre[0], tm);
   out[25] = lerp(PALETTE.darkOchre[1], PALETTE.lightOchre[1], tm);
   out[26] = lerp(PALETTE.darkOchre[2], PALETTE.lightOchre[2], tm);
-  out[27] = 1.0;
+  out[27] = st.adjacentRect[2];
 
   // tealColor
   out[28] = PALETTE.teal[0];
   out[29] = PALETTE.teal[1];
   out[30] = PALETTE.teal[2];
-  out[31] = 1.0;
+  out[31] = st.adjacentRect[3];
+
+  out[32] = st.lensing;
+  out[33] = st.doppler;
+  out[34] = st.exposure;
+  out[35] = st.gridMix;
+  out.set(st.safeRect, 36);
 }
 
 /**
@@ -408,7 +597,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   const buildVersion = ctx.buildVersion ?? props.buildVersion ?? (win?.__SPUR_BUILD_V ? String(win.__SPUR_BUILD_V) : "");
 
   const initialTheme = readDocumentTheme(doc, props.theme);
-  const initialMode = parseModeValue(props.visualMode ?? props.mode, 0);
+  const initialMode = parseModeValue(props.mode ?? props.visualMode, -1);
 
   const motionQuery = win?.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
 
@@ -431,14 +620,16 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     pointerVelY: 0,
     targetPointerX: 0,
     targetPointerY: 0,
-    visualMode: initialMode,
-    targetVisualMode: initialMode,
-    modeVel: 0,
+    mode: initialMode,
+    safeRect: [0, 0, 0, 0],
+    adjacentRect: [0, 0, 0, 0],
     heroFocus: clamp(Number(props.heroFocus ?? 0) || 0, 0, 1),
     quality: 0,
     reducedMotion: Boolean(motionQuery?.matches),
   };
 
+  const controls = createSceneControls(st, el, win, renderFrameNow);
+  const layout = createChapterLayout({ doc, win, st, controls, render: renderFrameNow });
   const uniforms = new Float32Array(UNIFORM_FLOATS);
   let canvas = null;
   let renderer = null;
@@ -528,16 +719,18 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
   function readScrollProgress() {
     if (!win || !doc) return 0;
-    const scrollY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
-    return clamp(scrollY / cachedMaxScroll, 0, 1);
+    st.scrollY = Number(win.scrollY ?? win.pageYOffset ?? doc.documentElement?.scrollTop ?? 0) || 0;
+    return clamp(st.scrollY / cachedMaxScroll, 0, 1);
   }
 
   syncScrollMetrics(true);
   st.targetScroll = readScrollProgress();
   st.scrollProgress = st.targetScroll;
+  layout.measure(cachedViewW, cachedViewH, cachedMaxScroll);
 
   function renderFrameNow() {
     if (disposed || !renderer || !canvas) return;
+    if (st.reducedMotion) layout.advance(0, true);
     packFrameUniforms(uniforms, st);
     renderer.render(st.width, st.height);
     renderedFrames += 1;
@@ -592,6 +785,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   const onScroll = () => {
     if (!st.reducedMotion) return;
     st.targetScroll = readScrollProgress();
+    layout.select(st.scrollY);
     st.scrollProgress = st.targetScroll;
     st.scrollVelocity = 0;
     renderFrameNow();
@@ -610,14 +804,11 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   };
 
   const onResize = () => {
+    if (disposed) return;
     syncCanvasSize();
     syncScrollMetrics();
-    if (st.reducedMotion) {
-      st.targetScroll = readScrollProgress();
-      st.scrollProgress = st.targetScroll;
-      st.scrollVelocity = 0;
-      renderFrameNow();
-    }
+    layout.measure(cachedViewW, cachedViewH, cachedMaxScroll);
+    if (st.reducedMotion) onScroll();
   };
 
   const onVisibilityChange = () => {
@@ -634,9 +825,9 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       st.loadReveal = 1;
       st.themeMix = st.targetThemeMix;
       st.themeVel = 0;
-      st.visualMode = st.targetVisualMode;
-      st.modeVel = 0;
+      controls.advance(0, true);
       st.targetScroll = readScrollProgress();
+      layout.select(st.scrollY);
       st.scrollProgress = st.targetScroll;
       st.scrollVelocity = 0;
       st.pointerX = st.targetPointerX;
@@ -653,25 +844,9 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
   let resizeObserver = null;
   if (typeof globalThis.ResizeObserver === "function" && el) {
-    resizeObserver = new globalThis.ResizeObserver(() => {
-      syncCanvasSize();
-      if (st.reducedMotion) renderFrameNow();
-    });
+    resizeObserver = new globalThis.ResizeObserver(onResize);
     resizeObserver.observe(el);
-  }
-
-  let bodyResizeObserver = null;
-  if (typeof globalThis.ResizeObserver === "function" && doc?.body) {
-    bodyResizeObserver = new globalThis.ResizeObserver(() => {
-      syncScrollMetrics();
-      if (st.reducedMotion) {
-        st.targetScroll = readScrollProgress();
-        st.scrollProgress = st.targetScroll;
-        st.scrollVelocity = 0;
-        renderFrameNow();
-      }
-    });
-    bodyResizeObserver.observe(doc.body);
+    if (doc?.body) resizeObserver.observe(doc.body);
   }
 
   let themeObserver = null;
@@ -709,6 +884,9 @@ export async function mountSpurGfxStage(el, ctx = {}) {
 
     // Sample scroll directly inside rAF so input is frame-aligned with zero event-timing jitter.
     st.targetScroll = readScrollProgress();
+
+    // Cover fast jumps over the observer band and short final chapters.
+    layout.select(st.scrollY);
 
     // Silky critically-damped spring physics for smooth orbital camera and mode transitions.
     [st.scrollProgress, st.scrollVelocity] = stepCriticallyDampedSpring(
@@ -750,17 +928,8 @@ export async function mountSpurGfxStage(el, ctx = {}) {
       st.themeVel = 0;
     }
 
-    [st.visualMode, st.modeVel] = stepCriticallyDampedSpring(
-      st.visualMode,
-      st.modeVel,
-      st.targetVisualMode,
-      9.0,
-      dt,
-    );
-    if (Math.abs(st.visualMode - st.targetVisualMode) < 0.0005 && Math.abs(st.modeVel) < 0.001) {
-      st.visualMode = st.targetVisualMode;
-      st.modeVel = 0;
-    }
+    controls.advance(dt);
+    layout.advance(dt);
 
     try {
       renderFrameNow();
@@ -775,15 +944,14 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     const next = readStageProps(nextNode, el);
     props = { ...props, ...next };
     if (next.visualMode !== undefined || next.mode !== undefined) {
-      st.targetVisualMode = parseModeValue(next.visualMode ?? next.mode, st.targetVisualMode);
+      controls.select(st.chapter, parseModeValue(next.mode ?? next.visualMode, st.mode));
     }
     if (next.heroFocus !== undefined) st.heroFocus = clamp(Number(next.heroFocus) || 0, 0, 1);
     if (next.quality !== undefined) st.quality = computeAdaptiveQuality();
     const nextTheme = readDocumentTheme(doc, props.theme);
     st.targetThemeMix = nextTheme === "light" ? 1 : 0;
     if (st.reducedMotion) {
-      st.visualMode = st.targetVisualMode;
-      st.modeVel = 0;
+      controls.advance(0, true);
       st.themeMix = st.targetThemeMix;
       st.themeVel = 0;
       renderFrameNow();
@@ -795,7 +963,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     disposed = true;
     if (rafId) { cancelRafFn(rafId); rafId = 0; }
     resizeObserver?.disconnect?.();
-    bodyResizeObserver?.disconnect?.();
+    layout.dispose();
     themeObserver?.disconnect?.();
     win?.removeEventListener?.("scroll", onScroll);
     win?.removeEventListener?.("pointermove", onPointerMove);
@@ -832,7 +1000,7 @@ export async function mountSpurGfxStage(el, ctx = {}) {
   const detail = {
     backend: renderer.backend,
     canvas,
-    visualMode: st.targetVisualMode,
+    visualMode: st.visualMode,
     theme: st.targetThemeMix >= 0.5 ? "light" : "dark",
     quality: st.quality,
   };
@@ -852,6 +1020,10 @@ export async function mountSpurGfxStage(el, ctx = {}) {
     uniforms,
     state: st,
     renderOnce: renderFrameNow,
+    setLiveUniforms: controls.setLiveUniforms,
+    resetLiveUniforms: controls.resetLiveUniforms,
+    getLiveUniforms: controls.getLiveUniforms,
+    setSafeRect: layout.setSafeRect,
     update(nextNode) {
       if (!disposed) applyNextProps(nextNode);
     },
