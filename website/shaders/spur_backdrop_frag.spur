@@ -11,7 +11,38 @@ namespace spur.backdrop
     ochreColor: Vec4f
     tealColor: Vec4f
     liveControls: Vec4f
-    safeRect: Vec4f
+    cameraChoreo: Vec4f
+  end
+
+  private record SkyPalette
+    bg: Vec3f
+    surf: Vec3f
+    teal: Vec3f
+  end
+
+  private record PlasmaRay
+    geo: Vec4f
+    frame: Vec4f
+    lens: Vec4f
+  end
+
+  private record Palette
+    clay: Vec3f
+    teal: Vec3f
+    gold: Vec3f
+  end
+
+  private record PlasmaInput
+    heat: Float32
+    jet: Float32
+    grid: Float32
+    flare: Float32
+  end
+
+  private record EclipseInput
+    ray: Vec4f
+    emit: Vec4f
+    modes: Vec4f
   end
 
   private function sat(x: Float32) returns Float32
@@ -68,6 +99,17 @@ namespace spur.backdrop
     return 1.0 / (1.0 + x * x)
   end
 
+  -- Resolution-independent smoothstep + Lorentzian ring kernel to prevent aliasing.
+  private function aaRing(d: Float32, width: Float32, pxW: Float32) returns Float32
+  do
+    let eff = f32Max(width, pxW * 1.25)
+    let u = f32Abs(d) / eff
+    let core = 1.0 - ease(0.25, 1.35, u)
+    let wing = 1.0 / (1.0 + u * u * 1.75)
+    let energy = sat((width + pxW * 0.35) / (eff + pxW * 0.35))
+    return (0.58 * core + 0.42 * wing) * energy
+  end
+
   private function stars(x: Float32, y: Float32, size: Float32) returns Float32
   do
     let i = f32Floor(x)
@@ -86,8 +128,12 @@ namespace spur.backdrop
 
   -- Orbital rotation with bounded shear in the plane of the disk. All harmonics are
   -- periodic in azimuth, including at the back seam of the orbit.
-  private function plasma(r: Float32, a: Float32, t: Float32, foot: Float32, grid: Float32) returns Float32
+  private function plasma(coord: Vec4f, grid: Float32) returns Float32
   do
+    let r = vec4fGet(coord, 0)
+    let a = vec4fGet(coord, 1)
+    let t = vec4fGet(coord, 2)
+    let foot = vec4fGet(coord, 3)
     let h = f32Sqrt(r)
     let coarse = bell(42.0 * foot)
     let mid = bell(108.0 * foot)
@@ -108,71 +154,55 @@ namespace spur.backdrop
     return streaks * (1.0 - grid * 0.91) + grid * net * 1.65
   end
 
-  private function firmament(
-    dx: Float32,
-    dy: Float32,
-    b: Float32,
-    s: Float32,
-    px: Float32,
-    t: Float32,
-    y: Float32,
-    bg: Vec3f,
-    surf: Vec3f,
-    teal: Vec3f,
-    day: Float32
-  ) returns Vec3f
+  private function firmament(geom: Vec4f, ctrl: Vec4f, pal: SkyPalette) returns Vec3f
   do
-    -- Lens the sky independently of the plasma and the near camera dust.
+    -- Lens the sky independently of the plasma and attenuate night dust in Light Mode.
+    let dx = vec4fGet(geom, 0)
+    let dy = vec4fGet(geom, 1)
+    let b = vec4fGet(geom, 2)
+    let y = vec4fGet(geom, 3)
+    let s = vec4fGet(ctrl, 0)
+    let px = vec4fGet(ctrl, 1)
+    let t = vec4fGet(ctrl, 2)
+    let day = vec4fGet(ctrl, 3)
+    let night = 1.0 - day
     let warp = 1.0 - 0.79 / (0.18 + b * b)
     let ax = dx * warp + s * 1.5 + px * 0.06
     let ay = dy * warp + t * 0.007
     let cloud = noise(ax * 1.3, ay * 1.3) * 0.54 + noise(ax * 4.1, ay * 4.1) * 0.29 + noise(ax * 11.0, ay * 11.0) * 0.17
-    let mist = bell((y - 0.9 * cloud) * 0.61) * ease(0.21, 0.91, cloud)
-    let pin = stars(ax * 12.0, ay * 12.0, 18.0) * 0.6 + stars(ax * 4.7, ay * 4.7, 25.0)
-    let sea = blend(bg, surf, 0.28 * cloud)
-    let sky = blend(sea, teal, sat(0.54 * mist + 0.71 * pin))
-    let dust = vec3fAdd(sky, scale(vec3fNew(0.97, 0.89, 0.78), pin * 0.66 * (1.0 - day)))
-    return dust
+    let mist = bell((y - 0.9 * cloud) * 0.61) * ease(0.21, 0.91, cloud) * night
+    var pin: Float32 = 0.0
+    if night > 0.001
+      pin = (stars(ax * 12.0, ay * 12.0, 18.0) * 0.6 + stars(ax * 4.7, ay * 4.7, 25.0)) * night
+    end
+    let sea = blend(pal.bg, pal.surf, 0.28 * cloud * (1.0 - 0.6 * day))
+    let sky = blend(sea, pal.teal, sat(0.54 * mist + 0.71 * pin))
+    return vec3fAdd(sky, scale(vec3fNew(0.97, 0.89, 0.78), pin * 0.66))
   end
 
-  private function filterPlasma(
-    b: Float32,
-    r: Float32,
-    cosPsi: Float32,
-    sinPsi: Float32,
-    nx: Float32,
-    co: Float32,
-    norm: Float32,
-    lens: Float32,
-    lensStrength: Float32,
-    zoom: Float32,
-    fine: Float32,
-    az: Float32,
-    t: Float32,
-    grid: Float32
-  ) returns Float32
+  private function filterPlasma(ray: PlasmaRay, anim: Vec4f) returns Float32
   do
     -- Project a pixel footprint onto sqrt(radius) to band-limit the
     -- receding filaments near grazing incidence and on smaller viewports.
+    let b = vec4fGet(ray.geo, 0)
+    let r = vec4fGet(ray.geo, 1)
+    let cosPsi = vec4fGet(ray.geo, 2)
+    let sinPsi = vec4fGet(ray.geo, 3)
+    let nx = vec4fGet(ray.frame, 0)
+    let co = vec4fGet(ray.frame, 1)
+    let norm = vec4fGet(ray.frame, 2)
+    let lens = vec4fGet(ray.frame, 3)
+    let lensStrength = vec4fGet(ray.lens, 0)
+    let zoom = vec4fGet(ray.lens, 1)
+    let fine = vec4fGet(ray.lens, 2)
+    let az = vec4fGet(anim, 0)
+    let t = vec4fGet(anim, 1)
+    let grid = vec4fGet(anim, 2)
     let radial = 2.0 * b
     let polar = (2.0 * r * cosPsi + 2.0 * lensStrength * (1.0 - cosPsi)) * r * sinPsi * sinPsi * nx * co / (norm * b)
     let grad = f32Sqrt(radial * radial + polar * polar) / (lens + 2.0 * r * sinPsi * sinPsi)
     let foot = grad / (zoom * (775.0 + 205.0 * fine) * f32Sqrt(r + 0.001))
-    let bands = plasma(r, az, t, foot, grid)
-    return bands
-  end
-
-  private record Palette
-    clay: Vec3f
-    teal: Vec3f
-    gold: Vec3f
-  end
-
-  private record PlasmaInput
-    heat: Float32
-    jet: Float32
-    grid: Float32
-    flare: Float32
+    return plasma(vec4fNew(r, az, t, foot), grid)
   end
 
   private function spectrum(pal: Palette, sample: PlasmaInput) returns Vec3f
@@ -182,8 +212,7 @@ namespace spur.backdrop
     let fuel = blend(copper, blue, sample.jet + sample.grid * 0.78)
     let light = blend(vec3fMul(pal.gold, vec3fNew(1.2, 0.65, 0.42)), vec3fNew(0.46, 0.91, 1.0), sample.jet + sample.grid * 0.6)
     let fire = vec3fAdd(scale(fuel, sample.heat), scale(light, 0.24 * sample.heat * sample.heat + 0.73 * sample.flare))
-    let mapped = vec3fNew(aces(vec3fGet(fire, 0)), aces(vec3fGet(fire, 1)), aces(vec3fGet(fire, 2)))
-    return mapped
+    return vec3fNew(aces(vec3fGet(fire, 0)), aces(vec3fGet(fire, 1)), aces(vec3fGet(fire, 2)))
   end
 
   gpu fragment function backdropFragment(frame: Uniform<FrameUniform>, uv: Vec2f) returns Vec4f
@@ -211,16 +240,21 @@ namespace spur.backdrop
     let clay = rgb(u.terracottaColor)
     let gold = rgb(u.ochreColor)
 
-    -- Bank, skim the approaching edge, climb over the pole, pull back.
-    let bank = ease(0.0, 0.34, s)
-    let dive = ease(0.27, 0.61, s)
-    let exitFlight = ease(0.60, 0.94, s)
-    let hero = 1.0 - ease(0.01, 0.3, s)
+    -- Camera choreography synchronized to measured DOM section transition bands.
+    let bank = sat(vec4fGet(u.cameraChoreo, 0))
+    let dive = sat(vec4fGet(u.cameraChoreo, 1))
+    let exitFlight = sat(vec4fGet(u.cameraChoreo, 2))
+    let hero = sat(vec4fGet(u.cameraChoreo, 3))
     let aimX = wide * (0.469 - 0.62 * bank + 0.068 * dive + 0.27 * exitFlight)
     let aimY = (wide - 1.0) * 0.53 * hero + 0.04 - 0.19 * bank + 0.52 * dive - 0.45 * exitFlight
     let zoom = (0.365 + 0.12 * bank + 0.35 * dive - 0.50 * exitFlight + 0.012 * f32Sin(0.39 * t)) * (0.35 + 0.65 * wide + (1.0 - wide) * aspect * 0.72)
     let tilt = 0.414 - 0.81 * bank + 1.03 * dive - 0.51 * exitFlight + 0.15 * px + 0.033 * velocity + 0.042 * f32Sin(t * 0.32) - jet * 0.24 + grid * 0.31
     let inc = f32Max(0.069, 0.154 + 0.22 * bank + 0.082 * dive - 0.35 * exitFlight + 0.085 * py + 0.036 * f32Sin(t * 0.47) + grid * 0.21 - jet * 0.034)
+    var viewH = vec4fGet(u.bgColor, 3)
+    if viewH <= 64.0
+      viewH = 775.0 + 205.0 * fine
+    end
+    let pxStep = 2.0 / (zoom * viewH)
     let dx = (sx - aimX) * aspect / zoom - px * 0.24
     let dy = (sy - aimY) / zoom - py * 0.17
     let x = dx * f32Cos(tilt) + dy * f32Sin(tilt)
@@ -229,7 +263,8 @@ namespace spur.backdrop
     let nx = x / b
     let ny = y / b
     let edge = b - 1.0
-    let openSky = ease(-0.005, 0.011, edge)
+    let skyAA = f32Max(0.008, pxStep * 0.9)
+    let openSky = ease(-skyAA * 0.6, skyAA * 1.4, edge)
 
     -- Approximate curved ray / equatorial plane intersection.
     -- b^2 = r^2 sin^2(psi) + Rs r (1 - cos(psi))^2
@@ -246,7 +281,8 @@ namespace spur.backdrop
     let outer = 1.0 - ease(3.7, 9.8, r)
     let z = f32Max(0.0, r - 1.26)
     let disk = inner * outer * bell(1.1 * z)
-    let bands = filterPlasma(b, r, cosPsi, sinPsi, nx, co, norm, lens, lensStrength, zoom, fine, az, t, grid)
+    let pRay = PlasmaRay(vec4fNew(b, r, cosPsi, sinPsi), vec4fNew(nx, co, norm, lens), vec4fNew(lensStrength, zoom, fine, 0.0))
+    let bands = filterPlasma(pRay, vec4fNew(az, t, grid, 0.0))
     let hot = disk * (0.115 + bands * 1.14) * beam * beam
     let bottom = ease(0.1, -0.6, ny)
     let secondary = (1.0 - ease(0.02, 0.21, edge)) * ease(0.008, 0.052, edge) * bottom
@@ -258,7 +294,7 @@ namespace spur.backdrop
     let flare = (approaching * bell((x + 1.23) * 3.1) + (1.0 - approaching) * bell((x - 1.23) * 3.1)) * bell((y + 0.07) * 8.0) * glowMask * exposure
     let atten = 1.0 - 0.88 * sat(hot * 1.6)
     let heat = (hot + (rim + echoes * beam) * atten + halo * beam) * exposure + flare * 0.91
-    let dust = firmament(dx, dy, b, s, px, t, y, bg, rgb(u.surfaceColor), teal, day)
+    let dust = firmament(vec4fNew(dx, dy, b, y), vec4fNew(s, px, t, day), SkyPalette(bg, rgb(u.surfaceColor), teal))
     var color = bg
     if day < 1.0
       let mapped = spectrum(Palette(clay, teal, gold), PlasmaInput(heat, jet, grid, flare))
@@ -266,48 +302,69 @@ namespace spur.backdrop
       color = vec3fAdd(scale(base, 1.0 - sat(heat * 2.3)), mapped)
     end
     if day > 0.0
-      let paper = eclipse(vec4fNew(x, y, b, beam), vec4fNew(heat, flare, openSky, jet + grid), blend(bg, dust, 0.32))
+      let eIn = EclipseInput(vec4fNew(x, y, b, beam), vec4fNew(heat, flare, openSky, pxStep), vec4fNew(jet, grid, 0.0, 0.0))
+      let paper = eclipse(eIn, blend(bg, dust, 0.32))
       color = blend(color, paper, day)
     end
     let outflow = f32Abs(y) - 1.0
     let jetWidth = 0.035 + f32Abs(outflow) * 0.13
     let jets = jet * ease(-0.1, 0.3, outflow) * bell((x + 0.085 * f32Sin(y * 5.0 - t)) / jetWidth) * bell(outflow * 0.64)
     let knot = 0.85 + 0.15 * f32Sin(16.0 * outflow - 4.2 * t + 0.43 * f32Sin(outflow * 31.0))
-    color = blend(color, blend(vec3fNew(0.78, 0.95, 1.0), teal, day), sat(jets * knot * exposure))
+    let jetFlux = sat(jets * knot * exposure)
+    let dayJet = blend(vec3fNew(0.08, 0.40, 0.76), vec3fNew(0.24, 0.84, 0.98), sat(jetFlux * 1.45))
+    let nightJet = vec3fNew(0.78, 0.95, 1.0)
+    color = blend(color, blend(nightJet, dayJet, day), sat(jetFlux * (1.0 + 0.25 * day)))
     let grain = (hash(sx * 713.0, sy * 419.0) - hash(sy * 613.0, sx * 301.0)) * 0.011
     let final = vec3fAdd(blend(bg, color, sat(vec4fGet(u.timeViewport, 2))), vec3fSplat(grain))
     return vec4fNew(sat(vec3fGet(final, 0)), sat(vec3fGet(final, 1)), sat(vec3fGet(final, 2)), 1.0)
   end
 
-  -- A translucent pearl in warm reflected light. The rim, caustic and
-  -- engraved orbits are resolved separately from the glowing disk.
-  private function eclipse(ray: Vec4f, emission: Vec4f, sky: Vec3f) returns Vec3f
+  -- Translucent pearl in warm reflected light with distinct Light Mode materials:
+  -- Accretion (terracotta/amber), Polar jet (cobalt/cyan), Geodesic (gold/bronze).
+  private function eclipse(inp: EclipseInput, sky: Vec3f) returns Vec3f
   do
-    let lateral = vec4fGet(ray, 0)
-    let altitude = vec4fGet(ray, 1)
-    let radius = vec4fGet(ray, 2)
-    let beam = vec4fGet(ray, 3)
-    let heat = vec4fGet(emission, 0)
-    let flare = vec4fGet(emission, 1)
-    let outside = vec4fGet(emission, 2)
-    let cool = vec4fGet(emission, 3)
+    let lateral = vec4fGet(inp.ray, 0)
+    let altitude = vec4fGet(inp.ray, 1)
+    let radius = vec4fGet(inp.ray, 2)
+    let beam = vec4fGet(inp.ray, 3)
+    let heat = vec4fGet(inp.emit, 0)
+    let flare = vec4fGet(inp.emit, 1)
+    let outside = vec4fGet(inp.emit, 2)
+    let pxStep = vec4fGet(inp.emit, 3)
+    let jet = vec4fGet(inp.modes, 0)
+    let grid = vec4fGet(inp.modes, 1)
     let edge = radius - 1.0
     let pearl = vec3fNew(1.0, 0.983, 0.933)
-    let slate = vec3fNew(0.52, 0.57, 0.62)
-    let clay = blend(vec3fNew(0.81, 0.29, 0.095), vec3fNew(0.14, 0.43, 0.54), cool)
-    let honey = vec3fNew(1.0, 0.737, 0.315)
+    let slate = blend(vec3fNew(0.52, 0.57, 0.62), vec3fNew(0.46, 0.55, 0.66), jet)
+    let accClay = vec3fNew(0.81, 0.29, 0.095)
+    let jetCobalt = vec3fNew(0.08, 0.37, 0.67)
+    let geoBronze = vec3fNew(0.52, 0.33, 0.10)
+    let primary = blend(blend(accClay, jetCobalt, jet), geoBronze, grid)
+    let accHoney = vec3fNew(1.0, 0.737, 0.315)
+    let jetCyan = vec3fNew(0.20, 0.76, 0.93)
+    let geoGold = vec3fNew(0.85, 0.63, 0.22)
+    let accent = blend(blend(accHoney, jetCyan, jet), geoGold, grid)
     let incidence = sat(0.52 + 0.38 * altitude + 0.36 * lateral)
     let frost = blend(pearl, slate, sat(0.72 * incidence + 0.23 * radius * radius))
     let caustic = bell((edge + 0.12 + 0.09 * lateral) * 11.0) * (1.0 - incidence)
     let core = blend(frost, pearl, sat(caustic * 0.64 + bell(edge * 13.0) * 0.83))
     let orbit = f32Sqrt(lateral * lateral + altitude * altitude * 5.5)
-    let arcs = bell(190.0 * (orbit - 2.62)) + bell(153.0 * (orbit - 2.74)) + bell(120.0 * (radius - 1.69))
-    let wash = blend(sky, honey, sat(0.28 * bell(edge * 3.4) + 0.22 * arcs))
-    let pigment = blend(clay, honey, ease(0.55, 3.1, heat))
-    let filaments = blend(pigment, pearl, ease(2.1, 6.2, heat))
-    let disk = blend(wash, filaments, sat(heat * 1.48 / (0.71 + heat) + 0.23 * arcs))
-    let corona = blend(clay, honey, sat(0.19 * beam + 0.44 * caustic))
-    let ring = blend(blend(core, disk, outside), corona, sat(1.42 * bell(94.0 * edge) + 0.42 * bell(22.0 * edge)))
-    return blend(ring, pearl, sat(0.89 * bell(242.0 * (edge - 0.015)) + 0.63 * flare))
+    let orbitGrad = f32Sqrt(lateral * lateral + altitude * altitude * 30.25) / f32Max(orbit, 0.001)
+    let orbitPx = pxStep * orbitGrad
+    let baseArcs = aaRing(orbit - 2.62, 0.0055, orbitPx) + aaRing(orbit - 2.74, 0.0068, orbitPx) + aaRing(radius - 1.69, 0.0085, pxStep)
+    let geoArcs = grid * (aaRing(orbit - 2.18, 0.0058, orbitPx) + aaRing(radius - 2.28, 0.0075, pxStep))
+    let arcs = baseArcs + 0.9 * geoArcs
+    let wash = blend(sky, blend(accent, geoGold, grid), sat(0.28 * bell(edge * 3.4) + 0.20 * baseArcs))
+    let pigment = blend(primary, accent, ease(0.55, 3.1, heat) * (1.0 - 0.38 * grid))
+    let filaments = blend(pigment, pearl, ease(2.1, 6.2, heat) * (1.0 - 0.72 * grid))
+    let diskBase = blend(wash, filaments, sat(heat * (1.48 + 0.25 * grid) / (0.71 + heat)))
+    let arcInk = blend(blend(accent, jetCobalt, jet * 0.55), geoBronze, grid * 0.82)
+    let disk = blend(diskBase, arcInk, sat(arcs * (0.24 + 0.52 * grid)))
+    let corona = blend(primary, accent, sat(0.19 * beam + 0.44 * caustic + 0.18 * grid))
+    let rimTight = aaRing(edge, 0.011, pxStep)
+    let ring = blend(blend(core, disk, outside), corona, sat(1.38 * rimTight + 0.42 * bell(22.0 * edge)))
+    let glint = aaRing(edge - 0.015, 0.0044, pxStep)
+    let glintColor = blend(pearl, vec3fNew(0.86, 0.97, 1.0), jet)
+    return blend(ring, glintColor, sat(0.89 * glint + 0.63 * flare))
   end
 end

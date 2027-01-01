@@ -86,6 +86,33 @@ let detectedBackendLabel = "";
 let latestChapterDetail = null;
 let activeUniformToken = "";
 
+const UNIFORM_MATCH_META = Object.freeze({
+  lensStrength: Object.freeze({ idx: 0, swizzle: "x" }),
+  doppler: Object.freeze({ idx: 1, swizzle: "y" }),
+  exposure: Object.freeze({ idx: 2, swizzle: "z" }),
+});
+
+const TABLIST_SPECS = Object.freeze([
+  Object.freeze({
+    prefix: "btn-proof-",
+    label: "Formal verification proof scenarios",
+    panelSpurId: "proof-panel",
+  }),
+  Object.freeze({
+    prefix: "btn-shader-",
+    label: "GPU shader compilation targets",
+    panelSpurId: "gpu-code-panel",
+  }),
+  Object.freeze({
+    prefix: "btn-install-",
+    label: "Installation platforms",
+    panelSpurId: "install-cmd-panel",
+  }),
+]);
+
+let observedDrawerEl = null;
+let drawerObserver = null;
+
 function applyBackendBadge(appRoot) {
   const key = (detectedBackendLabel || document.documentElement.dataset.spurGfxBackend || "").toLowerCase();
   const label = BACKEND_DISPLAY[key] || (key ? key.toUpperCase() : "");
@@ -96,7 +123,21 @@ function applyBackendBadge(appRoot) {
   }
 }
 
+function ensureLiveRegionAttributes(appRoot) {
+  if (!appRoot) return;
+  const primaryStatus = appRoot.querySelector('[data-spur-id="gpu-scene-status"], #gpu-scene-status');
+  if (primaryStatus) {
+    if (primaryStatus.getAttribute("aria-live") !== "polite") {
+      primaryStatus.setAttribute("aria-live", "polite");
+    }
+    if (primaryStatus.getAttribute("aria-atomic") !== "true") {
+      primaryStatus.setAttribute("aria-atomic", "true");
+    }
+  }
+}
+
 function applyChapterStatusBadge(appRoot) {
+  ensureLiveRegionAttributes(appRoot);
   if (!latestChapterDetail || !appRoot) return;
   const scene = String(latestChapterDetail.activeScene || "Accretion");
   const prefix = latestChapterDetail.autoMode ? "Auto" : "Locked";
@@ -105,6 +146,193 @@ function applyChapterStatusBadge(appRoot) {
   for (const el of nodes) {
     if (el.textContent !== text) el.textContent = text;
   }
+}
+
+function syncMenuExpanded(appRoot) {
+  const scope = appRoot || document;
+  const drawer = scope.querySelector('#nav-drawer, [data-spur-id="nav-drawer"]') || document.getElementById("nav-drawer");
+  const menuBtn = scope.querySelector('[data-spur-id="btn-menu"], #menuBtn');
+  if (menuBtn) {
+    const isOpen = Boolean(drawer && (drawer.open || drawer.hasAttribute("open")));
+    const expanded = isOpen ? "true" : "false";
+    if (menuBtn.getAttribute("aria-expanded") !== expanded) {
+      menuBtn.setAttribute("aria-expanded", expanded);
+    }
+    const drawerId = drawer?.id || "nav-drawer";
+    if (menuBtn.getAttribute("aria-controls") !== drawerId) {
+      menuBtn.setAttribute("aria-controls", drawerId);
+    }
+  }
+  if (drawer && drawer !== observedDrawerEl) {
+    if (drawerObserver) {
+      drawerObserver.disconnect();
+      drawerObserver = null;
+    }
+    observedDrawerEl = drawer;
+    if (typeof MutationObserver === "function") {
+      drawerObserver = new MutationObserver(() => syncMenuExpanded(appRoot));
+      drawerObserver.observe(drawer, { attributes: true, attributeFilter: ["open"] });
+    }
+    drawer.addEventListener("close", () => syncMenuExpanded(appRoot));
+    drawer.addEventListener("cancel", () => syncMenuExpanded(appRoot));
+  }
+}
+
+function syncAriaTablists(appRoot) {
+  if (!appRoot) return;
+  const tablists = appRoot.querySelectorAll('[role="tablist"]');
+  for (const tablist of tablists) {
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    if (tabs.length === 0) continue;
+
+    const firstId = tabs[0].getAttribute("data-spur-id") || tabs[0].id || "";
+    const spec = TABLIST_SPECS.find((s) => firstId.startsWith(s.prefix)) || null;
+    if (!tablist.getAttribute("aria-label")) {
+      tablist.setAttribute("aria-label", spec ? spec.label : "Options");
+    }
+
+    let selectedTab = tabs.find((t) => t.getAttribute("aria-selected") === "true") || tabs[0];
+    const panelEl = spec ? appRoot.querySelector(`[data-spur-id="${spec.panelSpurId}"]`) : null;
+    const panelId = spec ? spec.panelSpurId : "";
+
+    if (panelEl && panelId) {
+      if (panelEl.id !== panelId) panelEl.id = panelId;
+      if (panelEl.getAttribute("role") !== "tabpanel") panelEl.setAttribute("role", "tabpanel");
+      const activeTabId = selectedTab.id || selectedTab.getAttribute("data-spur-id") || "";
+      if (activeTabId) {
+        if (!selectedTab.id) selectedTab.id = activeTabId;
+        if (panelEl.getAttribute("aria-labelledby") !== activeTabId) {
+          panelEl.setAttribute("aria-labelledby", activeTabId);
+        }
+      }
+    }
+
+    for (const tab of tabs) {
+      const isSelected = tab === selectedTab;
+      const desiredTabIndex = isSelected ? "0" : "-1";
+      if (tab.getAttribute("tabindex") !== desiredTabIndex) {
+        tab.setAttribute("tabindex", desiredTabIndex);
+      }
+      if (panelId && tab.getAttribute("aria-controls") !== panelId) {
+        tab.setAttribute("aria-controls", panelId);
+      }
+    }
+  }
+}
+
+function syncAccessibilityAttributes(appRoot) {
+  ensureLiveRegionAttributes(appRoot);
+  syncAriaTablists(appRoot);
+  syncMenuExpanded(appRoot);
+}
+
+function isCommentLine(line) {
+  const trimmed = line.trimStart();
+  return trimmed.startsWith("--") || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*");
+}
+
+function findFragmentEntryStart(lines) {
+  let mainIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (isCommentLine(line)) continue;
+    if (
+      /^\s*gpu\s+fragment\s+function\b/.test(line) ||
+      /^\s*@fragment\b/.test(line) ||
+      /\b(?:fn|vec4)\s+[A-Za-z0-9_]*backdropFragment\s*\(/.test(line)
+    ) {
+      return i;
+    }
+    if (mainIdx < 0 && /^\s*void\s+main\s*\(\s*\)/.test(line)) {
+      mainIdx = i;
+    }
+  }
+  return mainIdx;
+}
+
+function buildFilterPlasmaLineMask(lines) {
+  const excluded = new Uint8Array(lines.length);
+  let inHelper = false;
+  let braceDepth = 0;
+  let spurMode = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!inHelper) {
+      if (/\b(?:private\s+function|fn|float)\s+[A-Za-z0-9_]*filterPlasma\b/.test(line)) {
+        inHelper = true;
+        spurMode = /\bfunction\b/.test(line) && !line.includes("{");
+        braceDepth = (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+        excluded[i] = 1;
+        continue;
+      }
+      if (/\bfilterPlasma\b/.test(line)) {
+        excluded[i] = 1;
+      }
+      continue;
+    }
+    excluded[i] = 1;
+    if (spurMode) {
+      if (/^\s*end\s*$/.test(line)) {
+        inHelper = false;
+      }
+    } else {
+      braceDepth += (line.match(/\{/g) || []).length - (line.match(/\}/g) || []).length;
+      if (braceDepth <= 0 && line.includes("}")) {
+        inHelper = false;
+      }
+    }
+  }
+  return excluded;
+}
+
+function findUniformMatch(lines, token) {
+  const meta = UNIFORM_MATCH_META[token] || null;
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp(`\\b${escaped}(?:_spur\\d+)?\\b`);
+  const bindRe = new RegExp(`^\\s*(?:let|var|const|float|f32)\\s+${escaped}(?:_spur\\d+)?\\b[^=]*=`);
+  const liveCtrlRe = meta
+    ? new RegExp(`liveControls\\s*(?:\\.${meta.swizzle}\\b|\\[\\s*${meta.idx}[iu]?\\s*\\]|,\\s*${meta.idx}\\s*\\))`)
+    : null;
+
+  const entryStart = findFragmentEntryStart(lines);
+  const searchStart = entryStart >= 0 ? entryStart : 0;
+  const excluded = buildFilterPlasmaLineMask(lines);
+
+  const scan = (from, to, predicate) => {
+    for (let i = from; i < to; i += 1) {
+      if (excluded[i]) continue;
+      const line = lines[i];
+      if (isCommentLine(line)) continue;
+      if (predicate(line)) return i;
+    }
+    return -1;
+  };
+
+  // Pass 1: Direct local binding or liveControls component unpack inside the fragment entry.
+  let idx = scan(searchStart, lines.length, (line) => bindRe.test(line) || (liveCtrlRe ? liveCtrlRe.test(line) : false));
+  // Pass 2: Calculation/assignment line using the uniform variable inside the fragment entry.
+  if (idx < 0) {
+    idx = scan(searchStart, lines.length, (line) => tokenRe.test(line) && line.includes("="));
+  }
+  // Pass 3: Any non-comment usage of the uniform variable inside the fragment entry.
+  if (idx < 0) {
+    idx = scan(searchStart, lines.length, (line) => tokenRe.test(line));
+  }
+  // Pass 4: Fallback before fragment entry (excluding filterPlasma and comments).
+  if (idx < 0 && searchStart > 0) {
+    idx = scan(0, searchStart, (line) => (liveCtrlRe ? liveCtrlRe.test(line) : false) || tokenRe.test(line));
+  }
+  if (idx < 0) return null;
+
+  const matchedLine = lines[idx];
+  const tokenHit = tokenRe.exec(matchedLine);
+  const ctrlHit = !tokenHit && liveCtrlRe ? liveCtrlRe.exec(matchedLine) : null;
+  const hit = tokenHit || ctrlHit;
+  return {
+    lineIdx: idx,
+    col: hit ? hit.index : 0,
+    length: hit ? hit[0].length : Math.max(1, token.length),
+  };
 }
 
 function highlightUniformLine(token) {
@@ -122,35 +350,14 @@ function highlightUniformLine(token) {
 
   const fullText = codeEl.textContent || "";
   const lines = fullText.split("\n");
-  let matchLineIdx = -1;
-  // Prefer the calculation line using the uniform (`= ... <token>`) over struct field declarations.
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith("--") || trimmed.startsWith("//")) continue;
-    if (line.includes(activeUniformToken) && line.includes("=")) {
-      matchLineIdx = i;
-      break;
-    }
-  }
-  if (matchLineIdx < 0) {
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      if (line.includes(activeUniformToken) && !line.trimStart().startsWith("--") && !line.trimStart().startsWith("//")) {
-        matchLineIdx = i;
-        break;
-      }
-    }
-  }
-  if (matchLineIdx < 0) {
-    matchLineIdx = lines.findIndex((line) => line.includes(activeUniformToken));
-  }
-  if (matchLineIdx < 0) {
+  const match = findUniformMatch(lines, activeUniformToken);
+  if (!match) {
     panel.removeAttribute("data-active-uniform");
     codeEl.style.setProperty("--spur-hl-on", "0");
     return;
   }
 
+  const matchLineIdx = match.lineIdx;
   const cs = getComputedStyle(codeEl);
   const padTop = Number.parseFloat(cs.paddingTop) || 14;
   const fontSize = Number.parseFloat(cs.fontSize) || 13;
@@ -164,8 +371,7 @@ function highlightUniformLine(token) {
 
   // Measure pixel-exact line rect with Range when text node is visible.
   const lineStartOffset = lines.slice(0, matchLineIdx).reduce((acc, s) => acc + s.length + 1, 0);
-  const tokenPos = lines[matchLineIdx].indexOf(activeUniformToken);
-  const targetOffset = lineStartOffset + Math.max(0, tokenPos);
+  const targetOffset = lineStartOffset + Math.max(0, match.col);
   const walker = document.createTreeWalker(codeEl, NodeFilter.SHOW_TEXT);
   let seen = 0;
   let node = walker.nextNode();
@@ -175,7 +381,7 @@ function highlightUniformLine(token) {
       try {
         const range = document.createRange();
         const startInNode = Math.max(0, targetOffset - seen);
-        const endInNode = Math.min(len, startInNode + Math.max(1, activeUniformToken.length));
+        const endInNode = Math.min(len, startInNode + Math.max(1, match.length));
         range.setStart(node, startInNode);
         range.setEnd(node, endInNode);
         const rRect = range.getBoundingClientRect();
@@ -441,15 +647,56 @@ function mountGfxControlsIsland(el) {
 function initUiDomSync(appRoot) {
   applyBackendBadge(appRoot);
   applyChapterStatusBadge(appRoot);
+  syncAccessibilityAttributes(appRoot);
   if (!appRoot) return;
   if (typeof MutationObserver === "function") {
     // Observe direct childList only (zero subtree/characterData churn during scroll or badge updates).
     const syncObserver = new MutationObserver(() => {
       applyBackendBadge(appRoot);
       applyChapterStatusBadge(appRoot);
+      syncAccessibilityAttributes(appRoot);
     });
     syncObserver.observe(appRoot, { childList: true });
   }
+  appRoot.addEventListener("keydown", (ev) => {
+    const tab = ev.target?.closest?.('[role="tab"]');
+    if (!tab) return;
+    const tablist = tab.closest('[role="tablist"]');
+    if (!tablist) return;
+    const key = ev.key;
+    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    if (tabs.length === 0) return;
+    const curIdx = tabs.indexOf(tab);
+    if (curIdx < 0) return;
+
+    let nextIdx = curIdx;
+    if (key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+    else if (key === "ArrowLeft") nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (key === "Home") nextIdx = 0;
+    else if (key === "End") nextIdx = tabs.length - 1;
+
+    ev.preventDefault();
+    const nextTab = tabs[nextIdx];
+    const nextSpurId = nextTab.getAttribute("data-spur-id") || "";
+    for (const t of tabs) {
+      t.setAttribute("tabindex", t === nextTab ? "0" : "-1");
+    }
+    nextTab.focus();
+    nextTab.click();
+    requestAnimationFrame(() => {
+      syncAccessibilityAttributes(appRoot);
+      if (nextSpurId) {
+        const refreshed = appRoot.querySelector(`[data-spur-id="${nextSpurId}"]`);
+        if (refreshed && document.activeElement !== refreshed) {
+          refreshed.focus();
+        }
+      }
+      if (nextSpurId.startsWith("btn-shader-") && activeUniformToken) {
+        highlightUniformLine(activeUniformToken);
+      }
+    });
+  });
   appRoot.addEventListener("click", (ev) => {
     const target = ev.target?.closest?.("[data-spur-id]");
     const id = target?.getAttribute?.("data-spur-id") || "";
@@ -458,12 +705,22 @@ function initUiDomSync(appRoot) {
       requestAnimationFrame(() => {
         applyBackendBadge(appRoot);
         applyChapterStatusBadge(appRoot);
+        syncAccessibilityAttributes(appRoot);
         if (activeUniformToken) highlightUniformLine(activeUniformToken);
       });
-    } else if (id === "btn-theme" || id.startsWith("btn-gpu-")) {
+    } else if (
+      id === "btn-theme" ||
+      id.startsWith("btn-gpu-") ||
+      id.startsWith("btn-proof-") ||
+      id.startsWith("btn-install-") ||
+      id === "btn-menu" ||
+      id === "nav-drawer-close" ||
+      id.startsWith("drawer-link-")
+    ) {
       requestAnimationFrame(() => {
         applyBackendBadge(appRoot);
         applyChapterStatusBadge(appRoot);
+        syncAccessibilityAttributes(appRoot);
       });
     }
   });
@@ -511,6 +768,7 @@ async function boot() {
 
   applyBackendBadge(root);
   applyChapterStatusBadge(root);
+  syncAccessibilityAttributes(root);
 }
 
 boot().catch((err) => {
