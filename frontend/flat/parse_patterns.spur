@@ -1,4 +1,6 @@
 namespace frontend.flat.parse_patterns
+  use types::diag
+
   use frontend::flat::ast
 
   use frontend::flat::kinds
@@ -180,38 +182,115 @@ namespace frontend.flat.parse_patterns
     return addNode(edit parser.tree, headAt(tag, tokenOffset(token)), symbol)
   end
 
-  -- `V`, `a::V` or `V(b, _)`, behind its first name.
+  private record ConstructorHead
+    offset: Int
+    name: Int
+    isQualified: Bool
+  end
+
+  -- `V`, `a::V`, `V(b, _)`, or `Record(field: subpattern, ...)` behind its first name.
   function parseVariantPattern(edit parser: FlatParser, token: Int) returns Int effects [alloc]
   do
-    var head = headAt(tagPatternVariant(), tokenOffset(token))
+    let offset = tokenOffset(token)
     var name = tokenPayload(token)
+    var isQualified = false
     if rawKind(parser.current) == kindColonColon()
       name = parseQualifiedRest(edit parser, name)
-      head = head | flagQualified()
+      isQualified = true
     end
     if not eatKind(edit parser, kindLeftParen())
+      var head = headAt(tagPatternVariant(), offset)
+      if isQualified
+        head = head | flagQualified()
+      end
       return addNode(edit parser.tree, head, linked(0, max(name, 0)))
     end
+    return parseConstructorTail(edit parser, ConstructorHead(offset, max(name, 0), isQualified))
+  end
+
+  private function parseConstructorTail(edit parser: FlatParser, head: ConstructorHead) returns Int effects [alloc]
+  do
     if not enterDepth(edit parser)
       return 0
     end
     let failures = parser.failures
     let mark = parser.pendingCount
-    var more = rawKind(parser.current) != kindRightParen()
+    var hasNamed = false
+    var more = rawKind(parser.current) != kindRightParen() and rawKind(parser.current) != kindEndOfFile()
     while more
-      let subpattern = parsePattern(edit parser, true)
+      let subpattern = parseConstructorItem(edit parser)
       if subpattern == 0
         break
       end
+      if nodeTag(nodeAt(parser.tree, subpattern)) == tagPatternField()
+        hasNamed = true
+      end
       holdChild(edit parser, subpattern)
-      more = eatKind(edit parser, kindComma())
+      more = eatKind(edit parser, kindComma()) and rawKind(parser.current) != kindRightParen()
     end
     leaveDepth(edit parser)
     if parser.failures == failures
       requireKind(edit parser, kindRightParen(), "`)`")
     end
+    if hasNamed
+      return finishNamedRecordPattern(edit parser, head, mark)
+    end
     let bindings = closeList(edit parser, mark)
-    return addNode(edit parser.tree, head, linked(bindings, max(name, 0)))
+    var nodeHead = headAt(tagPatternVariant(), head.offset)
+    if head.isQualified
+      nodeHead = nodeHead | flagQualified()
+    end
+    if bindings == 0
+      nodeHead = nodeHead | 1 << 16
+    end
+    return addNode(edit parser.tree, nodeHead, linked(bindings, head.name))
+  end
+
+  private function parseConstructorItem(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let token = parser.current
+    let isField = rawKind(token) == kindIdentifier() and tokenPayload(token) != wordUnderscore() and rawKind(tokenAhead(edit parser, 1)) == kindColon()
+    if not isField
+      return parsePattern(edit parser, true)
+    end
+    step(edit parser)
+    step(edit parser)
+    let nextKind = rawKind(parser.current)
+    let subpattern = if nextKind == kindComma() or nextKind == kindRightParen()
+      addBinding(edit parser, token)
+    else
+      parsePattern(edit parser, true)
+    end
+    if subpattern == 0
+      return 0
+    end
+    return addNode(edit parser.tree, headAt(tagPatternField(), tokenOffset(token)), linked(tokenPayload(token), subpattern))
+  end
+
+  private function finishNamedRecordPattern(edit parser: FlatParser, head: ConstructorHead, mark: Int) returns Int effects [alloc]
+  do
+    for position in mark..parser.pendingCount
+      let child = listGet(parser.pending, position) as Int
+      let childNode = nodeAt(parser.tree, child)
+      let childTag = nodeTag(childNode)
+      if childTag == tagPatternField()
+        continue
+      end
+      if childTag == tagPatternBind()
+        let wrapped = addNode(edit parser.tree, headAt(tagPatternField(), nodeOffset(childNode)), linked(rightOf(childNode), child))
+        listSet(edit parser.pending, position, wrapped)
+      else
+        let offset = nodeOffset(childNode)
+        let span = spanBetween(edit parser, offset, offset + 1)
+        pushFailure(edit parser, makeError(2001, span, "cannot mix positional and named fields in record pattern"))
+      end
+    end
+    let fields = closeList(edit parser, mark)
+    var nodeHead = headAt(tagPatternRecord(), head.offset) | 1 << 16
+    if head.isQualified
+      nodeHead = nodeHead | flagQualified()
+    end
+    return addNode(edit parser.tree, nodeHead, linked(fields, head.name))
   end
 
   -- `Record(` or `a::Record(` ahead.
@@ -242,6 +321,20 @@ namespace frontend.flat.parse_patterns
     requireKind(edit parser, kindLeftParen(), "`(`")
     let mark = parser.pendingCount
     while rawKind(parser.current) != kindRightParen() and rawKind(parser.current) != kindEndOfFile()
+      if atRecordPattern(edit parser)
+        if not enterDepth(edit parser)
+          break
+        end
+        let offset = tokenOffset(parser.current)
+        let nested = parseRecordPattern(edit parser)
+        leaveDepth(edit parser)
+        let node = addNode(edit parser.tree, headAt(tagPatternField(), offset), linked(0, nested))
+        holdChild(edit parser, node)
+        if not eatKind(edit parser, kindComma())
+          break
+        end
+        continue
+      end
       let field = parser.current
       if requireName(edit parser, "record field") == 0
         break
@@ -260,10 +353,14 @@ namespace frontend.flat.parse_patterns
     return addNode(edit parser.tree, head, linked(fields, max(name, 0)))
   end
 
-  -- Behind a field's name: `: Nested(..)`, `: name`, or nothing, which binds the field's own name.
+  -- Behind a field's name: `: Nested(..)`, `: name`, `:`, or nothing, which binds the field's own name.
   function parseFieldBinding(edit parser: FlatParser, field: Int) returns Int effects [alloc]
   do
     if not eatKind(edit parser, kindColon())
+      return addBinding(edit parser, field)
+    end
+    let nextKind = rawKind(parser.current)
+    if nextKind == kindComma() or nextKind == kindRightParen()
       return addBinding(edit parser, field)
     end
     if atRecordPattern(edit parser)

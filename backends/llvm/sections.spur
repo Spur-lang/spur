@@ -123,6 +123,16 @@ namespace backends.llvm.ir_emit
     return LlvmSections(header, hooks, "", "", options.shardCount, false)
   end
 
+  function exportedSymbolFor(module: LlvmIndex, name: String) returns Option<String> effects [alloc]
+  do
+    return match ir::mir_util::indexedName(module.exports, name)
+      case Some(exported)
+        Some(exported)
+      case None
+        ir::mir_util::indexedName(module.exports, "$trampoline:" + name)
+    end
+  end
+
   function llvmRoutine(edit builder: LlvmBuilder, item: MirFunction, definition: String) returns LlvmRoutine
     effects [alloc]
   do
@@ -131,19 +141,24 @@ namespace backends.llvm.ir_emit
       if ir::global_operations::isGlobalInitializerFunction(item.name)
         prototype = backends::llvm::global_lowering::llvmGlobalExternal(builder.module, item)
       else
-        let isExported = isSome(ir::mir_util::indexedName(builder.module.exports, item.name))
-        let parameterContext = if isExported
+        let directExport = isSome(ir::mir_util::indexedName(builder.module.exports, item.name)) and not backends::llvm::calls::needsExportTrampoline(item.parameters, item.returnType)
+        let parameterContext = if directExport
           ExportedPrototype
         else
           FunctionPrototype
         end
         let parameters = llvmParameters(edit builder, item.parameters, parameterContext)
-        let returnAttribute = if isExported
+        let returnAttribute = if directExport
           backends::llvm::calls::cAbiExtendAttribute(item.returnType)
         else
           ""
         end
-        prototype = "declare " + returnAttribute + passedType(builder.module, item.returnType) + " @" + llvmSymbolName(builder.module, item.name) + parameters + "\n"
+        let symbol = if directExport
+          llvmSymbolName(builder.module, item.name)
+        else
+          "spur_fn_" + llvmName(item.name)
+        end
+        prototype = "declare " + returnAttribute + passedType(builder.module, item.returnType) + " @" + symbol + parameters + "\n"
       end
     end
     return LlvmRoutine(definition, prototype, item.name, builder.demands)
@@ -215,6 +230,13 @@ namespace backends.llvm.ir_emit
           llvmSymbolName(local.module, routine.name)
         end
         let _ = util::text_index::indexFirstText(edit shadowed, "@" + symbol + "(", 1)
+        if listGet(plan.owners, position) == shard.index
+          match exportedSymbolFor(local.module, routine.name)
+            case Some(exportedName)
+              let _ = util::text_index::indexFirstText(edit shadowed, "@" + exportedName + "(", 1)
+            case None
+          end
+        end
         hasShadowed = true
       end
     end
@@ -274,7 +296,7 @@ namespace backends.llvm.ir_emit
         backends::llvm::llvm_total::recordOwnedRoutineTraps(edit trapUsage, routine.definition, routineTotal)
         -- Pin user C-ABI exports; omit @llvm.used only when emitting verified built-in runtime units.
         if not plan.sections.omitExportUsed
-          match ir::mir_util::indexedName(local.module.exports, routine.name)
+          match exportedSymbolFor(local.module, routine.name)
             case Some(exportedName)
               listPush(edit exported, "ptr @" + exportedName)
             case None

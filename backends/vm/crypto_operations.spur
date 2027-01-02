@@ -1,0 +1,201 @@
+namespace backends.vm.lists
+  use backends::vm::containers
+
+  use backends::vm::integer
+
+  use backends::vm::value
+
+  use types::bc
+
+  private function vmCryptoBooleanWord(equal: Bool) returns VmResult
+  do
+    let flag: Int128 = if equal
+      1
+    else
+      0
+    end
+    return VmSuccess(vmNumber(flag, BytecodeInt64))
+  end
+
+  private function vmCryptoUnwrapSecret(value: VmValue) returns Option<VmValue>
+  do
+    var current = value
+    while true
+      match current
+        case VmSecret(cell)
+          if listLength(cell) != 1
+            return None
+          end
+          current = listGet(cell, 0)
+        else
+          return Some(current)
+      end
+    end
+    return Some(current)
+  end
+
+  private function vmCryptoConstantTimeBytesEqual(left: List<UInt8>, right: List<UInt8>) returns Bool
+  do
+    let count = listLength(left)
+    if count != listLength(right)
+      return false
+    end
+    var difference: UInt8 = 0
+    for index in 0..count
+      difference = difference | listGet(left, index) ^ listGet(right, index)
+    end
+    return difference == 0
+  end
+
+  private function vmCryptoConstantTimeStringEqual(left: String, right: String) returns Bool
+  do
+    let count = stringLength(left)
+    if count != stringLength(right)
+      return false
+    end
+    var difference = 0
+    for index in 0..count
+      difference = difference | stringByteAt(left, index) ^ stringByteAt(right, index)
+    end
+    return difference == 0
+  end
+
+  private function vmCryptoBytesEqual(heap: VmHeap, left: VmValue, right: VmValue) returns VmResult effects [alloc]
+  do
+    let leftValue = vmContents(heap, left)
+    let rightValue = vmContents(heap, right)
+    return match leftValue
+      case VmBytes(leftBytes)
+        match rightValue
+          case VmBytes(rightBytes)
+            vmCryptoBooleanWord(vmCryptoConstantTimeBytesEqual(leftBytes, rightBytes))
+          else
+            vmCryptoBooleanWord(false)
+        end
+      else
+        vmCryptoBooleanWord(false)
+    end
+  end
+
+  private function vmCryptoSecretBytesEqual(heap: VmHeap, left: VmValue, right: VmValue) returns VmResult effects [alloc]
+  do
+    return match vmCryptoUnwrapSecret(left)
+      case Some(leftInner)
+        match vmCryptoUnwrapSecret(right)
+          case Some(rightInner)
+            vmCryptoBytesEqual(heap, leftInner, rightInner)
+          case None
+            vmCryptoBooleanWord(false)
+        end
+      case None
+        vmCryptoBooleanWord(false)
+    end
+  end
+
+  private function vmCryptoSecretStringEqual(heap: VmHeap, left: VmValue, right: VmValue) returns VmResult effects [alloc]
+  do
+    return match vmCryptoUnwrapSecret(left)
+      case Some(leftInner)
+        match vmCryptoUnwrapSecret(right)
+          case Some(rightInner)
+            match vmContents(heap, leftInner)
+              case VmString(leftText)
+                match vmContents(heap, rightInner)
+                  case VmString(rightText)
+                    vmCryptoBooleanWord(vmCryptoConstantTimeStringEqual(leftText, rightText))
+                  else
+                    vmCryptoBooleanWord(false)
+                end
+              else
+                vmCryptoBooleanWord(false)
+            end
+          case None
+            vmCryptoBooleanWord(false)
+        end
+      case None
+        vmCryptoBooleanWord(false)
+    end
+  end
+
+  private function vmCryptoSecretStringAsBytes(edit heap: VmHeap, value: VmValue) returns VmResult effects [alloc]
+  do
+    return match vmCryptoUnwrapSecret(value)
+      case Some(inner)
+        match vmContents(heap, inner)
+          case VmString(text)
+            let handle = vmAllocate(edit heap, vmBytesFromString(text))
+            let secretBytes = VmSecret(vmCell(handle))
+            VmSuccess(VmChoice("Result", 0, vmCell(secretBytes)))
+          else
+            VmSuccess(VmChoice("Result", 1, vmCell(vmNumber(2, BytecodeInt32))))
+        end
+      case None
+        VmSuccess(VmChoice("Result", 1, vmCell(vmNumber(2, BytecodeInt32))))
+    end
+  end
+
+  private function vmCryptoSecretScalarEqual(left: VmValue, right: VmValue, expectedWidth: BytecodeIntegerWidth) returns VmResult
+  do
+    return match vmCryptoUnwrapSecret(left)
+      case Some(leftInner)
+        match vmCryptoUnwrapSecret(right)
+          case Some(rightInner)
+            match leftInner
+              case VmInteger(leftBits, leftWidth)
+                match rightInner
+                  case VmInteger(rightBits, rightWidth)
+                    if leftWidth == expectedWidth and rightWidth == expectedWidth
+                      vmCryptoBooleanWord(leftBits ^ rightBits == 0 as UInt128)
+                    else
+                      vmCryptoBooleanWord(false)
+                    end
+                  else
+                    vmCryptoBooleanWord(false)
+                end
+              else
+                vmCryptoBooleanWord(false)
+            end
+          case None
+            vmCryptoBooleanWord(false)
+        end
+      case None
+        vmCryptoBooleanWord(false)
+    end
+  end
+
+  function vmCryptoOperation(edit heap: VmHeap, symbol: String, items: List<VmValue>) returns Option<VmResult>
+    effects [alloc]
+  do
+    let count = listLength(items)
+    if symbol == "spur_std_crypto_secret_string_as_bytes" and count == 1
+      return Some(vmCryptoSecretStringAsBytes(edit heap, listGet(items, 0)))
+    end
+    if count != 2
+      return None
+    end
+    let left = listGet(items, 0)
+    let right = listGet(items, 1)
+    if symbol == "spur_std_crypto_ct_eq"
+      return Some(vmCryptoBytesEqual(heap, left, right))
+    end
+    if symbol == "spur_std_crypto_secret_eq"
+      return Some(vmCryptoSecretBytesEqual(heap, left, right))
+    end
+    if symbol == "spur_std_crypto_secret_eq_string"
+      return Some(vmCryptoSecretStringEqual(heap, left, right))
+    end
+    if symbol == "spur_std_crypto_secret_eq_int"
+      return Some(vmCryptoSecretScalarEqual(left, right, BytecodeInt64))
+    end
+    if symbol == "spur_std_crypto_secret_eq_u64"
+      return Some(vmCryptoSecretScalarEqual(left, right, BytecodeUInt64))
+    end
+    if symbol == "spur_std_crypto_secret_eq_i32"
+      return Some(vmCryptoSecretScalarEqual(left, right, BytecodeInt32))
+    end
+    if symbol == "spur_std_crypto_secret_eq_u32"
+      return Some(vmCryptoSecretScalarEqual(left, right, BytecodeUInt32))
+    end
+    return None
+  end
+end

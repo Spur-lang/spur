@@ -1,0 +1,100 @@
+namespace backends.text.c11_ghost_contracts_tests
+  use diag::render
+
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::text::c11
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use backends::wasm::wasm_emit
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::memory_operations
+
+  use ir::pipeline
+
+  private function singleSourceFiles(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("ghost_contracts.spur", source))
+    return files
+  end
+
+  private function assertCleanAllBackends(source: String, entry: String, expectedWord: Int) effects [alloc]
+  do
+    let files = singleSourceFiles(source)
+    let llvmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetLlvm), noProvedFacts())
+    match compileFlatSources(files, true, take llvmRequest)
+      case MirReady(moduleValue)
+        let emitted = emitMirModuleToLlvm(moduleValue)
+        assertEq(listLength(emitted.errors), 0)
+        assert(not containsText(emitted.llvmText, ghostEraseSymbol()))
+        assert(not containsText(emitted.llvmText, "xor i1 , -1"))
+      else
+        assert(false)
+    end
+    let wasmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetWasm), noProvedFacts())
+    match compileFlatSources(files, true, take wasmRequest)
+      case MirReady(moduleValue)
+        match emitWasmBytes(moduleValue)
+          case Ok(_)
+          case Err(reason)
+            assertEq(reason, "")
+        end
+      else
+        assert(false)
+    end
+    let c11Request = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetC11), noProvedFacts())
+    match compileFlatSources(files, true, take c11Request)
+      case MirReady(moduleValue)
+        match emitC11Source(moduleValue)
+          case Ok(emittedText)
+            assert(not containsText(emittedText, ghostEraseSymbol()))
+          case Err(reason)
+            assertEq(reason, "")
+        end
+      else
+        assert(false)
+    end
+    let vmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(files, true, take vmRequest)
+      case MirReady(moduleValue)
+        match executeBytecode(compileMirToBytecode(moduleValue, entry), listNew())
+          case VmSuccess(result)
+            assertEq(vmSignedWord(result), expectedWord)
+          else
+            assert(false)
+        end
+      else
+        assert(false)
+    end
+  end
+
+  test "C20: ghost contracts emit cleanly across LLVM, WASM, C11, and VM" effects [alloc]
+  do
+    let ghostRequires = "ghost function isSmall(value: Int) returns Bool\ndo\n  return value < 100\nend\nfunction doubleChecked(value: Int) returns Int\n  requires isSmall(value)\n  requires value >= 0\ndo\n  return value * 2\nend\nfunction runValid() returns Int\ndo\n  return doubleChecked(21)\nend\n"
+    assertCleanAllBackends(ghostRequires, "runValid", 42)
+
+    let bufferSource = "record Buffer\n  size: Int\n  ghost model: Int\nend\nfunction make(size: Int) returns Buffer\n  requires size >= 0\n  ensures result.model == size\n  ensures result.size == size\ndo\n  return Buffer(size: size, model: size)\nend\nfunction grow(edit target: Buffer) returns Buffer\n  ensures result.model == old(target.model) + 1\ndo\n  return Buffer(size: target.size + 1, model: target.model + 1)\nend\nfunction run() returns Int\ndo\n  var item = make(10)\n  let grown = grow(edit item)\n  return grown.size\nend\n"
+    assertCleanAllBackends(bufferSource, "run", 11)
+
+    let choiceSource = "ghost choice Tag\n  Small\n  Large\nend\nghost function tagValid(value: Int) returns Bool\ndo\n  return value >= 0\nend\nfunction applyCallback(value: Int, callback: Fn(input: Int) returns Int requires tagValid(input) ensures tagValid(result)) returns Int\n  requires match Tag::Small\n    case Small\n      true\n    case Large\n      false\n  end\n  ensures match Tag::Small\n    case Small\n      true\n    case Large\n      false\n  end\ndo\n  return callback(value)\nend\nfunction run() returns Int\ndo\n  return applyCallback(7, function(input: Int) returns Int do\n    return input + 5\n  end)\nend\n"
+    assertCleanAllBackends(choiceSource, "run", 12)
+  end
+end

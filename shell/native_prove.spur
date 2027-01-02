@@ -19,6 +19,8 @@ namespace shell.native_entry
 
   use prove::driver
 
+  use prove::queries
+
   use prove::external
 
   use shell::proc
@@ -64,8 +66,7 @@ namespace shell.native_entry
     return listGet(splitText(result.output.standardOutput, "\n"), 0)
   end
 
-  -- Changes whenever this program is built or installed again. Zero when its
-  -- file can't be found.
+  -- Changes whenever this program is built or installed again; zero when missing.
   private function compilerStamp(executablePath: String) returns Int effects [ffi]
   do
     let running = "/proc/self/exe"
@@ -76,9 +77,7 @@ namespace shell.native_entry
     return nativeFileStamp(asStrSlice(executablePath))
   end
 
-  -- Lean comes from `$SPUR_LEAN`, the search path or elan's own folder.
-  -- `prover` is part of the key of every kept proof. Raise its number whenever a change to `prove/` or
-  -- to the solver scripts could change a verdict: until then, later builds take over earlier proofs.
+  -- Lean comes from `$SPUR_LEAN`, `PATH`, or `~/.elan/bin/lean`. Raise `prover` when verdicts change.
   private function solverHost() returns SolverHost effects [alloc, ffi]
   do
     var candidates: List<String> = listNew()
@@ -99,7 +98,7 @@ namespace shell.native_entry
         end
       end
     end
-    let prover = "spur3-prover-v6"
+    let prover = "spur3-prover-v7"
     return SolverHost(program, ToolchainIdentity(prover, programVersion("z3"), version))
   end
 
@@ -109,8 +108,7 @@ namespace shell.native_entry
     secret: String
   end
 
-  -- The key stays in the home folder, so nobody can forge a cache that is
-  -- shared through `--cache-dir`.
+  -- The key stays in the home folder so nobody can forge a shared `--cache-dir`.
   private function proofStore(command: ShellCommand) returns ProofStore effects [alloc, ffi]
   do
     let home = environmentText("HOME")
@@ -154,11 +152,6 @@ namespace shell.native_entry
     end
   end
 
-  private function lockPath(store: ProofStore) returns String effects [alloc]
-  do
-    return store.path + ".lock"
-  end
-
   -- Waits up to about five seconds for the right to replace the cache. A folder can only be made
   -- once, so its maker holds the lock. One that is minutes old belongs to a killed process.
   private function lockProofs(store: ProofStore) returns Bool effects [alloc, ffi]
@@ -170,7 +163,7 @@ namespace shell.native_entry
     listPush(edit command, script)
     listPush(edit command, "sh")
     listPush(edit command, parentFolder(store.path))
-    listPush(edit command, lockPath(store))
+    listPush(edit command, store.path + ".lock")
     var commands: List<HostCommand> = listNew()
     listPush(edit commands, HostCommand(command, "", "", 30))
     return listGet(runHostCommands(commands, 0), 0).exitCode == Some(0)
@@ -179,15 +172,13 @@ namespace shell.native_entry
   private function unlockProofs(store: ProofStore) effects [alloc, ffi]
   do
     var command = words("rmdir")
-    listPush(edit command, lockPath(store))
+    listPush(edit command, store.path + ".lock")
     var commands: List<HostCommand> = listNew()
     listPush(edit commands, HostCommand(command, "", "", 30))
     let _ = runHostCommands(commands, 0)
   end
 
-  -- Adds what this run proved to the cache on disk, which other provers may have extended since it was
-  -- read. The new file replaces the old one at once. Without the lock, a proof of another process may
-  -- get lost and is then made again, but no verdict can be wrong.
+  -- Adds learned proofs to the disk cache using a lock folder; replaces atomically.
   private function saveProofs(store: ProofStore, learned: ProofCache) effects [alloc, ffi]
   do
     if store.secret == "" or listLength(learned.entries) == 0
@@ -207,8 +198,7 @@ namespace shell.native_entry
     end
   end
 
-  -- Runs one round of requests in `plan.folder`. `None` when a script can't be
-  -- written there.
+  -- Runs one round of requests in `plan.folder`; `None` if a script cannot be written.
   private function askSolvers(
     requests: List<ExternalSolverRequest>,
     plan: SolverPass
@@ -239,8 +229,7 @@ namespace shell.native_entry
     return Some(responses)
   end
 
-  -- Asks each solver what the ones before it left open. A solver that is
-  -- missing, times out or fails settles nothing.
+  -- Asks each solver what earlier tiers left open; missing/failing runs settle nothing.
   private function settledReport(source: ProofSource, initial: ProveOptions, plan: SolverPass) returns Option<ProveReport>
     effects [alloc, ffi]
   do
@@ -269,6 +258,35 @@ namespace shell.native_entry
     workerJobs: Int
   end
 
+  private function loadExternalLeanSources(
+    moduleValue: FirModule,
+    inputPaths: List<String>,
+    files: List<SourceFile>
+  ) returns List<ExternalLeanSource>
+    effects [alloc, ffi]
+  do
+    var loaded: List<ExternalLeanSource> = listNew()
+    let theorems = externalLeanTheorems(moduleValue)
+    for index in 0..listLength(theorems)
+      let theoremName = listGet(theorems, index)
+      let paths = externalLeanSearchPaths(theoremName, inputPaths)
+      for pathIndex in 0..listLength(paths)
+        let candidate = listGet(paths, pathIndex)
+        let foundIndex = sourceIndex(files, candidate)
+        if foundIndex >= 0
+          listPush(edit loaded, ExternalLeanSource(theoremName, candidate, listGet(files, foundIndex).text))
+          break
+        end
+        let handle = nativeReadFile(asStrSlice(candidate))
+        if handle != 0
+          listPush(edit loaded, ExternalLeanSource(theoremName, candidate, nativeText(handle)))
+          break
+        end
+      end
+    end
+    return loaded
+  end
+
   -- @sace-calls saveProofs
   private function proveWithSolvers(
     prepared: ProvableProgram,
@@ -283,7 +301,7 @@ namespace shell.native_entry
       case Ok(doc)
         doc
     end
-    let kind = match solverNamed(command.solverName)
+    let kind = match resolveExternalProveKind(command.solverName)
       case Some(named)
         named
       case None
@@ -305,7 +323,8 @@ namespace shell.native_entry
     let store = proofStore(command)
     let source = loadProofSourcesWithEntries(prepared.sources, prepared.entries)
     let dependenciesHash = proofsDependenciesHash(prepared.sources)
-    var options = externalOptions(source, kind, store.secret)
+    let leanSources = loadExternalLeanSources(source.module, command.inputPaths, files)
+    var options = externalOptionsForSolver(ExternalProveRequest(source, kind, store.secret, leanSources, command.inputPaths), command.solverName)
     options.toolchain = host.toolchain
     options.cache = loadProofCache(store)
     options.savedProofs = loadedProofs
@@ -334,7 +353,11 @@ namespace shell.native_entry
             return failure
           case None
         end
-        return proveOutcome(report, prepared.sources, command)
+        var outcome = proveOutcome(report, prepared.sources, command)
+        if not command.outputJson and command.targetName == ""
+          outcome.outputLines = formatExternalLeanReportLines(source.module, outcome.outputLines)
+        end
+        return outcome
     end
   end
 
@@ -359,9 +382,18 @@ namespace shell.native_entry
     return 0
   end
 
-  -- In-process `prove` with `--write-proofs` disk persistence.
+  -- In-process `prove` with `--write-proofs` disk persistence; escalates to Lean for `proof lean`.
   function nativeProveDirect(command: ShellCommand, files: List<SourceFile>) returns ShellOutcome effects [alloc, ffi]
   do
+    if command.solverName == ""
+      match provableProgram(command, files)
+        case Ok(prepared)
+          if hasExternalLeanLaws(loadProofSourcesWithEntries(prepared.sources, prepared.entries).module)
+            return proveWithSolvers(prepared, command, files)
+          end
+        case Err(_)
+      end
+    end
     let result = proveCommandWithProofs(command, files)
     if command.writesProofs and result.outcome.exitCode == 0 and result.proofsText != ""
       match nativeWriteUpdatedProofs(command, result.proofsText)

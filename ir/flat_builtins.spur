@@ -128,6 +128,20 @@ namespace ir.flat_builtins
     return MirExpression(MirExpressionRuntime(name, use.operands, builtinIsCheckedRuntime(state.index.builtins, builtin)), output)
   end
 
+  private function concatAssertText(left: MirExpression, right: MirExpression) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionBinary(MirOperatorAdd, own(left), own(right)), MirTypeString)
+  end
+
+  private function formatAssertValue(edit state: FlatState, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    if value.valueType == MirTypeString
+      let quote = MirExpression(MirExpressionString("\""), MirTypeString)
+      return concatAssertText(concatAssertText(quote, value), quote)
+    end
+    return ir::flat_format::formatInterpolatedValue(edit state, value)
+  end
+
   private function lowerAssertion(edit state: FlatState, use: BuiltinUse, output: MirType) returns MirExpression effects [alloc]
   do
     let first = argumentAt(use.operands, 0)
@@ -148,7 +162,34 @@ namespace ir.flat_builtins
     end
     let span = flatSpan(edit state, use.node)
     let site = TrapSite(state.instance.name, span, Assert, detail)
-    emitCheck(edit state, predicate, site)
+    let skipDetail = state.request.mode != ExecutableMir or state.request.target.id != backends::caps::TargetLlvm or state.file < listLength(state.index.fileOrigins) and isRuntimeSourceOrigin(listGet(state.index.fileOrigins, state.file)) or state.instance.declaration > 0 and ir::flat_guarantees::declarationHasGuarantees(state.index, listGet(state.index.declarations, state.instance.declaration))
+    if skipDetail
+      emitCheck(edit state, predicate, site)
+    else
+      let location = if state.file < listLength(state.index.filePaths) and listGet(state.index.filePaths, state.file) != ""
+        listGet(state.index.filePaths, state.file) + ":" + integerText(span.line as Int)
+      else
+        "line " + integerText(span.line as Int)
+      end
+      let savedReverse = state.reverse
+      state.reverse = MirNil
+      var message = MirExpression(MirExpressionString("assertion failed at " + location), MirTypeString)
+      if isEquality
+        let leftText = formatAssertValue(edit state, first)
+        if leftText.valueType == MirTypeString
+          let rightText = formatAssertValue(edit state, argumentAt(use.operands, 1))
+          message = concatAssertText(concatAssertText(message, MirExpression(MirExpressionString(" (left: "), MirTypeString)), leftText)
+          message = concatAssertText(concatAssertText(message, MirExpression(MirExpressionString(", right: "), MirTypeString)), rightText)
+          message = concatAssertText(message, MirExpression(MirExpressionString(")"), MirTypeString))
+        end
+      end
+      let finalMessage = savedValue(edit state, message)
+      emitFlat(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("runtime_core_record_assert_detail", MirCons(own(finalMessage), own(MirNil)), false), MirTypeUnit)))
+      emitCheck(edit state, MirExpression(MirExpressionBool(false), MirTypeBool), site)
+      let coldBody = orderedMir(state.reverse)
+      state.reverse = savedReverse
+      emitFlat(edit state, MirIf(negativeCondition(predicate), coldBody, MirNil))
+    end
     return zeroValue(output)
   end
 

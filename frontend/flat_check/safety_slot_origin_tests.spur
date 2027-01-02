@@ -1,0 +1,72 @@
+namespace frontend.flat_check.safety_slot_origin_tests
+  use util::text
+
+  use frontend::flat_check::safety_test_kit
+
+  private function hasSafetyMessage(source: String, fragment: String) returns Bool effects [alloc]
+  do
+    let reports = safetyReports(source)
+    for position in 0..listLength(reports)
+      if containsText(listGet(reports, position).message, fragment)
+        return true
+      end
+    end
+    return false
+  end
+
+  test "frontend.flat_check.safety_slot_origin valid slotLend and slotReturn patterns pass" effects [alloc]
+  do
+    let sameMemory = "function validBasic(edit first: Memory<Int64>, edit second: Memory<Int64>) returns Int64\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  let written: Int64 = 11 as Int64\n  memoryWrite(edit first, 1 as Int64, take written)\n  let value = memoryRead(first, 1 as Int64)\n  let moved = take slot\n  slotReturn(take moved, edit first)\n  let other = slotLend(edit second, 0 as Int64)\n  slotReturn(memory: edit second, slot: take other)\n  return value\nend\n"
+    assertEq(listLength(safetyReports(sameMemory)), 0)
+    let nestedFields = "must record Pair\n  first: Memory<Int64>\n  second: Memory<Int64>\nend\nfunction validNested(edit pair: Pair)\ndo\n  let firstSlot = slotLend(edit pair.first, 0 as Int64)\n  let secondSlot = slotLend(edit pair.second, 0 as Int64)\n  slotReturn(take firstSlot, edit pair.first)\n  slotReturn(take secondSlot, edit pair.second)\nend\n"
+    assertEq(listLength(safetyReports(nestedFields)), 0)
+    let helperParameter = "function returnViaHelper(take slot: EmptySlot<Int64>, edit memory: Memory<Int64>)\ndo\n  slotReturn(take slot, edit memory)\nend\nfunction passToHelper(edit memory: Memory<Int64>)\ndo\n  let slot = slotLend(edit memory, 0 as Int64)\n  returnViaHelper(take slot, edit memory)\nend\n"
+    assertEq(listLength(safetyReports(helperParameter)), 0)
+    let sequentialReuse = "function reuseVariable(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  var slot = slotLend(edit first, 0 as Int64)\n  slotReturn(take slot, edit first)\n  slot = slotLend(edit second, 0 as Int64)\n  slotReturn(take slot, edit second)\nend\n"
+    assertEq(listLength(safetyReports(sequentialReuse)), 0)
+    let sameBranchOrigin = "function branchSame(flag: Bool, edit first: Memory<Int64>)\ndo\n  let slot = if flag\n    let firstBranch = slotLend(edit first, 0 as Int64)\n    firstBranch\n  else\n    slotLend(edit first, 1 as Int64)\n  end\n  slotReturn(take slot, edit first)\nend\nfunction branchDiverge(flag: Bool, edit first: Memory<Int64>)\ndo\n  let slot = if flag\n    return\n  else\n    slotLend(edit first, 0 as Int64)\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assertEq(listLength(safetyReports(sameBranchOrigin)), 0)
+  end
+
+  test "frontend.flat_check.safety_slot_origin rejects cross-memory slotReturn and take rebinding" effects [alloc]
+  do
+    let expected = "cannot return `EmptySlot` to a different `Memory` than the one it was lent from"
+    let directMismatch = "function badDirect(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasSafetyMessage(directMismatch, expected))
+    let namedMismatch = "function badNamed(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = slotLend(memory: edit first, index: 0 as Int64)\n  slotReturn(memory: edit second, slot: take slot)\nend\n"
+    assert(hasSafetyMessage(namedMismatch, expected))
+    let takeRebind = "function badRebind(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  let moved = take slot\n  let again = take moved\n  slotReturn(take again, edit second)\nend\n"
+    assert(hasSafetyMessage(takeRebind, expected))
+    let fieldMismatch = "must record Pair\n  first: Memory<Int64>\n  second: Memory<Int64>\nend\nfunction badField(edit pair: Pair)\ndo\n  let slot = slotLend(edit pair.first, 0 as Int64)\n  slotReturn(take slot, edit pair.second)\nend\n"
+    assert(hasSafetyMessage(fieldMismatch, expected))
+    let genericMismatch = "function badGeneric<item>(edit first: Memory<item>, edit second: Memory<item>)\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasSafetyMessage(genericMismatch, expected))
+  end
+
+  test "frontend.flat_check.safety_slot_origin rejects branch-mismatched origins" effects [alloc]
+  do
+    let expected = "cannot return `EmptySlot` to a different `Memory` than the one it was lent from"
+    let returnToFirst = "function badBranchFirst(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = if flag\n    slotLend(edit first, 0 as Int64)\n  else\n    slotLend(edit second, 0 as Int64)\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasSafetyMessage(returnToFirst, expected))
+    let returnToSecond = "function badBranchSecond(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = if flag\n    let localFirst = slotLend(edit first, 0 as Int64)\n    localFirst\n  else\n    slotLend(edit second, 0 as Int64)\n  end\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasSafetyMessage(returnToSecond, expected))
+    let matchMismatch = "function badMatch(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = match flag\n    case true\n      slotLend(edit first, 0 as Int64)\n    case false\n      slotLend(edit second, 0 as Int64)\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasSafetyMessage(matchMismatch, expected))
+    let conditionalReassign = "function badReassign(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  var slot = slotLend(edit first, 0 as Int64)\n  if flag\n    slotReturn(take slot, edit first)\n    slot = slotLend(edit second, 0 as Int64)\n  end\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasSafetyMessage(conditionalReassign, expected))
+    let mixedExternal = "function badMixed(flag: Bool, edit first: Memory<Int64>, take external: EmptySlot<Int64>)\ndo\n  let slot = if flag\n    slotLend(edit first, 0 as Int64)\n  else\n    external\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasSafetyMessage(mixedExternal, expected))
+  end
+
+  test "frontend.flat_check.safety_slot_origin blocks moving or replacing Memory while EmptySlot is live" effects [alloc]
+  do
+    let freeWhileLent = "function badFree(take memory: Memory<Int64>) effects [alloc]\ndo\n  var local = take memory\n  let slot = slotLend(edit local, 0 as Int64)\n  memoryFree(take local)\n  let _ = take slot\nend\n"
+    assert(hasSafetyMessage(freeWhileLent, "while lent `EmptySlot` `slot` is still live"))
+    let moveWhileLent = "function badMove(take memory: Memory<Int64>) effects [alloc]\ndo\n  var local = take memory\n  let slot = slotLend(edit local, 0 as Int64)\n  var moved = take local\n  slotReturn(take slot, edit moved)\n  memoryFree(take moved)\nend\n"
+    assert(hasSafetyMessage(moveWhileLent, "while lent `EmptySlot` `slot` is still live"))
+    let swapWhileLent = "function badSwap(edit first: Memory<Int64>, take replacement: Memory<Int64>) effects [alloc]\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  let swapped = memorySwap(edit first, take replacement)\n  memoryFree(take swapped)\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasSafetyMessage(swapWhileLent, "while lent `EmptySlot` `slot` is still live"))
+    let reallocWhileLent = "function badRealloc(edit first: Memory<Int64>) returns Bool effects [alloc]\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  let resized = memoryReallocate(edit first, 8 as Int64)\n  slotReturn(take slot, edit first)\n  return resized\nend\n"
+    assert(hasSafetyMessage(reallocWhileLent, "while lent `EmptySlot` `slot` is still live"))
+  end
+end

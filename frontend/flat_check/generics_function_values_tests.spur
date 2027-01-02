@@ -1,0 +1,103 @@
+namespace frontend.flat_check.generics_function_values_tests
+  use util::text
+
+  use frontend::flat_check::body_test_kit
+
+  use frontend::flat_check::driver
+
+  use frontend::fmt::format
+
+  private function hasMessage(program: CheckedFlatProgram, needle: String) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(program.diagnostics)
+      if containsText(listGet(program.diagnostics, index).message, needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function hasHint(program: CheckedFlatProgram, needle: String) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(program.diagnostics)
+      if containsText(unwrapOr(listGet(program.diagnostics, index).hint, ""), needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function formatRoundTrip(source: String) returns String effects [alloc]
+  do
+    return match formatSource(source)
+      case FormatSuccess(formatted)
+        if checkFormatted(formatted)
+          formatted
+        else
+          "not-idempotent: " + formatted
+        end
+      case FormatFailure(diagnostic)
+        "format-error: " + diagnostic.message
+    end
+  end
+
+  test "frontend.flat_check.generic_values C10 parses and formats generic function values while keeping comparisons intact" effects [alloc]
+  do
+    let source = "namespace tools\n  function identity<item>(value: item) returns item\n  do\n    return value\n  end\n\n  function first<left, right>(firstValue: left, secondValue: right) returns left\n  do\n    let _ = secondValue\n    return firstValue\n  end\nend\n\nfunction apply(action: Fn(Int) returns Int, value: Int) returns Int\ndo\n  return action(value)\nend\n\nfunction pairFlags(firstFlag: Bool, secondFlag: Bool) returns Bool\ndo\n  return firstFlag and secondFlag\nend\n\nfunction demo(alpha: Int, beta: Int, gamma: Int, delta: Int) returns Int\ndo\n  let intIdentity = tools::identity<Int>\n  let pick = tools::first<Int, String>\n  let nested = tools::identity<Option<List<Int>>>\n  let _ = nested\n  let direct = apply(tools::identity<Int>, 42)\n  let table = [tools::identity<Int>, intIdentity]\n  let repeated = [tools::identity<Int>; 2]\n  let spaced = alpha < beta and gamma > delta\n  let tight = alpha < beta and gamma > delta\n  let comma = pairFlags(alpha < beta, gamma > delta)\n  if spaced and tight and comma\n    return direct + pick(1, \"ok\") + arrayGet(table, 0)(1) + arrayGet(repeated, 1)(1)\n  end\n  return direct\nend\n"
+    assertEq(formatRoundTrip(source), source)
+
+    let unspaced = "function checkComparisons(alpha: Int, beta: Int, gamma: Int, delta: Int) returns Bool\ndo\n  let firstCheck = alpha<beta and gamma>delta\n  let secondCheck = alpha<beta or gamma>delta\n  let thirdCheck = alpha<beta implies gamma>delta\n  let commaCheck = combine(alpha<beta, gamma>delta)\n  return firstCheck and secondCheck and thirdCheck and commaCheck\nend\n"
+    let expectedFormatted = "function checkComparisons(alpha: Int, beta: Int, gamma: Int, delta: Int) returns Bool\ndo\n  let firstCheck = alpha < beta and gamma > delta\n  let secondCheck = alpha < beta or gamma > delta\n  let thirdCheck = alpha < beta implies gamma > delta\n  let commaCheck = combine(alpha < beta, gamma > delta)\n  return firstCheck and secondCheck and thirdCheck and commaCheck\nend\n"
+    assertEq(formatRoundTrip(unspaced), expectedFormatted)
+  end
+
+  test "frontend.flat_check.generic_values C10 typechecks explicit generic function values across plain, qualified, multi-param, nested, and higher-order uses" effects [alloc]
+  do
+    let source = "namespace library\n  function identity<item>(value: item) returns item\n  do\n    return value\n  end\n\n  function first<left, right>(firstValue: left, secondValue: right) returns left\n  do\n    let _ = secondValue\n    return firstValue\n  end\nend\n\nuse library\n\nmust record Permit\n  code: Int\nend\n\nfunction consume<item>(take value: item) returns Int\ndo\n  let _ = take value\n  return 1\nend\n\nfunction identity<item>(value: item) returns item\ndo\n  return value\nend\n\nfunction makeIdentity<element>() returns Fn(element) returns element\ndo\n  return identity<element>\nend\n\nfunction applyInt(action: Fn(Int) returns Int, value: Int) returns Int\ndo\n  return action(value)\nend\n\nfunction applyAlloc(action: Fn(Int) returns Int effects [alloc], value: Int) returns Int effects [alloc]\ndo\n  return action(value)\nend\n\nfunction comparePair(firstFlag: Bool, secondFlag: Bool) returns Bool\ndo\n  return firstFlag and secondFlag\nend\n\nfunction exercise(alpha: Int, beta: Int, gamma: Int, delta: Int) returns Int effects [alloc]\ndo\n  let intIdentity = identity<Int>\n  let stringIdentity = library::identity<String>\n  let pickFirst = library::first<Int, String>\n  let optionIdentity = identity<Option<Int>>\n  let functionIdentity = identity<Fn(Int) returns Int>\n  let nestedIdentity = makeIdentity<Int>()\n  let permitConsumer: Fn(take Permit) returns Int = consume<Permit>\n  let permit = Permit(code: 7)\n  let consumed = permitConsumer(take permit)\n  let compareSpaced = alpha < beta and gamma > delta\n  let compareTight = alpha<beta and gamma>delta\n  let compareArgs = comparePair(alpha<beta, gamma>delta)\n  let maybe = optionIdentity(Some(1))\n  let wrapped = functionIdentity(intIdentity)\n  let base = intIdentity(10) + stringLength(stringIdentity(\"hi\")) + pickFirst(3, \"x\") + applyInt(identity<Int>, 42) + applyAlloc(identity<Int>, 5) + nestedIdentity(4) + wrapped(2) + consumed + unwrapOr(maybe, 0)\n  if compareSpaced and compareTight and compareArgs\n    return base\n  end\n  return 0\nend\n"
+    assertEq(firstBodyReport(source, 0), "")
+  end
+
+  test "frontend.flat_check.generic_values C10 rejects bare generic values with explicit type-argument hint, arity mismatches, and non-generic targets" effects [alloc]
+  do
+    let bareSource = "function identity<item>(value: item) returns item\ndo\n  return value\nend\nfunction bad() returns Int\ndo\n  let chosen = identity\n  let _ = chosen\n  return 0\nend\n"
+    let bareProgram = checkFlatSource(bareSource)
+    assertEq(firstBodyReport(bareSource, 1), "generic function `identity` cannot be used as a bare function value")
+    assert(hasHint(bareProgram, "identity<Int>"))
+
+    let wrongArity = "function first<left, right>(firstValue: left, secondValue: right) returns left\ndo\n  let _ = secondValue\n  return firstValue\nend\nfunction bad() returns Int\ndo\n  let tooFew = first<Int>\n  let tooMany = first<Int, String, Bool>\n  let _ = tooFew\n  let _ = tooMany\n  return 0\nend\n"
+    let arityProgram = checkFlatSource(wrongArity)
+    assert(hasMessage(arityProgram, "`first` expects 2 type argument(s), got 1"))
+    assert(hasMessage(arityProgram, "`first` expects 2 type argument(s), got 3"))
+
+    let nonGeneric = "function double(value: Int) returns Int\ndo\n  return value * 2\nend\nconst limit: Int = 10\nchoice State\n  Empty\nend\nfunction bad(localValue: Int) returns Int\ndo\n  let firstBad = double<Int>\n  let secondBad = localValue<Int>\n  let thirdBad = limit<Int>\n  let fourthBad = Empty<Int>\n  let fifthBad = None<Int>\n  let _ = firstBad\n  let _ = secondBad\n  let _ = thirdBad\n  let _ = fourthBad\n  let _ = fifthBad\n  return 0\nend\n"
+    let nonGenericProgram = checkFlatSource(nonGeneric)
+    assert(hasMessage(nonGenericProgram, "`double` is not generic and takes no type arguments"))
+    assert(hasMessage(nonGenericProgram, "`localValue` is not generic and takes no type arguments"))
+    assert(hasMessage(nonGenericProgram, "`limit` is not generic and takes no type arguments"))
+    assert(hasMessage(nonGenericProgram, "`Empty` is not generic and takes no type arguments"))
+    assert(hasMessage(nonGenericProgram, "`None` is not generic and takes no type arguments"))
+  end
+
+  test "frontend.flat_check.generic_values C10 validates type argument soundness, linearity, effects, and unknown types" effects [alloc]
+  do
+    let unknownType = "function identity<item>(value: item) returns item\ndo\n  return value\nend\nfunction bad() returns Int\ndo\n  let chosen = identity<Missing>\n  let _ = chosen\n  return 0\nend\n"
+    let unknownProgram = checkFlatSource(unknownType)
+    assert(hasMessage(unknownProgram, "unknown type `Missing`"))
+
+    let borrowedView = "function identity<item>(value: item) returns item\ndo\n  return value\nend\nfunction bad() returns Int\ndo\n  let chosen = identity<StrSlice>\n  let _ = chosen\n  return 0\nend\n"
+    let borrowedProgram = checkFlatSource(borrowedView)
+    assert(hasMessage(borrowedProgram, "cannot be instantiated with borrowed view `StrSlice`"))
+
+    let linearCopy = "must record Permit\n  code: Int\nend\nfunction identity<item>(value: item) returns item\ndo\n  return value\nend\nfunction bad() returns Int\ndo\n  let chosen = identity<Permit>\n  let _ = chosen\n  return 0\nend\n"
+    let linearProgram = checkFlatSource(linearCopy)
+    assert(hasMessage(linearProgram, "cannot instantiate copyable type parameter `item` with linear `must` type `Permit`"))
+
+    let invalidSlot = "function takesList<item>(items: List<item>) returns Int\ndo\n  return listLength(items)\nend\nfunction bad() returns Int\ndo\n  let chosen = takesList<Decimal>\n  let _ = chosen\n  return 0\nend\n"
+    let slotProgram = checkFlatSource(invalidSlot)
+    assert(hasMessage(slotProgram, "invalid argument type `List<Decimal>` for `takesList`"))
+
+    let effectViolation = "function makeSingle<item>(value: item) returns List<item> effects [alloc]\ndo\n  var items: List<item> = listNew()\n  listPush(edit items, value)\n  return items\nend\nfunction runPure(action: Fn(Int) returns List<Int>, value: Int) returns List<Int>\ndo\n  return action(value)\nend\nfunction bad() returns Int\ndo\n  let _ = runPure(makeSingle<Int>, 1)\n  return 0\nend\n"
+    let effectProgram = checkFlatSource(effectViolation)
+    assert(hasMessage(effectProgram, "higher-order effect violation"))
+  end
+end

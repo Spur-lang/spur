@@ -23,6 +23,9 @@ namespace prove.walk_loops
   record LoopPlan
     condition: Option<Own<FirExpression>>
     counter: Option<FirBinding>
+    invariants: FirSeq<FirExpression>
+    activeInvariants: FirSeq<FirExpression>
+    clauseSites: FirSeq<UInt32>
     state: FirSeq<FirBinding>
     body: Own<FirExpression>
     scope: Int
@@ -36,7 +39,7 @@ namespace prove.walk_loops
     facts: PathFacts
   end
 
-  private function packedState(values: List<SymbolicValue>) returns SymbolicValue
+  function packedState(values: List<SymbolicValue>) returns SymbolicValue
   do
     let count = listLength(values)
     if count == 0
@@ -54,7 +57,7 @@ namespace prove.walk_loops
   end
 
   -- One arbitrary iteration. A false `while` condition leaves with the state.
-  private function iteration(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
+  function iteration(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
   do
     let packed = packedState(entry.values)
     let scope = bindAll(edit walker, plan.state, ScopedValue(plan.scope, packed))
@@ -68,13 +71,24 @@ namespace prove.walk_loops
           facts = assume(edit walker.table, facts, lessThan(position, entry.finish))
         end
         let inner = bindVariable(edit walker, scope, BoundValue(binding, SymbolicInteger(position)))
-        return runBody(edit walker, plan, Frame(inner, facts))
+        match assumeLoopInvariants(edit walker, plan.activeInvariants, Frame(inner, facts))
+          case Some(assumedFacts)
+            return runBody(edit walker, plan, Frame(inner, assumedFacts))
+          case None
+            return listNew()
+        end
       case None
+    end
+    let headFacts = match assumeLoopInvariants(edit walker, plan.activeInvariants, Frame(scope, entry.facts))
+      case Some(assumedFacts)
+        assumedFacts
+      case None
+        return listNew()
     end
     var results: List<Outcome> = listNew()
     match plan.condition
       case Some(condition)
-        let conditions = evaluate(edit walker, unbox(condition), Frame(scope, entry.facts))
+        let conditions = evaluate(edit walker, unbox(condition), Frame(scope, headFacts))
         for index in 0..listLength(conditions)
           let outcome = listGet(conditions, index)
           let formula = asFormula(edit walker.table, outcome.value)
@@ -300,10 +314,14 @@ namespace prove.walk_loops
   private function summarized(edit walker: Walker, plan: LoopPlan, entry: LoopEntry) returns List<Outcome> effects [alloc]
   do
     let general = generalEntry(edit walker, plan, entry)
-    let outcomes = iteration(edit walker, plan, general)
+    let check = InductionCheck(plan, entry, general)
+    let inductive = verifyInductiveInvariants(edit walker, check)
+    var verifiedPlan = plan
+    verifiedPlan.activeInvariants = inductive
+    let outcomes = iteration(edit walker, verifiedPlan, general)
     var results: List<Outcome> = listNew()
     if isSome(plan.counter)
-      listPush(edit results, valueOutcome(packedState(general.values), general.facts))
+      appendOutcomes(edit results, forRangePostOutcomes(edit walker, check, inductive))
     end
     for index in 0..listLength(outcomes)
       let outcome = listGet(outcomes, index)
@@ -362,8 +380,8 @@ namespace prove.walk_loops
   do
     var results: List<Outcome> = listNew()
     match expression
-      case FirExpressionForRange(binding, start, finish, _, _, state, initial, body)
-        let plan = LoopPlan(None, Some(binding), state, body, frame.scope)
+      case FirExpressionForRange(binding, start, finish, invariants, clauseSites, state, initial, body)
+        let plan = LoopPlan(None, Some(binding), invariants, FirNil, clauseSites, state, body, frame.scope)
         let rows = evaluateMany(edit walker, FirCons(start, own(FirCons(finish, own(initial)))), frame)
         for index in 0..listLength(rows)
           let row = listGet(rows, index)
@@ -375,8 +393,8 @@ namespace prove.walk_loops
           end
           appendOutcomes(edit results, enteredLoop(edit walker, plan, LoopEntry(values, first, last, row.facts)))
         end
-      case FirExpressionWhile(condition, _, _, _, body, state, initial)
-        let plan = LoopPlan(Some(condition), None, state, body, frame.scope)
+      case FirExpressionWhile(condition, invariants, clauseSites, _, body, state, initial)
+        let plan = LoopPlan(Some(condition), None, invariants, FirNil, clauseSites, state, body, frame.scope)
         let rows = evaluateMany(edit walker, initial, frame)
         for index in 0..listLength(rows)
           let row = listGet(rows, index)

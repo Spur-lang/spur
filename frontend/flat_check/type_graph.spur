@@ -370,4 +370,76 @@ namespace frontend.flat_check.type_graph
     end
     return 0
   end
+
+  -- The `where` predicate AST node of an alias declaration, or 0 for a plain alias.
+  function aliasPredicateNode(index: FlatIndex, declaration: Int) returns Int
+  do
+    if declaration <= 0 or declaration >= listLength(index.declarations)
+      return 0
+    end
+    let row = listGet(index.declarations, declaration)
+    if declarationKind(row) != declaredAlias() or row.node == 0
+      return 0
+    end
+    let node = frontend::flat::ast::nodeAt(index.tree, row.node)
+    return frontend::flat::ast::partOf(index.tree, frontend::flat::ast::rightOf(node), 1)
+  end
+
+  -- True for a plain transparent alias `type Name = AnyType` without a `where` refinement clause.
+  function isPlainAliasDeclaration(index: FlatIndex, declaration: Int) returns Bool
+  do
+    return declaration > 0 and declaration < listLength(index.declarations) and declarationKind(listGet(index.declarations, declaration)) == declaredAlias() and listGet(index.declarations, declaration).node != 0 and aliasPredicateNode(index, declaration) == 0
+  end
+
+  -- Canonicalizes all acyclic plain aliases once per `FlatIndex`, including forward references.
+  function ensurePlainAliasesCanonical(edit index: FlatIndex) effects [alloc]
+  do
+    if index.memory.stamp != 0
+      return
+    end
+    index.memory.stamp = 1
+    var plainOrdinals: List<Int> = listNew()
+    for ordinal in 1..listLength(index.types.declared)
+      let declared = listGet(index.types.declared, ordinal)
+      if declared.kind == declaredAlias() and isPlainAliasDeclaration(index, declared.declaration) and frontend::flat_check::wellformed::aliasCycleKind(index, declared.declaration) == 0
+        listPush(edit plainOrdinals, ordinal)
+      end
+    end
+    if listLength(plainOrdinals) == 0
+      return
+    end
+    for _ in 0..32
+      var roundChanged = false
+      var factsChanged = false
+      for position in 0..listLength(plainOrdinals)
+        let ordinal = listGet(plainOrdinals, position)
+        var declared = listGet(index.types.declared, ordinal)
+        let target = listGet(index.declarations, declared.declaration).valueType
+        if target == 0
+          continue
+        end
+        let aliasId = namedType(edit index.types, ordinal, 0)
+        let targetCanonical = canonicalOf(index.types, target)
+        if setCanonical(edit index.types, aliasId, targetCanonical)
+          roundChanged = true
+        end
+        let extraFacts = factsOf(index.types, targetCanonical) & (factContainsBorrow() | factHasUnit())
+        if declared.spread | extraFacts != declared.spread
+          declared.spread = declared.spread | extraFacts
+          listSet(edit index.types.declared, ordinal, declared)
+          factsChanged = true
+          roundChanged = true
+        end
+      end
+      if factsChanged
+        frontend::flat_check::type_facts::refreshFacts(edit index.types)
+      end
+      if refreshCanonicals(edit index.types)
+        roundChanged = true
+      end
+      if not roundChanged
+        break
+      end
+    end
+  end
 end

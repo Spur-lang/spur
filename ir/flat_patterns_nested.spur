@@ -166,7 +166,7 @@ namespace ir.flat_patterns_nested
         if isVariantTarget(state, target)
           return matchVariantStep(edit state, step, target)
         end
-        if tag == tagPatternRecord()
+        if tag == tagPatternRecord() or tag == tagPatternVariant() and isRecordTarget(state, target)
           return matchRecordStep(edit state, step)
         end
         return matchScalarStep(edit state, step)
@@ -271,19 +271,47 @@ namespace ir.flat_patterns_nested
     let node = flatNode(state, step.first.pattern)
     let isRuntime = state.request.mode == ExecutableMir
     var reversePending: MirSeq<PendingPattern> = MirNil
-    for position in 0..childListLength(state.index.tree, leftOf(node))
-      let child = childAt(state.index.tree, leftOf(node), position)
-      let part = flatNode(state, child)
-      let fieldSymbol = leftOf(part)
-      if isRuntime and isGhostField(state, step.first.subject, fieldSymbol)
-        bindParts(edit state, rightOf(part), zeroValue(MirTypeUnit))
-        continue
+    if nodeTag(node) == tagPatternRecord()
+      for position in 0..childListLength(state.index.tree, leftOf(node))
+        let child = childAt(state.index.tree, leftOf(node), position)
+        let part = flatNode(state, child)
+        let fieldIndex = flatTarget(state, child)
+        let fieldSymbol = if fieldIndex > 0
+          listGet(state.index.fields, fieldIndex).symbol
+        else
+          leftOf(part)
+        end
+        if isRuntime and isGhostField(state, step.first.subject, fieldSymbol)
+          bindParts(edit state, rightOf(part), zeroValue(MirTypeUnit))
+          continue
+        end
+        if isWildcardPattern(state, rightOf(part))
+          continue
+        end
+        let fieldType = nodeType(edit state, child)
+        let output = mirType(edit state, fieldType)
+        let fieldName = flatSymbol(edit state, fieldSymbol)
+        let extracted = savedValue(edit state, MirExpression(MirExpressionField(own(step.first.value), fieldName), output))
+        reversePending = MirCons(own(PendingPattern(rightOf(part), extracted, fieldType)), own(reversePending))
       end
-      let fieldType = nodeType(edit state, child)
-      let output = mirType(edit state, fieldType)
-      let fieldName = flatSymbol(edit state, fieldSymbol)
-      let extracted = savedValue(edit state, MirExpression(MirExpressionField(own(step.first.value), fieldName), output))
-      reversePending = MirCons(own(PendingPattern(rightOf(part), extracted, fieldType)), own(reversePending))
+    else
+      let recordRow = listGet(state.index.declarations, flatTarget(state, step.first.pattern))
+      for position in 0..childListLength(state.index.tree, leftOf(node))
+        let child = childAt(state.index.tree, leftOf(node), position)
+        let fieldSymbol = listGet(state.index.fields, recordRow.firstMember + position).symbol
+        if isRuntime and isGhostField(state, step.first.subject, fieldSymbol)
+          bindParts(edit state, child, zeroValue(MirTypeUnit))
+          continue
+        end
+        if isWildcardPattern(state, child)
+          continue
+        end
+        let fieldType = nodeType(edit state, child)
+        let output = mirType(edit state, fieldType)
+        let fieldName = flatSymbol(edit state, fieldSymbol)
+        let extracted = savedValue(edit state, MirExpression(MirExpressionField(own(step.first.value), fieldName), output))
+        reversePending = MirCons(own(PendingPattern(child, extracted, fieldType)), own(reversePending))
+      end
     end
     let nextQueue = reverseOnto(reversePending, step.remaining)
     return matchQueue(edit state, nextQueue, step.leaf)

@@ -132,7 +132,11 @@ namespace frontend.flat_check.expr_operators
       checkShiftCount(edit checker, rightOf(node), shifted)
       return result
     end
-    let operands = checkOperands(edit checker, OperandUse(leftOf(node), rightOf(node), hint))
+    let operands = if use.operator == kindStar() or use.operator == kindSlash()
+      checkScalingOperands(edit checker, OperandUse(leftOf(node), rightOf(node), hint))
+    else
+      checkOperands(edit checker, OperandUse(leftOf(node), rightOf(node), hint))
+    end
     if level < 8
       return checkBitwise(edit checker, use, operands)
     end
@@ -249,6 +253,10 @@ namespace frontend.flat_check.expr_operators
     end
     let symbol = "`" + operatorText(checker, use) + "`"
     if not sameType(checker.index.types, left, right)
+      let scaledResult = checkUnitScaling(edit checker, use, operands)
+      if scaledResult != 0
+        return scaledResult
+      end
       let hint = if use.operator == kindPlus() and (left == typeString() or right == typeString())
         "string concatenation (`+` and `$\"...\"`) requires `String` operands"
       else
@@ -274,6 +282,69 @@ namespace frontend.flat_check.expr_operators
       reportBody(edit checker, use.node, "operator `%` is not supported on floating-point " + name)
     end
     return left
+  end
+
+  -- Scalar scaling on a `unit` value (`unit * base`, `base * unit`, `unit / base`), plus
+  -- dimensional diagnostics for rejected mixed unit operations. Returns 0 when standard mismatch
+  -- handling should run instead.
+  private function checkUnitScaling(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let leftUnit = unitBase(checker, left)
+    let rightUnit = unitBase(checker, right)
+    if leftUnit != 0 and rightUnit == 0
+      let matchesBase = sameType(checker.index.types, leftUnit, right)
+      if (use.operator == kindStar() or use.operator == kindSlash()) and matchesBase
+        if use.operator == kindSlash() and leftUnit == typeDecimal()
+          reportBody(edit checker, use.node, "operator `/` is not supported on exact `Decimal` without explicit rounding")
+        end
+        return left
+      end
+      let underlyingText = frontend::flat_check::type_text::formatType(checker.index.types, leftUnit)
+      if use.operator == kindPercent() and matchesBase
+        let message = "cannot apply `%` to unit " + quotedType(checker, operands.left) + " and scalar " + quotedType(checker, operands.right)
+        let hint = "unwrap to `" + underlyingText + "` with `as " + underlyingText + "` first"
+        reportHinted(edit checker, Note(use.node, message, hint))
+        return left
+      end
+      if use.operator == kindStar() or use.operator == kindSlash()
+        let symbol = "`" + operatorText(checker, use) + "`"
+        let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+        let hint = "scale " + quotedType(checker, operands.left) + " by its base type `" + underlyingText + "`, or convert explicitly with `as`"
+        reportHinted(edit checker, Note(use.node, message, hint))
+        return left
+      end
+      return 0
+    end
+    if leftUnit == 0 and rightUnit != 0
+      let matchesBase = sameType(checker.index.types, left, rightUnit)
+      if use.operator == kindStar() and matchesBase
+        return right
+      end
+      let underlyingText = frontend::flat_check::type_text::formatType(checker.index.types, rightUnit)
+      if use.operator == kindSlash() and left != typeUnknown()
+        let message = "cannot divide " + quotedType(checker, operands.left) + " by unit " + quotedType(checker, operands.right)
+        let hint = "scalar division is only supported as `unit / " + underlyingText + "`, or unwrap to `" + underlyingText + "` with `as " + underlyingText + "` first"
+        reportHinted(edit checker, Note(use.node, message, hint))
+        return right
+      end
+      if use.operator == kindPercent() and matchesBase
+        let message = "cannot apply `%` to scalar " + quotedType(checker, operands.left) + " and unit " + quotedType(checker, operands.right)
+        let hint = "unwrap to `" + underlyingText + "` with `as " + underlyingText + "` first"
+        reportHinted(edit checker, Note(use.node, message, hint))
+        return right
+      end
+      if use.operator == kindStar()
+        let symbol = "`" + operatorText(checker, use) + "`"
+        let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+        let hint = "scale " + quotedType(checker, operands.right) + " by its base type `" + underlyingText + "`, or convert explicitly with `as`"
+        reportHinted(edit checker, Note(use.node, message, hint))
+        return right
+      end
+    end
+    return 0
   end
 
   -- A constant shift count has to be smaller than the width of the shifted type.

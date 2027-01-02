@@ -1,0 +1,137 @@
+namespace ir.lower_inclusive_range_tests
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use frontend::flat_check::driver
+
+  use frontend::fmt::format
+
+  use frontend::fmt::simplify
+
+  use ir::pipeline
+
+  use types::diag
+
+  use types::span
+
+  use util::text
+
+  private function evaluateEntry(body: String) returns Int effects [alloc]
+  do
+    let source = "function entry() returns Int effects [alloc]\ndo\n" + body + "\nend\n"
+    match runSourceOnVm(source, "entry", listNew())
+      case RunSuccess(value)
+        return vmSignedWord(value)
+      case RunTrapped(fault)
+        return -1000 - trapCodeNumber(fault.code) as Int
+      else
+        return -2000
+    end
+  end
+
+  private function hasDiagnosticText(diagnostics: List<Diagnostic>, needle: String) returns Bool
+  do
+    for index in 0..listLength(diagnostics)
+      if containsText(listGet(diagnostics, index).message, needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function formattedText(source: String) returns String effects [alloc]
+  do
+    return match formatSource(source)
+      case FormatSuccess(output)
+        output
+      case FormatFailure(diagnostic)
+        "ERR: " + diagnostic.message
+    end
+  end
+
+  private function simplifiedOutput(source: String) returns String effects [alloc]
+  do
+    var session = newFormatSession()
+    return match simplifyNext(edit session, source)
+      case FormatSuccess(output)
+        output
+      case FormatFailure(diagnostic)
+        "ERR: " + diagnostic.message
+    end
+  end
+
+  test "C2 inclusive for loops handle normal, empty, and single-element ranges" effects [alloc]
+  do
+    let normal = "var total = 0\nfor item in 0..=5\n  total = total + item\nend\nreturn total"
+    assertEq(evaluateEntry(normal), 15)
+
+    let empty = "var count = 0\nfor item in 5..=3\n  count = count + 1\nend\nreturn count"
+    assertEq(evaluateEntry(empty), 0)
+
+    let single = "var total = 0\nvar count = 0\nfor item in 5..=5\n  total = total + item\n  count = count + 1\nend\nreturn total * 10 + count"
+    assertEq(evaluateEntry(single), 51)
+
+    let negative = "var total = 0\nfor item in -2..=2\n  total = total + item\nend\nreturn total"
+    assertEq(evaluateEntry(negative), 0)
+  end
+
+  test "C2 inclusive for loops are overflow-safe at UInt8, Int8, and Int upper bounds" effects [alloc]
+  do
+    let unsignedTop = "var total = 0\nvar count = 0\nfor byte in 253 as UInt8..=255 as UInt8\n  total = total + byte as Int\n  count = count + 1\nend\nreturn total * 10 + count"
+    assertEq(evaluateEntry(unsignedTop), 7623)
+
+    let unsignedSingle = "var count = 0\nfor byte in 255 as UInt8..=255 as UInt8\n  count = count + byte as Int\nend\nreturn count"
+    assertEq(evaluateEntry(unsignedSingle), 255)
+
+    let unsignedEmpty = "var count = 0\nfor byte in 255 as UInt8..=254 as UInt8\n  count = count + 1\nend\nreturn count"
+    assertEq(evaluateEntry(unsignedEmpty), 0)
+
+    let signedByteTop = "var total = 0\nfor value in 125 as Int8..=127 as Int8\n  total = total + value as Int\nend\nreturn total"
+    assertEq(evaluateEntry(signedByteTop), 378)
+
+    let signedTop = "let ceiling: Int = 9223372036854775807\nlet lower: Int = ceiling - 2\nvar count = 0\nvar last = 0\nfor item in lower..=ceiling\n  count = count + 1\n  last = item - lower\nend\nreturn count * 10 + last"
+    assertEq(evaluateEntry(signedTop), 32)
+
+    let signedSingle = "let ceiling: Int = 9223372036854775807\nvar count = 0\nfor item in ceiling..=ceiling\n  count = count + 1\nend\nreturn count"
+    assertEq(evaluateEntry(signedSingle), 1)
+  end
+
+  test "C2 inclusive for loops honour continue, break, nested loops, and defer at upper bounds" effects [alloc]
+  do
+    let continueAndBreak = "var total = 0\nfor item in 0..=10\n  if item == 1 or item == 3\n    continue\n  end\n  if item == 5\n    break\n  end\n  total = total * 10 + item\nend\nreturn total"
+    assertEq(evaluateEntry(continueAndBreak), 24)
+
+    let continueAtTop = "var total = 0\nfor byte in 253 as UInt8..=255 as UInt8\n  if byte == 255 as UInt8\n    continue\n  end\n  total = total + byte as Int\nend\nreturn total"
+    assertEq(evaluateEntry(continueAtTop), 507)
+
+    let continueAllAtSignedTop = "let ceiling: Int = 9223372036854775807\nvar visits = 0\nfor item in ceiling - 2..=ceiling\n  visits = visits + 1\n  continue\nend\nreturn visits"
+    assertEq(evaluateEntry(continueAllAtSignedTop), 3)
+
+    let nestedWithDefer = "var total = 0\nfor outer in 1..=3\n  defer total = total + 100\n  for inner in 1..=2\n    if outer == 2 and inner == 2\n      continue\n    end\n    total = total + outer * inner\n  end\nend\nreturn total"
+    assertEq(evaluateEntry(nestedWithDefer), 314)
+  end
+
+  test "C2 inclusive for loops round-trip through fmt and reject secret or mismatched bounds" effects [alloc]
+  do
+    let sample = "function walk(limit: Int) returns Int\ndo\n  var total = 0\n  for item in 0..=limit\n    invariant total >= 0\n    if item == 2\n      continue\n    end\n    total = total + item\n  end\n  for byte in 0 as UInt8..=255 as UInt8\n    total = total + byte as Int\n  end\n  return total\nend\n"
+    assertEq(formattedText(sample), sample)
+    assertEq(simplifiedOutput(sample), sample)
+
+    let secretUpper = "function run(secretCount: Secret<Int>) returns Int\ndo\n  var total = 0\n  for item in 0..=secretCount\n    total = total + 1\n  end\n  return total\nend\n"
+    let secretUpperDiagnostics = checkFlatSource(secretUpper).diagnostics
+    assert(hasDiagnosticText(secretUpperDiagnostics, "cannot branch on secret type `Secret<Int>`"))
+
+    let secretLower = "function run(secretStart: Secret<Int>) returns Int\ndo\n  var total = 0\n  for item in secretStart..=10\n    total = total + 1\n  end\n  return total\nend\n"
+    let secretLowerDiagnostics = checkFlatSource(secretLower).diagnostics
+    assert(hasDiagnosticText(secretLowerDiagnostics, "cannot branch on secret type `Secret<Int>`"))
+
+    let badBounds = "function run() returns Int\ndo\n  var total = 0\n  for item in 0..=\"ten\"\n    total = total + 1\n  end\n  return total\nend\n"
+    let badBoundsDiagnostics = checkFlatSource(badBounds).diagnostics
+    assert(hasDiagnosticText(badBoundsDiagnostics, "range `..=` requires integer bounds"))
+
+    let mismatchBounds = "function run() returns Int\ndo\n  var total = 0\n  for item in 0 as Int32..=10 as Int64\n    total = total + 1\n  end\n  return total\nend\n"
+    let mismatchDiagnostics = checkFlatSource(mismatchBounds).diagnostics
+    assert(hasDiagnosticText(mismatchDiagnostics, "range `..=` requires matching integer types"))
+  end
+end

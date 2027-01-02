@@ -1,0 +1,55 @@
+namespace frontend.flat_check.wellformed_export_clayout_tests
+  use util::text
+
+  use frontend::flat_check::driver
+
+  private function hasDiagnosticContaining(program: CheckedFlatProgram, needle: String) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(program.diagnostics)
+      if containsText(listGet(program.diagnostics, index).message, needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  test "flat_check allows c_layout records on export parameters and return values" effects [alloc]
+  do
+    let validSource = "flags AccessMode: UInt32\n  Read = 1\n  Write = 2\nend\nchoice StatusTag\n  Ready\n  Pending\nend\nc_layout record SmallPair\n  first: Int32\n  second: Int32\nend\nc_layout record LargePayload\n  firstWord: Int64\n  secondWord: Int64\n  thirdWord: Int64\n  fourthWord: Int64\nend\nc_layout align(16) record NestedPacket\n  pair: SmallPair\n  mode: AccessMode\n  status: StatusTag\n  samples: Array<Float32, 4>\nend\nexport \"c_small_shift\" function shiftSmall(input: SmallPair, delta: Int32) returns SmallPair\ndo\n  return SmallPair(first: input.first + delta, second: input.second - delta)\nend\nexport \"c_large_step\" function stepLarge(take payload: LargePayload) returns LargePayload\ndo\n  return LargePayload(firstWord: payload.firstWord + 1, secondWord: payload.secondWord + 2, thirdWord: payload.thirdWord + 3, fourthWord: payload.fourthWord + 4)\nend\nexport \"c_nested_edit\" function updateNested(edit packet: NestedPacket, pairInput: SmallPair)\ndo\n  packet.pair = pairInput\nend\n"
+    let checked = checkFlatSource(validSource)
+    assertEq(listLength(checked.diagnostics), 0)
+  end
+
+  test "flat_check rejects non-c_layout, must, compact, Secret, String, List, and generic records on export" effects [alloc]
+  do
+    let plainParameter = checkFlatSource("record PlainPair\n  first: Int32\n  second: Int32\nend\nexport \"c_bad_plain_in\" function takePlain(input: PlainPair) returns Int32\ndo\n  return input.first\nend\n")
+    assert(hasDiagnosticContaining(plainParameter, "C-ABI scalar"))
+
+    let plainReturn = checkFlatSource("record PlainPair\n  first: Int32\n  second: Int32\nend\nexport \"c_bad_plain_out\" function makePlain(value: Int32) returns PlainPair\ndo\n  return PlainPair(first: value, second: value)\nend\n")
+    assert(hasDiagnosticContaining(plainReturn, "C-ABI scalar"))
+
+    let compactRecord = checkFlatSource("compact record PackedPair\n  first: UInt8\n  second: Int64\nend\nexport \"c_bad_compact\" function takeCompact(input: PackedPair) returns Int64\ndo\n  return input.second\nend\n")
+    assert(hasDiagnosticContaining(compactRecord, "C-ABI scalar"))
+
+    let mustRecord = checkFlatSource("must c_layout record LinearHandle\n  token: Int64\nend\nexport \"c_bad_must\" function consumeLinear(take handle: LinearHandle) returns Int64\ndo\n  let LinearHandle(token: value) = take handle\n  return value\nend\n")
+    assert(hasDiagnosticContaining(mustRecord, "C-ABI scalar"))
+
+    let mustReturn = checkFlatSource("must c_layout record LinearHandle\n  token: Int64\nend\nexport \"c_bad_must_out\" function buildLinear(value: Int64) returns LinearHandle\ndo\n  return LinearHandle(token: value)\nend\n")
+    assert(hasDiagnosticContaining(mustReturn, "C-ABI scalar"))
+
+    let secretRecord = checkFlatSource("c_layout record SmallPair\n  first: Int32\n  second: Int32\nend\nexport \"c_bad_secret_rec\" function leakPair(hidden: Secret<SmallPair>) returns Int32\ndo\n  let _ = hidden\n  return 0 as Int32\nend\n")
+    assert(hasDiagnosticContaining(secretRecord, "C-ABI scalar"))
+
+    let secretAliasRecord = checkFlatSource("c_layout record SmallPair\n  first: Int32\n  second: Int32\nend\ntype HiddenPair = Secret<SmallPair>\nexport \"c_bad_secret_alias\" function leakAlias(hidden: HiddenPair) returns Int32\ndo\n  let _ = hidden\n  return 0 as Int32\nend\n")
+    assert(hasDiagnosticContaining(secretAliasRecord, "C-ABI scalar"))
+
+    let stringParameter = checkFlatSource("export \"c_bad_string\" function takeString(label: String) returns Int\ndo\n  return stringLength(label)\nend\n")
+    assert(hasDiagnosticContaining(stringParameter, "C-ABI scalar"))
+
+    let listParameter = checkFlatSource("export \"c_bad_list\" function takeList(items: List<Int>) returns Int\ndo\n  return listLength(items)\nend\n")
+    assert(hasDiagnosticContaining(listParameter, "C-ABI scalar"))
+
+    let genericRecord = checkFlatSource("record Boxed<item>\n  value: item\nend\nexport \"c_bad_generic\" function takeGeneric(input: Boxed<Int32>) returns Int32\ndo\n  return input.value\nend\n")
+    assert(hasDiagnosticContaining(genericRecord, "C-ABI scalar"))
+  end
+end

@@ -1,4 +1,6 @@
 namespace prove.external
+  use util::text
+
   use shell::proc
 
   use prove::source
@@ -88,6 +90,141 @@ namespace prove.external
       appendQueries(edit options, leanQueries(source.module, z3Queries))
     end
     return options
+  end
+
+  -- Request bundling solver selection with pre-loaded external `.lean` files
+  -- and source paths for `proof lean <TheoremName>` lookup diagnostics.
+  record ExternalProveRequest
+    source: ProofSource
+    kind: SolverKind
+    secret: String
+    leanSources: List<ExternalLeanSource>
+    inputPaths: List<String>
+  end
+
+  private function appendUniquePath(edit items: List<String>, value: String) effects [alloc]
+  do
+    if not listHas(items, value)
+      listPush(edit items, value)
+    end
+  end
+
+  private function parentDirectoryText(path: String) returns String effects [alloc]
+  do
+    var trimmed = path
+    while stringLength(trimmed) > 1 and endsWith(trimmed, "/")
+      trimmed = stringSlice(trimmed, 0, stringLength(trimmed) - 1)
+    end
+    var lastSlash = -1
+    for index in 0..stringLength(trimmed)
+      if stringByteAt(trimmed, index) == 47
+        lastSlash = index
+      end
+    end
+    if lastSlash <= 0
+      return ""
+    end
+    return stringSlice(trimmed, 0, lastSlash)
+  end
+
+  -- Deterministic base directories searched for external `.lean` files:
+  --   1. Each input `.spur` file's directory, then its parent directories (up to 4 levels)
+  --   2. Current working directory (`""`)
+  function externalLeanSearchBases(inputPaths: List<String>) returns List<String> effects [alloc]
+  do
+    var bases: List<String> = listNew()
+    for index in 0..listLength(inputPaths)
+      var current = parentDirectoryText(listGet(inputPaths, index))
+      var depth = 0
+      while current != "" and current != "." and depth < 4
+        appendUniquePath(edit bases, current)
+        let next = parentDirectoryText(current)
+        if next == current
+          break
+        end
+        current = next
+        depth = depth + 1
+      end
+    end
+    appendUniquePath(edit bases, "")
+    return bases
+  end
+
+  -- Full ordered list of candidate file paths to probe for `theoremName`.
+  function externalLeanSearchPaths(theoremName: String, inputPaths: List<String>) returns List<String> effects [alloc]
+  do
+    let candidates = externalLeanCandidatePaths(theoremName)
+    let bases = externalLeanSearchBases(inputPaths)
+    var paths: List<String> = listNew()
+    for baseIndex in 0..listLength(bases)
+      let base = listGet(bases, baseIndex)
+      for candidateIndex in 0..listLength(candidates)
+        let relative = listGet(candidates, candidateIndex)
+        let combined = if base == ""
+          relative
+        else if endsWith(base, "/")
+          base + relative
+        else
+          base + "/" + relative
+        end
+        appendUniquePath(edit paths, combined)
+      end
+    end
+    return paths
+  end
+
+  function attachExternalLeanQueries(edit options: ProveOptions, request: ExternalProveRequest) effects [alloc]
+  do
+    let querySet = externalLeanQueries(request.source.module, request.leanSources)
+    appendQueries(edit options, querySet.queries)
+    for index in 0..listLength(querySet.missing)
+      let entry = listGet(querySet.missing, index)
+      let searched = externalLeanSearchPaths(entry.theoremName, request.inputPaths)
+      let detail = if listLength(searched) > 0
+        " (searched: " + joinText(searched, ", ") + ")"
+      else
+        ""
+      end
+      let message = "external Lean proof missing for `" + entry.theoremName + "`" + detail
+      listPush(edit options.externalLeanFailures, ExternalLeanFailure(entry.lawName, entry.theoremName, message))
+    end
+    for index in 0..listLength(querySet.problems)
+      let problem = listGet(querySet.problems, index)
+      listPush(edit options.externalLeanFailures, ExternalLeanFailure(problem.lawName, problem.theoremName, problem.reason))
+    end
+  end
+
+  function externalOptionsWithLean(request: ExternalProveRequest) returns ProveOptions effects [alloc]
+  do
+    var options = externalOptions(request.source, request.kind, request.secret)
+    attachExternalLeanQueries(edit options, request)
+    return options
+  end
+
+  -- Tier 0 for regular obligations plus Lean 4 kernel verification for any
+  -- `proof lean <TheoremName>` laws (used by default `spur prove` without `--solver`).
+  function directExternalLeanOptions(request: ExternalProveRequest) returns ProveOptions effects [alloc]
+  do
+    var options = defaultProveOptions(request.secret)
+    attachExternalLeanQueries(edit options, request)
+    return options
+  end
+
+  function resolveExternalProveKind(solverName: String) returns Option<SolverKind>
+  do
+    if solverName == ""
+      return Some(SolverLean)
+    end
+    return solverNamed(solverName)
+  end
+
+  function externalOptionsForSolver(request: ExternalProveRequest, solverName: String) returns ProveOptions
+    effects [alloc]
+  do
+    if solverName == ""
+      return directExternalLeanOptions(request)
+    end
+    return externalOptionsWithLean(request)
   end
 
   function appendQueries(edit options: ProveOptions, queries: List<SolverQuery>) effects [alloc]

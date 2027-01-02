@@ -1,0 +1,234 @@
+namespace prove.walk_loops
+  use types::fir
+
+  use ir::fir_types
+
+  use prove::terms
+
+  use prove::formula
+
+  use prove::entail
+
+  use prove::symbolic
+
+  use prove::walk
+
+  use prove::walk_state
+
+  record InductionCheck
+    plan: LoopPlan
+    initial: LoopEntry
+    general: LoopEntry
+  end
+
+  private record SavedWalkerState
+    sites: List<SiteState>
+    witnesses: List<List<String>>
+    exactHits: List<Bool>
+    hintHits: List<Bool>
+    isRecording: Bool
+    remaining: Int
+    problem: String
+  end
+
+  private function saveWalkerState(walker: Walker) returns SavedWalkerState
+  do
+    return SavedWalkerState(walker.sites, walker.witnesses, walker.exactHits, walker.hintHits, walker.isRecording, walker.remaining, walker.problem)
+  end
+
+  private function restoreWalkerState(edit walker: Walker, saved: SavedWalkerState)
+  do
+    walker.sites = saved.sites
+    walker.witnesses = saved.witnesses
+    walker.exactHits = saved.exactHits
+    walker.hintHits = saved.hintHits
+    walker.isRecording = saved.isRecording
+    walker.remaining = saved.remaining
+    walker.problem = saved.problem
+  end
+
+  private function freshSiteStates(count: Int) returns List<SiteState> effects [alloc]
+  do
+    var states: List<SiteState> = listNew()
+    for _ in 0..count
+      listPush(edit states, SiteUnvisited)
+    end
+    return states
+  end
+
+  private function hasFirItems<item>(items: FirSeq<item>) returns Bool
+  do
+    return match items
+      case FirNil
+        false
+      else
+        true
+    end
+  end
+
+  -- Evaluates and assumes each invariant clause in `invariants` under `frame`.
+  -- Returns `None` when a clause contradicts `frame.facts` (unreachable path).
+  function assumeLoopInvariants(
+    edit walker: Walker,
+    invariants: FirSeq<FirExpression>,
+    frame: Frame
+  ) returns Option<PathFacts>
+    effects [alloc]
+  do
+    var facts = frame.facts
+    var cursor = invariants
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let wasRecording = walker.isRecording
+          walker.isRecording = false
+          let outcomes = evaluate(edit walker, unbox(head), Frame(frame.scope, facts))
+          walker.isRecording = wasRecording
+          let survivors = assumedPaths(edit walker, outcomes)
+          let count = listLength(survivors)
+          if count == 0
+            return None
+          end
+          if count == 1
+            facts = listGet(survivors, 0)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return Some(facts)
+  end
+
+  private function invariantHoldsAt(edit walker: Walker, clause: FirExpression, frame: Frame) returns Bool effects [alloc]
+  do
+    let wasRecording = walker.isRecording
+    walker.isRecording = false
+    let outcomes = evaluate(edit walker, clause, frame)
+    walker.isRecording = wasRecording
+    if listLength(outcomes) == 0
+      return false
+    end
+    for index in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, index)
+      let claim = asFormula(edit walker.table, outcome.value)
+      if decide(edit walker.table, outcome.facts, claim) != DecisionHolds
+        return false
+      end
+    end
+    return true
+  end
+
+  -- Filters `plan.invariants` to the clauses proved to hold on loop entry (`initial`).
+  private function baseVerifiedInvariants(edit walker: Walker, plan: LoopPlan, initial: LoopEntry) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    if not hasFirItems(plan.invariants)
+      return FirNil
+    end
+    var scope = bindAll(edit walker, plan.state, ScopedValue(plan.scope, packedState(initial.values)))
+    match plan.counter
+      case Some(binding)
+        scope = bindVariable(edit walker, scope, BoundValue(binding, SymbolicInteger(initial.start)))
+      case None
+    end
+    let entryFrame = Frame(scope, initial.facts)
+    var kept: FirSeq<FirExpression> = FirNil
+    var cursor = plan.invariants
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          if invariantHoldsAt(edit walker, unbox(head), entryFrame)
+            kept = FirCons(head, own(kept))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(kept)
+  end
+
+  private function clauseSitesAllPreserved(sites: List<SiteState>, clauseSites: FirSeq<UInt32>) returns Bool effects [alloc]
+  do
+    var cursor = clauseSites
+    while true
+      match cursor
+        case FirNil
+          return true
+        case FirCons(head, tail)
+          let index = unbox(head) as Int
+          if index >= listLength(sites) or listGet(sites, index) == SiteOpen
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  -- Checks both base case (`initial`) and inductive preservation across one symbolic step
+  -- (`general`). Returns `FirNil` whenever any invariant clause fails to preserve, so an
+  -- unproved invariant can never strengthen body or post-loop facts.
+  function verifyInductiveInvariants(edit walker: Walker, check: InductionCheck) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    if not hasFirItems(check.plan.invariants) or not hasFirItems(check.plan.clauseSites)
+      return FirNil
+    end
+    let base = baseVerifiedInvariants(edit walker, check.plan, check.initial)
+    if not hasFirItems(base)
+      return FirNil
+    end
+    let saved = saveWalkerState(walker)
+    walker.sites = freshSiteStates(listLength(saved.sites))
+    walker.isRecording = true
+    var trialPlan = check.plan
+    trialPlan.activeInvariants = base
+    let _ = iteration(edit walker, trialPlan, check.general)
+    let preserved = walker.problem == "" and clauseSitesAllPreserved(walker.sites, check.plan.clauseSites)
+    restoreWalkerState(edit walker, saved)
+    if preserved
+      return base
+    end
+    return FirNil
+  end
+
+  -- Produces post-loop outcomes for a `for` range loop whose `inductive` invariants were proved.
+  function forRangePostOutcomes(
+    edit walker: Walker,
+    check: InductionCheck,
+    inductive: FirSeq<FirExpression>
+  ) returns List<Outcome>
+    effects [alloc]
+  do
+    var results: List<Outcome> = listNew()
+    let packedGeneral = packedState(check.general.values)
+    if not hasFirItems(inductive)
+      listPush(edit results, valueOutcome(packedGeneral, check.general.facts))
+      return results
+    end
+    let rangeDecision = decide(edit walker.table, check.initial.facts, atMost(check.initial.start, check.initial.finish))
+    if rangeDecision == DecisionFails
+      listPush(edit results, valueOutcome(packedState(check.initial.values), check.initial.facts))
+      return results
+    end
+    if rangeDecision == DecisionOpen
+      let emptyFacts = assume(edit walker.table, check.initial.facts, lessThan(check.initial.finish, check.initial.start))
+      listPush(edit results, valueOutcome(packedState(check.initial.values), emptyFacts))
+    end
+    let nonEmptyFacts = assume(edit walker.table, check.general.facts, atMost(check.initial.start, check.initial.finish))
+    var postScope = bindAll(edit walker, check.plan.state, ScopedValue(check.plan.scope, packedGeneral))
+    match check.plan.counter
+      case Some(binding)
+        postScope = bindVariable(edit walker, postScope, BoundValue(binding, SymbolicInteger(check.initial.finish)))
+      case None
+    end
+    match assumeLoopInvariants(edit walker, inductive, Frame(postScope, nonEmptyFacts))
+      case Some(postFacts)
+        listPush(edit results, valueOutcome(packedGeneral, postFacts))
+      case None
+    end
+    return results
+  end
+end

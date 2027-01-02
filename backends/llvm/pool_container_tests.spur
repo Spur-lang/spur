@@ -1,0 +1,199 @@
+namespace backends.llvm.pool_container_tests
+  use backends::caps
+
+  use backends::llvm::ir_emit
+
+  use backends::vm::compile_bc
+
+  use backends::vm::dispatch
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::lists
+
+  use backends::vm::shared_ops
+
+  use backends::vm::stack
+
+  use backends::vm::value
+
+  use frontend::flat_check::driver
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::ownership_plan
+
+  use ir::pipeline
+
+  use types::bc
+
+  use util::text
+
+  private function extractFunctionText(llvmText: String, marker: String) returns String effects [alloc]
+  do
+    let parts = splitText(llvmText, marker)
+    if listLength(parts) < 2
+      return ""
+    end
+    let afterMarker = listGet(parts, 1)
+    let sections = splitText(afterMarker, "\n}\n")
+    return listGet(sections, 0)
+  end
+
+  private function expectVmZeroLeakNumber(source: String, expected: Int) effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    var entries: List<String> = listNew()
+    listPush(edit entries, "entry")
+    let request = PipelineRequest(entries, capabilitiesFor(TargetVm), noProvedFacts())
+    match lowerFlatMir(edit program, take request)
+      case MirReady(module)
+        let bytecode = compileMirToBytecode(module, "entry")
+        var machine = vmMachineNew(listLength(bytecode.functions))
+        assert(vmBootstrapMachine(edit machine, bytecode, listNew()))
+        match vmRun(edit machine, bytecode, 20000000)
+          case VmSuccess(value)
+            assertEq(vmSignedWord(value), expected)
+            assertEq(vmLiveAllocations(machine), 0)
+          case VmTrapped(_)
+            assert(false)
+        end
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+
+  private function expectTypeRejected(source: String, expectedFragment: String) effects [alloc]
+  do
+    let report = checkFlatSource(source)
+    assert(listLength(report.diagnostics) > 0)
+    assert(containsText(listGet(report.diagnostics, 0).message, expectedFragment))
+  end
+
+  test "C9 frontend allows Pool in containers while rejecting Pool hash keys and linear or c_layout slots" effects [alloc]
+  do
+    let validTypes = "record PoolHolder\n" + "  items: Pool<Int>\n" + "end\n" + "function acceptAll(\n" + "  intPools: List<Pool<Int>>,\n" + "  textPools: List<Pool<String>>,\n" + "  nestedPools: List<Pool<List<Int>>>,\n" + "  namedPools: Map<String, Pool<Int>>,\n" + "  pendingPools: Queue<Pool<Int>>,\n" + "  rawPools: Memory<Pool<Int>>,\n" + "  poolOfPools: Pool<Pool<Int>>,\n" + "  optionalPools: List<Option<Pool<Int>>>,\n" + "  heldPools: List<PoolHolder>\n" + ") returns Int\n" + "do\n" + "  return listLength(intPools) + listLength(textPools) + listLength(nestedPools) + mapLength(namedPools) + queueLength(pendingPools) + poolLength(poolOfPools) + listLength(optionalPools) + listLength(heldPools)\n" + "end\n"
+    let validReport = checkFlatSource(validTypes)
+    assertEq(listLength(validReport.diagnostics), 0)
+
+    expectTypeRejected("function badSet(items: Set<Pool<Int>>) returns Int\ndo\n  return 0\nend\n", "map keys and set elements must be integers, `Bool`")
+    expectTypeRejected("function badMapKey(table: Map<Pool<Int>, Int>) returns Int\ndo\n  return 0\nend\n", "map keys and set elements must be integers, `Bool`")
+    expectTypeRejected("function badOptionSet(items: Set<Option<Pool<Int>>>) returns Int\ndo\n  return 0\nend\n", "map keys and set elements must be integers, `Bool`")
+    expectTypeRejected("record PoolHolder\n  items: Pool<Int>\nend\nfunction badRecordKey(table: Map<PoolHolder, Int>) returns Int\ndo\n  return 0\nend\n", "map keys and set elements must be integers, `Bool`")
+    expectTypeRejected("must record LinearTicket\n  code: Int\nend\nfunction badLinearPoolList(items: List<Pool<LinearTicket>>) returns Int\ndo\n  return 0\nend\n", "linear `must` values")
+    expectTypeRejected("c_layout record BadPoolLayout\n  items: Pool<Int>\nend\n", "must have a C-ABI-safe plain type")
+  end
+
+  test "C9 VM List<Pool<Int>>, List<Pool<String>>, and List<Pool<List<Int>>> preserve CoW isolation and zero leaks" effects [alloc]
+  do
+    let source = "function entry() returns Int effects [alloc]\n" + "do\n" + "  var intPools: List<Pool<Int>> = listNew()\n" + "  var firstPool: Pool<Int> = poolNew()\n" + "  let firstSlot = poolAlloc(edit firstPool, 10)\n" + "  listPush(edit intPools, firstPool)\n" + "  var copiedIntPools = intPools\n" + "  var editedPool = listGet(copiedIntPools, 0)\n" + "  assert(poolSet(edit editedPool, firstSlot, 99))\n" + "  assert(listSet(edit copiedIntPools, 0, editedPool))\n" + "  assertEq(poolGet(listGet(intPools, 0), firstSlot), 10)\n" + "  assertEq(poolGet(listGet(copiedIntPools, 0), firstSlot), 99)\n" + "  var textPools: List<Pool<String>> = listNew()\n" + "  var labelPool: Pool<String> = poolNew()\n" + "  let labelSlot = poolAlloc(edit labelPool, \"alpha-pool-text\")\n" + "  listPush(edit textPools, labelPool)\n" + "  var copiedTextPools = textPools\n" + "  var editedLabels = listGet(copiedTextPools, 0)\n" + "  assert(poolSet(edit editedLabels, labelSlot, \"beta-pool-text\"))\n" + "  assert(listSet(edit copiedTextPools, 0, editedLabels))\n" + "  assertEq(poolGet(listGet(textPools, 0), labelSlot), \"alpha-pool-text\")\n" + "  assertEq(poolGet(listGet(copiedTextPools, 0), labelSlot), \"beta-pool-text\")\n" + "  var nestedPools: List<Pool<List<Int>>> = listNew()\n" + "  var rowPool: Pool<List<Int>> = poolNew()\n" + "  var initialRow: List<Int> = listNew()\n" + "  listPush(edit initialRow, 7)\n" + "  let rowSlot = poolAlloc(edit rowPool, initialRow)\n" + "  listPush(edit nestedPools, rowPool)\n" + "  var copiedNestedPools = nestedPools\n" + "  var editedRowPool = listGet(copiedNestedPools, 0)\n" + "  var replacementRow: List<Int> = listNew()\n" + "  listPush(edit replacementRow, 42)\n" + "  assert(poolSet(edit editedRowPool, rowSlot, replacementRow))\n" + "  assert(listSet(edit copiedNestedPools, 0, editedRowPool))\n" + "  assertEq(listGet(poolGet(listGet(nestedPools, 0), rowSlot), 0), 7)\n" + "  assertEq(listGet(poolGet(listGet(copiedNestedPools, 0), rowSlot), 0), 42)\n" + "  return poolGet(listGet(intPools, 0), firstSlot) * 100 + listGet(poolGet(listGet(copiedNestedPools, 0), rowSlot), 0)\n" + "end\n"
+    expectVmZeroLeakNumber(source, 1042)
+  end
+
+  test "C9 VM Map, Queue, Memory, and Pool of Pool<Int> preserve CoW isolation and zero leaks" effects [alloc]
+  do
+    let source = "function entry() returns Int effects [alloc]\n" + "do\n" + "  var namedPools: Map<String, Pool<Int>> = mapNew()\n" + "  var mapPool: Pool<Int> = poolNew()\n" + "  let mapSlot = poolAlloc(edit mapPool, 11)\n" + "  mapSet(edit namedPools, \"main\", mapPool)\n" + "  var copiedMap = namedPools\n" + "  var editedMapPool = mapGet(copiedMap, \"main\")\n" + "  assert(poolSet(edit editedMapPool, mapSlot, 22))\n" + "  mapSet(edit copiedMap, \"main\", editedMapPool)\n" + "  assertEq(poolGet(mapGet(namedPools, \"main\"), mapSlot), 11)\n" + "  assertEq(poolGet(mapGet(copiedMap, \"main\"), mapSlot), 22)\n" + "  var pendingPools: Queue<Pool<Int>> = queueNew()\n" + "  var queuePool: Pool<Int> = poolNew()\n" + "  let queueSlot = poolAlloc(edit queuePool, 33)\n" + "  queuePush(edit pendingPools, queuePool)\n" + "  var copiedQueue = pendingPools\n" + "  var poppedPool = queuePop(edit copiedQueue)\n" + "  assert(poolSet(edit poppedPool, queueSlot, 44))\n" + "  assertEq(poolGet(queuePeek(pendingPools), queueSlot), 33)\n" + "  assertEq(poolGet(poppedPool, queueSlot), 44)\n" + "  var outerPool: Pool<Pool<Int>> = poolNew()\n" + "  var innerPool: Pool<Int> = poolNew()\n" + "  let innerSlot = poolAlloc(edit innerPool, 55)\n" + "  let outerSlot = poolAlloc(edit outerPool, innerPool)\n" + "  var copiedOuter = outerPool\n" + "  var editedInner = poolGet(copiedOuter, outerSlot)\n" + "  assert(poolSet(edit editedInner, innerSlot, 66))\n" + "  assert(poolSet(edit copiedOuter, outerSlot, editedInner))\n" + "  assertEq(poolGet(poolGet(outerPool, outerSlot), innerSlot), 55)\n" + "  assertEq(poolGet(poolGet(copiedOuter, outerSlot), innerSlot), 66)\n" + "  var memoryTotal = 0\n" + "  match memoryAllocate<Pool<Int>>(1)\n" + "    case Some(allocated)\n" + "      var poolMemory = take allocated\n" + "      var storedPool: Pool<Int> = poolNew()\n" + "      let memorySlot = poolAlloc(edit storedPool, 77)\n" + "      memoryWrite(edit poolMemory, 0, take storedPool)\n" + "      let snapshotPool = memoryRead(poolMemory, 0)\n" + "      var takenPool = memoryTake(edit poolMemory, 0)\n" + "      assert(poolSet(edit takenPool, memorySlot, 88))\n" + "      assertEq(poolGet(snapshotPool, memorySlot), 77)\n" + "      assertEq(poolGet(takenPool, memorySlot), 88)\n" + "      memoryTotal = poolGet(snapshotPool, memorySlot)\n" + "      memoryFree(take poolMemory)\n" + "    case None\n" + "      assert(false)\n" + "  end\n" + "  return poolGet(mapGet(namedPools, \"main\"), mapSlot) + poolGet(queuePeek(pendingPools), queueSlot) + poolGet(poolGet(outerPool, outerSlot), innerSlot) + memoryTotal\n" + "end\n"
+    expectVmZeroLeakNumber(source, 176)
+  end
+
+  test "C9 VM pool detach keeps VmHeapPool storage intact across CoW splits" effects [alloc]
+  do
+    var heap = vmHeapNew()
+    var sharedTable = vmSharedTableNew()
+    let poolHandle = match vmPoolCreate(edit heap, false, 0)
+      case VmSuccess(value)
+        match value
+          case VmHandle(handle)
+            handle
+          else
+            assert(false)
+            0
+        end
+      else
+        assert(false)
+        0
+    end
+    var allocateItems: List<VmValue> = listNew()
+    listPush(edit allocateItems, VmHandle(poolHandle))
+    listPush(edit allocateItems, vmNumber(50, BytecodeInt64))
+    let allocatedId = match vmPoolOperation(edit heap, edit sharedTable, VmHeapCall(BytecodeCallRuntime("spur_runtime_pool_alloc", 2, false), allocateItems))
+      case VmSuccess(identifier)
+        identifier
+      else
+        assert(false)
+        VmUnit
+    end
+    let sharedHandle = vmShareHandle(edit heap, poolHandle)
+    var detachItems: List<VmValue> = listNew()
+    listPush(edit detachItems, VmHandle(sharedHandle))
+    match vmHeapOperation(edit heap, edit sharedTable, VmHeapCall(BytecodeCallRuntime(detachSymbol(), 1, false), detachItems))
+      case Some(VmSuccess(VmHandle(detachedHandle)))
+        assertEq(detachedHandle, sharedHandle)
+        assert(listGet(heap.slots, detachedHandle).kind == VmHeapPool)
+      else
+        assert(false)
+    end
+    var setItems: List<VmValue> = listNew()
+    listPush(edit setItems, VmHandle(sharedHandle))
+    listPush(edit setItems, allocatedId)
+    listPush(edit setItems, vmNumber(99, BytecodeInt64))
+    match vmPoolOperation(edit heap, edit sharedTable, VmHeapCall(BytecodeCallRuntime("spur_runtime_pool_set", 3, false), setItems))
+      case VmSuccess(flag)
+        assert(vmTruth(flag))
+      else
+        assert(false)
+    end
+    var originalGetItems: List<VmValue> = listNew()
+    listPush(edit originalGetItems, VmHandle(poolHandle))
+    listPush(edit originalGetItems, allocatedId)
+    match vmPoolOperation(edit heap, edit sharedTable, VmHeapCall(BytecodeCallRuntime("spur_runtime_pool_get", 2, false), originalGetItems))
+      case VmSuccess(originalValue)
+        assertEq(vmSignedWord(originalValue), 50)
+      else
+        assert(false)
+    end
+    var detachedGetItems: List<VmValue> = listNew()
+    listPush(edit detachedGetItems, VmHandle(sharedHandle))
+    listPush(edit detachedGetItems, allocatedId)
+    match vmPoolOperation(edit heap, edit sharedTable, VmHeapCall(BytecodeCallRuntime("spur_runtime_pool_get", 2, false), detachedGetItems))
+      case VmSuccess(detachedValue)
+        assertEq(vmSignedWord(detachedValue), 99)
+      else
+        assert(false)
+    end
+  end
+
+  test "C9 LLVM emits Pool retain, drop, and CoW hooks for container-of-Pool combinations" effects [alloc]
+  do
+    let source = "function runNestedListPool() returns Int effects [alloc]\n" + "do\n" + "  var nestedPools: List<Pool<List<Int>>> = listNew()\n" + "  var rowPool: Pool<List<Int>> = poolNew()\n" + "  var numbers: List<Int> = listNew()\n" + "  listPush(edit numbers, 10)\n" + "  let slotId = poolAlloc(edit rowPool, numbers)\n" + "  listPush(edit nestedPools, rowPool)\n" + "  var copiedPools = nestedPools\n" + "  var editedPool = listGet(copiedPools, 0)\n" + "  var updated: List<Int> = listNew()\n" + "  listPush(edit updated, 20)\n" + "  let _ = poolSet(edit editedPool, slotId, updated)\n" + "  let _ = listSet(edit copiedPools, 0, editedPool)\n" + "  return listGet(poolGet(listGet(nestedPools, 0), slotId), 0) + listGet(poolGet(listGet(copiedPools, 0), slotId), 0)\n" + "end\n" + "function runMapQueuePool() returns Int effects [alloc]\n" + "do\n" + "  var namedPools: Map<String, Pool<Int>> = mapNew()\n" + "  var mapPool: Pool<Int> = poolNew()\n" + "  let mapSlot = poolAlloc(edit mapPool, 5)\n" + "  mapSet(edit namedPools, \"entry\", mapPool)\n" + "  var pendingPools: Queue<Pool<Int>> = queueNew()\n" + "  queuePush(edit pendingPools, mapPool)\n" + "  var outerPool: Pool<Pool<Int>> = poolNew()\n" + "  let outerSlot = poolAlloc(edit outerPool, mapPool)\n" + "  return poolGet(mapGet(namedPools, \"entry\"), mapSlot) + poolGet(queuePeek(pendingPools), mapSlot) + poolGet(poolGet(outerPool, outerSlot), mapSlot)\n" + "end\n"
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    var entries: List<String> = listNew()
+    listPush(edit entries, "runNestedListPool")
+    listPush(edit entries, "runMapQueuePool")
+    let request = PipelineRequest(entries, capabilitiesFor(TargetLlvm), noProvedFacts())
+    match lowerFlatMir(edit program, take request)
+      case MirReady(module)
+        let emitted = emitMirModuleToLlvm(module)
+        assertEq(listLength(emitted.errors), 0)
+        let nestedBody = extractFunctionText(emitted.llvmText, "runNestedListPool(")
+        assert(containsText(nestedBody, "@spur_runtime_set_hooks(i64 "))
+        assert(containsText(nestedBody, "ptr @__spur_cb_retain_value, ptr @__spur_cb_drop_value)"))
+        assert(containsText(nestedBody, "@spur_runtime_pool_cow(i64"))
+        assert(containsText(nestedBody, "@__spur_retain_value(ptr"))
+        assert(containsText(nestedBody, "@__spur_drop_value(ptr"))
+        let mapQueueBody = extractFunctionText(emitted.llvmText, "runMapQueuePool(")
+        assert(containsText(mapQueueBody, "@spur_runtime_set_hooks(i64 "))
+        assert(containsText(mapQueueBody, "ptr @__spur_cb_retain_value, ptr @__spur_cb_drop_value)"))
+        assert(containsText(emitted.llvmText, "define internal i64 @__spur_cb_retain_value(i64 %raw)"))
+        assert(containsText(emitted.llvmText, "define internal i64 @__spur_cb_drop_value(i64 %raw)"))
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+end

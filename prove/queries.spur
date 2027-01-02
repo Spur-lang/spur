@@ -202,4 +202,192 @@ namespace prove.queries
     end
     return queries
   end
+
+  -- An external `.lean` proof file loaded for a `proof lean <theoremName>` law.
+  record ExternalLeanSource
+    theoremName: String
+    filePath: String
+    content: String
+  end
+
+  -- A `proof lean <theoremName>` law whose `.lean` file could not be located.
+  record ExternalLeanMissing
+    lawName: String
+    theoremName: String
+    searchedPaths: List<String>
+  end
+
+  -- A `proof lean <theoremName>` law whose wrapper could not be generated.
+  record ExternalLeanProblem
+    lawName: String
+    theoremName: String
+    reason: String
+  end
+
+  record ExternalLeanQuerySet
+    queries: List<SolverQuery>
+    missing: List<ExternalLeanMissing>
+    problems: List<ExternalLeanProblem>
+  end
+
+  private function pushUniqueText(edit items: List<String>, value: String) effects [alloc]
+  do
+    if not listHas(items, value)
+      listPush(edit items, value)
+    end
+  end
+
+  private function isValidTheoremSegment(segment: String) returns Bool
+  do
+    if segment == "" or segment == "." or segment == ".."
+      return false
+    end
+    if containsText(segment, "/") or containsText(segment, "\\")
+      return false
+    end
+    return true
+  end
+
+  private function joinSegments(segments: List<String>, count: Int, firstOverride: String) returns String effects [alloc]
+  do
+    var parts: List<String> = listNew()
+    for index in 0..count
+      if index == 0 and firstOverride != ""
+        listPush(edit parts, firstOverride)
+      else
+        listPush(edit parts, listGet(segments, index))
+      end
+    end
+    return joinText(parts, "/") + ".lean"
+  end
+
+  -- Deterministic relative `.lean` candidate paths for `<theoremName>`:
+  -- For `Proofs.HardMath.sq_nonneg`, checks longest module prefix down to 1:
+  --   1. `Proofs/HardMath.lean`
+  --   2. `proofs/HardMath.lean` (when first segment has uppercase letters)
+  --   3. `proofs/Proofs/HardMath.lean`
+  --   4. `Proofs.lean`, `proofs.lean`, `proofs/Proofs.lean`
+  function externalLeanCandidatePaths(theoremName: String) returns List<String> effects [alloc]
+  do
+    var candidates: List<String> = listNew()
+    if theoremName == ""
+      return candidates
+    end
+    let segments = splitText(theoremName, ".")
+    for index in 0..listLength(segments)
+      if not isValidTheoremSegment(listGet(segments, index))
+        return listNew()
+      end
+    end
+    let count = listLength(segments)
+    if count == 1
+      pushUniqueText(edit candidates, theoremName + ".lean")
+      pushUniqueText(edit candidates, "proofs/" + theoremName + ".lean")
+      return candidates
+    end
+    var prefixLength = count - 1
+    while prefixLength >= 1
+      let direct = joinSegments(segments, prefixLength, "")
+      pushUniqueText(edit candidates, direct)
+      let firstSegment = listGet(segments, 0)
+      let lowerFirst = asciiLower(firstSegment)
+      if lowerFirst != firstSegment
+        pushUniqueText(edit candidates, joinSegments(segments, prefixLength, lowerFirst))
+      end
+      pushUniqueText(edit candidates, "proofs/" + direct)
+      prefixLength = prefixLength - 1
+    end
+    return candidates
+  end
+
+  -- All unique theorem names requested by `proof lean <TheoremName>` laws in `moduleValue`.
+  function externalLeanTheorems(moduleValue: FirModule) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var laws = moduleValue.laws
+    while true
+      match laws
+        case FirNil
+          break
+        case FirCons(head, tail)
+          match unbox(head).proofMode
+            case FirProofLean(theoremName)
+              pushUniqueText(edit names, theoremName)
+            else
+          end
+          laws = unbox(tail)
+      end
+    end
+    return names
+  end
+
+  function hasExternalLeanLaws(moduleValue: FirModule) returns Bool effects [alloc]
+  do
+    return listLength(externalLeanTheorems(moduleValue)) > 0
+  end
+
+  private function findExternalLeanSource(
+    sources: List<ExternalLeanSource>,
+    theoremName: String
+  ) returns Option<ExternalLeanSource>
+    effects [alloc]
+  do
+    for index in 0..listLength(sources)
+      let entry = listGet(sources, index)
+      if entry.theoremName == theoremName
+        return Some(entry)
+      end
+    end
+    return None
+  end
+
+  -- Builds Lean 4 type-checked verification queries for every `proof lean <TheoremName>`
+  -- law in `moduleValue`. Missing `.lean` files or unstatable laws are recorded
+  -- explicitly so verification always fails closed.
+  function externalLeanQueries(
+    moduleValue: FirModule,
+    externalSources: List<ExternalLeanSource>
+  ) returns ExternalLeanQuerySet
+    effects [alloc]
+  do
+    var queries: List<SolverQuery> = listNew()
+    var missing: List<ExternalLeanMissing> = listNew()
+    var problems: List<ExternalLeanProblem> = listNew()
+    var laws = moduleValue.laws
+    while true
+      match laws
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let statement = unbox(head)
+          match statement.proofMode
+            case FirProofLean(theoremName)
+              match findExternalLeanSource(externalSources, theoremName)
+                case None
+                  listPush(edit missing, ExternalLeanMissing(statement.name, theoremName, externalLeanCandidatePaths(theoremName)))
+                case Some(found)
+                  let request = ExternalLeanWrapperRequest(moduleValue, statement.name, theoremName, found.filePath, found.content)
+                  match emitExternalLeanWrapper(request)
+                    case Err(reason)
+                      listPush(edit problems, ExternalLeanProblem(statement.name, theoremName, reason))
+                    case Ok(wrapperScript)
+                      var names: List<String> = listNew()
+                      listPush(edit names, theoremName)
+                      let owner = ProofOwner(OwnerLaw, statement.name)
+                      let sites = listedSites(statement.sites)
+                      for siteIndex in 0..listLength(sites)
+                        let site = listGet(sites, siteIndex)
+                        if siteIsObligation(OwnerLaw, site)
+                          listPush(edit queries, SolverQuery(owner, site.id, ToolLean, wrapperScript, names))
+                        end
+                      end
+                  end
+              end
+            else
+          end
+          laws = unbox(tail)
+      end
+    end
+    return ExternalLeanQuerySet(queries, missing, problems)
+  end
 end

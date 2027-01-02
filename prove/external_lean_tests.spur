@@ -1,0 +1,273 @@
+namespace prove.external_lean_tests
+  use util::text
+
+  use shell::proc
+
+  use backends::formal::lean
+
+  use prove::types
+
+  use prove::property
+
+  use prove::solver
+
+  use prove::lean
+
+  use prove::source
+
+  use prove::queries
+
+  use prove::stages
+
+  use prove::driver
+
+  use prove::report
+
+  use prove::external
+
+  private function loadedProgram(sourceText: String) returns ProofSource effects [alloc]
+  do
+    let loaded = loadProofModule(sourceText)
+    assertEq(joinText(loaded.errors, "; "), "")
+    return loaded
+  end
+
+  private function sqNonnegSource() returns String effects [alloc]
+  do
+    var text = "namespace math\n"
+    text = text + "  law sqNonneg(value: Int16)\n"
+    text = text + "    ensures value as Int * value as Int >= 0\n"
+    text = text + "    proof lean Proofs.HardMath.sq_nonneg\n"
+    text = text + "  end\n"
+    text = text + "end\n"
+    return text
+  end
+
+  private function validSqProofBody() returns String effects [alloc]
+  do
+    var text = "-- External proof for math::sqNonneg\n"
+    text = text + "import Lean\n\n"
+    text = text + "namespace Proofs.HardMath\n"
+    text = text + "open Sal SpurRuntime Machine\n\n"
+    text = text + "theorem sq_nonneg (value : Int16) :\n"
+    text = text + "    Law.«math::sqNonneg.ensures.0» value = .ok true := by\n"
+    text = text + "  simp [Law.«math::sqNonneg.ensures.0»]\n"
+    text = text + "end Proofs.HardMath\n"
+    return text
+  end
+
+  private function singlePathList(path: String) returns List<String> effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    listPush(edit paths, path)
+    return paths
+  end
+
+  private function singleExternalSource(entry: ExternalLeanSource) returns List<ExternalLeanSource> effects [alloc]
+  do
+    var items: List<ExternalLeanSource> = listNew()
+    listPush(edit items, entry)
+    return items
+  end
+
+  private function firstVerdictText(report: ProveReport) returns String effects [alloc]
+  do
+    let result = listGet(report.results, 0)
+    return match result.verdict
+      case VerdictProved(trust)
+        "proved: " + trustText(trust)
+      case VerdictRefuted(counterexample)
+        "refuted: " + counterexample
+      case VerdictUnknown(reason)
+        "unknown: " + reason
+    end
+  end
+
+  test "external Lean path lookup follows deterministic module and directory search order" effects [alloc]
+  do
+    let candidates = externalLeanCandidatePaths("Proofs.HardMath.sq_nonneg")
+    assertEq(listGet(candidates, 0), "Proofs/HardMath.lean")
+    assertEq(listGet(candidates, 1), "proofs/HardMath.lean")
+    assertEq(listGet(candidates, 2), "proofs/Proofs/HardMath.lean")
+    assert(listHas(candidates, "Proofs.lean"))
+    assert(listHas(candidates, "proofs.lean"))
+
+    let memoryCandidates = externalLeanCandidatePaths("MemoryModel.AllocLemmas.findAlloc_mem")
+    assertEq(listGet(memoryCandidates, 0), "MemoryModel/AllocLemmas.lean")
+    assert(listHas(memoryCandidates, "proofs/MemoryModel/AllocLemmas.lean"))
+
+    let searchPaths = externalLeanSearchPaths("Proofs.HardMath.sq_nonneg", singlePathList("pkg/math/laws.spur"))
+    assertEq(listGet(searchPaths, 0), "pkg/math/Proofs/HardMath.lean")
+    assertEq(listGet(searchPaths, 1), "pkg/math/proofs/HardMath.lean")
+    assert(listHas(searchPaths, "pkg/Proofs/HardMath.lean"))
+    assert(listHas(searchPaths, "Proofs/HardMath.lean"))
+    assert(listHas(searchPaths, "proofs/HardMath.lean"))
+
+    assertEq(listLength(externalLeanCandidatePaths("")), 0)
+    assertEq(listLength(externalLeanCandidatePaths("Proofs..Bad.thm")), 0)
+    assertEq(listLength(externalLeanCandidatePaths("../Escape.thm")), 0)
+    assertEq(listLength(externalLeanCandidatePaths("Proofs/Slash.thm")), 0)
+  end
+
+  test "external Lean wrapper embeds Spur definitions, strips duplicate import Lean, and checks exact type" effects [alloc]
+  do
+    let loaded = loadedProgram(sqNonnegSource())
+    let request = ExternalLeanWrapperRequest(loaded.module, "math::sqNonneg", "Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", validSqProofBody())
+    let wrapper = match emitExternalLeanWrapper(request)
+      case Ok(script)
+        script
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(startsWith(wrapper, leanPrelude()))
+    assert(containsText(wrapper, "def Law.«math::sqNonneg.ensures.0»"))
+    assert(containsText(wrapper, "-- (prelude provides import Lean)"))
+    assert(containsText(wrapper, "theorem sq_nonneg (value : Int16)"))
+    assert(containsText(wrapper, "section SpurExternalCheck"))
+    assert(containsText(wrapper, "example :\n    ∀ ("))
+    assert(containsText(wrapper, "Law.«math::sqNonneg.ensures.0»"))
+    assert(containsText(wrapper, "@_root_.Proofs.HardMath.sq_nonneg"))
+    assertEq(leanScriptProblem(wrapper), "")
+
+    let zeroParameterSource = "namespace math\n  law truth()\n    ensures 1 + 1 == 2\n    proof lean Proofs.Basic.truth\n  end\nend\n"
+    let zeroLoaded = loadedProgram(zeroParameterSource)
+    let zeroWrapper = match emitExternalLeanWrapper(ExternalLeanWrapperRequest(zeroLoaded.module, "math::truth", "Proofs.Basic.truth", "Proofs/Basic.lean", "theorem Proofs.Basic.truth : Sal.Law.«math::truth.ensures.0» = .ok true := rfl\n"))
+      case Ok(script)
+        script
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(not containsText(zeroWrapper, "example :\n    ∀"))
+    assert(containsText(zeroWrapper, "@_root_.Proofs.Basic.truth"))
+    assertEq(leanScriptProblem(zeroWrapper), "")
+
+    let multiSource = "namespace math\n  law pair(value: Int)\n    ensures value == value\n    ensures value + 0 == value\n    proof lean Proofs.Pair.both\n  end\nend\n"
+    let multiLoaded = loadedProgram(multiSource)
+    let multiWrapper = match emitExternalLeanWrapper(ExternalLeanWrapperRequest(multiLoaded.module, "math::pair", "Proofs.Pair.both", "Proofs/Pair.lean", "theorem Proofs.Pair.both : True := trivial\n"))
+      case Ok(script)
+        script
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(containsText(multiWrapper, " ∧ "))
+    assert(containsText(multiWrapper, "@_root_.Proofs.Pair.both"))
+  end
+
+  test "missing external Lean file fails closed even for laws Tier 0 could discharge" effects [alloc]
+  do
+    let trivialSource = "namespace math\n  law reflexive(value: Int)\n    ensures value == value\n    proof lean Missing.Mod.reflexive\n  end\nend\n"
+    let loaded = loadedProgram(trivialSource)
+    let directReport = proveLoaded(loaded, defaultProveOptions(""))
+    assert(not isAccepted(directReport))
+    assert(not isAcceptedAllowingSkipped(directReport))
+    assertEq(listLength(directReport.skipped), 0)
+    assert(containsText(firstVerdictText(directReport), "external Lean proof missing for `Missing.Mod.reflexive`"))
+
+    let request = ExternalProveRequest(loaded, SolverLean, "", listNew(), singlePathList("src/math.spur"))
+    let options = externalOptionsWithLean(request)
+    let missingReport = proveLoaded(loaded, options)
+    assert(not isAccepted(missingReport))
+    assert(not isAcceptedAllowingSkipped(missingReport))
+    assertEq(listLength(missingReport.pending), 0)
+    assert(containsText(firstVerdictText(missingReport), "external Lean proof missing for `Missing.Mod.reflexive`"))
+    assert(containsText(firstVerdictText(missingReport), "src/Missing/Mod.lean"))
+  end
+
+  test "external Lean axiom audit accepts standard axioms and rejects sorryAx or custom axioms" effects [alloc]
+  do
+    let theoremName = "Proofs.HardMath.sq_nonneg"
+    assert(parseLeanOutput("'" + theoremName + "' does not depend on any axioms\n", theoremName) == LeanProved)
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, Quot.sound]\n", theoremName) == LeanProved)
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, Classical.choice, Quot.sound]\n", theoremName) == LeanProved)
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, sorryAx]\n", theoremName) == LeanRejected("the proof uses sorry"))
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, cheat]\n", theoremName) == LeanRejected("the proof depends on axiom cheat"))
+
+    var expected: List<String> = listNew()
+    listPush(edit expected, theoremName)
+    let expectation = LeanAuditExpectation(LeanProveKernel, expected)
+    assert(isOk(verifyLeanAxiomAudit(expectation, "'" + theoremName + "' depends on axioms: [propext, Quot.sound]\n")))
+    assert(isErr(verifyLeanAxiomAudit(expectation, "'" + theoremName + "' depends on axioms: [sorryAx]\n")))
+    assert(isErr(verifyLeanAxiomAudit(expectation, "'" + theoremName + "' depends on axioms: [propext, cheat]\n")))
+  end
+
+  test "external Lean solver rounds verify valid proofs and fail closed on type mismatch, sorry, custom axiom, or missing lean" effects [alloc]
+  do
+    let loaded = loadedProgram(sqNonnegSource())
+    let leanSources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", validSqProofBody()))
+    var baseOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "secret", leanSources, singlePathList("math.spur")))
+    baseOptions.property = PropertyOptions(None, 0, 0)
+
+    let initial = proveLoaded(loaded, baseOptions)
+    let requests = externalRequests(initial, baseOptions)
+    assertEq(listLength(requests), 1)
+    let plannedScript = listGet(requests, 0).script
+    assert(endsWith(plannedScript, "\n#print axioms Proofs.HardMath.sq_nonneg\n"))
+
+    var validResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit validResponses, ExternalSolverResponse(plannedScript, Some(0), false, ProcessStreams("'Proofs.HardMath.sq_nonneg' depends on axioms: [propext, Quot.sound]\n", "")))
+    let provedReport = proveLoaded(loaded, acceptResponses(baseOptions, validResponses))
+    assert(isAccepted(provedReport))
+    assertEq(listLength(provedReport.skipped), 0)
+    assertEq(firstVerdictText(provedReport), "proved: kernel")
+    let renderedLines = splitText(renderReport(provedReport), "\n")
+    let annotated = formatExternalLeanReportLines(loaded.module, renderedLines)
+    assert(containsText(joinText(annotated, "\n"), "PROVED   math::sqNonneg#s0"))
+    assert(containsText(joinText(annotated, "\n"), "(lean: Proofs.HardMath.sq_nonneg)"))
+
+    -- External Lean proofs must never be served stale from cache when `.lean` file is missing.
+    var staleOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "secret", listNew(), singlePathList("math.spur")))
+    staleOptions.property = PropertyOptions(None, 0, 0)
+    staleOptions.cache = provedReport.cache
+    let staleReport = proveLoaded(loaded, staleOptions)
+    assert(not isAccepted(staleReport))
+    assert(containsText(firstVerdictText(staleReport), "external Lean proof missing"))
+
+    -- Type mismatch (e.g. external theorem proved `True` instead of the law).
+    var mismatchResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit mismatchResponses, ExternalSolverResponse(plannedScript, Some(1), false, ProcessStreams("", "q0.lean:22:2: error: Type mismatch\n  Proofs.HardMath.sq_nonneg\nhas type\n  True\n")))
+    let mismatchReport = proveLoaded(loaded, acceptResponses(baseOptions, mismatchResponses))
+    assert(not isAccepted(mismatchReport))
+    assert(containsText(firstVerdictText(mismatchReport), "type mismatch against law math::sqNonneg"))
+
+    -- Kernel reports `sorryAx`.
+    var sorryResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit sorryResponses, ExternalSolverResponse(plannedScript, Some(0), false, ProcessStreams("'Proofs.HardMath.sq_nonneg' depends on axioms: [sorryAx]\n", "")))
+    let sorryReport = proveLoaded(loaded, acceptResponses(baseOptions, sorryResponses))
+    assert(not isAccepted(sorryReport))
+    assert(containsText(firstVerdictText(sorryReport), "uses sorryAx / forbidden axiom"))
+
+    -- Kernel reports custom axiom `cheat`.
+    var axiomResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit axiomResponses, ExternalSolverResponse(plannedScript, Some(0), false, ProcessStreams("'Proofs.HardMath.sq_nonneg' depends on axioms: [propext, cheat]\n", "")))
+    let axiomReport = proveLoaded(loaded, acceptResponses(baseOptions, axiomResponses))
+    assert(not isAccepted(axiomReport))
+    assert(containsText(firstVerdictText(axiomReport), "uses sorryAx / forbidden axiom"))
+
+    -- Lean binary missing.
+    var missingBinaryResponses: List<ExternalSolverResponse> = listNew()
+    listPush(edit missingBinaryResponses, ExternalSolverResponse(plannedScript, None, false, ProcessStreams("", "")))
+    let missingBinaryReport = proveLoaded(loaded, acceptResponses(baseOptions, missingBinaryResponses))
+    assert(not isAccepted(missingBinaryReport))
+    assert(containsText(firstVerdictText(missingBinaryReport), "lean binary not found"))
+
+    -- Static script audit blocks `sorry` and custom `axiom cheat` before even launching Lean.
+    let sorryBody = "namespace Proofs.HardMath\ntheorem sq_nonneg (x : Int16) : True := by sorry\nend Proofs.HardMath\n"
+    var staticSorryOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", sorryBody)), singlePathList("math.spur")))
+    staticSorryOptions.property = PropertyOptions(None, 0, 0)
+    let staticSorryReport = proveLoaded(loaded, staticSorryOptions)
+    assert(not isAccepted(staticSorryReport))
+    assertEq(listLength(staticSorryReport.pending), 0)
+    assert(containsText(firstVerdictText(staticSorryReport), "uses sorryAx / forbidden axiom"))
+
+    let customAxiomBody = "namespace Proofs.HardMath\naxiom cheat : True\ntheorem sq_nonneg : True := cheat\nend Proofs.HardMath\n"
+    var staticAxiomOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", customAxiomBody)), singlePathList("math.spur")))
+    staticAxiomOptions.property = PropertyOptions(None, 0, 0)
+    let staticAxiomReport = proveLoaded(loaded, staticAxiomOptions)
+    assert(not isAccepted(staticAxiomReport))
+    assertEq(listLength(staticAxiomReport.pending), 0)
+    assert(containsText(firstVerdictText(staticAxiomReport), "uses sorryAx / forbidden axiom"))
+  end
+end

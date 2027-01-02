@@ -242,6 +242,155 @@ namespace backends.formal.lean
     end
   end
 
+  -- Inputs for generating a self-contained Lean 4 verification wrapper that
+  -- embeds the Spur module's generated definitions, includes an external `.lean`
+  -- proof file, and type-checks `@_root_.<theoremName>` against the law's exact
+  -- Lean proposition.
+  record ExternalLeanWrapperRequest
+    moduleValue: FirModule
+    lawName: String
+    theoremName: String
+    externalPath: String
+    externalBody: String
+  end
+
+  private function sanitizeCommentLine(text: String) returns String effects [alloc]
+  do
+    let noCarriage = joinText(splitText(text, "\r"), "")
+    return joinText(splitText(noCarriage, "\n"), " ")
+  end
+
+  -- Removes leading whole-module `import Lean|Init|Std` lines because the Spur
+  -- prelude already starts with `import Lean` (which covers `Init` and `Std`).
+  -- Replacing each stripped line with a comment preserves line numbers.
+  function stripLeadingLeanImports(body: String) returns String effects [alloc]
+  do
+    let normalized = joinText(splitText(body, "\r"), "")
+    let lines = splitText(normalized, "\n")
+    var output: List<String> = listNew()
+    var inHeader = true
+    for index in 0..listLength(lines)
+      let line = listGet(lines, index)
+      let trimmed = trimHorizontal(line)
+      if inHeader
+        if trimmed == "" or startsWith(trimmed, "--")
+          listPush(edit output, line)
+        else if trimmed == "import Lean" or trimmed == "import Init" or trimmed == "import Std"
+          listPush(edit output, "-- (prelude provides " + trimmed + ")")
+        else
+          inHeader = false
+          listPush(edit output, line)
+        end
+      else
+        listPush(edit output, line)
+      end
+    end
+    return joinText(output, "\n")
+  end
+
+  private function findNormalLaw(laws: FirSeq<FirLaw>, lawName: String) returns Option<FirLaw> effects [alloc]
+  do
+    var cursor = laws
+    while true
+      match cursor
+        case FirNil
+          return None
+        case FirCons(head, tail)
+          let candidate = unbox(head)
+          if candidate.name == lawName
+            return Some(candidate)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return None
+  end
+
+  private function externalLawProposition(edit document: LeanDocument, law: FirLaw) returns Result<String, String> effects [alloc]
+  do
+    let base = "Law.«" + law.name
+    let assumptions = leanDefineClauses(edit document.state, base + ".requires", law.requiresClauses)
+    let claims = leanDefineClauses(edit document.state, base + ".ensures", law.ensuresClauses)
+    var goal = newLeanGoal(edit document.state, law.parameters)
+    leanAssume(edit goal, base + ".requires", law.requiresClauses)
+    if listLength(document.state.errors) > 0
+      return Err("cannot state law `" + law.name + "` in Lean: " + listGet(document.state.errors, 0))
+    end
+    document.definitions = document.definitions + assumptions + claims
+    var clausePropositions: List<String> = listNew()
+    var cursor = law.ensuresClauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let suffix = ".ensures." + integerText(unbox(head).index as Int)
+          listPush(edit clausePropositions, leanApply(base + suffix + "»", goal.arguments) + " = .ok true")
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(clausePropositions) == 0
+      return Err("law `" + law.name + "` has no ensures clauses")
+    end
+    let bodyProposition = if listLength(clausePropositions) == 1
+      listGet(clausePropositions, 0)
+    else
+      "(" + joinText(clausePropositions, " ∧ ") + ")"
+    end
+    if goal.binders == ""
+      return Ok(bodyProposition)
+    end
+    return Ok("∀" + goal.binders + ",\n    " + bodyProposition)
+  end
+
+  private function defineExternalModuleFunctions(edit document: LeanDocument, groups: List<LeanFunctionGroup>) effects [alloc]
+  do
+    let options = defaultLeanEmitOptions()
+    for groupIndex in 0..listLength(groups)
+      let group = listGet(groups, groupIndex)
+      match group.kind
+        case LeanGroupPlain
+          defineLeanFunction(edit document, listGet(group.functions, 0))
+        case LeanGroupStructural
+          defineLeanFunction(edit document, listGet(group.functions, 0))
+        case LeanGroupDecreases
+          defineLeanDecreasesFunction(edit document, listGet(group.functions, 0), options)
+        case LeanGroupMutual
+          defineLeanMutualGroup(edit document, group.functions, options)
+      end
+    end
+  end
+
+  -- Builds a Lean 4 verification wrapper script for `proof lean <theoremName>`.
+  -- The wrapper starts with `leanPrelude()` verbatim (so `prove::lean` audits
+  -- the entire external file), defines the Spur module and law clauses under
+  -- `namespace Sal`, inlines the external `.lean` proof, and type-checks
+  -- `example : <expectedProp> := @_root_.<theoremName>` in a fresh section.
+  function emitExternalLeanWrapper(request: ExternalLeanWrapperRequest) returns Result<String, String> effects [alloc]
+  do
+    let normal = normalizeWithLoops(request.moduleValue)
+    let law = match findNormalLaw(normal.module.laws, request.lawName)
+      case Some(found)
+        found
+      case None
+        return Err("law `" + request.lawName + "` not found in module")
+    end
+    let ordered = orderLeanFunctionGroups(normal.module, listNew())
+    let trail = newLeanTrail("", LeanGoal("", listNew(), listNew(), listNew(), ""))
+    let state = LeanState(normal.module, FirNil, listNew(), listNew(), listNew(), trail)
+    let known = LeanKnowledge(listNew(), listNew(), listNew())
+    var document = LeanDocument(state, "", listNew(), listNew(), listNew(), known, listNew())
+    let types = leanTypeDeclarations(edit document.state)
+    document.state.errors = listNew()
+    defineExternalModuleFunctions(edit document, ordered.groups)
+    let expectedProposition = try externalLawProposition(edit document, law)
+    let header = leanPrelude() + "\nnamespace Sal\nopen SpurRuntime Machine\n\n" + types + document.definitions + "end Sal\n\n"
+    let originComment = "-- External Lean proof loaded from " + sanitizeCommentLine(request.externalPath) + "\n"
+    let preparedBody = stripLeadingLeanImports(request.externalBody) + "\n\n"
+    let checkSection = "section SpurExternalCheck\nopen _root_.Sal _root_.SpurRuntime _root_.SpurRuntime.Machine\n\nexample :\n    " + expectedProposition + " :=\n  @_root_." + request.theoremName + "\nend SpurExternalCheck\n"
+    return Ok(header + originComment + preparedBody + checkSection)
+  end
+
   -- `moduleValue` as one Lean 4 file: a self-contained prelude, the definitions, then one
   -- theorem per obligation. Lean accepting a theorem proves it. The file has no `sorry` and
   -- declares no axiom. The text depends only on the module.

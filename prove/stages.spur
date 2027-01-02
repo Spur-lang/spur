@@ -21,6 +21,14 @@ namespace prove.stages
 
   use prove::solver
 
+  -- Explicit failure recorded before Lean invocation for a `proof lean` law
+  -- (e.g. external `.lean` file not found or law could not be stated in Lean).
+  record ExternalLeanFailure
+    lawName: String
+    theoremName: String
+    reason: String
+  end
+
   -- Everything a run depends on. No clock, path or environment is read, so the
   -- same options give the same report.
   -- `kernelOnly` accepts no proof but Lean's. Real inputs still refute.
@@ -35,6 +43,7 @@ namespace prove.stages
     kernelOnly: Bool
     savedProofs: ProofsFile
     proofDependenciesHash: String
+    externalLeanFailures: List<ExternalLeanFailure>
   end
 
   -- An empty secret turns the cache off.
@@ -42,7 +51,7 @@ namespace prove.stages
   do
     let toolchain = ToolchainIdentity("spur", "z3", "lean4")
     let property = PropertyOptions(None, 100, 400)
-    return ProveOptions(newProofCache(secret), toolchain, property, SolverLimits(10, 1024), SolverLimits(300, 6144), listNew(), listNew(), false, emptyProofsFile(), "")
+    return ProveOptions(newProofCache(secret), toolchain, property, SolverLimits(10, 1024), SolverLimits(300, 6144), listNew(), listNew(), false, emptyProofsFile(), "", listNew())
   end
 
   record OwnerCase
@@ -104,9 +113,29 @@ namespace prove.stages
     return false
   end
 
+  private function externalLeanTheorem(owner: OwnerCase) returns Option<String> effects [alloc]
+  do
+    return match owner.statement
+      case FirCons(head, _)
+        match unbox(head).proofMode
+          case FirProofLean(theoremName)
+            Some(theoremName)
+          else
+            None
+        end
+      case FirNil
+        None
+    end
+  end
+
   private function tierKey(edit prover: Prover, stage: ProofStage) returns Option<ProofKey> effects [alloc]
   do
     if prover.cache.secret == ""
+      return None
+    end
+    -- External `.lean` files live outside FIR, so never serve cached verdicts
+    -- for `proof lean` laws without re-verifying the live `.lean` file.
+    if isSome(externalLeanTheorem(stage.owner))
       return None
     end
     let request = KeyRequest(stage.owner.subject.owner, stage.tier, effectiveStageToolchain(stage))
@@ -214,10 +243,74 @@ namespace prove.stages
     end
   end
 
+  private function findExternalLeanFailure(
+    failures: List<ExternalLeanFailure>,
+    lawName: String
+  ) returns Option<ExternalLeanFailure>
+    effects [alloc]
+  do
+    for index in 0..listLength(failures)
+      let failure = listGet(failures, index)
+      if failure.lawName == lawName
+        return Some(failure)
+      end
+    end
+    return None
+  end
+
+  private function classifyExternalLeanReason(failure: ExternalLeanFailure) returns String effects [alloc]
+  do
+    let lower = asciiLower(failure.reason)
+    if containsText(lower, "type mismatch")
+      return "type mismatch against law " + failure.lawName + " for `" + failure.theoremName + "`: " + failure.reason
+    end
+    if containsText(lower, "sorry") or containsText(failure.reason, "depends on axiom ") or containsText(failure.reason, "uses axiom") or containsText(failure.reason, "native_decide")
+      return "uses sorryAx / forbidden axiom in `" + failure.theoremName + "`: " + failure.reason
+    end
+    if failure.reason == "Lean not found"
+      return "lean binary not found while verifying `" + failure.theoremName + "`"
+    end
+    return "external Lean verification failed for `" + failure.theoremName + "`: " + failure.reason
+  end
+
+  -- Ensures every `proof lean <TheoremName>` law fails closed with a clear
+  -- diagnostic whenever no external proof was resolved or Lean rejected it.
+  private function finalizeExternalLeanBoard(stage: ProofStage, edit board: VerdictBoard) effects [alloc]
+  do
+    let theoremName = match externalLeanTheorem(stage.owner)
+      case Some(name)
+        name
+      case None
+        return
+    end
+    let lawName = stage.owner.subject.owner.name
+    for site in 0..listLength(board.verdicts)
+      match listGet(board.verdicts, site)
+        case VerdictUnknown(reason)
+          if startsWith(reason, "waiting for ")
+            continue
+          end
+          if reason == "not analysed"
+            let message = match findExternalLeanFailure(stage.options.externalLeanFailures, lawName)
+              case Some(failure)
+                failure.reason
+              case None
+                "external Lean proof missing for `" + theoremName + "`"
+            end
+            listSet(edit board.verdicts, site, VerdictUnknown(message))
+          else
+            listSet(edit board.verdicts, site, VerdictUnknown(classifyExternalLeanReason(ExternalLeanFailure(lawName, theoremName, reason))))
+          end
+        else
+      end
+    end
+  end
+
   -- Cache first, then the tier itself. New answers go back to the cache.
   private function runStage(edit prover: Prover, stage: ProofStage, edit board: VerdictBoard) effects [alloc]
   do
     let owner = stage.owner
+    let isExternalLean = isSome(externalLeanTheorem(owner))
     let key = tierKey(edit prover, stage)
     match key
       case Some(digest)
@@ -230,13 +323,16 @@ namespace prove.stages
     if stage.tier == TrustTier0
       runTier0(edit prover, stage, edit board)
     end
-    if stage.tier == TrustTier0 or stage.options.kernelOnly
+    if stage.tier == TrustTier0 or stage.options.kernelOnly or isExternalLean
       if hasOpenSites(owner, board) and stage.options.property.cases > 0
         runProperties(edit prover, stage, edit board)
       end
     end
     if stage.tier != TrustTier0
       runQueries(edit prover, stage, edit board)
+      if stage.tier == TrustKernel and isExternalLean
+        finalizeExternalLeanBoard(stage, edit board)
+      end
     end
     match key
       case Some(digest)
@@ -245,7 +341,8 @@ namespace prove.stages
     end
   end
 
-  -- A `lean` law names its own theorem, and a `tested` law asks for no solver.
+  -- A `lean` law must be kernel-verified against its named external theorem,
+  -- never bypassed by Tier 0 or SMT; a `tested` law asks for no solver.
   private function usesTier(owner: OwnerCase, tier: FactTrust) returns Bool effects [alloc]
   do
     return match owner.statement
@@ -254,7 +351,7 @@ namespace prove.stages
           case FirProofAuto
             true
           case FirProofLean(_)
-            tier != TrustSmt
+            tier == TrustKernel
           case FirProofTested
             tier == TrustTier0
         end

@@ -7,6 +7,8 @@ namespace ir.flat_patterns
 
   use frontend::flat_check::const_eval
 
+  use frontend::flat_check::declared_kinds
+
   use frontend::flat_check::safety_state
 
   use frontend::flat_check::table
@@ -105,7 +107,13 @@ namespace ir.flat_patterns
     return false
   end
 
-  -- Whether a pattern node directly binds one variable (and is not a unit variant or `_`).
+  -- Whether a node target resolves to a declared record.
+  function isRecordTarget(state: FlatState, target: Int) returns Bool
+  do
+    return target > 0 and target < state.index.builtins.firstDeclaration and declarationKind(listGet(state.index.declarations, target)) == declaredRecord()
+  end
+
+  -- Whether a pattern node directly binds one variable (and is not a unit variant, record, or `_`).
   function isDirectVariable(state: FlatState, id: Int) returns Bool
   do
     if id == 0
@@ -113,8 +121,12 @@ namespace ir.flat_patterns
     end
     let node = flatNode(state, id)
     let tag = nodeTag(node)
-    if tag == tagPatternBind() or tag == tagPatternVariant()
-      return not isVariantTarget(state, flatTarget(state, id)) and rightOf(node) != state.ignored
+    let target = flatTarget(state, id)
+    if tag == tagPatternBind()
+      return not isVariantTarget(state, target) and rightOf(node) != state.ignored
+    end
+    if tag == tagPatternVariant()
+      return not isVariantTarget(state, target) and not isRecordTarget(state, target) and leftOf(node) == 0 and nodeExtra(node) == 0 and rightOf(node) != state.ignored
     end
     return false
   end
@@ -130,8 +142,12 @@ namespace ir.flat_patterns
     if tag == tagPatternWildcard()
       return true
     end
-    if tag == tagPatternBind() or tag == tagPatternVariant()
-      return not isVariantTarget(state, flatTarget(state, id)) and rightOf(node) == state.ignored
+    let target = flatTarget(state, id)
+    if tag == tagPatternBind()
+      return not isVariantTarget(state, target) and rightOf(node) == state.ignored
+    end
+    if tag == tagPatternVariant()
+      return not isVariantTarget(state, target) and not isRecordTarget(state, target) and leftOf(node) == 0 and nodeExtra(node) == 0 and rightOf(node) == state.ignored
     end
     return false
   end
@@ -238,6 +254,24 @@ namespace ir.flat_patterns
       emitFlat(edit state, MirLet(local, value.valueType, value))
       return
     end
+    if tag == tagPatternVariant() and isRecordTarget(state, flatTarget(state, id))
+      let ownerType = nodeType(edit state, id)
+      let recordRow = listGet(state.index.declarations, flatTarget(state, id))
+      let isRuntime = state.request.mode == ExecutableMir
+      for position in 0..childListLength(state.index.tree, leftOf(node))
+        let child = childAt(state.index.tree, leftOf(node), position)
+        let fieldSymbol = listGet(state.index.fields, recordRow.firstMember + position).symbol
+        if isRuntime and isGhostField(state, ownerType, fieldSymbol)
+          bindGhostParts(edit state, child)
+          continue
+        end
+        let valueType = nodeType(edit state, child)
+        let output = mirType(edit state, valueType)
+        let field = flatSymbol(edit state, fieldSymbol)
+        bindParts(edit state, child, MirExpression(MirExpressionField(own(value), field), output))
+      end
+      return
+    end
     if tag != tagPatternRecord()
       let _ = flatFailure(edit state, "unsupported let pattern")
       return
@@ -247,13 +281,19 @@ namespace ir.flat_patterns
     for position in 0..childListLength(state.index.tree, leftOf(node))
       let child = childAt(state.index.tree, leftOf(node), position)
       let part = flatNode(state, child)
+      let fieldIndex = flatTarget(state, child)
+      let fieldSymbol = if fieldIndex > 0
+        listGet(state.index.fields, fieldIndex).symbol
+      else
+        leftOf(part)
+      end
       let valueType = nodeType(edit state, child)
       let output = mirType(edit state, valueType)
-      if isRuntime and isGhostField(state, ownerType, leftOf(part))
+      if isRuntime and isGhostField(state, ownerType, fieldSymbol)
         bindGhostParts(edit state, rightOf(part))
         continue
       end
-      let field = flatSymbol(edit state, leftOf(part))
+      let field = flatSymbol(edit state, fieldSymbol)
       bindParts(edit state, rightOf(part), MirExpression(MirExpressionField(own(value), field), output))
     end
   end
@@ -278,6 +318,11 @@ namespace ir.flat_patterns
       for position in 0..childListLength(state.index.tree, leftOf(node))
         let part = flatNode(state, childAt(state.index.tree, leftOf(node), position))
         bindGhostParts(edit state, rightOf(part))
+      end
+    else if tag == tagPatternVariant() and isRecordTarget(state, flatTarget(state, id))
+      for position in 0..childListLength(state.index.tree, leftOf(node))
+        let child = childAt(state.index.tree, leftOf(node), position)
+        bindGhostParts(edit state, child)
       end
     end
   end

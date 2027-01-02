@@ -110,11 +110,10 @@ namespace backends.llvm.calls
                 case MirNil
                   break
                 case MirCons(head, tail)
-                  let field = unbox(head)
-                  let fieldLayout = llvmMemoryForBits(edit layouts, field.valueType, cursor.pointerBits)
+                  let fieldLayout = llvmMemoryForBits(edit layouts, unbox(head).valueType, cursor.pointerBits)
                   let alignedOffset = alignUp(byteOffset, fieldLayout.align)
                   cursor.baseOffset = savedBase + alignedOffset as Int
-                  collectAggregateLeaves(edit layouts, field.valueType, edit cursor)
+                  collectAggregateLeaves(edit layouts, unbox(head).valueType, edit cursor)
                   byteOffset = alignedOffset + fieldLayout.size
                   fields = unbox(tail)
               end
@@ -152,7 +151,7 @@ namespace backends.llvm.calls
     cursor.baseOffset = savedBase
   end
 
-  private function aggregateLayout(module: LlvmIndex, valueType: MirType) returns AggregateLayout effects [alloc]
+  function aggregateLayout(module: LlvmIndex, valueType: MirType) returns AggregateLayout effects [alloc]
   do
     var layouts = LlvmLayouts(module.records, module.choices, MirNameEmpty)
     let memory = llvmMemoryForBits(edit layouts, valueType, module.pointerBits)
@@ -262,18 +261,16 @@ namespace backends.llvm.calls
         return listNew()
       end
       var pieces: List<String> = listNew()
-      let first = classifyEightbyte(EightbyteQuery(layout.leaves, 0, layout.sizeBytes))
-      if first != ""
-        listPush(edit pieces, first)
-      end
-      if layout.sizeBytes > 8
-        let second = classifyEightbyte(EightbyteQuery(layout.leaves, 1, layout.sizeBytes))
-        if second != ""
-          listPush(edit pieces, second)
+      for slotIndex in 0..2
+        if slotIndex == 0 or layout.sizeBytes > 8
+          let piece = classifyEightbyte(EightbyteQuery(layout.leaves, slotIndex, layout.sizeBytes))
+          if piece != ""
+            listPush(edit pieces, piece)
+          end
         end
       end
       if listLength(pieces) == 0
-        listPush(edit pieces, "i" + integerText(layout.sizeBytes * 8))
+        return singleTextList("i" + integerText(layout.sizeBytes * 8))
       end
       return pieces
     end
@@ -318,25 +315,23 @@ namespace backends.llvm.calls
     end
   end
 
-  private function allocateCoercedSlot(
+  function allocateCoercedSlot(
     edit builder: LlvmBuilder,
     layout: AggregateLayout,
     pieceTypes: List<String>
   ) returns String
     effects [alloc]
   do
-    let firstType = listGet(pieceTypes, 0)
-    var coercedSize = coercedByteSize(firstType)
+    var coercedSize = coercedByteSize(listGet(pieceTypes, 0))
     if listLength(pieceTypes) == 2
       coercedSize = 8 + coercedByteSize(listGet(pieceTypes, 1))
     end
     var minimumAlign = 8
-    if firstType == "i128"
+    if listGet(pieceTypes, 0) == "i128"
       minimumAlign = 16
     end
-    let byteCount = max(layout.sizeBytes, coercedSize)
     let alignment = max(layout.alignment, minimumAlign)
-    let arraySpelling = "[" + integerText(byteCount) + " x i8]"
+    let arraySpelling = "[" + integerText(max(layout.sizeBytes, coercedSize)) + " x i8]"
     let slot = allocateAlignedSlot(edit builder, arraySpelling, alignment)
     instruction(edit builder, "store " + arraySpelling + " zeroinitializer, ptr " + slot + ", align " + integerText(alignment))
     return slot
@@ -362,12 +357,10 @@ namespace backends.llvm.calls
       case CAbiDirect(llvmTypes)
         let slot = allocateCoercedSlot(edit builder, layout, llvmTypes)
         storeValue(edit builder, slot, value)
-        let firstType = listGet(llvmTypes, 0)
-        listPush(edit parts, firstType + " " + registerValue(edit builder, "load " + firstType + ", ptr " + slot + ", align 1"))
+        listPush(edit parts, listGet(llvmTypes, 0) + " " + registerValue(edit builder, "load " + listGet(llvmTypes, 0) + ", ptr " + slot + ", align 1"))
         if listLength(llvmTypes) == 2
-          let secondType = listGet(llvmTypes, 1)
           let secondPointer = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
-          listPush(edit parts, secondType + " " + registerValue(edit builder, "load " + secondType + ", ptr " + secondPointer + ", align 1"))
+          listPush(edit parts, listGet(llvmTypes, 1) + " " + registerValue(edit builder, "load " + listGet(llvmTypes, 1) + ", ptr " + secondPointer + ", align 1"))
         end
     end
   end
@@ -391,8 +384,7 @@ namespace backends.llvm.calls
       case CAbiIndirectReturn(structSpelling, alignment)
         let resultSlot = allocateAlignedSlot(edit builder, structSpelling, alignment)
         instruction(edit builder, "store " + structSpelling + " zeroinitializer, ptr " + resultSlot + ", align " + integerText(alignment))
-        var callParts: List<String> = listNew()
-        listPush(edit callParts, "ptr sret(" + structSpelling + ") align " + integerText(alignment) + " " + resultSlot)
+        var callParts = singleTextList("ptr sret(" + structSpelling + ") align " + integerText(alignment) + " " + resultSlot)
         for index in 0..listLength(call.arguments)
           listPush(edit callParts, listGet(call.arguments, index))
         end
@@ -401,18 +393,57 @@ namespace backends.llvm.calls
       case CAbiDirectReturn(llvmSpelling, pieceTypes)
         let rawResult = emitInvocation(edit builder, withBareParameters(llvmSpelling, call.bareParameters), call.symbol + "(" + joinText(call.arguments, ", ") + ")")
         let slot = allocateCoercedSlot(edit builder, layout, pieceTypes)
-        let firstType = listGet(pieceTypes, 0)
-        if listLength(pieceTypes) == 2
-          let secondType = listGet(pieceTypes, 1)
-          let firstPiece = registerValue(edit builder, "extractvalue " + llvmSpelling + " " + rawResult + ", 0")
-          instruction(edit builder, "store " + firstType + " " + firstPiece + ", ptr " + slot + ", align 1")
-          let secondPiece = registerValue(edit builder, "extractvalue " + llvmSpelling + " " + rawResult + ", 1")
-          let secondPointer = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
-          instruction(edit builder, "store " + secondType + " " + secondPiece + ", ptr " + secondPointer + ", align 1")
-        else
-          instruction(edit builder, "store " + firstType + " " + rawResult + ", ptr " + slot + ", align 1")
+        for pieceIndex in 0..listLength(pieceTypes)
+          var pieceValue = rawResult
+          if listLength(pieceTypes) == 2
+            pieceValue = registerValue(edit builder, "extractvalue " + llvmSpelling + " " + rawResult + ", " + integerText(pieceIndex))
+          end
+          var target = slot
+          if pieceIndex == 1
+            target = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
+          end
+          instruction(edit builder, "store " + listGet(pieceTypes, pieceIndex) + " " + pieceValue + ", ptr " + target + ", align 1")
         end
         return loadValue(edit builder, LlvmValue(returnType, slot))
     end
+  end
+
+  function needsExportTrampoline(parameters: MirSeq<MirParameter>, returnType: MirType) returns Bool effects [alloc]
+  do
+    if isForeignAggregate(returnType)
+      return true
+    end
+    var cursor = parameters
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head).mode != MirModeEdit and isForeignAggregate(unbox(head).valueType)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function emitDirectTrampolineReturn(edit builder: LlvmBuilder, value: LlvmValue, pieceTypes: List<String>)
+    effects [alloc]
+  do
+    let layout = aggregateLayout(builder.module, value.valueType)
+    let slot = allocateCoercedSlot(edit builder, layout, pieceTypes)
+    instruction(edit builder, "store " + layout.structSpelling + " " + value.operand + ", ptr " + slot + ", align " + integerText(layout.alignment))
+    let firstPiece = registerValue(edit builder, "load " + listGet(pieceTypes, 0) + ", ptr " + slot + ", align 1")
+    if listLength(pieceTypes) == 1
+      instruction(edit builder, "ret " + listGet(pieceTypes, 0) + " " + firstPiece)
+      return
+    end
+    let secondPointer = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
+    let secondPiece = registerValue(edit builder, "load " + listGet(pieceTypes, 1) + ", ptr " + secondPointer + ", align 1")
+    let spelling = "{ " + listGet(pieceTypes, 0) + ", " + listGet(pieceTypes, 1) + " }"
+    let partial = registerValue(edit builder, "insertvalue " + spelling + " undef, " + listGet(pieceTypes, 0) + " " + firstPiece + ", 0")
+    let packed = registerValue(edit builder, "insertvalue " + spelling + " " + partial + ", " + listGet(pieceTypes, 1) + " " + secondPiece + ", 1")
+    instruction(edit builder, "ret " + spelling + " " + packed)
   end
 end

@@ -90,6 +90,10 @@ namespace frontend.flat_check.safety_if_let
       if isVariableVariant(walk, pattern, id)
         return false
       end
+      let shape = shapeOf(walk.index, id)
+      if declaredOf(walk.index.types, shape).kind == declaredRecord()
+        return recordPatternDiscardsLinear(edit walk, pattern, id)
+      end
       let symbol = variantPatternSymbol(walk, row)
       if unmatchedVariantIsLinear(edit walk, symbol, id)
         return true
@@ -185,15 +189,52 @@ namespace frontend.flat_check.safety_if_let
     return false
   end
 
+  private record RecordFieldQuery
+    pattern: Int
+    firstField: Int
+    offset: Int
+  end
+
+  private function recordSubpatternForField(walk: SafetyWalk, query: RecordFieldQuery) returns Int
+  do
+    let row = nodeOf(walk, query.pattern)
+    let list = leftOf(row)
+    let given = childListLength(walk.index.tree, list)
+    if nodeTag(row) == tagPatternVariant()
+      if query.offset < given
+        return childAt(walk.index.tree, list, query.offset)
+      end
+      return 0
+    end
+    let expectedField = query.firstField + query.offset
+    let fieldSymbol = listGet(walk.index.fields, expectedField).symbol
+    for position in 0..given
+      let childId = childAt(walk.index.tree, list, position)
+      let resolved = targetOf(walk, childId)
+      if resolved == expectedField or resolved == 0 and leftOf(nodeOf(walk, childId)) == fieldSymbol
+        return rightOf(nodeOf(walk, childId))
+      end
+    end
+    return 0
+  end
+
   private function recordPatternDiscardsLinear(edit walk: SafetyWalk, pattern: Int, id: Int) returns Bool effects [alloc]
   do
-    let list = leftOf(nodeOf(walk, pattern))
-    let count = childListLength(walk.index.tree, list)
+    let shape = shapeOf(walk.index, id)
+    let declared = declaredOf(walk.index.types, shape)
+    if declared.kind != declaredRecord()
+      return true
+    end
+    let recordRow = listGet(walk.index.declarations, declared.declaration)
+    if declarationHas(recordRow, declarationMust())
+      return patternCanFail(edit walk, pattern, id)
+    end
     var linearCount = 0
-    for position in 0..count
-      let field = nodeOf(walk, childAt(walk.index.tree, list, position))
-      let valueType = memberType(edit walk, id, leftOf(field))
-      if ifLetElseDiscardsLinear(edit walk, rightOf(field), valueType)
+    for offset in 0..recordRow.memberCount
+      let rawFieldType = listGet(walk.index.fields, recordRow.firstMember + offset).valueType
+      let valueType = instanceType(edit walk, shape, rawFieldType)
+      let subpattern = recordSubpatternForField(walk, RecordFieldQuery(pattern, recordRow.firstMember, offset))
+      if subpattern != 0 and ifLetElseDiscardsLinear(edit walk, subpattern, valueType)
         return true
       end
       if isLinear(walk, valueType)
@@ -203,15 +244,16 @@ namespace frontend.flat_check.safety_if_let
     if linearCount == 0
       return false
     end
-    for position in 0..count
-      let field = nodeOf(walk, childAt(walk.index.tree, list, position))
-      let valueType = memberType(edit walk, id, leftOf(field))
+    for offset in 0..recordRow.memberCount
+      let rawFieldType = listGet(walk.index.fields, recordRow.firstMember + offset).valueType
+      let valueType = instanceType(edit walk, shape, rawFieldType)
+      let subpattern = recordSubpatternForField(walk, RecordFieldQuery(pattern, recordRow.firstMember, offset))
       let otherLinear = if isLinear(walk, valueType)
         linearCount > 1
       else
         linearCount > 0
       end
-      if otherLinear and patternCanFail(edit walk, rightOf(field), valueType)
+      if otherLinear and subpattern != 0 and patternCanFail(edit walk, subpattern, valueType)
         return true
       end
     end
@@ -232,13 +274,29 @@ namespace frontend.flat_check.safety_if_let
       return namesVariant(walk, rightOf(row), id)
     end
     if tag == tagPatternVariant()
-      return not isVariableVariant(walk, pattern, id)
+      if isVariableVariant(walk, pattern, id)
+        return false
+      end
+      let shape = shapeOf(walk.index, id)
+      if declaredOf(walk.index.types, shape).kind != declaredRecord()
+        return true
+      end
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let part = childAt(walk.index.tree, list, position)
+        let valueType = payloadType(edit walk, pattern, Payload(position, id))
+        if patternCanFail(edit walk, part, valueType)
+          return true
+        end
+      end
+      return false
     end
     if tag == tagPatternRecord()
       let list = leftOf(row)
       for position in 0..childListLength(walk.index.tree, list)
-        let field = nodeOf(walk, childAt(walk.index.tree, list, position))
-        let valueType = memberType(edit walk, id, leftOf(field))
+        let childId = childAt(walk.index.tree, list, position)
+        let field = nodeOf(walk, childId)
+        let valueType = resolvedFieldType(edit walk, id, childId)
         if patternCanFail(edit walk, rightOf(field), valueType)
           return true
         end

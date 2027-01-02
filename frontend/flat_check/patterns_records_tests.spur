@@ -1,0 +1,128 @@
+namespace frontend.flat_check.patterns_records_tests
+  use util::text
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat_check::driver
+
+  use frontend::fmt::format
+
+  private function hasDiagnostic(source: String, expected: String) returns Bool effects [alloc]
+  do
+    let diagnostics = checkFlatSource(source).diagnostics
+    for index in 0..listLength(diagnostics)
+      if containsText(listGet(diagnostics, index).message, expected)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function roundTripFormat(source: String) returns String effects [alloc]
+  do
+    return match formatSource(source)
+      case FormatSuccess(text)
+        text
+      case FormatFailure(diagnostic)
+        "ERR: " + diagnostic.message
+    end
+  end
+
+  test "frontend.flat_check.record_patterns parses and formats record patterns uniformly" effects [alloc]
+  do
+    let formatted = "record Point\n  horizontal: Int\n  vertical: Int\nend\n\nrecord Empty\nend\n\nfunction inspect(point: Point, maybePoint: Option<Point>, empty: Empty) returns Int\ndo\n  let Point(first, second) = point\n  let Point(_, kept) = point\n  let Point(horizontal, vertical: renamed) = point\n  let Empty() = empty\n  let matched = match point\n    case Point(0, _)\n      1\n    case Point(horizontal: 1, vertical)\n      vertical\n    case Point(horizontal:)\n      horizontal\n    case Point(_, _)\n      2\n  end\n  let nested = match maybePoint\n    case Some(Point(horizontal: 0, vertical: value))\n      value\n    case Some(Point(left, right))\n      left + right\n    case None\n      0\n  end\n  let picked = if let Point(0, value) = point\n    value\n  else if let Point(horizontal: 1, vertical: other) = point\n    other\n  else\n    0\n  end\n  return first + second + kept + horizontal + renamed + matched + nested + picked\nend\n"
+    assertEq(roundTripFormat(formatted), formatted)
+
+    let mixedMatch = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  match point\n    case Point(0, vertical: 1)\n      return 1\n    else\n      return 0\n  end\nend\n"
+    var mixedParser = newParser()
+    let _ = parseFile(edit mixedParser, mixedMatch, 0)
+    assert(listLength(mixedParser.diagnostics) > 0)
+    assert(containsText(listGet(mixedParser.diagnostics, 0).message, "cannot mix positional and named fields in record pattern"))
+  end
+
+  test "frontend.flat_check.record_patterns checks let positional, named, nested, and irrefutability" effects [alloc]
+  do
+    let validLet = "record Inner\n  first: Int\n  second: Int\nend\nrecord Outer\n  inner: Inner\n  label: Int\nend\nrecord Empty\nend\nfunction unpack(outer: Outer, empty: Empty) returns Int\ndo\n  let Outer(Inner(alpha, beta), gamma) = outer\n  let Outer(_, delta) = outer\n  let Outer(inner: Inner(first: left, second: _), label) = outer\n  let Outer(label:, inner: _) = outer\n  let Empty() = empty\n  return alpha + beta + gamma + delta + left + label\nend\n"
+    assertEq(listLength(checkFlatSource(validLet).diagnostics), 0)
+
+    let wrongArity = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(_, horizontal, vertical) = point\n  return horizontal + vertical\nend\n"
+    assert(hasDiagnostic(wrongArity, "record `Point` expects 2 field(s), got 3"))
+
+    let mixedLet = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(horizontal: left, _) = point\n  return left\nend\n"
+    assert(hasDiagnostic(mixedLet, "cannot mix positional and named fields in record pattern `Point`"))
+
+    let privatePositional = "namespace vault\n  record SecretBox\n    private value: Int\n    tag: Int\n  end\nend\nnamespace outsider\n  use vault\n  function peek(boxed: SecretBox) returns Int\ndo\n    let SecretBox(leaked, tag) = boxed\n    return leaked + tag\n  end\nend\n"
+    assert(hasDiagnostic(privatePositional, "field `value` of record `vault::SecretBox` is private to its owning namespace"))
+
+    let refutableLet = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(0, vertical) = point\n  return vertical\nend\n"
+    assert(listLength(checkFlatSource(refutableLet).diagnostics) > 0)
+  end
+
+  test "frontend.flat_check.record_patterns checks match exhaustiveness and duplicate arms" effects [alloc]
+  do
+    let exhaustiveRecord = "record Point\n  horizontal: Int\n  vertical: Int\nend\nrecord Flags\n  left: Bool\n  right: Bool\nend\nrecord Box\n  inner: Option<Int>\nend\nrecord Empty\nend\nfunction checkAll(point: Point, flags: Flags, boxed: Box, maybePoint: Option<Point>, empty: Empty) returns Int\ndo\n  let first = match point\n    case Point(0, _)\n      1\n    case Point(_, _)\n      2\n  end\n  let second = match flags\n    case Flags(true, true)\n      1\n    case Flags(true, false)\n      2\n    case Flags(false, true)\n      3\n    case Flags(false, false)\n      4\n  end\n  let third = match boxed\n    case Box(inner: Some(value))\n      value\n    case Box(inner: None)\n      0\n  end\n  let fourth = match maybePoint\n    case Some(Point(horizontal: 0, vertical))\n      vertical\n    case Some(Point(_, _))\n      1\n    case None\n      0\n  end\n  let fifth = match empty\n    case Empty()\n      7\n  end\n  return first + second + third + fourth + fifth\nend\n"
+    assertEq(listLength(checkFlatSource(exhaustiveRecord).diagnostics), 0)
+
+    let missingPoint = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  match point\n    case Point(0, _)\n      return 1\n  end\nend\n"
+    assert(hasDiagnostic(missingPoint, "non-exhaustive `match` on `Point`: missing `Point(_)`"))
+
+    let missingBoxNone = "record Box\n  inner: Option<Int>\nend\nfunction bad(boxed: Box) returns Int\ndo\n  match boxed\n    case Box(inner: Some(value))\n      return value\n  end\nend\n"
+    assert(hasDiagnostic(missingBoxNone, "non-exhaustive `match` on `Box`: missing `Box(None)`"))
+
+    let missingNestedOption = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(maybePoint: Option<Point>) returns Int\ndo\n  match maybePoint\n    case Some(Point(0, _))\n      return 1\n    case None\n      return 0\n  end\nend\n"
+    assert(hasDiagnostic(missingNestedOption, "non-exhaustive `match` on `Option`: missing `Some(Point(_))`"))
+
+    let duplicateCrossStyle = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction dup(point: Point) returns Int\ndo\n  match point\n    case Point(horizontal: 0)\n      return 1\n    case Point(0, 5)\n      return 2\n    case Point(_, _)\n      return 3\n  end\nend\n"
+    assert(hasDiagnostic(duplicateCrossStyle, "duplicate `match` arm `case Point`"))
+
+    let duplicateSwappedNamed = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction dup(point: Point) returns Int\ndo\n  match point\n    case Point(horizontal: 1, vertical: 2)\n      return 1\n    case Point(vertical: 2, horizontal: 1)\n      return 2\n    else\n      return 0\n  end\nend\n"
+    assert(hasDiagnostic(duplicateSwappedNamed, "duplicate `match` arm `case Point`"))
+
+    let guardedIncomplete = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  match point\n    case Point(horizontal, vertical) if horizontal > vertical\n      return horizontal\n  end\nend\n"
+    assert(hasDiagnostic(guardedIncomplete, "non-exhaustive `match` on `Point`"))
+
+    let wrongTypeRecord = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(value: Option<Int>) returns Int\ndo\n  match value\n    case Point(0, _)\n      return 1\n    else\n      return 0\n  end\nend\n"
+    assert(hasDiagnostic(wrongTypeRecord, "record pattern `Point` does not match scrutinee of type `Option<Int>`"))
+
+    let wrongPositionalArity = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  match point\n    case Point(0)\n      return 1\n    else\n      return 0\n  end\nend\n"
+    assert(hasDiagnostic(wrongPositionalArity, "record `Point` expects 2 field(s), got 1"))
+  end
+
+  test "frontend.flat_check.record_patterns enforces must record linearity in let, match, and if let" effects [alloc]
+  do
+    let validLinear = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction consumeTicket(take ticket: Ticket) returns Int\ndo\n  let Ticket(code) = take ticket\n  return code\nend\nfunction validAll(take first: Ticket, take second: Holder, take third: Ticket, take fourth: Option<Ticket>) returns Int\ndo\n  let matchedTicket = match first\n    case Ticket(0)\n      10\n    case Ticket(code)\n      code\n  end\n  let matchedHolder = match second\n    case Holder(ticket, 0)\n      consumeTicket(take ticket)\n    case Holder(ticket: owned, tag)\n      consumeTicket(take owned) + tag\n  end\n  let unpackedThird = if let Ticket(code) = third\n    code\n  else\n    0\n  end\n  let unpackedFourth = if let Some(Ticket(code)) = fourth\n    code\n  else\n    0\n  end\n  return matchedTicket + matchedHolder + unpackedThird + unpackedFourth\nend\n"
+    assertEq(listLength(checkFlatSource(validLinear).diagnostics), 0)
+
+    let letPositionalDiscard = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  let Holder(_, tag) = take holder\n  return tag\nend\n"
+    assert(hasDiagnostic(letPositionalDiscard, "wildcard pattern `_` discards linear `must` value of type `Ticket`"))
+
+    let letOmittedLinear = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  let Holder(tag: current) = take holder\n  return current\nend\n"
+    assert(hasDiagnostic(letOmittedLinear, "record pattern omits linear field `ticket` of type `Ticket`"))
+
+    let matchPositionalDiscard = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  match holder\n    case Holder(_, tag)\n      return tag\n  end\nend\n"
+    assert(hasDiagnostic(matchPositionalDiscard, "wildcard pattern `_` discards linear `must` value of type `Ticket`"))
+
+    let matchOmittedLinear = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  match holder\n    case Holder(tag: current)\n      return current\n  end\nend\n"
+    assert(hasDiagnostic(matchOmittedLinear, "record pattern omits linear field `ticket` of type `Ticket`"))
+
+    let matchElseDiscard = "must record Ticket\n  code: Int\nend\nfunction bad(take ticket: Ticket) returns Int\ndo\n  match ticket\n    case Ticket(0)\n      return 1\n    else\n      return 0\n  end\nend\n"
+    assert(hasDiagnostic(matchElseDiscard, "wildcard `else` arm discards linear `must` value of type `Ticket`"))
+
+    let ifLetRefutableMust = "must record Ticket\n  code: Int\nend\nfunction bad(take ticket: Ticket) returns Int\ndo\n  if let Ticket(0) = ticket\n    return 1\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(ifLetRefutableMust, "discards linear `must` value of type `Ticket`"))
+
+    let ifLetRefutableNamedMust = "must record Ticket\n  code: Int\nend\nfunction bad(take ticket: Ticket) returns Int\ndo\n  if let Ticket(code: 0) = ticket\n    return 1\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(ifLetRefutableNamedMust, "discards linear `must` value of type `Ticket`"))
+
+    let ifLetNestedRefutableMust = "must record Ticket\n  code: Int\nend\nfunction bad(take maybe: Option<Ticket>) returns Int\ndo\n  if let Some(Ticket(0)) = maybe\n    return 1\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(ifLetNestedRefutableMust, "discards linear `must` value of type `Option<Ticket>`"))
+
+    let ifLetRefutableHolder = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  if let Holder(ticket, 0) = holder\n    let Ticket(code) = take ticket\n    return code\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(ifLetRefutableHolder, "discards linear `must` value of type `Holder`"))
+
+    let ifLetRefutableMaybeHolder = "must record Ticket\n  code: Int\nend\nmust record MaybeHolder\n  maybe: Option<Ticket>\n  tag: Int\nend\nfunction bad(take holder: MaybeHolder) returns Int\ndo\n  if let MaybeHolder(Some(ticket), tag) = holder\n    let Ticket(code) = take ticket\n    return code + tag\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(ifLetRefutableMaybeHolder, "discards linear `must` value of type `MaybeHolder`"))
+  end
+end

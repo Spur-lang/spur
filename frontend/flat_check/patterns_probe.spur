@@ -3,13 +3,23 @@ namespace frontend.flat_check.patterns_probe
 
   use frontend::flat::tags
 
+  use frontend::flat::words
+
   use frontend::flat_check::body_state
 
   use frontend::flat_check::const_eval
 
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::imports
+
   use frontend::flat_check::locals_scope
 
   use frontend::flat_check::notes
+
+  use frontend::flat_check::resolve_values
+
+  use frontend::flat_check::table
 
   use frontend::flat_check::types
 
@@ -154,5 +164,115 @@ namespace frontend.flat_check.patterns_probe
         reportBody(edit checker, mark.place, "or-pattern alternatives must bind the same variables: `" + name + "` is not bound in all alternatives")
       end
     end
+  end
+
+  -- Whether an unresolved record pattern name is the plain name of `declaration`.
+  function isShortRecordName(checker: BodyChecker, id: Int, declaration: Int) returns Bool
+  do
+    let node = bodyNode(checker, id)
+    let path = listGet(checker.index.declarations, declaration).path
+    return not hasFlag(node, flagQualified()) and rightOf(node) == pathSymbol(checker.index, path) and memberEntry(checker.index, checker.index.site.namespacePath, rightOf(node)).typeRow == 0
+  end
+
+  -- Resolves a record pattern node's target without emitting diagnostics (binding reports mismatches).
+  function findArmRecord(edit checker: BodyChecker, id: Int, declaration: Int) effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let name = rightOf(node)
+    if name == 0
+      setNodeTarget(edit checker, id, declaration)
+      return
+    end
+    let meaning = resolveNameSilent(edit checker.index, NameRequest(name, hasFlag(node, flagQualified()), id, wantsType()))
+    if meaning.kind == meansType() and meaning.row == declaration or isShortRecordName(checker, id, declaration)
+      setNodeTarget(edit checker, id, declaration)
+    end
+  end
+
+  -- True when a `PatternRecord` node (from `let`) uses positional slots instead of named fields.
+  function recordPatternIsPositional(checker: BodyChecker, id: Int, declaration: Int) returns Bool
+  do
+    let node = bodyNode(checker, id)
+    if nodeTag(node) != tagPatternRecord() or nodeExtra(node) != 0
+      return false
+    end
+    let list = leftOf(node)
+    let given = childListLength(checker.index.tree, list)
+    if given == 0
+      return false
+    end
+    let recordRow = listGet(checker.index.declarations, declaration)
+    let run = MemberRun(recordRow.firstMember, recordRow.memberCount)
+    var hasPositionalSlot = false
+    var allPunned = true
+    var allKnownFields = true
+    for position in 0..given
+      let fieldNode = bodyNode(checker, childAt(checker.index.tree, list, position))
+      let symbol = leftOf(fieldNode)
+      if symbol == 0 or symbol == wordUnderscore()
+        hasPositionalSlot = true
+        allPunned = false
+        continue
+      end
+      let subpattern = bodyNode(checker, rightOf(fieldNode))
+      if nodeTag(subpattern) != tagPatternBind() or rightOf(subpattern) != symbol
+        allPunned = false
+      end
+      if findField(checker.index, run, symbol) == 0
+        allKnownFields = false
+      end
+    end
+    if hasPositionalSlot
+      return true
+    end
+    return allPunned and given == recordRow.memberCount and not allKnownFields
+  end
+
+  -- True when a `PatternRecord` node mixes positional slots (`_` / nested record) with explicit `field: pattern`.
+  function recordPatternMixesModes(checker: BodyChecker, id: Int) returns Bool
+  do
+    let node = bodyNode(checker, id)
+    if nodeTag(node) != tagPatternRecord()
+      return false
+    end
+    let list = leftOf(node)
+    var hasPositionalSlot = false
+    var hasExplicitNamed = false
+    for position in 0..childListLength(checker.index.tree, list)
+      let fieldNode = bodyNode(checker, childAt(checker.index.tree, list, position))
+      let symbol = leftOf(fieldNode)
+      if symbol == 0 or symbol == wordUnderscore()
+        hasPositionalSlot = true
+      else
+        let subpattern = bodyNode(checker, rightOf(fieldNode))
+        if nodeTag(subpattern) != tagPatternBind() or rightOf(subpattern) != symbol
+          hasExplicitNamed = true
+        end
+      end
+    end
+    return hasPositionalSlot and hasExplicitNamed
+  end
+
+  -- The variant that a pattern means, or 0, and the choice that is matched.
+  record NearVariant
+    variant: Int
+    choiceRow: Int
+  end
+
+  -- Whether a pattern that means no variant of the choice may still name one of its variants: by
+  -- its bare name, behind the choice, or because another choice of the namespace shares the name.
+  function isNamedNear(checker: BodyChecker, id: Int, near: NearVariant) returns Bool
+  do
+    let node = bodyNode(checker, id)
+    let choicePath = listGet(checker.index.declarations, near.choiceRow).path
+    if near.variant != 0
+      let owner = listGet(checker.index.variants, near.variant).owner
+      return pathParent(checker.index, listGet(checker.index.declarations, owner).path) == pathParent(checker.index, choicePath)
+    end
+    if not hasFlag(node, flagQualified())
+      return true
+    end
+    let prefix = pathParent(checker.index, rightOf(node))
+    return pathParent(checker.index, prefix) == 0 and pathSymbol(checker.index, prefix) == pathSymbol(checker.index, choicePath)
   end
 end

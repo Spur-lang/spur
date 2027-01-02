@@ -33,8 +33,6 @@ namespace backends.devices.glsl_webgl
               return "target glsl-es300 does not support storage buffers (SSBOs)"
             case GpuWorkgroup
               return "target glsl-es300 does not support workgroup shared memory"
-            case GpuSampler
-              return "target glsl-es300 does not support separate Vulkan sampler bindings"
             else
           end
           cursor = unbox(tail)
@@ -54,16 +52,14 @@ namespace backends.devices.glsl_webgl
     if symbol == "$gpu.local_invocation_id" or symbol == "$gpu.global_invocation_id" or symbol == "$gpu.workgroup_id" or symbol == "$gpu.num_workgroups" or symbol == "$gpu.local_invocation_index"
       return "target glsl-es300 does not support compute shader builtins"
     end
-    if symbol == "$gpu.texture_sample" or symbol == "$gpu.texture_sample_level"
-      return "target glsl-es300 does not support separate Vulkan sampler bindings"
-    end
     if startsWith(symbol, "$simd.float16_") or startsWith(symbol, "$simd.vec2h_") or startsWith(symbol, "$simd.vec4h_")
       return "target glsl-es300 does not support Float16 (GL_EXT_shader_explicit_arithmetic_types_float16)"
     end
     return ""
   end
 
-  private function validateWebglExpressionList(items: MirSeq<MirExpression>) returns String effects [alloc]
+  private function validateWebglExpressionList(edit state: WebglTextureState, items: MirSeq<MirExpression>) returns String
+    effects [alloc]
   do
     var cursor = items
     while true
@@ -71,7 +67,7 @@ namespace backends.devices.glsl_webgl
         case MirNil
           return ""
         case MirCons(head, tail)
-          let failure = validateWebglExpression(unbox(head))
+          let failure = validateWebglExpression(edit state, unbox(head))
           if failure != ""
             return failure
           end
@@ -81,7 +77,8 @@ namespace backends.devices.glsl_webgl
     return ""
   end
 
-  private function validateWebglFields(fields: MirSeq<MirFieldInitializer>) returns String effects [alloc]
+  private function validateWebglFields(edit state: WebglTextureState, fields: MirSeq<MirFieldInitializer>) returns String
+    effects [alloc]
   do
     var cursor = fields
     while true
@@ -89,7 +86,7 @@ namespace backends.devices.glsl_webgl
         case MirNil
           return ""
         case MirCons(head, tail)
-          let failure = validateWebglExpression(unbox(head).value)
+          let failure = validateWebglExpression(edit state, unbox(head).value)
           if failure != ""
             return failure
           end
@@ -99,43 +96,73 @@ namespace backends.devices.glsl_webgl
     return ""
   end
 
-  private function validateWebglExpression(expression: MirExpression) returns String effects [alloc]
+  private function validateWebglExpressionPair(
+    edit state: WebglTextureState,
+    first: MirExpression,
+    second: MirExpression
+  ) returns String
+    effects [alloc]
+  do
+    let leftFailure = validateWebglExpression(edit state, first)
+    if leftFailure != ""
+      return leftFailure
+    end
+    return validateWebglExpression(edit state, second)
+  end
+
+  private function validateWebglExpression(edit state: WebglTextureState, expression: MirExpression) returns String
+    effects [alloc]
   do
     return match expression.kind
       case MirExpressionRuntime(symbol, items, _)
-        firstFailure(validateWebglRuntimeSymbol(symbol), validateWebglExpressionList(items))
+        let symbolFailure = validateWebglRuntimeSymbol(symbol)
+        if symbolFailure != ""
+          symbolFailure
+        else
+          let pairingFailure = if symbol == "$gpu.texture_sample" or symbol == "$gpu.texture_sample_level"
+            recordWebglTexturePairing(edit state, items)
+          else
+            ""
+          end
+          if pairingFailure != ""
+            pairingFailure
+          else
+            validateWebglExpressionList(edit state, items)
+          end
+        end
       case MirExpressionBitCount(_, _)
         "target glsl-es300 does not support bit-count builtins (requires GLSL ES 3.10+)"
       case MirExpressionUnary(_, operand)
-        validateWebglExpression(unbox(operand))
+        validateWebglExpression(edit state, unbox(operand))
       case MirExpressionBinary(_, left, right)
-        firstFailure(validateWebglExpression(unbox(left)), validateWebglExpression(unbox(right)))
+        validateWebglExpressionPair(edit state, unbox(left), unbox(right))
       case MirExpressionWrapping(_, left, right)
-        firstFailure(validateWebglExpression(unbox(left)), validateWebglExpression(unbox(right)))
+        validateWebglExpressionPair(edit state, unbox(left), unbox(right))
       case MirExpressionCast(operand)
-        validateWebglExpression(unbox(operand))
+        validateWebglExpression(edit state, unbox(operand))
       case MirExpressionRotate(_, value, count)
-        firstFailure(validateWebglExpression(unbox(value)), validateWebglExpression(unbox(count)))
+        validateWebglExpressionPair(edit state, unbox(value), unbox(count))
       case MirExpressionFloatMath(_, items)
-        validateWebglExpressionList(items)
+        validateWebglExpressionList(edit state, items)
       case MirExpressionField(base, _)
-        validateWebglExpression(unbox(base))
+        validateWebglExpression(edit state, unbox(base))
       case MirExpressionArrayLiteral(items)
-        validateWebglExpressionList(items)
+        validateWebglExpressionList(edit state, items)
       case MirExpressionArrayGet(array, index)
-        firstFailure(validateWebglExpression(unbox(array)), validateWebglExpression(unbox(index)))
+        validateWebglExpressionPair(edit state, unbox(array), unbox(index))
       case MirExpressionRecord(_, fields)
-        validateWebglFields(fields)
+        validateWebglFields(edit state, fields)
       case MirExpressionVariant(_, _, fields)
-        validateWebglFields(fields)
+        validateWebglFields(edit state, fields)
       case MirExpressionCall(_, items)
-        validateWebglCallArguments(items)
+        validateWebglCallArguments(edit state, items)
       else
         ""
     end
   end
 
-  private function validateWebglCallArguments(items: MirSeq<MirArgument>) returns String effects [alloc]
+  private function validateWebglCallArguments(edit state: WebglTextureState, items: MirSeq<MirArgument>) returns String
+    effects [alloc]
   do
     var cursor = items
     while true
@@ -145,7 +172,7 @@ namespace backends.devices.glsl_webgl
         case MirCons(head, tail)
           match unbox(head)
             case MirArgumentValue(value)
-              let failure = validateWebglExpression(value)
+              let failure = validateWebglExpression(edit state, value)
               if failure != ""
                 return failure
               end
@@ -157,7 +184,21 @@ namespace backends.devices.glsl_webgl
     return ""
   end
 
-  private function validateWebglBlock(statements: MirSeq<MirStatement>) returns String effects [alloc]
+  private function validateWebglBlockAfter(
+    edit state: WebglTextureState,
+    previousFailure: String,
+    body: MirSeq<MirStatement>
+  ) returns String
+    effects [alloc]
+  do
+    if previousFailure != ""
+      return previousFailure
+    end
+    return validateWebglBlock(edit state, body)
+  end
+
+  private function validateWebglBlock(edit state: WebglTextureState, statements: MirSeq<MirStatement>) returns String
+    effects [alloc]
   do
     var cursor = statements
     while true
@@ -166,29 +207,40 @@ namespace backends.devices.glsl_webgl
           return ""
         case MirCons(head, tail)
           let failure = match unbox(head)
-            case MirLet(_, _, value)
-              validateWebglExpression(value)
+            case MirLet(name, _, value)
+              let valueFailure = validateWebglExpression(edit state, value)
+              recordWebglBindingAlias(edit state, name, value)
+              valueFailure
             case MirAssign(_, value)
-              validateWebglExpression(value)
+              validateWebglExpression(edit state, value)
             case MirArraySet(_, index, value)
-              firstFailure(validateWebglExpression(index), validateWebglExpression(value))
+              validateWebglExpressionPair(edit state, index, value)
             case MirIf(condition, thenBody, elseBody)
-              firstFailure(validateWebglExpression(condition), firstFailure(validateWebglBlock(thenBody), validateWebglBlock(elseBody)))
+              let conditionFailure = validateWebglExpression(edit state, condition)
+              let thenFailure = validateWebglBlockAfter(edit state, conditionFailure, thenBody)
+              validateWebglBlockAfter(edit state, thenFailure, elseBody)
             case MirWhile(condition, inner)
-              firstFailure(validateWebglExpression(condition), validateWebglBlock(inner))
+              let conditionFailure = validateWebglExpression(edit state, condition)
+              validateWebglBlockAfter(edit state, conditionFailure, inner)
             case MirForRange(_, _, rangeStart, rangeEnd, inner)
-              firstFailure(firstFailure(validateWebglExpression(rangeStart), validateWebglExpression(rangeEnd)), validateWebglBlock(inner))
+              let rangeFailure = validateWebglExpressionPair(edit state, rangeStart, rangeEnd)
+              validateWebglBlockAfter(edit state, rangeFailure, inner)
             case MirMatch(scrutinee, arms)
-              firstFailure(validateWebglExpression(scrutinee), validateWebglArms(arms))
+              let scrutineeFailure = validateWebglExpression(edit state, scrutinee)
+              if scrutineeFailure != ""
+                scrutineeFailure
+              else
+                validateWebglArms(edit state, arms)
+              end
             case MirReturn(returned)
               match returned
                 case Some(value)
-                  validateWebglExpression(value)
+                  validateWebglExpression(edit state, value)
                 case None
                   ""
               end
             case MirExpressionStatement(value)
-              validateWebglExpression(value)
+              validateWebglExpression(edit state, value)
             else
               ""
           end
@@ -201,7 +253,7 @@ namespace backends.devices.glsl_webgl
     return ""
   end
 
-  private function validateWebglArms(arms: MirSeq<MirArm>) returns String effects [alloc]
+  private function validateWebglArms(edit state: WebglTextureState, arms: MirSeq<MirArm>) returns String effects [alloc]
   do
     var cursor = arms
     while true
@@ -209,7 +261,7 @@ namespace backends.devices.glsl_webgl
         case MirNil
           return ""
         case MirCons(head, tail)
-          let failure = validateWebglBlock(unbox(head).body)
+          let failure = validateWebglBlock(edit state, unbox(head).body)
           if failure != ""
             return failure
           end
@@ -382,9 +434,16 @@ namespace backends.devices.glsl_webgl
         case MirNil
           return ""
         case MirCons(head, tail)
-          let failure = validateWebglBlock(unbox(head).body)
-          if failure != ""
-            return failure
+          let definition = unbox(head)
+          let shader = backends::devices::gpu_stages::findExactGpuShader(shaders, definition.name)
+          var textureState = newWebglTextureState(definition, shader)
+          let bodyFailure = validateWebglBlock(edit textureState, definition.body)
+          if bodyFailure != ""
+            return bodyFailure
+          end
+          let bindingFailure = verifyWebglTextureBindings(textureState)
+          if bindingFailure != ""
+            return bindingFailure
           end
           functionCursor = unbox(tail)
       end

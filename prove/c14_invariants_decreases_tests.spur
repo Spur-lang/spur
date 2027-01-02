@@ -1,0 +1,171 @@
+namespace prove.c14_invariants_decreases_tests
+  use types::fir
+
+  use util::text
+
+  use backends::formal::lean
+
+  use backends::vm::integer
+
+  use ir::pipeline
+
+  use prove::driver
+
+  use prove::report
+
+  use prove::source
+
+  use prove::stages
+
+  private function proveSourceReport(source: String) returns ProveReport effects [alloc]
+  do
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    return proveLoaded(loaded, defaultProveOptions(""))
+  end
+
+  private function hasDecreasesOriginSite(moduleValue: FirModule, targetName: String, origin: String) returns Bool effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          let concrete = unbox(head)
+          if concrete.name == targetName
+            var siteCursor = concrete.sites
+            while true
+              match siteCursor
+                case FirNil
+                  return false
+                case FirCons(siteHead, siteTail)
+                  if unbox(siteHead).origin == origin
+                    return true
+                  end
+                  siteCursor = unbox(siteTail)
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  test "C14: exclusive for loop invariants prove base, inductive step, and post-loop availability" effects [alloc]
+  do
+    let bounded = "namespace demo\n  function climb(limit: Int) returns Int\n    requires limit >= 0 and limit <= 100\n    ensures result >= 0 and result <= 100\n  do\n    var total = 0\n    for item in 0..limit\n      invariant total >= 0 and total <= 100\n      if total < 100\n        total = total + 1\n      end\n    end\n    return total\n  end\nend\n"
+    let boundedReport = proveSourceReport(bounded)
+    assert(isAccepted(boundedReport))
+    assert(reportCounts(boundedReport).tier0 >= 3)
+
+    let indexed = "namespace demo\n  function doubleCount(limit: Int) returns Int\n    requires limit >= 0 and limit <= 100\n    ensures result == 2 * limit\n  do\n    var total = 0\n    for item in 0..limit\n      invariant total == 2 * item\n      total = total + 2\n    end\n    return total\n  end\nend\n"
+    let indexedReport = proveSourceReport(indexed)
+    assert(isAccepted(indexedReport))
+    assert(reportCounts(indexedReport).tier0 >= 3)
+  end
+
+  test "C14: exclusive for loop invariants refute broken base, broken step, and broken continue paths" effects [alloc]
+  do
+    let badEntry = "namespace demo\n  function badStart(limit: Int) returns Int\n    requires limit >= 0 and limit <= 10\n    ensures result >= 0\n  do\n    var total = -1\n    for item in 0..limit\n      invariant total >= 0\n      total = total + 1\n    end\n    return total\n  end\nend\n"
+    let badEntryReport = proveSourceReport(badEntry)
+    assert(not isAccepted(badEntryReport))
+    assert(reportCounts(badEntryReport).refuted >= 1)
+
+    let badStep = "namespace demo\n  function badStep(limit: Int) returns Int\n    requires limit >= 0 and limit <= 10\n    ensures result == 0\n  do\n    var total = 0\n    for item in 0..limit\n      invariant total == 0\n      total = total + 1\n    end\n    return total\n  end\nend\n"
+    let badStepReport = proveSourceReport(badStep)
+    assert(not isAccepted(badStepReport))
+    assert(reportCounts(badStepReport).refuted >= 1)
+    assertEq(listLength(badStepReport.conflicts), 0)
+
+    let badContinue = "namespace demo\n  function badContinue(limit: Int) returns Int\n    requires limit >= 0 and limit <= 10\n    ensures result >= 0\n  do\n    var total = 0\n    for item in 0..limit\n      invariant total >= 0\n      if item == 1\n        total = -5\n        continue\n      end\n      total = total + 1\n    end\n    return total\n  end\nend\n"
+    let badContinueReport = proveSourceReport(badContinue)
+    assert(not isAccepted(badContinueReport))
+    assert(reportCounts(badContinueReport).refuted >= 1)
+  end
+
+  test "C14: inclusive for ..= loop invariants prove when valid, refute when violated, and stay clean at runtime" effects [alloc]
+  do
+    let validInclusive = "namespace demo\n  function boundedInclusive(limit: Int) returns Int\n    requires limit >= 0 and limit <= 100\n    ensures result >= 0 and result <= 1000\n  do\n    var total = 0\n    for item in 0..=limit\n      invariant total >= 0 and total <= 1000\n      if total < 500\n        total = total + 1\n      end\n    end\n    return total\n  end\nend\n"
+    let validReport = proveSourceReport(validInclusive)
+    assert(isAccepted(validReport))
+    assert(reportCounts(validReport).tier0 >= 3)
+
+    let withCounter = "namespace demo\n  function indexedInclusive(limit: Int) returns Int\n    requires limit >= 0 and limit <= 50\n    ensures result >= 0\n  do\n    var total = 0\n    for item in 0..=limit\n      invariant item >= 0 and total >= 0 and total <= 5000\n      if total <= 4000\n        total = total + item\n      end\n    end\n    return total\n  end\nend\n"
+    let counterReport = proveSourceReport(withCounter)
+    assert(isAccepted(counterReport))
+
+    let badInclusive = "namespace demo\n  function badInclusive(limit: Int) returns Int\n    requires limit >= 0 and limit <= 10\n    ensures result == 0\n  do\n    var total = 0\n    for item in 0..=limit\n      invariant total == 0\n      total = total + 1\n    end\n    return total\n  end\nend\n"
+    let badReport = proveSourceReport(badInclusive)
+    assert(not isAccepted(badReport))
+    assert(reportCounts(badReport).refuted >= 1)
+    assertEq(listLength(badReport.conflicts), 0)
+
+    let runtimeSource = "function run() returns Int\ndo\n  var total = 0\n  for item in 0..=5\n    invariant total >= 0\n    total = total + item\n  end\n  return total\nend\n"
+    match runSourceOnVm(runtimeSource, "run", listNew())
+      case RunSuccess(value)
+        assertEq(vmSignedWord(value), 15)
+      else
+        assert(false)
+    end
+  end
+
+  test "C14: valid function decreases clauses prove in Tier 0 and auto-extract to Lean termination_by" effects [alloc]
+  do
+    let countdownSource = "namespace app\n  function countdown(count: Int) returns Int\n    requires count >= 0\n    decreases count\n    ensures result == 0\n  do\n    if count <= 0\n      return 0\n    end\n    return countdown(count - 1)\n  end\nend\n"
+    let loaded = loadProofModule(countdownSource)
+    assertEq(joinText(loaded.errors, "; "), "")
+    assert(hasDecreasesOriginSite(loaded.module, "app::countdown", "decreases:nonneg"))
+    assert(hasDecreasesOriginSite(loaded.module, "app::countdown", "decreases:step"))
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    assert(isAccepted(report))
+    assert(reportCounts(report).tier0 >= 4)
+
+    let leanOutput = emitLeanModule(loaded.module)
+    assertEq(listLength(leanOutput.skipped), 0)
+    assert(containsText(leanOutput.text, "def Fn.«app::countdown»"))
+    assert(containsText(leanOutput.text, "termination_by Int.toNat (val «count"))
+
+    let expressionMeasure = "namespace app\n  function stepUp(current: Int, limit: Int) returns Int\n    requires current >= 0 and current <= limit and limit <= 1000\n    decreases limit - current\n    ensures result == limit\n  do\n    if current >= limit\n      return current\n    end\n    return stepUp(current + 1, limit)\n  end\nend\n"
+    let expressionReport = proveSourceReport(expressionMeasure)
+    assert(isAccepted(expressionReport))
+
+    let unsignedMeasure = "namespace app\n  function drainUnsigned(count: UInt64) returns UInt64\n    decreases count\n    ensures result == 0 as UInt64\n  do\n    if count == 0 as UInt64\n      return 0 as UInt64\n    end\n    return drainUnsigned(count - 1 as UInt64)\n  end\nend\n"
+    let unsignedLoaded = loadProofModule(unsignedMeasure)
+    assertEq(joinText(unsignedLoaded.errors, "; "), "")
+    assert(not hasDecreasesOriginSite(unsignedLoaded.module, "app::drainUnsigned", "decreases:nonneg"))
+    assert(hasDecreasesOriginSite(unsignedLoaded.module, "app::drainUnsigned", "decreases:step"))
+    let unsignedReport = proveLoaded(unsignedLoaded, defaultProveOptions(""))
+    assert(isAccepted(unsignedReport))
+  end
+
+  test "C14: bogus decreases 0, non-decreasing f(n + 1), and negative signed measures are refuted" effects [alloc]
+  do
+    let bogusZero = "namespace app\n  function bogusZero(count: Int) returns Int\n    requires count >= 0\n    decreases 0\n    ensures result == 0\n  do\n    if count <= 0\n      return 0\n    end\n    return bogusZero(count - 1)\n  end\nend\n"
+    let zeroReport = proveSourceReport(bogusZero)
+    assert(not isAccepted(zeroReport))
+    assert(reportCounts(zeroReport).refuted >= 1)
+
+    let bogusGrow = "namespace app\n  function bogusGrow(count: Int) returns Int\n    requires count >= 0 and count < 100\n    decreases count\n  do\n    if count >= 10\n      return count\n    end\n    return bogusGrow(count + 1)\n  end\nend\n"
+    let growReport = proveSourceReport(bogusGrow)
+    assert(not isAccepted(growReport))
+    assert(reportCounts(growReport).refuted >= 1)
+
+    let bogusNegative = "namespace app\n  function bogusNegative(count: Int) returns Int\n    decreases count\n  do\n    if count == 0\n      return 0\n    end\n    return bogusNegative(count - 1)\n  end\nend\n"
+    let negativeReport = proveSourceReport(bogusNegative)
+    assert(not isAccepted(negativeReport))
+    assert(reportCounts(negativeReport).refuted >= 1)
+  end
+
+  test "C14: ghost for-loop invariants stay erased at runtime and do not break ProofMir" effects [alloc]
+  do
+    let ghostLoopSource = "ghost function nonNegative(value: Int) returns Bool\ndo\n  return value >= 0\nend\nfunction sumGhost(limit: Int) returns Int\n  requires limit >= 0 and limit <= 10\ndo\n  var total = 0\n  for item in 0..limit\n    invariant nonNegative(total)\n    total = total + 1\n  end\n  return total\nend\nfunction run() returns Int\ndo\n  return sumGhost(5)\nend\n"
+    match runSourceOnVm(ghostLoopSource, "run", listNew())
+      case RunSuccess(value)
+        assertEq(vmSignedWord(value), 5)
+      else
+        assert(false)
+    end
+  end
+end

@@ -1,0 +1,115 @@
+namespace frontend.flat_check.types_general_alias_tests
+  use util::text
+
+  use frontend::flat_check::body_test_kit
+
+  use frontend::flat_check::driver
+
+  private function hasMessage(program: CheckedFlatProgram, needle: String) returns Bool effects [alloc]
+  do
+    for index in 0..listLength(program.diagnostics)
+      if containsText(listGet(program.diagnostics, index).message, needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  test "frontend.flat_check.aliases C5 accepts transparent plain aliases across all Spur types" effects [alloc]
+  do
+    let source = "record Account\n  label: String\n  score: Int\nend\nrecord Box<item>\n  stored: item\nend\nchoice Status\n  Active\n  Paused(reason: String)\nend\nmust record Permit\n  code: Int\nend\nunit Meters: Float64\ntype Label = String\ntype Ratio = Float64\ntype Scores = List<Int>\ntype MaybeLabel = Option<Label>\ntype Outcome = Result<Int, Label>\ntype Transform = Fn(Int) returns Int\ntype AccountAlias = Account\ntype IntBox = Box<Int>\ntype StatusAlias = Status\ntype Token = Secret<Bytes>\ntype SharedCount = Cow<Int>\ntype Nothing = Unit\ntype Distance = Meters\ntype PermitAlias = Permit\ntype ChainedScores = SecondaryScores\ntype SecondaryScores = List<Int>\ntype Labels = List<Label>\ntype PairMap = Map<Int, Labels>\ntype DagFunction = Fn(Label, Label) returns Label\nfunction consumePermit(take permit: PermitAlias) returns Int\ndo\n  let Permit(code: value) = take permit\n  return value\nend\nfunction applyTransform(number: Int, callback: Transform) returns Int\ndo\n  return callback(number)\nend\nfunction acceptStrings(items: List<String>) returns Int\ndo\n  return listLength(items)\nend\nfunction makeToken(raw: Bytes) returns Token effects [alloc]\ndo\n  return secret(raw)\nend\nfunction finishNothing() returns Nothing\ndo\nend\nfunction checkStatus(status: StatusAlias) returns Int\ndo\n  return match status\n    case Active\n      1\n    case Paused(text)\n      stringLength(text)\n  end\nend\nfunction tryOutcome(value: Outcome) returns Result<Int, String>\ndo\n  let number = try value\n  return Ok(number + 1)\nend\nfunction exercise(account: AccountAlias, boxed: IntBox, ratio: Ratio, distance: Distance, labels: Labels, scores: ChainedScores, shared: SharedCount, maybeLabel: MaybeLabel, raw: Bytes, dag: DagFunction) returns Int effects [alloc]\ndo\n  let permit: PermitAlias = Permit(code: 9)\n  let permitCode = consumePermit(take permit)\n  let token: Token = makeToken(raw)\n  let tokenAgain: Token = secret(raw)\n  let _ = token\n  let _ = tokenAgain\n  let doubled = applyTransform(account.score, function(value: Int) returns Int do\n    return value * 2\n  end)\n  let labelCount = acceptStrings(labels)\n  let scoreCount = listLength(scores)\n  let sharedValue = cowRead(shared)\n  let chosenLabel: String = unwrapOr(maybeLabel, \"none\")\n  let combinedLabel = dag(account.label, chosenLabel)\n  let statusValue = checkStatus(Status::Active)\n  let _ = ratio + (distance as Float64)\n  let _ = finishNothing()\n  let table: PairMap = mapNew()\n  let _ = mapLength(table)\n  return permitCode + doubled + labelCount + scoreCount + boxed.stored + sharedValue + stringLength(combinedLabel) + statusValue\nend\n"
+    assertEq(firstBodyReport(source, 0), "")
+  end
+
+  test "frontend.flat_check.aliases C5 supports forward-referenced and nested generic plain aliases" effects [alloc]
+  do
+    let source = "function countLabels(items: LabelList) returns Int\ndo\n  return countRaw(items)\nend\nfunction countRaw(items: List<String>) returns Int\ndo\n  return listLength(items)\nend\nfunction pickFirst<item>(first: item, second: item) returns item\ndo\n  return first\nend\nfunction mergeLabels(first: LabelList, second: List<String>) returns List<String>\ndo\n  return pickFirst(first, second)\nend\nrecord Node\n  next: Option<Own<NodeAlias>>\nend\ntype NodeAlias = Node\ntype LabelList = List<LabelName>\ntype LabelName = String\n"
+    assertEq(firstBodyReport(source, 0), "")
+  end
+
+  test "frontend.flat_check.aliases C5 preserves must linearity, Secret flow, and borrowed view rules" effects [alloc]
+  do
+    let droppedLinear = "must record Permit\n  code: Int\nend\ntype PermitAlias = Permit\nfunction badDrop() returns Int\ndo\n  let permit: PermitAlias = Permit(code: 1)\n  return 0\nend\n"
+    assert(listLength(checkFlatSource(droppedLinear).diagnostics) > 0)
+
+    let nonLinearRecordHoldingAlias = "must record Permit\n  code: Int\nend\ntype PermitAlias = Permit\nrecord BadHolder\n  permit: PermitAlias\nend\n"
+    let holderProgram = checkFlatSource(nonLinearRecordHoldingAlias)
+    assert(hasMessage(holderProgram, "non-linear record `BadHolder` cannot contain linear `must` field"))
+
+    let listHoldingLinearAlias = "must record Permit\n  code: Int\nend\ntype PermitAlias = Permit\nfunction badList(items: List<PermitAlias>) returns Int\ndo\n  return listLength(items)\nend\n"
+    let listProgram = checkFlatSource(listHoldingLinearAlias)
+    assert(hasMessage(listProgram, "linear `must` values"))
+
+    let secretLeakAlias = "type HiddenKey = Secret<Int>\nfunction leakKey(hidden: HiddenKey) returns Int\ndo\n  return hidden\nend\n"
+    assert(listLength(checkFlatSource(secretLeakAlias).diagnostics) > 0)
+
+    let validViewAlias = "type TextView = StrSlice\ntype IntView = Slice<Int>\nfunction measure(text: TextView, edit cells: IntView) returns Int\ndo\n  sliceSet(edit cells, 0, strSliceLength(text))\n  return sliceLength(cells)\nend\n"
+    assertEq(firstBodyReport(validViewAlias, 0), "")
+
+    let badFieldViewAlias = "record BadViewHolder\n  view: TextView\nend\ntype TextView = StrSlice\n"
+    let viewFieldProgram = checkFlatSource(badFieldViewAlias)
+    assert(hasMessage(viewFieldProgram, "cannot hold a borrowed `Slice`/`StrSlice`"))
+
+    let badReturnViewAlias = "function leakView(view: TextView) returns TextView\ndo\n  return view\nend\ntype TextView = StrSlice\n"
+    let viewReturnProgram = checkFlatSource(badReturnViewAlias)
+    assert(hasMessage(viewReturnProgram, "cannot return borrowed view"))
+
+    let invalidAliasTarget = "type BadList = List<Decimal>\ntype BadOption = Option<StrSlice>\n"
+    let invalidTargetProgram = checkFlatSource(invalidAliasTarget)
+    assertEq(listLength(invalidTargetProgram.diagnostics), 2)
+  end
+
+  test "frontend.flat_check.aliases C5 rejects direct, mutual, and wrapper-nested alias cycles" effects [alloc]
+  do
+    let directCycle = "type SelfLoop = SelfLoop\n"
+    let directProgram = checkFlatSource(directCycle)
+    assert(hasMessage(directProgram, "cyclic type alias `SelfLoop` cannot refer to itself"))
+
+    let mutualCycle = "type FirstLoop = SecondLoop\ntype SecondLoop = FirstLoop\n"
+    let mutualProgram = checkFlatSource(mutualCycle)
+    assert(hasMessage(mutualProgram, "cyclic type alias `FirstLoop` cannot refer to itself"))
+    assert(hasMessage(mutualProgram, "cyclic type alias `SecondLoop` cannot refer to itself"))
+
+    let listCycle = "type LoopList = List<LoopList>\n"
+    let listCycleProgram = checkFlatSource(listCycle)
+    assert(hasMessage(listCycleProgram, "cyclic type alias `LoopList` cannot refer to itself"))
+
+    let optionCycle = "type LoopOption = Option<LoopOption>\n"
+    let optionCycleProgram = checkFlatSource(optionCycle)
+    assert(hasMessage(optionCycleProgram, "cyclic type alias `LoopOption` cannot refer to itself"))
+
+    let functionCycle = "type LoopFunction = Fn(LoopFunction) returns Int\n"
+    let functionCycleProgram = checkFlatSource(functionCycle)
+    assert(hasMessage(functionCycleProgram, "cyclic type alias `LoopFunction` cannot refer to itself"))
+
+    let genericRecordCycle = "record Box<item>\n  value: item\nend\ntype LoopBox = Box<LoopBox>\n"
+    let genericBoxProgram = checkFlatSource(genericRecordCycle)
+    assert(hasMessage(genericBoxProgram, "cyclic type alias `LoopBox` cannot refer to itself"))
+
+    let mutualWrapperCycle = "type AlphaLoop = List<BetaLoop>\ntype BetaLoop = Option<AlphaLoop>\n"
+    let mutualWrapperProgram = checkFlatSource(mutualWrapperCycle)
+    assert(hasMessage(mutualWrapperProgram, "cyclic type alias `AlphaLoop` cannot refer to itself"))
+    assert(hasMessage(mutualWrapperProgram, "cyclic type alias `BetaLoop` cannot refer to itself"))
+
+    let infiniteRecordViaAlias = "record DirectNode\n  next: DirectNodeAlias\nend\ntype DirectNodeAlias = DirectNode\n"
+    let infiniteRecordProgram = checkFlatSource(infiniteRecordViaAlias)
+    assert(hasMessage(infiniteRecordProgram, "recursive type `DirectNode` contains itself without indirection"))
+  end
+
+  test "frontend.flat_check.aliases C5 keeps refined integer aliases unchanged and rejects non-integer where clauses" effects [alloc]
+  do
+    let refinedGood = "type WholeNumber = Int\ntype Port = WholeNumber where self >= 1 and self <= 65535\ntype ServerPort = Port\nfunction openPort(port: ServerPort) returns Port\ndo\n  let fallback: ServerPort = 443\n  if port > fallback\n    return port\n  end\n  return fallback\nend\n"
+    assertEq(firstBodyReport(refinedGood, 0), "")
+
+    let refinedViolations = "type WholeNumber = Int\ntype Port = WholeNumber where self >= 1 and self <= 65535\ntype ServerPort = Port\nfunction badPorts() returns Port\ndo\n  let zero: Port = 0\n  let tooHigh: ServerPort = 70000\n  return zero + tooHigh\nend\n"
+    let violationProgram = checkFlatSource(refinedViolations)
+    assert(hasMessage(violationProgram, "violates refinement predicate of `Port`"))
+
+    let badRefinedNonInteger = "type BadString = String where true\ntype TextAlias = String\ntype BadChained = TextAlias where true\ntype BadFloat = Float64 where self > 0.0\n"
+    let badRefinedProgram = checkFlatSource(badRefinedNonInteger)
+    assertEq(listLength(badRefinedProgram.diagnostics), 3)
+    assert(hasMessage(badRefinedProgram, "type alias `BadString` requires an integer scalar base type"))
+    assert(hasMessage(badRefinedProgram, "type alias `BadChained` requires an integer scalar base type"))
+    assert(hasMessage(badRefinedProgram, "type alias `BadFloat` requires an integer scalar base type"))
+  end
+end

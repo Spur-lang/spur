@@ -40,15 +40,165 @@ namespace ir.flat_record_checks
     return id
   end
 
-  function invariantReferencesGhost(edit state: FlatState, ownerType: Int, id: Int) returns Bool effects [alloc]
+  private function isGhostDeclaration(state: FlatState, declaration: Int) returns Bool
   do
-    if id == 0
+    if declaration <= 0 or declaration >= listLength(state.index.declarations)
       return false
     end
-    let node = flatNode(state, id)
+    let row = listGet(state.index.declarations, declaration)
+    return row.node != 0 and hasFlag(flatNode(state, row.node), flagGhost())
+  end
+
+  private function isGhostTarget(state: FlatState, target: Int) returns Bool
+  do
+    if target < 0
+      let variantIndex = -target
+      if variantIndex >= listLength(state.index.variants)
+        return false
+      end
+      return isGhostDeclaration(state, listGet(state.index.variants, variantIndex).owner)
+    end
+    return isGhostDeclaration(state, target)
+  end
+
+  private function isGhostValueType(state: FlatState, valueType: Int) returns Bool
+  do
+    if valueType <= 0
+      return false
+    end
+    let declared = declaredOf(state.index.types, frontend::flat_check::safety_state::shapeOf(state.index, valueType))
+    return isGhostDeclaration(state, declared.declaration)
+  end
+
+  private function nodeHasGhostMetadata(edit state: FlatState, nodeId: Int) returns Bool effects [alloc]
+  do
+    if nodeId <= 0
+      return false
+    end
+    if nodeId < listLength(state.facts.nodeTargets) and isGhostTarget(state, flatTarget(state, nodeId))
+      return true
+    end
+    if nodeId < listLength(state.facts.nodeTypes)
+      let valueType = nodeType(edit state, nodeId)
+      if isGhostValueType(state, valueType)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function patternIsProofOnly(edit state: FlatState, ownerType: Int, patternId: Int) returns Bool effects [alloc]
+  do
+    if patternId <= 0
+      return false
+    end
+    if nodeHasGhostMetadata(edit state, patternId)
+      return true
+    end
+    let node = flatNode(state, patternId)
     let tag = nodeTag(node)
-    if tag == tagName() and not hasFlag(node, flagQualified())
-      return isGhostField(state, ownerType, rightOf(node))
+    if tag == tagPatternGuard()
+      return patternIsProofOnly(edit state, ownerType, leftOf(node)) or clauseIsProofOnly(edit state, ownerType, rightOf(node))
+    end
+    if tag == tagPatternOr() or tag == tagPatternVariant()
+      let children = leftOf(node)
+      for position in 0..childListLength(state.index.tree, children)
+        let child = childAt(state.index.tree, children, position)
+        if patternIsProofOnly(edit state, ownerType, child)
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagPatternRecord()
+      let recordType = if patternId < listLength(state.facts.nodeTypes)
+        nodeType(edit state, patternId)
+      else
+        0
+      end
+      let fields = leftOf(node)
+      for position in 0..childListLength(state.index.tree, fields)
+        let fieldPattern = flatNode(state, childAt(state.index.tree, fields, position))
+        if recordType != 0 and isGhostField(state, recordType, leftOf(fieldPattern))
+          return true
+        end
+        if patternIsProofOnly(edit state, ownerType, rightOf(fieldPattern))
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagPatternField()
+      return patternIsProofOnly(edit state, ownerType, rightOf(node))
+    end
+    return false
+  end
+
+  private function controlFlowIsProofOnly(edit state: FlatState, ownerType: Int, clauseId: Int) returns Bool effects [alloc]
+  do
+    let node = flatNode(state, clauseId)
+    let tag = nodeTag(node)
+    let tree = state.index.tree
+    if tag == tagIf()
+      let thenList = partOf(tree, rightOf(node), 0)
+      let elseList = partOf(tree, rightOf(node), 1)
+      return clauseIsProofOnly(edit state, ownerType, leftOf(node)) or listIsProofOnly(edit state, ownerType, thenList) or listIsProofOnly(edit state, ownerType, elseList)
+    end
+    if tag == tagIfLet()
+      let parts = rightOf(node)
+      let patternHit = patternIsProofOnly(edit state, ownerType, leftOf(node))
+      let scrutineeHit = clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 0))
+      return patternHit or scrutineeHit or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 1)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 2))
+    end
+    if tag == tagMatch()
+      if clauseIsProofOnly(edit state, ownerType, leftOf(node))
+        return true
+      end
+      for position in 0..childListLength(tree, rightOf(node))
+        let arm = flatNode(state, childAt(tree, rightOf(node), position))
+        if patternIsProofOnly(edit state, ownerType, leftOf(arm)) or listIsProofOnly(edit state, ownerType, rightOf(arm))
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagLambda()
+      return listIsProofOnly(edit state, ownerType, partOf(tree, leftOf(node), 2))
+    end
+    if tag == tagWhile()
+      let parts = rightOf(node)
+      return clauseIsProofOnly(edit state, ownerType, leftOf(node)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 0)) or clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 1)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 2))
+    end
+    if tag == tagFor()
+      let parts = rightOf(node)
+      return clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 0)) or clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 1)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 2)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 3))
+    end
+    if tag == tagUnsafeBlock()
+      return listIsProofOnly(edit state, ownerType, rightOf(node))
+    end
+    return false
+  end
+
+  -- Whether `clauseId` references ghost fields, ghost functions, ghost choices, or quantifiers
+  -- and therefore must be skipped at runtime (`ExecutableMir`) while staying alive in `ProofMir`.
+  function clauseIsProofOnly(edit state: FlatState, ownerType: Int, clauseId: Int) returns Bool effects [alloc]
+  do
+    if clauseId <= 0
+      return false
+    end
+    let node = flatNode(state, clauseId)
+    let tag = nodeTag(node)
+    if tag == tagQuantifier()
+      return true
+    end
+    if tag == tagRequires() or tag == tagEnsures()
+      return clauseIsProofOnly(edit state, ownerType, leftOf(node))
+    end
+    if nodeHasGhostMetadata(edit state, clauseId)
+      return true
+    end
+    if tag == tagName()
+      return not hasFlag(node, flagQualified()) and ownerType != 0 and isGhostField(state, ownerType, rightOf(node))
     end
     if tag == tagFieldAccess()
       let receiverType = nodeType(edit state, leftOf(node))
@@ -57,64 +207,46 @@ namespace ir.flat_record_checks
       else
         ownerType
       end
-      if isGhostField(state, checkOwner, rightOf(node))
+      if checkOwner != 0 and isGhostField(state, checkOwner, rightOf(node))
         return true
       end
-      return invariantReferencesGhost(edit state, ownerType, leftOf(node))
+      return clauseIsProofOnly(edit state, ownerType, leftOf(node))
     end
     if tag == tagCall()
-      let target = flatTarget(state, id)
-      if target > 0
-        let row = listGet(state.index.declarations, target)
-        if row.node != 0 and hasFlag(flatNode(state, row.node), flagGhost())
-          return true
-        end
-      end
-      if invariantReferencesGhost(edit state, ownerType, leftOf(node))
+      if clauseIsProofOnly(edit state, ownerType, leftOf(node))
         return true
       end
       let arguments = rightOf(node)
-      for position in 0..childListLength(state.index.tree, arguments)
+      let firstArgument = nodeExtra(node)
+      for position in firstArgument..childListLength(state.index.tree, arguments)
         let child = childArgumentNode(state, childAt(state.index.tree, arguments, position))
-        if invariantReferencesGhost(edit state, ownerType, child)
+        if clauseIsProofOnly(edit state, ownerType, child)
           return true
         end
       end
       return false
-    end
-    if tag == tagIf()
-      let thenList = partOf(state.index.tree, rightOf(node), 0)
-      let elseList = partOf(state.index.tree, rightOf(node), 1)
-      return invariantReferencesGhost(edit state, ownerType, leftOf(node)) or listReferencesGhost(edit state, ownerType, thenList) or listReferencesGhost(edit state, ownerType, elseList)
-    end
-    if tag == tagMatch()
-      if invariantReferencesGhost(edit state, ownerType, leftOf(node))
-        return true
-      end
-      for position in 0..childListLength(state.index.tree, rightOf(node))
-        let arm = flatNode(state, childAt(state.index.tree, rightOf(node), position))
-        if listReferencesGhost(edit state, ownerType, rightOf(arm))
-          return true
-        end
-      end
-      return false
-    end
-    if tag == tagUnsafeBlock()
-      return listReferencesGhost(edit state, ownerType, rightOf(node))
     end
     if tag == tagArray() or tag == tagInterpolated()
-      return listReferencesGhost(edit state, ownerType, leftOf(node))
+      return listIsProofOnly(edit state, ownerType, leftOf(node))
     end
-    if tag == tagBinary() or tag == tagIndex() or tag == tagAssign()
-      return invariantReferencesGhost(edit state, ownerType, leftOf(node)) or invariantReferencesGhost(edit state, ownerType, rightOf(node))
+    if tag == tagBinary() or tag == tagIndex() or tag == tagAssign() or tag == tagArrayRepeat()
+      return clauseIsProofOnly(edit state, ownerType, leftOf(node)) or clauseIsProofOnly(edit state, ownerType, rightOf(node))
     end
-    if tag == tagLet() or tag == tagVariable() or tag == tagLetPattern()
-      return invariantReferencesGhost(edit state, ownerType, rightOf(node))
+    if tag == tagLet() or tag == tagVariable()
+      return clauseIsProofOnly(edit state, ownerType, rightOf(node))
     end
-    if tag == tagUnary() or tag == tagCast() or tag == tagGroup() or tag == tagUnitWrap() or tag == tagOld() or tag == tagTry() or tag == tagArrayRepeat()
-      return invariantReferencesGhost(edit state, ownerType, leftOf(node))
+    if tag == tagLetPattern()
+      return patternIsProofOnly(edit state, ownerType, leftOf(node)) or clauseIsProofOnly(edit state, ownerType, rightOf(node))
     end
-    return false
+    if tag == tagUnary() or tag == tagCast() or tag == tagGroup() or tag == tagUnitWrap() or tag == tagOld() or tag == tagTry() or tag == tagAnnotated() or tag == tagReturn() or tag == tagArgument()
+      return clauseIsProofOnly(edit state, ownerType, leftOf(node))
+    end
+    return controlFlowIsProofOnly(edit state, ownerType, clauseId)
+  end
+
+  function invariantReferencesGhost(edit state: FlatState, ownerType: Int, id: Int) returns Bool effects [alloc]
+  do
+    return clauseIsProofOnly(edit state, ownerType, id)
   end
 
   -- Emits runtime trap checks for refined alias predicates on a constructed record field.
@@ -154,7 +286,7 @@ namespace ir.flat_record_checks
       let aliasId = listGet(aliases, listLength(aliases) - 1 - position)
       let aliasRow = listGet(state.index.declarations, aliasId)
       let predicate = partOf(state.index.tree, rightOf(flatNode(state, aliasRow.node)), 1)
-      if predicate != 0
+      if predicate != 0 and not clauseIsProofOnly(edit state, 0, predicate)
         let refinedName = flatDeclaration(edit state, aliasId)
         let detail = refinedFieldDetail(FieldRefinement(recordName, check.fieldName, refinedName, 0, placeholder, None))
         let slot = FlatSlot(symbol, localName, aliasRow.valueType)
@@ -187,7 +319,7 @@ namespace ir.flat_record_checks
     end
     for position in 0..childListLength(state.index.tree, invariants)
       let clause = childAt(state.index.tree, invariants, position)
-      if not invariantReferencesGhost(edit state, ownerType, clause)
+      if not clauseIsProofOnly(edit state, ownerType, clause)
         listPush(edit active, clause)
       end
     end
@@ -264,14 +396,14 @@ namespace ir.flat_record_checks
     originPrefix: String
   end
 
-  private function listReferencesGhost(edit state: FlatState, ownerType: Int, list: Int) returns Bool effects [alloc]
+  private function listIsProofOnly(edit state: FlatState, ownerType: Int, list: Int) returns Bool effects [alloc]
   do
     if list == 0
       return false
     end
     for position in 0..childListLength(state.index.tree, list)
       let item = childAt(state.index.tree, list, position)
-      if invariantReferencesGhost(edit state, ownerType, item)
+      if clauseIsProofOnly(edit state, ownerType, item)
         return true
       end
     end

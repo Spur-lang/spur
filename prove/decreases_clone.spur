@@ -1,0 +1,361 @@
+namespace prove.decreases_obligations
+  use types::fir
+
+  use types::span
+
+  use ir::fir_types
+
+  record DecreasesState
+    ownerName: String
+    parameterTypes: List<FirType>
+    helper: FirFunction
+    measureWidth: FirIntegerWidth
+    entryVariableId: UInt32
+    nextVariable: UInt32
+    nextSite: UInt32
+    addedSites: FirSeq<ObligationSite>
+  end
+
+  private record VariableAlias
+    sourceId: UInt32
+    targetId: UInt32
+  end
+
+  private record PatternRewrite
+    pattern: FirPattern
+    aliases: List<VariableAlias>
+  end
+
+  function freshVariableId(edit state: DecreasesState) returns UInt32
+  do
+    let assigned = state.nextVariable
+    state.nextVariable = assigned + 1
+    return assigned
+  end
+
+  function allocateSite(edit state: DecreasesState, site: ObligationSite) returns UInt32 effects [alloc]
+  do
+    let assigned = state.nextSite
+    state.nextSite = assigned + 1
+    let cloned = ObligationSite(assigned, site.kind, PartBody, site.callee, site.span, site.origin)
+    state.addedSites = FirCons(own(cloned), own(state.addedSites))
+    return assigned
+  end
+
+  private function findOriginalSite(sites: FirSeq<ObligationSite>, target: UInt32) returns ObligationSite effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.id == target
+            return site
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ObligationSite(target, SiteContract, PartBody, None, None, "decreases")
+  end
+
+  private function lookupAlias(aliases: List<VariableAlias>, sourceId: UInt32) returns UInt32
+  do
+    var position = listLength(aliases)
+    while position > 0
+      position = position - 1
+      let entry = listGet(aliases, position)
+      if entry.sourceId == sourceId
+        return entry.targetId
+      end
+    end
+    return sourceId
+  end
+
+  private function remapBinding(
+    edit state: DecreasesState,
+    edit aliases: List<VariableAlias>,
+    binding: FirBinding
+  ) returns FirBinding
+    effects [alloc]
+  do
+    let freshId = freshVariableId(edit state)
+    listPush(edit aliases, VariableAlias(binding.variableId, freshId))
+    return FirBinding(freshId, binding.valueType, binding.hint)
+  end
+
+  private function remapBindings(
+    edit state: DecreasesState,
+    edit aliases: List<VariableAlias>,
+    bindings: FirSeq<FirBinding>
+  ) returns FirSeq<FirBinding>
+    effects [alloc]
+  do
+    var reverse: FirSeq<FirBinding> = FirNil
+    var cursor = bindings
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let renamed = remapBinding(edit state, edit aliases, unbox(head))
+          reverse = FirCons(own(renamed), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  private function remapPattern(
+    edit state: DecreasesState,
+    aliases: List<VariableAlias>,
+    pattern: FirPattern
+  ) returns PatternRewrite
+    effects [alloc]
+  do
+    var nextAliases = aliases
+    match pattern
+      case FirPatternVariant(name, tag, bindings)
+        var reverse: FirSeq<FirPatternBinding> = FirNil
+        var cursor = bindings
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let member = unbox(head)
+              let renamed = remapBinding(edit state, edit nextAliases, member.binding)
+              reverse = FirCons(own(FirPatternBinding(member.field, renamed)), own(reverse))
+              cursor = unbox(tail)
+          end
+        end
+        return PatternRewrite(FirPatternVariant(name, tag, orderedFir(reverse)), nextAliases)
+      else
+        return PatternRewrite(pattern, nextAliases)
+    end
+  end
+
+  private function cloneSequence(
+    edit state: DecreasesState,
+    items: FirSeq<FirExpression>,
+    aliases: List<VariableAlias>
+  ) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    var reverse: FirSeq<FirExpression> = FirNil
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          reverse = FirCons(own(cloneMeasureExpression(edit state, unbox(head), aliases)), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  private function cloneFields(
+    edit state: DecreasesState,
+    fields: FirSeq<FirFieldInitializer>,
+    aliases: List<VariableAlias>
+  ) returns FirSeq<FirFieldInitializer>
+    effects [alloc]
+  do
+    var reverse: FirSeq<FirFieldInitializer> = FirNil
+    var cursor = fields
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let field = unbox(head)
+          let cloned = FirFieldInitializer(field.name, cloneMeasureExpression(edit state, field.value, aliases))
+          reverse = FirCons(own(cloned), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  private function cloneMeasureExpression(
+    edit state: DecreasesState,
+    expression: FirExpression,
+    aliases: List<VariableAlias>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    return match expression
+      case FirExpressionLiteral(_)
+        expression
+      case FirExpressionDefault(_)
+        expression
+      case FirExpressionVariable(variableId)
+        FirExpressionVariable(lookupAlias(aliases, variableId))
+      case FirExpressionReturn(value)
+        cloneMeasureExpression(edit state, unbox(value), aliases)
+      case FirExpressionLet(bindings, value, body)
+        let clonedValue = cloneMeasureExpression(edit state, unbox(value), aliases)
+        var nextAliases = aliases
+        let renamedBindings = remapBindings(edit state, edit nextAliases, bindings)
+        let clonedBody = cloneMeasureExpression(edit state, unbox(body), nextAliases)
+        FirExpressionLet(renamedBindings, own(clonedValue), own(clonedBody))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        let nextCondition = cloneMeasureExpression(edit state, unbox(condition), aliases)
+        let nextThen = cloneMeasureExpression(edit state, unbox(thenBranch), aliases)
+        let nextElse = cloneMeasureExpression(edit state, unbox(elseBranch), aliases)
+        FirExpressionIfThenElse(own(nextCondition), own(nextThen), own(nextElse))
+      case FirExpressionMatch(scrutinee, arms)
+        let nextScrutinee = cloneMeasureExpression(edit state, unbox(scrutinee), aliases)
+        var reverseArms: FirSeq<FirArm> = FirNil
+        var armCursor = arms
+        while true
+          match armCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let arm = unbox(head)
+              let rewritten = remapPattern(edit state, aliases, arm.pattern)
+              let nextBody = cloneMeasureExpression(edit state, arm.body, rewritten.aliases)
+              reverseArms = FirCons(own(FirArm(rewritten.pattern, nextBody)), own(reverseArms))
+              armCursor = unbox(tail)
+          end
+        end
+        FirExpressionMatch(own(nextScrutinee), orderedFir(reverseArms))
+      case FirExpressionCall(callee, arguments)
+        FirExpressionCall(callee, cloneSequence(edit state, arguments, aliases))
+      case FirExpressionRequires(callee, clause, arguments)
+        FirExpressionRequires(callee, clause, cloneSequence(edit state, arguments, aliases))
+      case FirExpressionConstructor(valueType, variant, fields)
+        FirExpressionConstructor(valueType, variant, cloneFields(edit state, fields, aliases))
+      case FirExpressionField(base, field)
+        FirExpressionField(own(cloneMeasureExpression(edit state, unbox(base), aliases)), field)
+      case FirExpressionWith(base, field, value)
+        let nextBase = cloneMeasureExpression(edit state, unbox(base), aliases)
+        let nextValue = cloneMeasureExpression(edit state, unbox(value), aliases)
+        FirExpressionWith(own(nextBase), field, own(nextValue))
+      case FirExpressionTuple(elements)
+        FirExpressionTuple(cloneSequence(edit state, elements, aliases))
+      case FirExpressionArray(elements)
+        FirExpressionArray(cloneSequence(edit state, elements, aliases))
+      case FirExpressionPrimitive(primitive, arguments)
+        FirExpressionPrimitive(primitive, cloneSequence(edit state, arguments, aliases))
+      case FirExpressionCheck(site, condition, fault, continuation)
+        let originalSite = findOriginalSite(state.helper.sites, site)
+        let clonedSite = allocateSite(edit state, originalSite)
+        let nextCondition = cloneMeasureExpression(edit state, unbox(condition), aliases)
+        let nextContinuation = cloneMeasureExpression(edit state, unbox(continuation), aliases)
+        FirExpressionCheck(clonedSite, own(nextCondition), fault, own(nextContinuation))
+      else
+        expression
+    end
+  end
+
+  function instantiateMeasure(edit state: DecreasesState, targetIds: List<UInt32>) returns FirExpression effects [alloc]
+  do
+    var aliases: List<VariableAlias> = listNew()
+    var cursor = state.helper.parameters
+    var index = 0
+    while index < listLength(targetIds)
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          listPush(edit aliases, VariableAlias(unbox(head).binding.variableId, listGet(targetIds, index)))
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    let helperBody = state.helper.body
+    return cloneMeasureExpression(edit state, helperBody, aliases)
+  end
+
+  function expressionCallsSelf(expression: FirExpression, ownerName: String) returns Bool effects [alloc]
+  do
+    return match expression
+      case FirExpressionCall(callee, arguments)
+        callee == ownerName or sequenceCallsSelf(arguments, ownerName)
+      case FirExpressionLet(_, value, body)
+        expressionCallsSelf(unbox(value), ownerName) or expressionCallsSelf(unbox(body), ownerName)
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        expressionCallsSelf(unbox(condition), ownerName) or expressionCallsSelf(unbox(thenBranch), ownerName) or expressionCallsSelf(unbox(elseBranch), ownerName)
+      case FirExpressionMatch(scrutinee, arms)
+        if expressionCallsSelf(unbox(scrutinee), ownerName)
+          true
+        else
+          var found = false
+          var cursor = arms
+          while not found
+            match cursor
+              case FirNil
+                break
+              case FirCons(head, tail)
+                found = expressionCallsSelf(unbox(head).body, ownerName)
+                cursor = unbox(tail)
+            end
+          end
+          found
+        end
+      case FirExpressionCheck(_, condition, _, continuation)
+        expressionCallsSelf(unbox(condition), ownerName) or expressionCallsSelf(unbox(continuation), ownerName)
+      case FirExpressionReturn(value)
+        expressionCallsSelf(unbox(value), ownerName)
+      case FirExpressionField(base, _)
+        expressionCallsSelf(unbox(base), ownerName)
+      case FirExpressionWith(base, _, value)
+        expressionCallsSelf(unbox(base), ownerName) or expressionCallsSelf(unbox(value), ownerName)
+      case FirExpressionRequires(_, _, items)
+        sequenceCallsSelf(items, ownerName)
+      case FirExpressionTuple(items)
+        sequenceCallsSelf(items, ownerName)
+      case FirExpressionArray(items)
+        sequenceCallsSelf(items, ownerName)
+      case FirExpressionPrimitive(_, items)
+        sequenceCallsSelf(items, ownerName)
+      case FirExpressionConstructor(_, _, fields)
+        fieldsCallSelf(fields, ownerName)
+      case FirExpressionForRange(_, start, finish, _, _, _, initialState, body)
+        expressionCallsSelf(unbox(start), ownerName) or expressionCallsSelf(unbox(finish), ownerName) or sequenceCallsSelf(initialState, ownerName) or expressionCallsSelf(unbox(body), ownerName)
+      case FirExpressionWhile(condition, _, _, _, body, _, initialState)
+        expressionCallsSelf(unbox(condition), ownerName) or sequenceCallsSelf(initialState, ownerName) or expressionCallsSelf(unbox(body), ownerName)
+      else
+        false
+    end
+  end
+
+  private function sequenceCallsSelf(items: FirSeq<FirExpression>, ownerName: String) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          if expressionCallsSelf(unbox(head), ownerName)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function fieldsCallSelf(fields: FirSeq<FirFieldInitializer>, ownerName: String) returns Bool effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          if expressionCallsSelf(unbox(head).value, ownerName)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+end
