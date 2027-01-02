@@ -24,7 +24,7 @@ Ids `1..35` in `frontend/flat/words.spur` (`interface` is not a keyword):
 
 ### Contextual Words & Modifiers (parsed as identifiers outside their grammar position)
 - **Declarations, modules & specs:** `namespace`, `use`, `private`, `type`, `where`, `const`, `flags`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `invariant`, `decreases`, `guarantees`, `default`, `target`, `forall`, `exists` *(Note: `public` is rejected at parse time—public is the default.)*
-- **Systems, layout, GPU & verification modifiers (`frontend/flat/parse_modifiers.spur`):** `unsafe`, `ghost`, `export`, `compact`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`
+- **Systems, layout, GPU & verification modifiers (`frontend/flat/parse_modifiers.spur`):** `unsafe`, `ghost`, `export`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`
 - **Bindings, control & fibers:** `var`, `in`, `defer`, `implies`, `scope`, `spawn`, `select`; in `select` arms also `recv`, `send`, `after`, `cancelled`, `closed`
 
 ### Punctuation & Operator Tokens
@@ -86,7 +86,7 @@ flags Perms: UInt8                -- type-safe bitmask (`UInt8|UInt16|UInt32|UIn
   readWrite = canRead | canWrite  -- auto-provides `empty` (0) and `all` (OR of declared members)
 end
 
-[must] [compact | c_layout | gpu_layout] [align(N)] record Name[<t, u>]   -- type params MUST be lowercase
+[must] [c_layout | gpu_layout] [align(N)] record Name[<t, u>]   -- type params MUST be lowercase
   [private] [ghost] fieldName: Type
   [invariant <BoolExpr>]*         -- record invariants (binds `self` and bare field names; `invariant: Type` remains a valid field name)
 end
@@ -138,11 +138,11 @@ end
 ```
 
 ### Record, Export, Constant & GPU Modifier Rules (`frontend/flat/parse_modifiers.spur`)
-- **Record modifiers** (`must`, `compact`, `c_layout`, `gpu_layout`, `align(N)`) may appear in any order before `record`.
+- **Record modifiers** (`must`, `c_layout`, `gpu_layout`, `align(N)`) may appear in any order before `record`.
 - `align(N)` requires a power-of-two integer literal `N` in `1..4096`; duplicate `align(...)` on the same record is a parse error.
-- `compact`, `c_layout`, and `gpu_layout` select mutually exclusive layout regimes (`gpu_layout` may pair with `align(N)`).
+- `c_layout` and `gpu_layout` select mutually exclusive layout regimes (`gpu_layout` may pair with `align(N)`); normal `record`s pack fields by descending alignment by default (the old `compact` modifier is rejected).
 - `export "c_sym"` requires a non-empty valid ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`), cannot be combined with `extern` or generic `<t>`, and places optional `unsafe` directly before `function` (`export "c_sym" unsafe function ...`). `extern ["link_sym"]` (also non-generic, with optional valid C symbol `"link_sym"` and mandatory `effects [ffi]`) likewise places optional `unsafe` directly before `function` (`extern ["link_sym"] unsafe function ...`; old `unsafe extern` is rejected). `gpu ... unsafe` is rejected.
-- **`const` declarations:** `[private] const Name [: Type] = <ConstExpr>` fold at compile time (`frontend/flat_check/const_eval.spur`).
+- **`const` declarations:** `[private] const Name [: Type] = <ConstExpr>` fold at compile time (`frontend/flat_check/const_eval.spur`, `const_eval_extended.spur`, `const_float.spur`) across integers, unsigned widths, `Float32`/`Float64` arithmetic/comparisons/casts, exact `Decimal`, `unit`, `Bool`, `String` concatenation, and `if`/`else`.
 - **`flags` declarations (`frontend/flat/parse_flags.spur`, `frontend/flat_check/flags_rules.spur`, `flags_calls.spur`):** `[private] flags Name [: UInt8|UInt16|UInt32|UInt64] ... end` (defaults to `UInt32`; `do` is rejected). Members evaluate non-negative constant bitmask expressions (`|`, `&`, `^`, `<<`, `>>`, and earlier members). Reserved auto-generated members `empty` and `all` are accessed via `Flags::empty` / `Flags::all` (only `Flags::member` is valid; `Flags.member` is rejected). Supports `|`, `&`, `^`, `~` (masked to `all`), `==`/`!=` (no `<`/`>` ordering), and builtins `flagsContains`, `flagsRaw`, `flagsFromRaw<T>`, and `flagsFromRawTruncate<T>` (`flagsNot` is removed).
 - **Default parameters, named/punned calls & generic calls:** parameters on regular `function` declarations may specify trailing `read`-only `= <Expr>` defaults (e.g. `function makePoint(left: Int = 1, right: Int = 2 + 3) returns Point`); callers may omit trailing defaulted arguments, pass positional arguments before named arguments (`connect("example.com", timeout: 30)`), pass named arguments in any order (`makePoint(right: 5)`), or use trailing-colon punning (`foo(x:, y:)`). For named `edit`/`take` arguments, `save(user: edit alice)` is the only valid form (`save(edit user: alice)` is rejected). Record and choice-variant constructors must be all-positional or all-named/punned (mixed calls are rejected). Explicit generic calls use `callee<T, U>(args...)` with `<` adjacent to `callee` and `>` adjacent to `(` (including contracted `Fn` type arguments), and indexed callables support direct `callbacks[0](arg)` calls.
 - **GPU shader declarations:** `gpu compute(workgroup = (X, Y, Z))` requires three positive integer literal dimensions `X, Y, Z >= 1`; `gpu vertex` and `gpu fragment` take no workgroup clause.
@@ -189,7 +189,10 @@ Valid target names (`types/targets.spur`, `frontend/flat/parse_contracts.spur::i
 ## 5. Statements & Control Flow
 
 - **Immutable binding:** `let x [: Type] = [take] expr` (`let mut` is a parse error—use `var`).
-- **Record destructuring (`let`-only today):** `let Record(field, field: renamed, field: Nested(...)) = source` (no `: Type` annotation; copies a plain non-`must` record; `_` ignores a field) or `let Record(...) = take source` (moves a whole variable; `take` is required for linear `must` records). Record patterns are not yet parsed inside `match` or `if let`.
+- **Record destructuring & `var` destructuring:**
+  - Immutable and mixed per-binding `var` destructuring: `let Record(field, var other, field: var renamed, var punned:, field: Nested(var inner)) = [take] source` (`_` ignores a field; `var _` is rejected; no `: Type` annotation; `take` moves a whole variable and is required for linear `must` records).
+  - Whole-pattern mutable shorthand: `var Record(a, b) = [take] source` makes every non-wildcard leaf binding mutable (`spur fmt` canonicalizes to `let Record(var a, var b) = [take] source`).
+  - Record patterns are also supported in `match` and `if let` (without `var` binding modifiers, which are restricted to `let`/`var` destructuring).
 - **Mutable binding:** `var x [: Type] = [take] expr`.
 - **Assignment:** `place = expr` (variables or dotted record fields; array/list/slice mutation uses `arraySet`/`listSet`/`sliceSet`).
 - **Unsafe block:** `unsafe do <stmt>* end` (statement or block expression yielding its tail value; also valid directly after `defer` as `defer unsafe do <stmt>* end`; requires `[unsafe]` policy compliance; closures inside `unsafe do ... end` reset `inUnsafeBlock` to `false`).
@@ -213,9 +216,9 @@ Valid target names (`types/targets.spur`, `frontend/flat/parse_contracts.spur::i
   Supported `match`/`if let` patterns: `_` (valid inside subpatterns like `Some(_)`; bare top-level `case _` is rejected—use `else` as the catch-all `match` arm), nested bindings, nested choice variants (`Some(Ok(v))`, `ns::Variant(p1, p2)`), or-patterns (`P1 | P2`, all alternatives binding the same names/types), string literals (`"text"`), booleans (`true`, `false`), signed integer literals (`-N`), exclusive/inclusive integer ranges (`lo..hi`, `lo..=hi`), and optional match guards (`case <Pattern> if <BoolExpr>`; guarded arms do not count toward exhaustiveness). Exhaustiveness covers choices, `Bool`, `Option`, `Result`, and full finite integer domains (`Int8`..`Int128`, `UInt8`..`UInt128`).
 - **Loops:**
   - `while cond` followed by optional `invariant <BoolExpr>*` (all invariants must precede `decreases`), optional single `decreases <IntExpr>`, then body and `end`.
-  - `for i in start..end` (exclusive range today) followed by optional `invariant <BoolExpr>*` *(parsed/typechecked today; `ProofMir` lowering queued)*, body, `end` (`decreases` is rejected on `for` loops).
-  - `for x in iter` (`Array`, `List`, or `Slice`) followed by optional `invariant <BoolExpr>*` *(parsed/typechecked today; `ProofMir` lowering queued)*, body, `end` (`decreases` is rejected; `x` is immutable).
-  - `break`, `continue`, `return [expr]`, `defer <stmt>` (single statement today; `return`, `break`, `continue`, `try`, and nested `defer` are forbidden inside `defer`).
+  - `for i in start..end` (exclusive) or `for i in start..=end` (inclusive) followed by optional `invariant <BoolExpr>*` (lowered to `ProofMir`/`FIR`), body, `end` (`decreases` is rejected on `for` loops).
+  - `for x in iter` (`Array`, `List`, or `Slice`) followed by optional `invariant <BoolExpr>*` (lowered to `ProofMir`/`FIR`), body, `end` (`decreases` is rejected; `x` is immutable).
+  - `break`, `continue`, `return [expr]`, `defer <stmt>` or `defer do <stmt>* end` (`return`, `break`, `continue`, `try`, and nested `defer` are forbidden inside `defer`).
 - **Fibers** (statements only, see [`SEMANTICS.md`](./SEMANTICS.md) §10):
   ```text
   scope s do
@@ -252,7 +255,7 @@ Valid target names (`types/targets.spur`, `frontend/flat/parse_contracts.spur::i
 - **Contract & specification clauses:**
   - `requires <BoolExpr>` — precondition checked at entry (or proved at call sites); also valid on `Fn`/`FnOnce` types.
   - `ensures <BoolExpr>` — postcondition over `result` (return value) and `old(expr)` (entry value of `edit` parameters); also valid on `Fn`/`FnOnce` types.
-  - `invariant <BoolExpr>` — loop invariant (on `while`—lowered to `ProofMir` today—or `for`, where `ProofMir` lowering is queued) or record invariant (inside `record ... end`, checked at construction, function entry, `edit`-parameter exit, and function return).
-  - `decreases <IntExpr>` — non-negative strictly decreasing termination measure (`while` loops lower to `ProofMir` today; function-level `decreases` is parsed/typechecked today with `ProofMir` lowering queued).
+  - `invariant <BoolExpr>` — loop invariant (on `while` and `for`, lowered to `ProofMir`/`FIR`) or record invariant (inside `record ... end`, checked at construction, function entry, `edit`-parameter exit, and function return).
+  - `decreases <IntExpr>` — non-negative strictly decreasing termination measure (supported on both `while` loops and `function` declarations, lowered to `ProofMir`/`FIR`).
   - `ghost` — specification-only functions, choices, and record fields erased before code generation.
-  - Quantifiers (spec/contract context): `forall i in lo..hi => pred`, `exists i in lo..hi => pred` *(parsed and typechecked today; IR/`ProofMir` and formal backend lowering queued)*.
+  - Quantifiers (spec/contract/proof context): `forall i in lo..hi => pred`, `exists i in lo..hi => pred` (lowered through `ProofMir`/`FIR` into Tier 0, SMT-LIB, Lean 4, and Quint).

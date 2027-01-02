@@ -23,7 +23,7 @@ Grounded directly in Stage 1 `spur` (`types/{mir,fir,span}.spur`, `ir/`, `backen
 - **Heap Ownership:** `MirExpressionOwnNew(value)`, `MirExpressionUnbox(boxed, consumeBox)`, `MirExpressionDeepClone(value)`
 
 ### Record Layout & Shipped MIR Intrinsic Families (`ir/`)
-`MirRecordDeclaration` carries `size`, `align`, `compact`, `cLayout`, and `explicitAlign` (`0` or power-of-two `1..4096`). Shipped intrinsic namespaces inside `MirExpressionCall` / `MirExpressionRuntime`:
+`MirRecordDeclaration` carries `size`, `align`, `cLayout`, and `explicitAlign` (`0` or power-of-two `1..4096`). Shipped intrinsic namespaces inside `MirExpressionCall` / `MirExpressionRuntime`:
 
 | Module | Types / Conventions | Intrinsic Symbols |
 |---|---|---|

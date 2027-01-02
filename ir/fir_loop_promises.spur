@@ -22,8 +22,8 @@ namespace ir::fir_blocks
           cursor = unbox(tail)
           match unbox(head)
             case MirContinue
-            case MirTrapIf(_, code, _)
-              if code != Contract
+            case MirTrapIf(_, code, origin)
+              if code != Contract or origin != ""
                 break
               end
             case MirLet(name, _, value)
@@ -106,9 +106,28 @@ namespace ir::fir_blocks
     return false
   end
 
+  private function isLoopClauseSite(sites: FirSeq<ObligationSite>, target: UInt32) returns Bool effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return true
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.id == target
+            return site.origin == ""
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
   -- Collects `Contract` check sites sitting on tail paths leading directly to `FirPrimitiveLoopNext`
   -- inside a single loop body (without descending into nested loops).
-  private function scanLoopClauseSites(expression: FirExpression, edit collected: List<UInt32>) effects [alloc]
+  private function scanLoopClauseSites(expression: FirExpression, sites: FirSeq<ObligationSite>, edit collected: List<UInt32>)
+    effects [alloc]
   do
     var cursor = expression
     while true
@@ -117,12 +136,12 @@ namespace ir::fir_blocks
           cursor = unbox(body)
         case FirExpressionCheck(site, _, fault, continuation)
           let next = unbox(continuation)
-          if fault == Contract and leadsToLoopNext(next)
+          if fault == Contract and leadsToLoopNext(next) and isLoopClauseSite(sites, site)
             recordUniqueSite(edit collected, site)
           end
           cursor = next
         case FirExpressionIfThenElse(_, thenBranch, elseBranch)
-          scanLoopClauseSites(unbox(thenBranch), edit collected)
+          scanLoopClauseSites(unbox(thenBranch), sites, edit collected)
           cursor = unbox(elseBranch)
         case FirExpressionMatch(_, arms)
           var armCursor = arms
@@ -131,7 +150,7 @@ namespace ir::fir_blocks
               case FirNil
                 break
               case FirCons(head, tail)
-                scanLoopClauseSites(unbox(head).body, edit collected)
+                scanLoopClauseSites(unbox(head).body, sites, edit collected)
                 armCursor = unbox(tail)
             end
           end
@@ -142,10 +161,11 @@ namespace ir::fir_blocks
     end
   end
 
-  function collectLoopClauseSites(body: FirExpression) returns FirSeq<UInt32> effects [alloc]
+  function collectLoopClauseSites(body: FirExpression, sites: FirSeq<ObligationSite>) returns FirSeq<UInt32>
+    effects [alloc]
   do
     var collected: List<UInt32> = listNew()
-    scanLoopClauseSites(body, edit collected)
+    scanLoopClauseSites(body, sites, edit collected)
     var ordered: FirSeq<UInt32> = FirNil
     var position = listLength(collected)
     while position > 0

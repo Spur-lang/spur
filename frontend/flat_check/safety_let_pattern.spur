@@ -1,0 +1,91 @@
+namespace frontend::flat_check::safety_let_pattern
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::linear_reads
+
+  use frontend::flat_check::mvs_places
+
+  use frontend::flat_check::mvs_views
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::safety_bits
+
+  use frontend::flat_check::safety_branches
+
+  use frontend::flat_check::safety_expressions
+
+  use frontend::flat_check::safety_state
+
+  use frontend::flat_check::secret_closures
+
+  -- Safety check for `let`/`var` record destructuring statements (`tagLetPattern`).
+  function visitLetPattern(edit walk: SafetyWalk, node: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, node)
+    let source = typeOf(walk, rightOf(row))
+    if hasFlag(row, flagTake())
+      let sourceSlot = rootSlot(walk, rightOf(row))
+      if sourceSlot != 0 and rootOf(walk, rightOf(row)) == rightOf(row)
+        checkStorage(edit walk, StorageChange(sourceSlot, node, "move (`take`)"))
+      end
+      visitTaken(edit walk, rightOf(row), node)
+    else if isLinear(walk, source) and rootOf(walk, rightOf(row)) != 0
+      let message = "destructuring linear `must` record `" + typeText(walk, source) + "` requires `take`"
+      reportSafety(edit walk, Note(node, message, "write `let ... = take <value>` to consume the linear value"))
+      visitTaken(edit walk, rightOf(row), node)
+    else
+      visitCopied(edit walk, rightOf(row))
+    end
+    let pattern = leftOf(row)
+    if nodeTag(nodeOf(walk, pattern)) == tagPatternRecord()
+      checkIgnoredFields(edit walk, pattern, source)
+    end
+    let isTainted = walk.flow.hasTaint and leakIn(walk, rightOf(row)) != 0
+    let firstSlot = walk.slotCount + 1
+    bindPattern(edit walk, PatternUse(pattern, node, PatternOrigin(isTainted)), source)
+    let _ = applyPatternMutability(edit walk, pattern, firstSlot)
+    for slot in firstSlot..walk.slotCount + 1
+      if walk.flow.hasTaint and holdsSecret(walk, slotAt(walk, slot).valueType)
+        addSlotBits(edit walk, slot, bitTainted() | bitSecretType())
+      end
+    end
+  end
+
+  private function applyPatternMutability(edit walk: SafetyWalk, pattern: Int, nextSlot: Int) returns Int effects [alloc]
+  do
+    if pattern == 0 or nextSlot > walk.slotCount
+      return nextSlot
+    end
+    let row = nodeOf(walk, pattern)
+    let tag = nodeTag(row)
+    if tag == tagPatternBind()
+      let symbol = rightOf(row)
+      if symbol == walk.ignored
+        return nextSlot
+      end
+      if slotAt(walk, nextSlot).symbol == symbol
+        if hasFlag(row, flagSecond())
+          addSlotBits(edit walk, nextSlot, bitMutable())
+        end
+        return nextSlot + 1
+      end
+      return nextSlot
+    end
+    if tag == tagPatternField()
+      return applyPatternMutability(edit walk, rightOf(row), nextSlot)
+    end
+    if tag == tagPatternRecord() or tag == tagPatternVariant()
+      var cursor = nextSlot
+      let list = leftOf(row)
+      for position in 0..childListLength(walk.index.tree, list)
+        let child = childAt(walk.index.tree, list, position)
+        cursor = applyPatternMutability(edit walk, child, cursor)
+      end
+      return cursor
+    end
+    return nextSlot
+  end
+end

@@ -132,15 +132,19 @@ namespace backends::llvm::llvm_tests
     assert(containsText(elisionBodySlice(emitted.llvmText, "define i64 @spur_fn_callUnprovedTrapAdd("), "@spur_runtime_has_arith_error"))
   end
 
-  test "Soundness: decimal raw cast, transitive sticky callee, and extern callee keep canSetSticky=true" effects [alloc]
+  test "Soundness: narrowing decimal raw cast, transitive sticky callee, and extern callee keep canSetSticky=true" effects [alloc]
   do
     let word = MirTypeInteger(MirInt64)
     let inputParameter = MirParameter("value", word, MirModeRead)
     let inputValue = MirExpression(MirExpressionLocal("value"), word)
+    let decimalParameter = MirParameter("amount", MirTypeDecimal, MirModeRead)
+    let decimalValue = MirExpression(MirExpressionLocal("amount"), MirTypeDecimal)
 
-    -- 1. Decimal $raw.cast still invokes spur_runtime_dec_* and checkSticky.
-    let decimalCastValue = MirExpression(MirExpressionRuntime(rawSpelling(RawCast), llvmOne(inputValue), false), MirTypeDecimal)
-    let decimalCastFunction = MirFunction("decimalRawCast", llvmOne(inputParameter), MirTypeDecimal, effectNone(), llvmOne(MirReturn(Some(decimalCastValue))), None, mirOriginUser())
+    -- 1. Narrowing Decimal -> Int64 $raw.cast can trap, while widening Int64 -> Decimal is inline & infallible.
+    let decimalCastValue = MirExpression(MirExpressionRuntime(rawSpelling(RawCast), llvmOne(decimalValue), false), word)
+    let decimalCastFunction = MirFunction("decimalRawCast", llvmOne(decimalParameter), word, effectNone(), llvmOne(MirReturn(Some(decimalCastValue))), None, mirOriginUser())
+    let decimalWidenValue = MirExpression(MirExpressionRuntime(rawSpelling(RawCast), llvmOne(inputValue), false), MirTypeDecimal)
+    let decimalWidenFunction = MirFunction("decimalWidenCast", llvmOne(inputParameter), MirTypeDecimal, effectNone(), llvmOne(MirReturn(Some(decimalWidenValue))), None, mirOriginUser())
 
     -- 2. Extern callee always keeps canSetSticky=true.
     let externDeclaration = MirExtern("c_external_probe", llvmOne(inputParameter), word, false)
@@ -155,10 +159,11 @@ namespace backends::llvm::llvm_tests
     let topCall = MirExpression(MirExpressionCall("middleWrapper", llvmOne(MirArgumentValue(inputValue))), word)
     let topCaller = MirFunction("topStickyCaller", llvmOne(inputParameter), word, effectNone(), llvmOne(MirReturn(Some(topCall))), None, mirOriginUser())
 
-    let functions = llvmPrepend(decimalCastFunction, llvmPrepend(externWrapper, llvmPrepend(stickyLeaf, llvmPrepend(middleWrapper, llvmOne(topCaller)))))
+    let functions = llvmPrepend(decimalWidenFunction, llvmPrepend(decimalCastFunction, llvmPrepend(externWrapper, llvmPrepend(stickyLeaf, llvmPrepend(middleWrapper, llvmOne(topCaller))))))
     let module = MirModule(MirNil, MirNil, llvmOne(externDeclaration), functions, listNew())
 
     let summary = analyzeThreadTouch(module, false)
+    assertEq(unwrapOr(indexedName(summary.canSetSticky, "decimalWidenCast"), true), false)
     assertEq(unwrapOr(indexedName(summary.canSetSticky, "decimalRawCast"), false), true)
     assertEq(unwrapOr(indexedName(summary.canSetSticky, "callsExternProbe"), false), true)
     assertEq(unwrapOr(indexedName(summary.canSetSticky, "stickyLeaf"), false), true)

@@ -9,13 +9,15 @@ namespace ir::flat_invariant_assume
 
   use frontend::flat::tags
 
-  use frontend::flat_check::declared_kinds
+  use frontend::flat_check::builtin_ids
 
-  use frontend::flat_check::safety_driver
+  use frontend::flat_check::declared_kinds
 
   use frontend::flat_check::safety_state
 
   use frontend::flat_check::table
+
+  use frontend::flat_check::type_operations
 
   use frontend::flat_check::types
 
@@ -23,13 +25,9 @@ namespace ir::flat_invariant_assume
 
   use ir::flat_expressions
 
-  use ir::flat_layouts
-
   use ir::flat_record_checks
 
   use ir::flat_state
-
-  use ir::flat_types
 
   use ir::lower_request
 
@@ -50,7 +48,7 @@ namespace ir::flat_invariant_assume
     span: Span
   end
 
-  -- Lowers non-ghost, runtime-checked `invariant` clauses of a record parameter for proof entry.
+  -- Lowers non-ghost `invariant` clauses of a record parameter for proof entry.
   function addRecordInvariantAssumptions(
     edit state: FlatState,
     parameter: InvariantParameter,
@@ -62,11 +60,17 @@ namespace ir::flat_invariant_assume
     if recordType.kind != declaredRecord()
       return
     end
-    let active = activeRecordInvariants(edit state, parameter.valueType, recordType.declaration)
+    let row = listGet(state.index.declarations, recordType.declaration)
+    let savedBindings = state.instance.bindings
+    if row.typeParameters != 0
+      let ownerShape = shapeOf(state.index, parameter.valueType)
+      state.instance.bindings = instanceBindings(state.index.types, ownerShape)
+    end
+    let active = proofRecordInvariants(edit state, parameter.valueType, recordType.declaration)
     if listLength(active) == 0
+      state.instance.bindings = savedBindings
       return
     end
-    let row = listGet(state.index.declarations, recordType.declaration)
     let scope = state.scope
     let block = state.reverse
     let file = state.file
@@ -84,6 +88,7 @@ namespace ir::flat_invariant_assume
     state.scope = scope
     state.reverse = block
     state.file = file
+    state.instance.bindings = savedBindings
   end
 
   function appendInvariantPredicates(
@@ -124,6 +129,206 @@ namespace ir::flat_invariant_assume
           emitFlat(edit state, MirIf(negativeCondition(check.holds), leave, MirNil))
           cursor = unbox(tail)
       end
+    end
+  end
+
+  -- Lowers non-ghost `invariant` clauses of the concrete return record type of the active
+  -- `ProofMir` function instance (covering both non-generic and monomorphized generic functions).
+  function lowerReturnRecordInvariantPredicates(edit state: FlatState) returns MirSeq<PredicateBody> effects [alloc]
+  do
+    let returnType = state.returnType
+    if returnType <= 0
+      return MirNil
+    end
+    let recordType = declaredOf(state.index.types, shapeOf(state.index, returnType))
+    if recordType.kind != declaredRecord()
+      return MirNil
+    end
+    let row = listGet(state.index.declarations, recordType.declaration)
+    let savedBindings = state.instance.bindings
+    if row.typeParameters != 0
+      let ownerShape = shapeOf(state.index, returnType)
+      state.instance.bindings = instanceBindings(state.index.types, ownerShape)
+    end
+    let active = proofRecordInvariants(edit state, returnType, recordType.declaration)
+    if listLength(active) == 0
+      state.instance.bindings = savedBindings
+      return MirNil
+    end
+    let recordName = flatDeclaration(edit state, recordType.declaration)
+    let origin = "invariant_return:" + recordName
+    let scope = state.scope
+    let block = state.reverse
+    let file = state.file
+    let recordFile = listGet(state.index.importScopes.rows, row.scope).file
+    let slots = recordInvariantSlots(edit state, RecordInvariantTarget(returnType, recordType.declaration, "result", "invariant_return"))
+    var predicates: MirSeq<PredicateBody> = MirNil
+    for position in 0..listLength(active)
+      let clause = listGet(active, position)
+      state.file = recordFile
+      state.scope = FlatScope(MirNil, slots, MirNil, 0, 0, None)
+      state.reverse = MirNil
+      let holds = lowerValue(edit state, clause)
+      let span = flatSpan(edit state, clause)
+      emitFlat(edit state, MirReturn(Some(holds)))
+      predicates = MirCons(own(PredicateBody(true, orderedMir(state.reverse), span, origin)), own(predicates))
+    end
+    state.scope = scope
+    state.reverse = block
+    state.file = file
+    state.instance.bindings = savedBindings
+    return orderedMir(predicates)
+  end
+
+  -- Non-ghost record invariant clauses skipped at runtime (those containing quantifiers).
+  function proofOnlyRecordInvariants(edit state: FlatState, ownerType: Int, recordDeclaration: Int) returns List<Int>
+    effects [alloc]
+  do
+    var clauses: List<Int> = listNew()
+    let row = listGet(state.index.declarations, recordDeclaration)
+    if row.node == 0
+      return clauses
+    end
+    let invariants = partOf(state.index.tree, rightOf(flatNode(state, row.node)), 2)
+    if invariants == 0
+      return clauses
+    end
+    for position in 0..childListLength(state.index.tree, invariants)
+      let clause = childAt(state.index.tree, invariants, position)
+      if not clauseUsesGhost(edit state, ownerType, clause) and clauseIsProofOnly(edit state, ownerType, clause)
+        listPush(edit clauses, clause)
+      end
+    end
+    return clauses
+  end
+
+  private function emitProofOnlyRecordInvariants(edit state: FlatState, target: RecordInvariantTarget, active: List<Int>)
+    effects [alloc]
+  do
+    let row = listGet(state.index.declarations, target.recordDeclaration)
+    let savedBindings = state.instance.bindings
+    if row.typeParameters != 0
+      let ownerShape = shapeOf(state.index, target.ownerType)
+      state.instance.bindings = instanceBindings(state.index.types, ownerShape)
+    end
+    let recordName = flatDeclaration(edit state, target.recordDeclaration)
+    let origin = target.originPrefix + ":" + recordName
+    let scope = state.scope
+    let file = state.file
+    let recordFile = listGet(state.index.importScopes.rows, row.scope).file
+    let slots = recordInvariantSlots(edit state, target)
+    for position in 0..listLength(active)
+      let clause = listGet(active, position)
+      state.file = recordFile
+      state.scope = FlatScope(MirNil, slots, MirNil, 0, 0, None)
+      let holds = lowerValue(edit state, clause)
+      let span = flatSpan(edit state, clause)
+      let site = TrapSite(state.instance.name, span, Contract, "invariant")
+      emitCheckWithOrigin(edit state, CheckedTrap(holds, site, origin))
+    end
+    state.scope = scope
+    state.file = file
+    state.instance.bindings = savedBindings
+  end
+
+  private function unwrapViewTarget(state: FlatState, targetNode: Int) returns Int
+  do
+    var current = targetNode
+    while current > 0
+      let node = flatNode(state, current)
+      let tag = nodeTag(node)
+      if tag == tagGroup() or tag == tagArgument()
+        current = leftOf(node)
+        continue
+      end
+      if tag == tagCall()
+        let calleeTarget = flatTarget(state, current)
+        let builtin = ir::flat_constructors::builtinTarget(state, calleeTarget)
+        if builtin == builtinAsEditSlice() or builtin == builtinPartOfEditSlice()
+          let callee = flatNode(state, leftOf(node))
+          if nodeTag(callee) == tagFieldAccess()
+            current = leftOf(callee)
+            continue
+          end
+          if nodeExtra(node) < childListLength(state.index.tree, rightOf(node))
+            current = childAt(state.index.tree, rightOf(node), nodeExtra(node))
+            continue
+          end
+        end
+      end
+      break
+    end
+    return current
+  end
+
+  -- Enforces inductive preservation in `ProofMir` for proof-only (quantified) non-ghost record
+  -- invariants along every enclosing record prefix of a mutated field or indexed element.
+  function emitEnclosingProofOnlyRecordInvariants(edit state: FlatState, targetNode: Int) effects [alloc]
+  do
+    if state.request.mode != ProofMir or targetNode <= 0
+      return
+    end
+    var current = unwrapViewTarget(state, targetNode)
+    while current > 0
+      let node = flatNode(state, current)
+      let tag = nodeTag(node)
+      if tag == tagGroup() or tag == tagArgument()
+        current = leftOf(node)
+        continue
+      end
+      if tag != tagFieldAccess() and tag != tagIndex()
+        break
+      end
+      let parent = leftOf(node)
+      let parentType = nodeType(edit state, parent)
+      let declared = declaredOf(state.index.types, shapeOf(state.index, parentType))
+      if declared.kind == declaredRecord()
+        let row = listGet(state.index.declarations, declared.declaration)
+        let savedBindings = state.instance.bindings
+        if row.typeParameters != 0
+          let ownerShape = shapeOf(state.index, parentType)
+          state.instance.bindings = instanceBindings(state.index.types, ownerShape)
+        end
+        let active = proofOnlyRecordInvariants(edit state, parentType, declared.declaration)
+        state.instance.bindings = savedBindings
+        if listLength(active) > 0
+          let parentValue = lowerValue(edit state, parent)
+          let localName = match parentValue.kind
+            case MirExpressionLocal(name)
+              name
+            else
+              let saved = savedValue(edit state, parentValue)
+              match saved.kind
+                case MirExpressionLocal(name)
+                  name
+                else
+                  ""
+              end
+          end
+          if localName != ""
+            emitProofOnlyRecordInvariants(edit state, RecordInvariantTarget(parentType, declared.declaration, localName, "proof_only:invariant_mutate"), active)
+          end
+        end
+      end
+      current = parent
+    end
+  end
+
+  -- Collects post-call `ProofMir` preservation obligations into a call's reversed `stores` list
+  -- whenever an `edit` argument mutates a field or element inside a quantified-invariant record.
+  function appendProofOnlyMutationChecks(edit state: FlatState, targetNode: Int, edit stores: MirSeq<MirStatement>)
+    effects [alloc]
+  do
+    if state.request.mode != ProofMir or targetNode <= 0
+      return
+    end
+    let savedReverse = state.reverse
+    state.reverse = MirNil
+    emitEnclosingProofOnlyRecordInvariants(edit state, targetNode)
+    let checks = orderedMir(state.reverse)
+    state.reverse = savedReverse
+    if hasItems(checks)
+      stores = reverseOnto(checks, stores)
     end
   end
 end

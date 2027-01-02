@@ -74,18 +74,28 @@ namespace backends::text::c11
     effects [alloc]
   do
     if floating(origin)
-      let call = "spur_runtime_dec_from_f64(" + value.operand.text + ")"
-      return pendingAtom(checkedText(edit builder, call), strongerEffect(EffectTraps, value.effect))
+      let helper = backends::text::c11_decimals::c11DecimalFloatHelper(edit builder, true)
+      return convertedOperand(helper, value, EffectTraps)
     end
     match origin
       case MirTypeInteger(width)
-        if mirIntegerSigned(width) and not wideWidth(width)
-          let call = "spur_runtime_dec_from_int(" + value.operand.text + ")"
-          return pendingAtom(checkedText(edit builder, call), strongerEffect(EffectTraps, value.effect))
+        let wide = wideWidth(width)
+        if mirIntegerSigned(width)
+          let helper = backends::text::c11_decimals::c11DecimalFromSignedHelper(edit builder, wide)
+          let effect = if wide
+            EffectTraps
+          else
+            EffectNone
+          end
+          return convertedOperand(helper, value, effect)
         end
-        if not wideWidth(width)
-          return convertedOperand(decimalHelper(edit builder, "from_u64"), value, EffectTraps)
+        let helper = backends::text::c11_decimals::c11DecimalFromUnsignedHelper(edit builder, wide)
+        let effect = if wide
+          EffectTraps
+        else
+          EffectNone
         end
+        return convertedOperand(helper, value, effect)
       else
     end
     return pendingAtom(rejectSource(edit builder, "unsupported decimal cast from " + typeKey(origin)), EffectNone)
@@ -95,7 +105,8 @@ namespace backends::text::c11
     effects [alloc]
   do
     if floating(target)
-      let converted = pendingAtom("spur_runtime_dec_to_f64(" + value.operand.text + ")", value.effect)
+      let helper = backends::text::c11_decimals::c11DecimalFloatHelper(edit builder, false)
+      let converted = pendingAtom(helper + "(" + value.operand.text + ")", value.effect)
       if target == MirTypeFloat32
         return convertedOperand("(float)", converted, EffectNone)
       end
@@ -103,101 +114,11 @@ namespace backends::text::c11
     end
     match target
       case MirTypeInteger(width)
-        let whole = convertedOperand(decimalHelper(edit builder, "to_i128"), value, EffectTraps)
+        let helper = backends::text::c11_decimals::c11DecimalToWideHelper(edit builder)
+        let whole = convertedOperand(helper, value, EffectNone)
         return convertedOperand(castHelper(edit builder, MirInt128, width), whole, EffectTraps)
       else
         return pendingAtom(rejectSource(edit builder, "unsupported decimal cast to " + typeKey(target)), EffectNone)
     end
-  end
-
-  function checkedLine(edit builder: SourceBuilder, target: String, call: String) effects [alloc]
-  do
-    let checked = checkedText(edit builder, call)
-    line(edit builder, target + " = " + checked + ";")
-  end
-
-  -- The runtime hands out a coefficient only while it fits 64 bits. Recover the
-  -- whole part of a wider one by comparing against powers of two. The search stops
-  -- at 65 bits, which no integer a decimal converts to can hold.
-  function wideDecimalHelper(edit builder: SourceBuilder) returns String effects [alloc]
-  do
-    let body = beginHelper(edit builder)
-    checkedLine(edit builder, "spur_handle limb", "spur_runtime_dec_from_int(INT64_C(1) << 32)")
-    checkedLine(edit builder, "spur_handle total", "spur_runtime_dec_from_int((int64_t)(whole >> 64))")
-    openBrace(edit builder.output, "for (int shift = 32; shift >= 0; shift -= 32)")
-    checkedLine(edit builder, "spur_handle scaled", "spur_runtime_dec_mul(total, limb)")
-    checkedLine(edit builder, "spur_handle low", "spur_runtime_dec_from_int((int64_t)(uint32_t)(whole >> shift))")
-    line(edit builder, "spur_runtime_drop_value(&total);")
-    checkedLine(edit builder, "total", "spur_runtime_dec_add(scaled, low)")
-    line(edit builder, "spur_runtime_drop_value(&scaled);")
-    line(edit builder, "spur_runtime_drop_value(&low);")
-    closeBrace(edit builder.output, "")
-    line(edit builder, "bool reached = spur_runtime_dec_less_than(value, total) == 0;")
-    line(edit builder, "spur_runtime_drop_value(&total);")
-    line(edit builder, "spur_runtime_drop_value(&limb);")
-    line(edit builder, "return reached;")
-    finishHelper(edit builder, body, "static bool spur_decimal_reaches(spur_handle value, unsigned __int128 whole)")
-    let search = beginHelper(edit builder)
-    checkedLine(edit builder, "spur_handle zero", "spur_runtime_dec_from_int(0)")
-    line(edit builder, "bool negative = spur_runtime_dec_less_than(value, zero) != 0;")
-    checkedLine(edit builder, "spur_handle magnitude", "negative ? spur_runtime_dec_sub(zero, value) : spur_runtime_dec_sub(value, zero)")
-    line(edit builder, "unsigned __int128 whole = 0;")
-    openBrace(edit builder.output, "for (int bit = 64; bit >= 0; --bit)")
-    line(edit builder, "unsigned __int128 candidate = whole | (unsigned __int128)1 << bit;")
-    openBrace(edit builder.output, "if (spur_decimal_reaches(magnitude, candidate))")
-    line(edit builder, "whole = candidate;")
-    closeBrace(edit builder.output, "")
-    closeBrace(edit builder.output, "")
-    line(edit builder, "spur_runtime_drop_value(&magnitude);")
-    line(edit builder, "spur_runtime_drop_value(&zero);")
-    line(edit builder, "return negative ? -(__int128)whole : (__int128)whole;")
-    finishHelper(edit builder, search, "static __int128 spur_decimal_wide(spur_handle value)")
-    return "spur_decimal_wide"
-  end
-
-  -- Conversions the C runtime does not export.
-  function decimalHelper(edit builder: SourceBuilder, action: String) returns String effects [alloc]
-  do
-    let name = "spur_decimal_" + action
-    if not claimName(edit builder.defined, name)
-      return name
-    end
-    let handle = cType(edit builder, MirTypeDecimal)
-    let formals = handle + " value"
-    var result = handle
-    if action == "negate"
-      if claimName(edit builder.defined, "extern spur_runtime_dec_neg")
-        writeLine(edit builder.types, "extern int64_t spur_runtime_dec_neg(int64_t);\n")
-      end
-      let negated = checkedText(edit builder, "spur_runtime_dec_neg(value)")
-      let body = beginHelper(edit builder)
-      line(edit builder, "return " + negated + ";")
-      finishHelper(edit builder, body, helperSignature(HelperShape(result, name, formals)))
-      return name
-    end
-    if action == "from_u64"
-      let parsed = checkedText(edit builder, "spur_runtime_dec_from_str(digits, length)")
-      let body = beginHelper(edit builder)
-      line(edit builder, "char digits[24];")
-      line(edit builder, "int length = snprintf(digits, sizeof digits, \"%llu\", (unsigned long long)value);")
-      line(edit builder, "return " + parsed + ";")
-      finishHelper(edit builder, body, helperSignature(HelperShape(result, name, "uint64_t value")))
-      return name
-    end
-    result = "__int128"
-    let scale = checkedText(edit builder, "spur_runtime_dec_scale(value)")
-    let wide = wideDecimalHelper(edit builder)
-    let body = beginHelper(edit builder)
-    line(edit builder, "int64_t scale = " + scale + ";")
-    line(edit builder, "__int128 whole = spur_runtime_dec_mantissa(value);")
-    openBrace(edit builder.output, "if (spur_runtime_take_arith_error() != 0)")
-    line(edit builder, "return " + wide + "(value);")
-    closeBrace(edit builder.output, "")
-    openBrace(edit builder.output, "for (; scale > 0; --scale)")
-    line(edit builder, "whole /= 10;")
-    closeBrace(edit builder.output, "")
-    line(edit builder, "return whole;")
-    finishHelper(edit builder, body, helperSignature(HelperShape(result, name, formals)))
-    return name
   end
 end

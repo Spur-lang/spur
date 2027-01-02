@@ -9,6 +9,8 @@ namespace ir::flat_mono
 
   use frontend::flat::tags
 
+  use frontend::flat_check::scalar_types
+
   use frontend::flat_check::table
 
   use frontend::flat_check::safety_state
@@ -17,6 +19,8 @@ namespace ir::flat_mono
 
   use frontend::flat_check::type_operations
 
+  use frontend::flat_check::type_text
+
   use frontend::flat_check::types
 
   use ir::flat_emit
@@ -24,6 +28,247 @@ namespace ir::flat_mono
   use ir::flat_state
 
   use ir::flat_types
+
+  record MonomorphizationTrigger
+    declaration: Int
+    typeId: Int
+  end
+
+  private record BoundedPreview
+    output: Bytes
+    limit: Int
+    truncated: Bool
+  end
+
+  function monomorphizationLimitMessage() returns String
+  do
+    return "monomorphization limit exceeded (possible infinite generic recursion)"
+  end
+
+  function hasMonomorphizationLimitError(state: FlatState) returns Bool
+  do
+    let expected = monomorphizationLimitMessage()
+    for position in 0..listLength(state.output.errors)
+      if containsText(listGet(state.output.errors, position), expected)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function truncateDisplayText(text: String, limit: Int) returns String effects [alloc]
+  do
+    if stringLength(text) <= limit
+      return text
+    end
+    var cursor = 0
+    while cursor < stringLength(text) and cursor + utf8Step(text, cursor) <= limit
+      cursor = cursor + utf8Step(text, cursor)
+    end
+    return stringSlice(text, 0, cursor) + "..."
+  end
+
+  private function appendPreview(edit preview: BoundedPreview, piece: String) effects [alloc]
+  do
+    if preview.truncated
+      return
+    end
+    let remaining = preview.limit - bytesLength(preview.output)
+    if stringLength(piece) <= remaining
+      bytesAppend(edit preview.output, bytesFromString(piece))
+      return
+    end
+    var cursor = 0
+    while cursor < stringLength(piece) and cursor + utf8Step(piece, cursor) <= remaining
+      cursor = cursor + utf8Step(piece, cursor)
+    end
+    if cursor > 0
+      bytesAppend(edit preview.output, bytesFromString(stringSlice(piece, 0, cursor)))
+    end
+    preview.truncated = true
+  end
+
+  private function writeBoundedTypeList(types: TypeTable, source: TypeItems, edit preview: BoundedPreview) effects [alloc]
+  do
+    var cursor = source.list
+    var isFirst = true
+    while cursor != 0 and not preview.truncated
+      if not isFirst
+        appendPreview(edit preview, ", ")
+      end
+      isFirst = false
+      let item = listItem(types, cursor)
+      if source.shift != 0
+        appendPreview(edit preview, modePrefix(item & 3))
+        writeBoundedType(types, item >> 2, edit preview)
+      else
+        writeBoundedType(types, item, edit preview)
+      end
+      cursor = listRest(types, cursor)
+    end
+  end
+
+  private function writeBoundedType(types: TypeTable, typeId: Int, edit preview: BoundedPreview) effects [alloc]
+  do
+    if preview.truncated
+      return
+    end
+    let canonical = canonicalOf(types, typeId)
+    let row = typeAt(types, canonical)
+    let kind = rowKind(row)
+    if kind == kindScalarType()
+      appendPreview(edit preview, scalarName(row.first))
+      return
+    end
+    if kind == kindParameterType()
+      appendPreview(edit preview, frontend::flat::interner::symbolText(types.names, row.first))
+      return
+    end
+    if kind == kindNamedType()
+      let path = if row.first < 0
+        -row.first
+      else
+        declaredOf(types, canonical).path
+      end
+      appendPreview(edit preview, pathName(types, path, "::"))
+      if row.second != 0
+        appendPreview(edit preview, "<")
+        writeBoundedTypeList(types, TypeItems(row.second, 0), edit preview)
+        appendPreview(edit preview, ">")
+      end
+      return
+    end
+    if kind == kindFunctionType()
+      appendPreview(edit preview, if rowIsOnce(row)
+        "FnOnce("
+      else
+        "Fn("
+      end)
+      writeBoundedTypeList(types, TypeItems(row.first, 2), edit preview)
+      appendPreview(edit preview, ") returns ")
+      writeBoundedType(types, row.second, edit preview)
+      return
+    end
+    appendPreview(edit preview, wrapperName(kind) + "<")
+    writeBoundedType(types, row.first, edit preview)
+    if kind == kindArrayType()
+      appendPreview(edit preview, ", " + integerText(row.second))
+    else if kind == kindResultType() or kind == kindMapType()
+      appendPreview(edit preview, ", ")
+      writeBoundedType(types, row.second, edit preview)
+    end
+    appendPreview(edit preview, ">")
+  end
+
+  private function boundedTypeText(types: TypeTable, typeId: Int, limit: Int) returns String effects [alloc]
+  do
+    var preview = BoundedPreview(bytesNew(), limit, false)
+    writeBoundedType(types, typeId, edit preview)
+    let text = bytesToString(preview.output)
+    if preview.truncated
+      return text + "..."
+    end
+    return text
+  end
+
+  private function boundedFilePath(path: String, limit: Int) returns String effects [alloc]
+  do
+    if stringLength(path) <= limit
+      return path
+    end
+    var lastSeparator = -1
+    for position in 0..stringLength(path)
+      let byte = byteAt(path, position)
+      if byte == 47 or byte == 92
+        lastSeparator = position
+      end
+    end
+    let base = if lastSeparator >= 0
+      stringSlice(path, lastSeparator + 1, stringLength(path))
+    else
+      path
+    end
+    return ".../" + truncateDisplayText(base, limit - 7)
+  end
+
+  private function monomorphizationLocation(edit state: FlatState, trigger: MonomorphizationTrigger) returns String
+    effects [alloc]
+  do
+    var fileIndex = state.file
+    var nodeId = 0
+    if state.instance.lambda != 0
+      nodeId = state.instance.lambda
+    else if state.instance.declaration != 0
+      nodeId = listGet(state.index.declarations, state.instance.declaration).node
+    else if trigger.declaration != 0
+      let row = listGet(state.index.declarations, trigger.declaration)
+      fileIndex = listGet(state.index.importScopes.rows, row.scope).file
+      nodeId = row.node
+    else if trigger.typeId > 0
+      let declared = declaredOf(state.index.types, canonicalOf(state.index.types, trigger.typeId))
+      if declared.declaration != 0
+        let row = listGet(state.index.declarations, declared.declaration)
+        fileIndex = listGet(state.index.importScopes.rows, row.scope).file
+        nodeId = row.node
+      end
+    end
+    if nodeId == 0 or fileIndex < 0 or fileIndex >= listLength(state.index.sources)
+      return ""
+    end
+    let savedFile = state.file
+    state.file = fileIndex
+    let span = flatSpan(edit state, nodeId)
+    state.file = savedFile
+    if fileIndex < listLength(state.index.filePaths) and listGet(state.index.filePaths, fileIndex) != ""
+      let displayPath = boundedFilePath(listGet(state.index.filePaths, fileIndex), 48)
+      return displayPath + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int)
+    end
+    return "line " + integerText(span.line as Int) + ":" + integerText(span.column as Int)
+  end
+
+  private function monomorphizationContext(edit state: FlatState, trigger: MonomorphizationTrigger, budget: Int) returns String
+    effects [alloc]
+  do
+    let targetDeclaration = if trigger.declaration != 0
+      trigger.declaration
+    else
+      state.instance.declaration
+    end
+    let nameBudget = min(44, budget - 24)
+    let targetName = if targetDeclaration != 0 and nameBudget >= 4
+      truncateDisplayText(flatDeclaration(edit state, targetDeclaration), nameBudget)
+    else
+      ""
+    end
+    if targetName != ""
+      let prefix = " while instantiating " + targetName
+      let typeBudget = min(64, budget - stringLength(prefix) - 6)
+      if trigger.typeId > 0 and typeBudget >= 8
+        return prefix + " (" + boundedTypeText(state.index.types, trigger.typeId, typeBudget) + ")"
+      end
+      return prefix
+    end
+    let typeBudget = min(64, budget - 13)
+    if trigger.typeId > 0 and typeBudget >= 8
+      return " for type " + boundedTypeText(state.index.types, trigger.typeId, typeBudget)
+    end
+    return ""
+  end
+
+  function recordMonomorphizationLimitError(edit state: FlatState, trigger: MonomorphizationTrigger) effects [alloc]
+  do
+    if hasMonomorphizationLimitError(state)
+      return
+    end
+    let location = monomorphizationLocation(edit state, trigger)
+    let header = if location != ""
+      location + ": " + monomorphizationLimitMessage()
+    else
+      monomorphizationLimitMessage()
+    end
+    let message = header + monomorphizationContext(edit state, trigger, 256 - stringLength(header))
+    listPush(edit state.output.errors, message)
+  end
 
   -- Which functions a program needs, each for the types it is used with.
   function queueInstance(edit state: FlatState, instance: FlatInstance) effects [alloc]
@@ -43,16 +288,30 @@ namespace ir::flat_mono
       end
       return path
     end
+    if hasMonomorphizationLimitError(state)
+      return path
+    end
+    if listLength(state.seen.entries) >= 16384
+      recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(declaration, 0))
+      return path
+    end
     var parts: List<String> = listNew()
     for position in 0..childListLength(state.index.tree, typeParameters)
       let symbol = childAt(state.index.tree, typeParameters, position)
       let bound = boundType(bindings, symbol)
+      if bound >= 0 and ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, bound)
+        recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(declaration, bound))
+        return path
+      end
       let key = if bound < 0
         flatSymbol(edit state, symbol)
       else
         typeKey(edit state, bound)
       end
       listPush(edit parts, key)
+    end
+    if hasMonomorphizationLimitError(state)
+      return path
     end
     let baseName = "__spur_m_" + encodedName(path) + "_L" + joinText(parts, "_S") + "_R"
     var name = baseName

@@ -55,8 +55,6 @@ namespace backends::llvm::runtime_thread
         true
       case MirTypeBytes
         true
-      case MirTypeDecimal
-        true
       case MirTypeOwn(_)
         true
       case MirTypeSecret(_)
@@ -108,18 +106,41 @@ namespace backends::llvm::runtime_thread
     end
   end
 
+  private function decimalCastCanTrap(sourceType: MirType, targetType: MirType) returns Bool
+  do
+    if targetType == MirTypeDecimal
+      return match sourceType
+        case MirTypeFloat32
+          true
+        case MirTypeFloat64
+          true
+        case MirTypeInteger(width)
+          width == MirInt128 or width == MirUInt128
+        else
+          false
+      end
+    end
+    if sourceType == MirTypeDecimal
+      return targetType != MirTypeFloat32 and targetType != MirTypeFloat64
+    end
+    return false
+  end
+
   private function isInfallibleRaw(symbol: String, target: MirType, arguments: MirSeq<MirExpression>) returns Bool
   do
     let raw = unwrapOr(classifyRaw(symbol), RawStore)
     if raw == RawArrayGet or raw == RawViewGet or raw == RawSubslice or raw == RawStore
       return false
     end
-    return raw != RawCast or target != MirTypeDecimal and (match arguments
+    if raw != RawCast
+      return true
+    end
+    return match arguments
       case MirCons(head, _)
-        unbox(head).valueType != MirTypeDecimal
+        not decimalCastCanTrap(unbox(head).valueType, target)
       case MirNil
         false
-    end)
+    end
   end
 
   private function isInlineListRead(context: ScanContext, symbol: String, target: MirType) returns Bool effects [alloc]
@@ -209,11 +230,7 @@ namespace backends::llvm::runtime_thread
         scanExpressions(context, edit scan, elements)
       case MirExpressionUnary(operator, operand)
         let inner = unbox(operand)
-        if inner.valueType == MirTypeDecimal
-          scan.directTouch = true
-          scan.directSticky = true
-        end
-        if operator == MirOperatorNegate and inner.valueType != MirTypeFloat32 and inner.valueType != MirTypeFloat64
+        if operator == MirOperatorNegate and inner.valueType != MirTypeFloat32 and inner.valueType != MirTypeFloat64 and inner.valueType != MirTypeDecimal
           scan.directSticky = true
         end
         if operator == MirOperatorNot
@@ -228,7 +245,7 @@ namespace backends::llvm::runtime_thread
       case MirExpressionBinary(operator, left, right)
         let leftValue = unbox(left)
         let rightValue = unbox(right)
-        if leftValue.valueType == MirTypeString or leftValue.valueType == MirTypeBytes or leftValue.valueType == MirTypeDecimal
+        if leftValue.valueType == MirTypeString or leftValue.valueType == MirTypeBytes
           scan.directTouch = true
           scan.directSticky = true
         end
@@ -251,8 +268,9 @@ namespace backends::llvm::runtime_thread
         let inner = unbox(operand)
         if inner.valueType != expression.valueType
           if inner.valueType == MirTypeDecimal or expression.valueType == MirTypeDecimal
-            scan.directTouch = true
-            scan.directSticky = true
+            if decimalCastCanTrap(inner.valueType, expression.valueType)
+              scan.directSticky = true
+            end
           else if expression.valueType != MirTypeFloat32 and expression.valueType != MirTypeFloat64
             scan.directSticky = true
           end
@@ -310,9 +328,6 @@ namespace backends::llvm::runtime_thread
         scan.directTouch = true
         scan.directSticky = true
         scanExpression(context, edit scan, unbox(value))
-      case MirExpressionDecimalLiteral(_)
-        scan.directTouch = true
-        scan.directSticky = true
       case MirExpressionString(_)
         scan.directSticky = true
       else

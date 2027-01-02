@@ -1,0 +1,190 @@
+namespace prove::ghost_catalog
+  use types::fir
+
+  use util::text
+
+  private function collectQuantifierChecksInSequence(items: FirSeq<FirExpression>, insideQuantifier: Bool, edit target: List<Int>)
+    effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          collectQuantifierChecksInto(unbox(head), insideQuantifier, edit target)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectQuantifierChecksInto(expression: FirExpression, insideQuantifier: Bool, edit target: List<Int>)
+    effects [alloc]
+  do
+    match expression
+      case FirExpressionLet(_, value, body)
+        collectQuantifierChecksInto(unbox(value), insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(body), insideQuantifier, edit target)
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        collectQuantifierChecksInto(unbox(condition), insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(thenBranch), insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(elseBranch), insideQuantifier, edit target)
+      case FirExpressionMatch(scrutinee, arms)
+        collectQuantifierChecksInto(unbox(scrutinee), insideQuantifier, edit target)
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              collectQuantifierChecksInto(unbox(head).body, insideQuantifier, edit target)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionCall(_, items)
+        collectQuantifierChecksInSequence(items, insideQuantifier, edit target)
+      case FirExpressionRequires(_, _, items)
+        collectQuantifierChecksInSequence(items, insideQuantifier, edit target)
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              collectQuantifierChecksInto(unbox(head).value, insideQuantifier, edit target)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionField(base, _)
+        collectQuantifierChecksInto(unbox(base), insideQuantifier, edit target)
+      case FirExpressionWith(base, _, value)
+        collectQuantifierChecksInto(unbox(base), insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(value), insideQuantifier, edit target)
+      case FirExpressionTuple(items)
+        collectQuantifierChecksInSequence(items, insideQuantifier, edit target)
+      case FirExpressionArray(items)
+        collectQuantifierChecksInSequence(items, insideQuantifier, edit target)
+      case FirExpressionPrimitive(_, items)
+        collectQuantifierChecksInSequence(items, insideQuantifier, edit target)
+      case FirExpressionCheck(siteId, condition, _, continuation)
+        if insideQuantifier and not hasIntegerItem(target, siteId as Int)
+          listPush(edit target, siteId as Int)
+        end
+        collectQuantifierChecksInto(unbox(condition), insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(continuation), insideQuantifier, edit target)
+      case FirExpressionForRange(_, start, finish, invariants, _, _, initialState, body)
+        collectQuantifierChecksInto(unbox(start), insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(finish), insideQuantifier, edit target)
+        collectQuantifierChecksInSequence(invariants, insideQuantifier, edit target)
+        collectQuantifierChecksInSequence(initialState, insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(body), insideQuantifier, edit target)
+      case FirExpressionWhile(condition, invariants, _, decreases, body, _, initialState)
+        collectQuantifierChecksInto(unbox(condition), insideQuantifier, edit target)
+        collectQuantifierChecksInSequence(invariants, insideQuantifier, edit target)
+        match decreases
+          case Some(measure)
+            collectQuantifierChecksInto(unbox(measure), insideQuantifier, edit target)
+          case None
+        end
+        collectQuantifierChecksInSequence(initialState, insideQuantifier, edit target)
+        collectQuantifierChecksInto(unbox(body), insideQuantifier, edit target)
+      case FirExpressionForall(_, lower, upper, body)
+        collectQuantifierChecksInto(unbox(lower), true, edit target)
+        collectQuantifierChecksInto(unbox(upper), true, edit target)
+        collectQuantifierChecksInto(unbox(body), true, edit target)
+      case FirExpressionExists(_, lower, upper, body)
+        collectQuantifierChecksInto(unbox(lower), true, edit target)
+        collectQuantifierChecksInto(unbox(upper), true, edit target)
+        collectQuantifierChecksInto(unbox(body), true, edit target)
+      case FirExpressionReturn(value)
+        collectQuantifierChecksInto(unbox(value), insideQuantifier, edit target)
+      else
+    end
+  end
+
+  function collectQuantifierCheckSites(expression: FirExpression) returns List<Int> effects [alloc]
+  do
+    var target: List<Int> = listNew()
+    collectQuantifierChecksInto(expression, false, edit target)
+    return target
+  end
+
+  record ProofOnlyClauseInputs
+    requiresClauses: FirSeq<FirClause>
+    ensuresClauses: FirSeq<FirClause>
+    extraSiteIds: List<Int>
+  end
+
+  function tagProofOnlyClauseSites(
+    sites: FirSeq<ObligationSite>,
+    inputs: ProofOnlyClauseInputs
+  ) returns FirSeq<ObligationSite>
+    effects [alloc]
+  do
+    var proofOnlySiteIds = inputs.extraSiteIds
+    var proofOnlyRequiresIndices: List<Int> = listNew()
+    var proofOnlyEnsuresIndices: List<Int> = listNew()
+    var requiresCursor = inputs.requiresClauses
+    while true
+      match requiresCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          if isGhostRequiresClause(clause)
+            listPush(edit proofOnlyRequiresIndices, clause.index as Int)
+          end
+          requiresCursor = unbox(tail)
+      end
+    end
+    var clauseCursor = inputs.ensuresClauses
+    while true
+      match clauseCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          if isGhostEnsuresClause(clause)
+            listPush(edit proofOnlyEnsuresIndices, clause.index as Int)
+            match clause.site
+              case Some(siteId)
+                listPush(edit proofOnlySiteIds, siteId as Int)
+              case None
+            end
+          end
+          clauseCursor = unbox(tail)
+      end
+    end
+    if listLength(proofOnlySiteIds) == 0 and listLength(proofOnlyRequiresIndices) == 0 and listLength(proofOnlyEnsuresIndices) == 0
+      return sites
+    end
+    var reverse: FirSeq<ObligationSite> = FirNil
+    var siteCursor = sites
+    while true
+      match siteCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let matchesClausePart = match site.part
+            case PartRequires(clauseIndex)
+              hasIntegerItem(proofOnlyRequiresIndices, clauseIndex as Int)
+            case PartEnsures(clauseIndex)
+              hasIntegerItem(proofOnlyEnsuresIndices, clauseIndex as Int)
+            else
+              false
+          end
+          let isProofOnly = matchesClausePart or hasIntegerItem(proofOnlySiteIds, site.id as Int)
+          let nextSite = if isProofOnly and not startsWith(site.origin, "proof_only:")
+            ObligationSite(site.id, site.kind, site.part, site.callee, site.span, "proof_only:" + site.origin)
+          else
+            site
+          end
+          reverse = FirCons(own(nextSite), own(reverse))
+          siteCursor = unbox(tail)
+      end
+    end
+    return ir::fir_types::orderedFir(reverse)
+  end
+end

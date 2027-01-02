@@ -25,34 +25,254 @@ namespace prove::walk_quantifiers
     isUniversal: Bool
   end
 
-  -- `forall` holds when its body holds for an arbitrary value in range.
-  -- Otherwise the result is unknown, and so is every `exists`.
+  private record QuantifierInstance
+    quantified: Quantified
+    scope: Int
+    facts: PathFacts
+  end
+
+  private function constantIntegerValue(linear: Linear) returns Option<Int128>
+  do
+    if linear.isExact and listLength(linear.monomials) == 0
+      return Some(linear.offset)
+    end
+    return None
+  end
+
+  private function outcomesAllHold(edit walker: Walker, outcomes: List<Outcome>) returns Bool effects [alloc]
+  do
+    if isStopped(walker) or listLength(outcomes) == 0
+      return false
+    end
+    for slot in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, slot)
+      let formula = asFormula(edit walker.table, outcome.value)
+      if decide(edit walker.table, outcome.facts, formula) != DecisionHolds
+        return false
+      end
+    end
+    return true
+  end
+
+  private function instanceHoldsAt(edit walker: Walker, instance: QuantifierInstance, value: Linear) returns Bool effects [alloc]
+  do
+    let boundScope = bindVariable(edit walker, instance.scope, BoundValue(instance.quantified.binding, SymbolicInteger(value)))
+    let outcomes = evaluate(edit walker, unbox(instance.quantified.body), Frame(boundScope, instance.facts))
+    return outcomesAllHold(edit walker, outcomes)
+  end
+
+  private record QuantifierBounds
+    lower: Linear
+    upper: Linear
+  end
+
+  private function evaluateBoundedQuantifier(
+    edit walker: Walker,
+    instance: QuantifierInstance,
+    bounds: QuantifierBounds
+  ) returns Option<Bool>
+    effects [alloc]
+  do
+    match constantIntegerValue(bounds.lower)
+      case Some(startValue)
+        match constantIntegerValue(bounds.upper)
+          case Some(endValue)
+            if endValue <= startValue
+              return Some(instance.quantified.isUniversal)
+            end
+            let span = endValue - startValue
+            if span <= 64
+              let count = span as Int
+              for offset in 0..count
+                let element = constantLinear(startValue + offset as Int128)
+                let holdsHere = instanceHoldsAt(edit walker, instance, element)
+                if instance.quantified.isUniversal and not holdsHere
+                  return None
+                end
+                if not instance.quantified.isUniversal and holdsHere
+                  return Some(true)
+                end
+              end
+              if instance.quantified.isUniversal
+                return Some(true)
+              end
+            end
+          case None
+        end
+      case None
+    end
+    return None
+  end
+
+  private function bindingWidth(binding: FirBinding) returns FirIntegerWidth
+  do
+    return match binding.valueType
+      case FirTypeInteger(width)
+        width
+      else
+        FirInt64
+    end
+  end
+
+  private function checkBodySafety(edit walker: Walker, instance: QuantifierInstance, bounds: QuantifierBounds) returns Bool
+    effects [alloc]
+  do
+    let width = bindingWidth(instance.quantified.binding)
+    let atom = freshAtom(edit walker.table)
+    let position = integerAtom(edit walker.table, atom, width)
+    var facts = assume(edit walker.table, instance.facts, atMost(bounds.lower, position))
+    facts = assume(edit walker.table, facts, lessThan(position, bounds.upper))
+    let symbolicInstance = QuantifierInstance(instance.quantified, instance.scope, facts)
+    return instanceHoldsAt(edit walker, symbolicInstance, position)
+  end
+
+  private function markDeadExpressionSequence(edit walker: Walker, items: FirSeq<FirExpression>) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          return
+        case FirCons(head, tail)
+          markDeadExpressionSites(edit walker, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function markDeadExpressionSites(edit walker: Walker, expression: FirExpression) effects [alloc]
+  do
+    if not walker.isRecording
+      return
+    end
+    match expression
+      case FirExpressionCheck(site, condition, _, continuation)
+        markDeadSite(edit walker, site)
+        markDeadExpressionSites(edit walker, unbox(condition))
+        markDeadExpressionSites(edit walker, unbox(continuation))
+      case FirExpressionLet(_, value, body)
+        markDeadExpressionSites(edit walker, unbox(value))
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        markDeadExpressionSites(edit walker, unbox(condition))
+        markDeadExpressionSites(edit walker, unbox(thenBranch))
+        markDeadExpressionSites(edit walker, unbox(elseBranch))
+      case FirExpressionMatch(scrutinee, arms)
+        markDeadExpressionSites(edit walker, unbox(scrutinee))
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              markDeadExpressionSites(edit walker, unbox(head).body)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              markDeadExpressionSites(edit walker, unbox(head).value)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionField(base, _)
+        markDeadExpressionSites(edit walker, unbox(base))
+      case FirExpressionWith(base, _, value)
+        markDeadExpressionSites(edit walker, unbox(base))
+        markDeadExpressionSites(edit walker, unbox(value))
+      case FirExpressionReturn(value)
+        markDeadExpressionSites(edit walker, unbox(value))
+      case FirExpressionCall(_, items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionRequires(_, _, items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionTuple(items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionArray(items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionPrimitive(_, items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionForall(_, lower, upper, body)
+        markDeadExpressionSites(edit walker, unbox(lower))
+        markDeadExpressionSites(edit walker, unbox(upper))
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionExists(_, lower, upper, body)
+        markDeadExpressionSites(edit walker, unbox(lower))
+        markDeadExpressionSites(edit walker, unbox(upper))
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionForRange(_, start, finish, invariants, _, _, initialState, body)
+        markDeadExpressionSites(edit walker, unbox(start))
+        markDeadExpressionSites(edit walker, unbox(finish))
+        markDeadExpressionSequence(edit walker, invariants)
+        markDeadExpressionSequence(edit walker, initialState)
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionWhile(condition, invariants, _, decreases, body, _, initialState)
+        markDeadExpressionSites(edit walker, unbox(condition))
+        markDeadExpressionSequence(edit walker, invariants)
+        match decreases
+          case Some(measure)
+            markDeadExpressionSites(edit walker, unbox(measure))
+          case None
+        end
+        markDeadExpressionSequence(edit walker, initialState)
+        markDeadExpressionSites(edit walker, unbox(body))
+      else
+    end
+  end
+
+  private function decideQuantified(
+    edit walker: Walker,
+    instance: QuantifierInstance,
+    bounds: QuantifierBounds
+  ) returns Option<Bool>
+    effects [alloc]
+  do
+    if decide(edit walker.table, instance.facts, atMost(bounds.upper, bounds.lower)) == DecisionHolds
+      markDeadExpressionSites(edit walker, unbox(instance.quantified.body))
+      return Some(instance.quantified.isUniversal)
+    end
+    let symbolicHolds = checkBodySafety(edit walker, instance, bounds)
+    if instance.quantified.isUniversal and symbolicHolds
+      return Some(true)
+    end
+    let wasRecording = walker.isRecording
+    walker.isRecording = false
+    var decided = evaluateBoundedQuantifier(edit walker, instance, bounds)
+    if isNone(decided) and not instance.quantified.isUniversal
+      if decide(edit walker.table, instance.facts, lessThan(bounds.lower, bounds.upper)) == DecisionHolds
+        if instanceHoldsAt(edit walker, instance, bounds.lower)
+          decided = Some(true)
+        end
+      end
+    end
+    walker.isRecording = wasRecording
+    return decided
+  end
+
+  -- Whenever the range is not proved empty, body safety obligations are always checked at a
+  -- fresh symbolic in-range index independently of existential witness truth.
   function quantifiedOutcomes(edit walker: Walker, quantified: Quantified, frame: Frame) returns List<Outcome>
     effects [alloc]
   do
     var results: List<Outcome> = listNew()
+    let width = bindingWidth(quantified.binding)
     let rows = evaluateMany(edit walker, FirCons(quantified.lower, own(FirCons(quantified.upper, own(FirNil)))), frame)
     for index in 0..listLength(rows)
       let row = listGet(rows, index)
-      let position = atomLinear(freshAtom(edit walker.table))
-      let lower = asInteger(edit walker.table, listGet(row.values, 0), FirInt64)
-      let upper = asInteger(edit walker.table, listGet(row.values, 1), FirInt64)
-      var facts = assume(edit walker.table, row.facts, atMost(lower, position))
-      facts = assume(edit walker.table, facts, lessThan(position, upper))
-      let scope = bindVariable(edit walker, frame.scope, BoundValue(quantified.binding, SymbolicInteger(position)))
-      let outcomes = evaluate(edit walker, unbox(quantified.body), Frame(scope, facts))
-      var holds = quantified.isUniversal and not isStopped(walker)
-      for slot in 0..listLength(outcomes)
-        let outcome = listGet(outcomes, slot)
-        let formula = asFormula(edit walker.table, outcome.value)
-        if decide(edit walker.table, outcome.facts, formula) != DecisionHolds
-          holds = false
-        end
-      end
-      let value = if holds
-        truthValue(true)
-      else
-        freshValue(edit walker.table)
+      let lower = asInteger(edit walker.table, listGet(row.values, 0), width)
+      let upper = asInteger(edit walker.table, listGet(row.values, 1), width)
+      let instance = QuantifierInstance(quantified, frame.scope, row.facts)
+      let decided = decideQuantified(edit walker, instance, QuantifierBounds(lower, upper))
+      let value = match decided
+        case Some(flag)
+          truthValue(flag)
+        case None
+          freshValue(edit walker.table)
       end
       listPush(edit results, valueOutcome(value, row.facts))
     end

@@ -1,68 +1,52 @@
 namespace runtime::spur::runtime_values_dec
-  -- Pure-SPUR drop-in replacement for decimal constructors, conversions, and arithmetic
-  -- formerly provided by `runtime/c_shim/spur_runtime_values.c`.
+  -- Zero-alloc pure-SPUR decimal constructors, conversions, and arithmetic operating on
+  -- the 128-bit packed `(lowWord, highWord)` representation and caller-provided out-slots.
 
-  extern function calloc(count: UInt64, size: UInt64) returns UInt64 effects [ffi]
-
-  extern function spur_slab_free(address: UInt64) effects [ffi]
-
-  extern function copy_buffer(kind: Int32, source: UInt64, size: UInt64) returns UInt64 effects [ffi]
-
-  extern function retain_alias(handle: UInt64, kind: Int32) returns UInt64 effects [ffi]
-
-  extern function spur_glue_dec_truncate(pointer: UInt64, isUnsigned: UInt64, outAddress: UInt64) returns UInt64 effects [ffi]
-
-  extern function spur_values_dec_combine(left: UInt64, right: UInt64, minus: UInt64, output: UInt64) returns UInt64
+  extern function spur_glue_dec_truncate_packed(
+    lowWord: UInt64,
+    highWord: UInt64,
+    isUnsigned: UInt64,
+    outAddress: UInt64
+  ) returns UInt64
     effects [ffi]
 
-  extern function spur_values_dec_mul(left: UInt64, right: UInt64, output: UInt64) returns UInt64 effects [ffi]
+  extern function spur_values_dec_combine_packed(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    minus: UInt64,
+    output: UInt64
+  ) returns UInt64
+    effects [ffi]
+
+  extern function spur_values_dec_mul_packed(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    output: UInt64
+  ) returns UInt64
+    effects [ffi]
 
   extern function spur_values_dec_parse_str(text: UInt64, textLength: UInt64, output: UInt64) returns UInt64 effects [ffi]
 
-  extern function spur_values_dec_format_sci(source: UInt64, buffer: UInt64) returns UInt64 effects [ffi]
+  private record FloatInterval
+    center: UInt128
+    below: UInt128
+    above: UInt128
+    inclusive: Bool
+  end
 
-  extern function strtod(text: UInt64, endPointer: UInt64) returns Float64 effects [ffi]
+  private record PackedStore
+    magnitude: UInt128
+    scaleValue: UInt64
+    negative: Bool
+  end
 
-  extern function gcvt(value: Float64, digits: Int32, buffer: UInt64) returns UInt64 effects [ffi]
-
-  extern function strlen(text: UInt64) returns UInt64 effects [ffi]
-
-  private record DecimalParts
+  private record PackedWords
     lowWord: UInt64
     highWord: UInt64
-    scaleValue: UInt64
-  end
-
-  private function flagBit(condition: Bool) returns UInt64
-  do
-    if condition
-      return 1 as UInt64
-    end
-    return 0 as UInt64
-  end
-
-  private function readDecimalByte(address: UInt64) returns UInt8 effects [hw]
-  do
-    return unsafe do
-      -- Safety: Caller guarantees `address` is readable.
-      atomicLoad<UInt8>(address, Relaxed)
-    end
-  end
-
-  private function writeDecimalByte(address: UInt64, byteValue: UInt8) effects [hw]
-  do
-    unsafe do
-      -- Safety: Caller guarantees `address` is writable.
-      atomicStore<UInt8>(address, byteValue, Relaxed)
-    end
-  end
-
-  private function readDecimalWord(address: UInt64) returns UInt64 effects [hw]
-  do
-    return unsafe do
-      -- Safety: Caller guarantees `address` is 8-byte aligned and readable.
-      atomicLoad<UInt64>(address, Relaxed)
-    end
   end
 
   private function writeDecimalWord(address: UInt64, wordValue: UInt64) effects [hw]
@@ -73,316 +57,298 @@ namespace runtime::spur::runtime_values_dec
     end
   end
 
-  private function scaleWordToByte(value: UInt64) returns UInt8
+  private function storePackedPair(outAddress: UInt64, words: PackedWords) returns UInt64 effects [hw]
   do
-    var result: UInt8 = 0 as UInt8
-    var remaining = value & 255 as UInt64
-    while remaining > 0 as UInt64
-      result = wrappingAdd(result, 1 as UInt8)
-      remaining = wrappingSub(remaining, 1 as UInt64)
+    if outAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    writeDecimalWord(outAddress, words.lowWord)
+    writeDecimalWord(wrappingAdd(outAddress, 8 as UInt64), words.highWord)
+    return 1 as UInt64
+  end
+
+  private function storeNormalizedMagnitude(outAddress: UInt64, item: PackedStore) returns UInt64 effects [hw]
+  do
+    if outAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    var magnitude = item.magnitude
+    var scale = item.scaleValue
+    if magnitude == 0 as UInt128
+      return storePackedPair(outAddress, PackedWords(0 as UInt64, 0 as UInt64))
+    end
+    while scale > 0 as UInt64 and magnitude % 10 as UInt128 == 0 as UInt128
+      magnitude = magnitude / 10 as UInt128
+      scale = wrappingSub(scale, 1 as UInt64)
+    end
+    if scale > 28 as UInt64 or magnitude >= 10000000000000000000000000000000000 as UInt128
+      return 0 as UInt64
+    end
+    let lowWord = (magnitude & 18446744073709551615 as UInt128) as UInt64
+    var highWord = (magnitude >> 64 as UInt32) as UInt64 | scale << 56 as UInt32
+    if item.negative
+      highWord = highWord | 9223372036854775808 as UInt64
+    end
+    return storePackedPair(outAddress, PackedWords(lowWord, highWord))
+  end
+
+  private function nearestDecimalStep(interval: FloatInterval, divisor: UInt128) returns Option<UInt128>
+  do
+    let lower = interval.center / divisor
+    let distance = interval.center % divisor
+    let remaining = divisor - distance
+    let down = distance < interval.below or interval.inclusive and distance == interval.below
+    let up = remaining < interval.above or interval.inclusive and remaining == interval.above
+    if up and (not down or remaining <= distance)
+      return Some(lower + 1 as UInt128)
+    end
+    if down
+      return Some(lower)
+    end
+    return None
+  end
+
+  private function scalePowerOfTwo(base: Float64, shift: Int64) returns Float64
+  do
+    var result = base
+    var remaining = shift
+    while remaining > 0 as Int64
+      result = result * 2.0
+      remaining = wrappingSub(remaining, 1 as Int64)
+    end
+    while remaining < 0 as Int64
+      result = result * 0.5
+      remaining = wrappingAdd(remaining, 1 as Int64)
     end
     return result
   end
 
-  private function scaleByteToWord(byteValue: UInt8) returns UInt64
+  private function powerOfTenWide(scaleValue: UInt64) returns UInt128
   do
-    var result: UInt64 = 0 as UInt64
-    var remaining = byteValue
-    while remaining > 0 as UInt8
-      result = wrappingAdd(result, 1 as UInt64)
-      remaining = wrappingSub(remaining, 1 as UInt8)
+    var power: UInt128 = 1 as UInt128
+    var count: UInt64 = 0 as UInt64
+    while count < scaleValue
+      power = power * 10 as UInt128
+      count = wrappingAdd(count, 1 as UInt64)
     end
-    return result
+    return power
   end
 
-  private function resolveDecimalData(handle: UInt64) returns UInt64 effects [hw]
+  export "spur_runtime_dec_from_int" function runtimeDecimalFromInt(value: UInt64, outAddress: UInt64) returns UInt64 effects [hw]
   do
-    if handle == 0 as UInt64 or handle >= 9223372036854775808 as UInt64
-      return 0 as UInt64
+    if value == 0 as UInt64
+      return storePackedPair(outAddress, PackedWords(0 as UInt64, 0 as UInt64))
     end
-    var blockAddress = handle
-    if handle & 1 as UInt64 != 0 as UInt64
-      blockAddress = readDecimalWord(wrappingSub(handle, 1 as UInt64))
-    end
-    if blockAddress == 0 as UInt64 or readDecimalByte(wrappingAdd(blockAddress, 44 as UInt64)) != 5 as UInt8
-      return 0 as UInt64
-    end
-    return readDecimalWord(wrappingAdd(blockAddress, 16 as UInt64))
-  end
-
-  private function exceedsDecimalLimit(parts: DecimalParts) returns Bool
-  do
-    if parts.scaleValue > 28 as UInt64
-      return true
-    end
-    var magnitudeLow = parts.lowWord
-    var magnitudeHigh = parts.highWord
-    if magnitudeHigh >= 9223372036854775808 as UInt64
-      let originalLow = magnitudeLow
-      magnitudeLow = wrappingSub(0 as UInt64, originalLow)
-      magnitudeHigh = wrappingSub(wrappingSub(0 as UInt64, magnitudeHigh), flagBit(originalLow != 0 as UInt64))
-    end
-    return magnitudeHigh > 542101086242752 as UInt64 or magnitudeHigh == 542101086242752 as UInt64 and magnitudeLow >= 4003012203950112768 as UInt64
-  end
-
-  private function storeDecimalParts(buffer: UInt64, parts: DecimalParts) effects [hw]
-  do
-    writeDecimalWord(buffer, parts.lowWord)
-    writeDecimalWord(wrappingAdd(buffer, 8 as UInt64), parts.highWord)
-    writeDecimalByte(wrappingAdd(buffer, 16 as UInt64), scaleWordToByte(parts.scaleValue))
-  end
-
-  private function signExtendWord(value: UInt64) returns UInt64
-  do
     if value >= 9223372036854775808 as UInt64
-      return 18446744073709551615 as UInt64
+      return storePackedPair(outAddress, PackedWords(wrappingSub(0 as UInt64, value), 9223372036854775808 as UInt64))
+    end
+    return storePackedPair(outAddress, PackedWords(value, 0 as UInt64))
+  end
+
+  export "spur_runtime_dec_from_u64" function runtimeDecimalFromU64(bits: UInt64, outAddress: UInt64) returns UInt64 effects [hw]
+  do
+    return storePackedPair(outAddress, PackedWords(bits, 0 as UInt64))
+  end
+
+  export "spur_runtime_dec_from_scaled" function runtimeDecimalFromScaled(mantissa: UInt64, scaleValue: UInt64, outAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if scaleValue > 28 as UInt64
+      return 0 as UInt64
+    end
+    let scaleBits = scaleValue << 56 as UInt32
+    if mantissa == 0 as UInt64
+      return storePackedPair(outAddress, PackedWords(0 as UInt64, scaleBits))
+    end
+    if mantissa >= 9223372036854775808 as UInt64
+      return storePackedPair(outAddress, PackedWords(wrappingSub(0 as UInt64, mantissa), scaleBits | 9223372036854775808 as UInt64))
+    end
+    return storePackedPair(outAddress, PackedWords(mantissa, scaleBits))
+  end
+
+  export "spur_runtime_dec_from_str" function runtimeDecimalFromString(text: UInt64, textLength: UInt64, outAddress: UInt64) returns UInt64 effects [ffi]
+  do
+    return spur_values_dec_parse_str(text, textLength, outAddress)
+  end
+
+  -- Shortest decimal inside the binary64 rounding interval using pure 128-bit integer registers.
+  export "spur_runtime_dec_from_f64" function runtimeDecimalFromFloat64(value: Float64, outAddress: UInt64) returns UInt64 effects [hw]
+  do
+    if outAddress == 0 as UInt64
+      return 0 as UInt64
+    end
+    let zeroCheck = value - value
+    if zeroCheck != 0.0
+      return 0 as UInt64
+    end
+    let negative = value < 0.0
+    var magnitude = if negative
+      0.0 - value
+    else
+      value
+    end
+    if magnitude == 0.0
+      return storePackedPair(outAddress, PackedWords(0 as UInt64, 0 as UInt64))
+    end
+    if not (magnitude >= 1.0e-28 and magnitude < 1.0e34)
+      return 0 as UInt64
+    end
+    var shift: Int64 = 2 as Int64
+    while magnitude < 4503599627370496.0
+      magnitude = magnitude * 2.0
+      shift = wrappingAdd(shift, 1 as Int64)
+    end
+    while magnitude >= 9007199254740992.0
+      magnitude = magnitude * 0.5
+      shift = wrappingSub(shift, 1 as Int64)
+    end
+    let significand = magnitude as UInt64 as UInt128
+    var interval = FloatInterval(significand * 4 as UInt128, 2 as UInt128, 2 as UInt128, significand % 2 as UInt128 == 0 as UInt128)
+    if significand == 4503599627370496 as UInt128
+      interval.below = 1 as UInt128
+    end
+    let one: UInt128 = 1 as UInt128
+    if shift <= 0 as Int64
+      let factor = one << wrappingSub(0 as Int64, shift) as UInt32
+      interval.center = interval.center * factor
+      interval.below = interval.below * factor
+      interval.above = interval.above * factor
+      var divisor: UInt128 = 10000000000000000000000000000000000 as UInt128
+      while divisor > 0 as UInt128
+        match nearestDecimalStep(interval, divisor)
+          case Some(quotient)
+            let exact = quotient * divisor
+            return storeNormalizedMagnitude(outAddress, PackedStore(exact, 0 as UInt64, negative))
+          case None
+            divisor = divisor / 10 as UInt128
+        end
+      end
+    end
+    var scaleValue: UInt64 = 0 as UInt64
+    while scaleValue <= 28 as UInt64
+      if shift >= 0 as Int64 and shift < 128 as Int64
+        match nearestDecimalStep(interval, one << shift as UInt32)
+          case Some(quotient)
+            return storeNormalizedMagnitude(outAddress, PackedStore(quotient, scaleValue, negative))
+          case None
+        end
+      end
+      interval.center = interval.center * 5 as UInt128
+      interval.below = interval.below * 5 as UInt128
+      interval.above = interval.above * 5 as UInt128
+      shift = wrappingSub(shift, 1 as Int64)
+      scaleValue = wrappingAdd(scaleValue, 1 as UInt64)
     end
     return 0 as UInt64
   end
 
-  export "spur_runtime_dec_from_int" function runtimeDecimalFromInt(value: UInt64) returns UInt64 effects [ffi, hw]
+  -- Single-rounded IEEE-754 binary64 conversion using pure 128-bit integer registers.
+  export "spur_runtime_dec_to_f64" function runtimeDecimalToFloat64(lowWord: UInt64, highWord: UInt64) returns Float64
   do
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
+    let magHigh = highWord & 562949953421311 as UInt64
+    if lowWord | magHigh == 0 as UInt64
+      return 0.0
     end
-    storeDecimalParts(buffer, DecimalParts(lowWord: value, highWord: signExtendWord(value), scaleValue: 0 as UInt64))
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
-  end
-
-  export "spur_runtime_dec_from_u64" function runtimeDecimalFromU64(bits: UInt64) returns UInt64 effects [ffi, hw]
-  do
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    storeDecimalParts(buffer, DecimalParts(lowWord: bits, highWord: 0 as UInt64, scaleValue: 0 as UInt64))
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
-  end
-
-  export "spur_runtime_dec_from_scaled" function runtimeDecimalFromScaled(mantissa: UInt64, scaleValue: UInt64) returns UInt64 effects [ffi, hw]
-  do
-    if scaleValue > 28 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    storeDecimalParts(buffer, DecimalParts(lowWord: mantissa, highWord: signExtendWord(mantissa), scaleValue: scaleValue))
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
-  end
-
-  export "spur_runtime_dec_from_str" function runtimeDecimalFromString(text: UInt64, textLength: UInt64) returns UInt64 effects [ffi]
-  do
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let status = spur_values_dec_parse_str(text, textLength, buffer)
-    if status == 0 as UInt64
-      spur_slab_free(buffer)
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
-  end
-
-  export "spur_runtime_dec_from_f64" function runtimeDecimalFromFloat64(value: Float64) returns UInt64 effects [ffi]
-  do
-    let zeroCheck = value - value
-    if zeroCheck != 0.0
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let buffer = calloc(1 as UInt64, 96 as UInt64)
-    if buffer == 0 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let decimalBuffer = wrappingAdd(buffer, 64 as UInt64)
-    var precision: Int32 = 1 as Int32
-    while precision <= 17 as Int32
-      let formatted = gcvt(value, precision, buffer)
-      if formatted != 0 as UInt64
-        let parsed = strtod(buffer, 0 as UInt64)
-        if parsed == value
-          let textLength = strlen(buffer)
-          let status = spur_values_dec_parse_str(buffer, textLength, decimalBuffer)
-          if status == 0 as UInt64
-            spur_slab_free(buffer)
-            var negative: Int64 = -1 as Int64
-            return scaleByteToWord(negative as UInt8)
-          end
-          let handle = copy_buffer(5 as Int32, decimalBuffer, 32 as UInt64)
-          spur_slab_free(buffer)
-          return handle
+    let negative = highWord >= 9223372036854775808 as UInt64
+    let scaleValue = highWord >> 56 as UInt32 & 127 as UInt64
+    let magnitude = magHigh as UInt128 << 64 as UInt32 | lowWord as UInt128
+    let power = powerOfTenWide(scaleValue)
+    var quotient = magnitude / power
+    var remainder = magnitude % power
+    var shift: Int64 = 0 as Int64
+    if quotient >= 9007199254740992 as UInt128
+      var lastBit: UInt64 = 0 as UInt64
+      var sticky = remainder != 0 as UInt128
+      while quotient >= 9007199254740992 as UInt128
+        sticky = sticky or lastBit != 0 as UInt64
+        lastBit = (quotient & 1 as UInt128) as UInt64
+        quotient = quotient >> 1 as UInt32
+        shift = wrappingAdd(shift, 1 as Int64)
+      end
+      if lastBit != 0 as UInt64 and (sticky or quotient & 1 as UInt128 != 0 as UInt128)
+        quotient = quotient + 1 as UInt128
+        if quotient == 9007199254740992 as UInt128
+          quotient = quotient >> 1 as UInt32
+          shift = wrappingAdd(shift, 1 as Int64)
         end
       end
-      precision = wrappingAdd(precision, 1 as Int32)
-    end
-    spur_slab_free(buffer)
-    var negative: Int64 = -1 as Int64
-    return scaleByteToWord(negative as UInt8)
-  end
-
-  export "spur_runtime_dec_to_f64" function runtimeDecimalToFloat64(handle: UInt64) returns Float64 effects [ffi, hw]
-  do
-    let pointer = resolveDecimalData(handle)
-    if pointer == 0 as UInt64
-      let ignored = retain_alias(0 as UInt64, 0 as Int32)
-      if ignored == 0 as UInt64
-        return 0.0
+    else
+      while quotient < 4503599627370496 as UInt128
+        quotient = quotient << 1 as UInt32
+        remainder = remainder << 1 as UInt32
+        if remainder >= power
+          remainder = remainder - power
+          quotient = quotient | 1 as UInt128
+        end
+        shift = wrappingSub(shift, 1 as Int64)
       end
-      return 0.0
+      let doubled = remainder << 1 as UInt32
+      if doubled > power or doubled == power and quotient & 1 as UInt128 != 0 as UInt128
+        quotient = quotient + 1 as UInt128
+        if quotient == 9007199254740992 as UInt128
+          quotient = quotient >> 1 as UInt32
+          shift = wrappingAdd(shift, 1 as Int64)
+        end
+      end
     end
-    let buffer = calloc(1 as UInt64, 64 as UInt64)
-    if buffer == 0 as UInt64
-      return 0.0
+    let result = scalePowerOfTwo(quotient as UInt64 as Float64, shift)
+    if negative
+      return 0.0 - result
     end
-    let startOffset = spur_values_dec_format_sci(pointer, buffer)
-    let result = strtod(wrappingAdd(buffer, startOffset), 0 as UInt64)
-    spur_slab_free(buffer)
     return result
   end
 
-  export "spur_runtime_dec_to_int" function runtimeDecimalToInt(handle: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_to_int" function runtimeDecimalToInt(lowWord: UInt64, highWord: UInt64, outAddress: UInt64) returns UInt64 effects [ffi]
   do
-    let pointer = resolveDecimalData(handle)
-    if pointer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let outBuffer = calloc(1 as UInt64, 8 as UInt64)
-    if outBuffer == 0 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let status = spur_glue_dec_truncate(pointer, 0 as UInt64, outBuffer)
-    let value = readDecimalWord(outBuffer)
-    spur_slab_free(outBuffer)
-    if status == 0 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    return value
+    return spur_glue_dec_truncate_packed(lowWord, highWord, 0 as UInt64, outAddress)
   end
 
-  export "spur_runtime_dec_to_u64" function runtimeDecimalToU64(handle: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_to_u64" function runtimeDecimalToU64(lowWord: UInt64, highWord: UInt64, outAddress: UInt64) returns UInt64 effects [ffi]
   do
-    let pointer = resolveDecimalData(handle)
-    if pointer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let outBuffer = calloc(1 as UInt64, 8 as UInt64)
-    if outBuffer == 0 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    let status = spur_glue_dec_truncate(pointer, 1 as UInt64, outBuffer)
-    let value = readDecimalWord(outBuffer)
-    spur_slab_free(outBuffer)
-    if status == 0 as UInt64
-      var negative: Int64 = -1 as Int64
-      return scaleByteToWord(negative as UInt8)
-    end
-    return value
+    return spur_glue_dec_truncate_packed(lowWord, highWord, 1 as UInt64, outAddress)
   end
 
-  export "spur_runtime_dec_neg" function runtimeDecimalNegate(handle: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_neg" function runtimeDecimalNegate(lowWord: UInt64, highWord: UInt64, outAddress: UInt64) returns UInt64 effects [hw]
   do
-    let pointer = resolveDecimalData(handle)
-    if pointer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
+    let magHigh = highWord & 562949953421311 as UInt64
+    if lowWord | magHigh == 0 as UInt64
+      return storePackedPair(outAddress, PackedWords(0 as UInt64, highWord & 9223372036854775807 as UInt64))
     end
-    let lowWord = readDecimalWord(pointer)
-    let highWord = readDecimalWord(wrappingAdd(pointer, 8 as UInt64))
-    let scaleValue = scaleByteToWord(readDecimalByte(wrappingAdd(pointer, 16 as UInt64)))
-    let negatedLow = wrappingSub(0 as UInt64, lowWord)
-    let negatedHigh = wrappingSub(wrappingSub(0 as UInt64, highWord), flagBit(lowWord != 0 as UInt64))
-    let parts = DecimalParts(lowWord: negatedLow, highWord: negatedHigh, scaleValue: scaleValue)
-    if exceedsDecimalLimit(parts)
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    storeDecimalParts(buffer, parts)
-    let resultHandle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return resultHandle
+    return storePackedPair(outAddress, PackedWords(lowWord, highWord ^ 9223372036854775808 as UInt64))
   end
 
-  export "spur_runtime_dec_add" function runtimeDecimalAdd(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_add" function runtimeDecimalAdd(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    outAddress: UInt64
+  ) returns UInt64
+    effects [ffi]
   do
-    let first = resolveDecimalData(left)
-    let second = resolveDecimalData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let status = spur_values_dec_combine(first, second, 0 as UInt64, buffer)
-    if status == 0 as UInt64
-      spur_slab_free(buffer)
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
+    return spur_values_dec_combine_packed(leftLow, leftHigh, rightLow, rightHigh, 0 as UInt64, outAddress)
   end
 
-  export "spur_runtime_dec_sub" function runtimeDecimalSubtract(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_sub" function runtimeDecimalSubtract(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    outAddress: UInt64
+  ) returns UInt64
+    effects [ffi]
   do
-    let first = resolveDecimalData(left)
-    let second = resolveDecimalData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let status = spur_values_dec_combine(first, second, 1 as UInt64, buffer)
-    if status == 0 as UInt64
-      spur_slab_free(buffer)
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
+    return spur_values_dec_combine_packed(leftLow, leftHigh, rightLow, rightHigh, 1 as UInt64, outAddress)
   end
 
-  export "spur_runtime_dec_mul" function runtimeDecimalMultiply(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_mul" function runtimeDecimalMultiply(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    outAddress: UInt64
+  ) returns UInt64
+    effects [ffi]
   do
-    let first = resolveDecimalData(left)
-    let second = resolveDecimalData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let buffer = calloc(1 as UInt64, 32 as UInt64)
-    if buffer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let status = spur_values_dec_mul(first, second, buffer)
-    if status == 0 as UInt64
-      spur_slab_free(buffer)
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let handle = copy_buffer(5 as Int32, buffer, 32 as UInt64)
-    spur_slab_free(buffer)
-    return handle
+    return spur_values_dec_mul_packed(leftLow, leftHigh, rightLow, rightHigh, outAddress)
   end
 end

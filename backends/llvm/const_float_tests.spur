@@ -1,0 +1,54 @@
+namespace backends::llvm::const_float_tests
+  use types::mir
+
+  use util::text
+
+  use backends::caps
+
+  use backends::llvm::conversion
+
+  use backends::llvm::ir_emit
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  private function emitFlatSource(source: String, entryNames: String) returns String effects [alloc]
+  do
+    var checked = frontend::flat_check::driver::checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = PipelineRequest(words(entryNames), capabilitiesFor(TargetLlvm), noProvedFacts())
+    return match lowerFlatMir(edit checked, take request)
+      case MirReady(module)
+        let emitted = emitMirForTriple(module, "", "aarch64-apple-darwin")
+        assertEq(listLength(emitted.errors), 0)
+        emitted.llvmText
+      case MirFailed(_, _)
+        assert(false)
+        ""
+    end
+  end
+
+  test "backends.llvm.const_float preserves IEEE-754 negative zero in llvmDouble and llvmFloat" effects [alloc]
+  do
+    assertEq(llvmDouble(0.0), "0.0")
+    assertEq(llvmDouble(-0.0), "0x8000000000000000")
+    assertEq(llvmFloat(0.0), "0.0")
+    assertEq(llvmFloat(-0.0), "0x8000000000000000")
+  end
+
+  test "backends.llvm.const_float emits signed negative zero and single-rounded Float32 constants" effects [alloc]
+  do
+    let source = "const NEG_F64: Float64 = -0.0\nconst MUL_NEG_F64: Float64 = 0.0 * -1.0\nconst NEG_F32: Float32 = -0.0\nconst BIG_F32: Float32 = 9007199791611905 as Float32\nconst LIT_F32: Float32 = 1.000000059604644775390626\nfunction readNegF64() returns Float64\ndo\n  return NEG_F64\nend\nfunction readMulNegF64() returns Float64\ndo\n  return MUL_NEG_F64\nend\nfunction readNegF32() returns Float32\ndo\n  return NEG_F32\nend\nfunction readBigF32() returns Float32\ndo\n  return BIG_F32\nend\nfunction readLitF32() returns Float32\ndo\n  return LIT_F32\nend\n"
+    let llvmText = emitFlatSource(source, "readNegF64 readMulNegF64 readNegF32 readBigF32 readLitF32")
+    assert(containsText(llvmText, "store double 0x8000000000000000, ptr "))
+    assert(not containsText(llvmText, "store double 0.0, ptr "))
+    assert(containsText(llvmText, "fptrunc double 0x8000000000000000 to float"))
+    -- 9007199791611905 rounded directly to Float32 = 0x5a000001 = double 0x4340000020000000
+    assert(containsText(llvmText, "fptrunc double 0x4340000020000000 to float"))
+    -- 1.000000059604644775390626 rounded directly to Float32 = 0x3f800001 = double 0x3ff0000020000000
+    assert(containsText(llvmText, "fptrunc double 0x3ff0000020000000 to float"))
+  end
+end

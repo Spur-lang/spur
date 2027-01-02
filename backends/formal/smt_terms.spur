@@ -253,4 +253,62 @@ namespace backends::formal::smt
     listPush(edit state.errors, "calls `" + callee + "`, which has no definition here")
     return false
   end
+
+  record SmtQuantifier
+    isUniversal: Bool
+    boundVariable: FirBinding
+    lower: Own<FirExpression>
+    upper: Own<FirExpression>
+    body: Own<FirExpression>
+  end
+
+  private function smtQuantifierGuard(edit state: SmtState, quantifier: SmtQuantifier) returns String effects [alloc]
+  do
+    let low = smtValue(edit state, unbox(quantifier.lower))
+    let high = smtValue(edit state, unbox(quantifier.upper))
+    let variable = smtVariable(quantifier.boundVariable)
+    return match quantifier.boundVariable.valueType
+      case FirTypeInteger(width)
+        let signed = isSignedWidth(width)
+        let leOperator = smtCompareOperator(FirCompareLessEqual, signed)
+        let ltOperator = smtCompareOperator(FirCompareLess, signed)
+        "(and (" + leOperator + " " + low + " " + variable + ") (" + ltOperator + " " + variable + " " + high + "))"
+      else
+        smtRejected(edit state, "quantifier over non-integer")
+    end
+  end
+
+  function smtQuantifierValue(edit state: SmtState, quantifier: SmtQuantifier) returns String effects [alloc]
+  do
+    let sort = smtSort(edit state, quantifier.boundVariable.valueType)
+    let variable = smtVariable(quantifier.boundVariable)
+    let inRange = smtQuantifierGuard(edit state, quantifier)
+    let outer = state.bindings
+    state.bindings = scopeWith(state.bindings, FirCons(own(quantifier.boundVariable), own(FirNil)))
+    let inner = smtValue(edit state, unbox(quantifier.body))
+    state.bindings = outer
+    if quantifier.isUniversal
+      return "(forall ((" + variable + " " + sort + ")) (=> " + inRange + " " + inner + "))"
+    end
+    return "(exists ((" + variable + " " + sort + ")) (and " + inRange + " " + inner + "))"
+  end
+
+  function smtQuantifierValid(edit state: SmtState, quantifier: SmtQuantifier) returns String effects [alloc]
+  do
+    let lowerValid = smtValid(edit state, unbox(quantifier.lower))
+    let upperValid = smtValid(edit state, unbox(quantifier.upper))
+    let boundsValid = smtAnd(lowerValid, upperValid)
+    let sort = smtSort(edit state, quantifier.boundVariable.valueType)
+    let variable = smtVariable(quantifier.boundVariable)
+    let inRange = smtQuantifierGuard(edit state, quantifier)
+    let outer = state.bindings
+    state.bindings = scopeWith(state.bindings, FirCons(own(quantifier.boundVariable), own(FirNil)))
+    let innerValid = smtValid(edit state, unbox(quantifier.body))
+    state.bindings = outer
+    if innerValid == "true"
+      return boundsValid
+    end
+    let bodyValid = "(forall ((" + variable + " " + sort + ")) (=> " + inRange + " " + innerValid + "))"
+    return smtAnd(boundsValid, bodyValid)
+  end
 end

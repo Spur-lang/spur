@@ -271,16 +271,11 @@ end
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Honest Today vs. Queued Status:** Every working snippet in this chapter compiles and proves cleanly with today's compiler.
-> - **Recently landed:**
->   - **`self` in `record` `invariant`s:** Both `self.balance >= 0` and bare `balance >= 0` work uniformly.
->   - **`ghost function` calling rules:** Non-recursive `ghost function`s no longer falsely require `decreases`, and `ghost function`s can call both other `ghost function`s and pure (`effects none`) user functions.
->   - **Record `invariant`s inside `requires` & `old(...)` on `Fn` contracts:** Record parameter invariants are assumed during `requires` overflow checks, and `old(...)` captures pre-call state cleanly on contracted `Fn` calls.
->   - **`spur prove --allow-skipped` & explicit `proof lean` warning:** Pass `--allow-skipped` when proving files that mix FIR kernels with non-FIR shell functions (or use `--entry <fn>` to target one FIR `function`), and `proof lean <TheoremName>` now emits an explicit skipped warning instead of passing silently.
-> - **Still queued (Batch C):**
->   - **`forall` / `exists` quantifiers:** `forall i in lo..hi => pred` and `exists i in lo..hi => pred` are **parsed and typechecked today**, while IR lowering (`ir/flat_expressions.spur`) and formal backend emission are queued in **Batch C**. Do not use them in code you expect to run or prove until Batch C lands.
->   - **`for` loop invariants & function-level `decreases`:** `while` `invariant` + `decreases` lower to `ProofMir` and verify end-to-end today. `for` loop `invariant` clauses (`ir/flat_loops.spur`) and function-level `decreases` clauses (`ir/flat_contracts.spur`) are **parsed and typechecked today**, while `ProofMir`/`FIR` lowering is queued in **Batch C**.
->   - **External `proof lean <TheoremName>` file loading:** `proof auto` and `proof tested` work end-to-end today, and `spur prove --lean` generates and kernel-checks Lean 4 proofs automatically. Real external `.lean` lookup + `#print axioms` verification for `proof lean <TheoremName>` is queued in **Batch C** (emitting an explicit warning and skipping today).
+> **Shipped Verification Capabilities:** Every working snippet in this chapter compiles and proves cleanly with today's compiler:
+> - **`forall` / `exists` quantifiers:** Bounded `forall i in lo..hi => pred` and `exists i in lo..hi => pred` quantifiers lower end-to-end through `ProofMir` (`ir/flat_quantifiers.spur`) and `FIR` (`ir/fir_expression_lower.spur`, `ir/fir_expression_extra.spur`) into Tier 0 (`prove/walk_quantifiers.spur`), SMT-LIB (`backends/formal/smt_terms.spur`), Lean 4 (`backends/formal/lean_expression.spur`, `lean_terms.spur`), and Quint (`backends/formal/quint_expression.spur`, `quint_terms.spur`). Quantifiers remain proof-only (erased/rejected in runtime `ExecutableMir`).
+> - **`for` loop invariants & function-level `decreases`:** Both `while` and `for` loop `invariant` clauses and function-level `decreases` measures lower into `ProofMir`/`FIR` and verify end-to-end.
+> - **External `proof lean <TheoremName>` verification:** `spur prove` resolves external `.lean` theorems, checks type agreement against the Spur `law`, and enforces zero `sorry` with standard axioms only (`{propext, Classical.choice, Quot.sound}`).
+> - **`self` in `record` `invariant`s & `ghost function` rules:** Both `self.balance >= 0` and bare `balance >= 0` work uniformly; non-recursive `ghost function`s do not require `decreases` and may call both other `ghost function`s and pure (`effects none`) user functions; record parameter invariants are assumed during `requires` overflow checks; `old(...)` captures pre-call state on contracted `Fn` calls; and `--allow-skipped` / `--entry <fn>` support mixed FIR/shell files cleanly.
 
 ### What `--elide-proved` Deletes Today (Honestly)
 
@@ -318,8 +313,8 @@ Spur's check elision pipeline (`kernels/elide.spur`, `prove/elision.spur`, `prov
 | `while` loop spec | `invariant 0 <= i and i <= n` + `decreases n - i` | No (proof-only) | **Yes** (`tier0` / `lean`) | Unlocks body bounds/overflow elision |
 | `Fn` / `FnOnce` contract | `Fn(x: Int) returns Int requires x > 0 ensures result >= x` | Yes (call-site `requires`/`ensures`) | **Yes** (call sites + behavioral subtyping) | N/A |
 | `ghost` function / choice / field | `ghost function`, `ghost choice`, `ghost field: T` | **Erased** (0 bytes, 0 cycles) | Available in `ProofMir` | N/A (always erased) |
-| Universal `law` | `law id(n: Int) ... ensures ... proof auto end` | Tested via `proof tested` / fuzzing | **Yes** (`proof auto`; external `proof lean` queued) | Proved `law`s feed `CertLaw` (Rule 7) |
-| `for` `invariant` / fn `decreases` / `forall` / `exists` | `forall i in 0..n => ...` | No | Parsed & typechecked today; lowering queued (Batch C) | Queued (Batch C) |
+| Universal `law` | `law id(n: Int) ... ensures ... proof auto end` | Tested via `proof tested` / fuzzing | **Yes** (`proof auto` & external `proof lean <Name>`) | Proved `law`s feed `CertLaw` (Rule 7) |
+| `for` `invariant` / fn `decreases` / `forall` / `exists` | `forall i in 0..n => ...` | No (proof-only) | **Yes** (`ProofMir`/`FIR` → Tier 0, SMT-LIB, Lean 4, Quint) | Unlocks body & contract proof elision |
 
 ### Prover CLI Modes (`shell/cli_args.spur`, `prove/VERIFICATION_MODEL.md`)
 

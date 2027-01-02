@@ -92,6 +92,28 @@ namespace backends::formal::lean
     return leanFunction(owner + ".requires." + integerText(clause as Int))
   end
 
+  function leanQuantifierRun(edit state: LeanState, quantifier: LeanQuantifier) returns String effects [alloc]
+  do
+    let low = leanTerm(edit state, unbox(quantifier.lower))
+    let high = leanTerm(edit state, unbox(quantifier.upper))
+    let variableName = leanVariable(quantifier.boundVariable)
+    let variableType = leanType(edit state, quantifier.boundVariable.valueType)
+    let outer = state.bindings
+    let known = state.trail.facts
+    state.bindings = scopeWith(state.bindings, FirCons(own(quantifier.boundVariable), own(FirNil)))
+    let bodyComputation = leanRun(edit state, unbox(quantifier.body))
+    state.bindings = outer
+    state.trail.facts = known
+    let rangeHeader = "(" + variableName + " : " + variableType + "), val " + low + " ≤ val " + variableName
+    let allSafe = "SpurRuntime.decideProp (∀ " + rangeHeader + " → val " + variableName + " < val " + high + " → SpurRuntime.isOk (" + bodyComputation + ") = true)"
+    let valueProposition = if quantifier.isUniversal
+      "SpurRuntime.decideProp (∀ " + rangeHeader + " → val " + variableName + " < val " + high + " → SpurRuntime.result (" + bodyComputation + ") = true)"
+    else
+      "SpurRuntime.decideProp (∃ " + rangeHeader + " ∧ val " + variableName + " < val " + high + " ∧ SpurRuntime.result (" + bodyComputation + ") = true)"
+    end
+    return "(if " + allSafe + " then .ok (" + valueProposition + ") else .error .contract)"
+  end
+
   -- `expression` as a computation of type `Except SpurRuntime.Fault`.
   function leanRun(edit state: LeanState, expression: FirExpression) returns String effects [alloc]
   do
@@ -152,6 +174,16 @@ namespace backends::formal::lean
         return leanLoop(edit state, expression)
       case FirExpressionForRange(_, _, _, _, _, _, _, _)
         return leanLoop(edit state, expression)
+      case FirExpressionForall(boundVariable, lower, upper, body)
+        if isTotal(expression)
+          return ".ok " + leanQuantifierTerm(edit state, LeanQuantifier(true, boundVariable, lower, upper, body))
+        end
+        return leanQuantifierRun(edit state, LeanQuantifier(true, boundVariable, lower, upper, body))
+      case FirExpressionExists(boundVariable, lower, upper, body)
+        if isTotal(expression)
+          return ".ok " + leanQuantifierTerm(edit state, LeanQuantifier(false, boundVariable, lower, upper, body))
+        end
+        return leanQuantifierRun(edit state, LeanQuantifier(false, boundVariable, lower, upper, body))
       case FirExpressionPrimitive(primitive, _)
         if isLoopExit(primitive)
           let way = if primitive == FirPrimitiveLoopNext

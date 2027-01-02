@@ -27,6 +27,8 @@ namespace ir::flat_types
 
   use ir::flat_emit
 
+  use ir::flat_mono
+
   use ir::flat_state
 
   use ir::mir_util
@@ -86,6 +88,9 @@ namespace ir::flat_types
   -- How a type is spelled inside a name. Types that are equal have one key.
   function typeKey(edit state: FlatState, id: Int) returns String effects [alloc]
   do
+    if hasMonomorphizationLimitError(state)
+      return "__spur_mono_limit"
+    end
     ensurePlainAliasesCanonical(edit state.index)
     let canonical = canonicalOf(state.index.types, id)
     growTexts(edit state.layouts.keys, canonical)
@@ -198,8 +203,32 @@ namespace ir::flat_types
     return MirTypeContainer(name, MirCons(own(element), own(MirNil)))
   end
 
+  private function fallbackMirType(state: FlatState, id: Int) returns MirType effects [alloc]
+  do
+    if id < scalarTypeCount()
+      return scalarMirType(id)
+    end
+    let kind = rowKind(typeAt(state.index.types, id))
+    if kind == kindOptionType() or kind == kindResultType()
+      return MirTypeChoice("__spur_mono_limit")
+    end
+    if kind == kindNamedType()
+      let declared = declaredOf(state.index.types, id).kind
+      if declared == declaredRecord()
+        return MirTypeRecord("__spur_mono_limit")
+      end
+      if declared == declaredChoice()
+        return MirTypeChoice("__spur_mono_limit")
+      end
+    end
+    return MirTypeHandle
+  end
+
   function mirType(edit state: FlatState, id: Int) returns MirType effects [alloc]
   do
+    if hasMonomorphizationLimitError(state)
+      return fallbackMirType(state, id)
+    end
     ensurePlainAliasesCanonical(edit state.index)
     if id < scalarTypeCount()
       return scalarMirType(id)
@@ -213,6 +242,10 @@ namespace ir::flat_types
       return MirTypeChoice(layoutName(edit state, id))
     end
     if kind == kindFunctionType()
+      if ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, id)
+        recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(0, id))
+        return MirTypeHandle
+      end
       return MirTypeOwn(own(MirTypeChoice(environmentOf(edit state, id))))
     end
     if kind == kindParameterType()
@@ -301,6 +334,11 @@ namespace ir::flat_types
     let known = listGet(state.layouts.names, canonical)
     if stringLength(known) > 0
       return known
+    end
+    if hasMonomorphizationLimitError(state) or listLength(state.layouts.waiting) >= 16384 or ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, canonical)
+      recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(0, canonical))
+      listSet(edit state.layouts.names, canonical, "__spur_mono_limit")
+      return "__spur_mono_limit"
     end
     let row = typeAt(state.index.types, canonical)
     let kind = rowKind(row)

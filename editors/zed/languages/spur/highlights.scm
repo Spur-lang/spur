@@ -22,7 +22,7 @@
 
 ; Modifiers and Phase 2 GPU stages
 [
-  "public" "private" "must" "compact" "c_layout" "gpu_layout" "align"
+  "public" "private" "must" "c_layout" "gpu_layout" "align"
   "extern" "export" "thread_local" "unsafe" "ghost" "read" "edit" "take" "mut"
   "gpu" "compute" "vertex" "fragment" "workgroup"
 ] @keyword.modifier

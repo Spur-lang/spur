@@ -83,7 +83,7 @@ Notice the LIFO `defer` order above: registering `defer memoryFree(take owned)` 
 
 - **`extern` (calling C from Spur):** Declare a non-generic C-ABI signature with `effects [ffi]`. Add an optional `"link_sym"` string when the C symbol name differs from the Spur identifier (`parse_modifiers.spur`). Place `unsafe` immediately before `function` (`extern ["link_sym"] unsafe function ...`, matching `export "c_sym" unsafe function ...`; the old `unsafe extern` placement is rejected) so every call site must live inside `unsafe do ... end` or an `unsafe function`.
 - **`export "c_sym"` (calling Spur from C):** Publishes an unmangled ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`, cannot be `main` or start with `spur_fn_`). Parameters and return types must be C-ABI scalars (plus `Unit` return and `flags` bitmasks) today; `edit` scalar parameters lower to C pointers (`int32_t *`).
-- **`c_layout` & `align(N)`:** `c_layout record` locks field order and alignment to the target C struct ABI (and is required for records crossing `extern`); `align(N)` raises struct alignment to a power-of-two `N` in `1..4096` (must be `>=` natural alignment, and C11 emits `_Alignas(N)`). `compact` (alignment-descending reordering) and `c_layout` are mutually exclusive (`wellformed_layout.spur`).
+- **`c_layout` & `align(N)`:** Normal Spur `record`s pack fields by descending alignment by default; `c_layout record` locks exact source field order and alignment to the target C struct ABI (and is required for records crossing `extern`); `align(N)` raises struct alignment to a power-of-two `N` in `1..4096` (must be `>=` natural alignment, and C11 emits `_Alignas(N)`). `c_layout` and `gpu_layout` are mutually exclusive (`gpu_layout.spur`).
 
 ```spur
   -- Exact C-ABI record layout with explicit 16-byte alignment.
@@ -272,7 +272,7 @@ Verified directly against `frontend/flat_check/extern_functions.spur:200-273` an
 | `Array<PlainT, N>` | Yes | Yes | No | No | Recursive plain-type check up to depth 32 |
 | Payload-free `choice` (C enum) | Yes | Yes | No | No | Payload-carrying `choice` rejected |
 | `flags` bitmask (`UInt8..UInt64`) | Yes | Yes | Yes | Yes | Passes as underlying unsigned C integer |
-| `c_layout record` of C-ABI types | Yes *(`c_layout` required; `compact`/`must` rejected)* | Yes *(same)* | No *(scalar-only today; Batch C adds `c_layout record`)* | No *(Batch C)* | Non-generic only; zero `String`/`List`/`Secret<T>` fields |
+| `c_layout record` of C-ABI types | Yes *(`c_layout` required; `must` rejected)* | Yes *(same)* | No *(scalar-only today; Batch C adds `c_layout record`)* | No *(Batch C)* | Non-generic only; zero `String`/`List`/`Secret<T>` fields |
 | `Option<PlainT>` | No | Yes | No | No | C ABI out-flag / sentinel lowering |
 | `Result<PlainT, Int32 \| Int64 \| Int>` | No | Yes | No | No | C status is `int32_t`, so unsigned or `< 32`-bit error types are rejected (`checkStatusWidth`) |
 | `String`, `Bytes`, `List`, `Map`, `Set`, `Queue`, `Pool`, `Own`, `Decimal`, `Fn` | No *(except trusted `spur_runtime_*`/`spur_std_*`)* | No *(except trusted)* | No | No | Spur-managed handles never cross user C FFI |
@@ -292,7 +292,7 @@ Verified directly against `frontend/flat_check/extern_functions.spur:200-273` an
 > - **Now live:**
 >   - `unsafe` sits immediately before `function` everywhere (`extern ["sym"] unsafe function`, `export "sym" unsafe function`, `unsafe function`; old `unsafe extern` rejected), and `spur bindgen` emits `extern ["sym"] unsafe function`.
 >   - `Mmio<T>` is removed; `deviceFromAddress` / `deviceOutputFromAddress` require both `unsafe` and `effects [hw]`.
->   - `c_layout` is required on `extern` records (`compact`/`must` rejected; `c_layout` fields validated), and `flags` bitmasks cross `extern`/`export` cleanly.
+>   - `c_layout` is required on `extern` records (`must` rejected; `c_layout` fields validated), and `flags` bitmasks cross `extern`/`export` cleanly.
 >   - `unsafe do ... end` is banned inside contracts and `ghost`, `gpu ... unsafe` is rejected, `inlineAsm` string/clobber validation runs in the frontend, C11 emits `_Alignas(N)`, `pkg/unsafe_scan.spur` audits root and dependency packages uniformly, and block-form `package.spur` works on the native CLI.
 > - **Still queued:** Requiring `unsafe` on *all* user `extern` calls (waiting on external ecosystem package PRs) and expanding `export "c_sym"` to accept/return `c_layout record` via `backends/llvm/c_abi.spur` (Batch C).
 
@@ -308,7 +308,7 @@ Verified directly against `frontend/flat_check/extern_functions.spur:200-273` an
 | **Unsafe function** | `[private] unsafe function f(...)` | Callers must be inside `unsafe`; policy-checked | Cannot be passed as a bare `Fn` value; public `unsafe function` flagged as `PUBLIC UNSAFE FUNCTION` in `--audit` |
 | **Foreign C import** | `extern ["c_sym"] [unsafe] function f(...) effects [ffi]` | Requires `effects [ffi]` (and `unsafe` at call sites when `unsafe` is present; old `unsafe extern` is rejected) | Non-generic; C-ABI types (`c_layout` required for records); cannot use C keywords or `spur_runtime_`/`spur_std_` prefixes |
 | **C ABI export** | `export "c_sym" [unsafe] function f(...)` | Scalar C-ABI params/returns today (`edit` scalar → `T *`) | Non-generic; rejects `Secret<T>`, `main`, `spur_fn_*`, duplicate symbols |
-| **Layout modifiers** | `c_layout record`, `align(N) record`, `compact record` | `N` power-of-two in `1..4096` (`>=` natural align; C11 emits `_Alignas(N)`) | `c_layout`, `compact`, `gpu_layout` are mutually exclusive |
+| **Layout modifiers** | `c_layout record`, `align(N) record`, `gpu_layout record` | `N` power-of-two in `1..4096` (`>=` natural align; C11 emits `_Alignas(N)`) | Default records pack by descending alignment; `c_layout` and `gpu_layout` are mutually exclusive |
 | **Mutable globals** | `global var x: T = lit`, `thread_local var x: T = lit` | Requires `unsafe` **and** `effects [hw]` at every read/write | POD/scalar types only; constant literal initializer; forbidden in contracts & `ghost` |
 | **Unchecked assumption** | `unsafeAssume(cond)` | Requires `unsafe` (`effects none`) | Inventoried separately as `[unsafeAssume]` in `spur check --audit` |
 

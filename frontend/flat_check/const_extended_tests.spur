@@ -1,0 +1,201 @@
+namespace frontend::flat_check::const_extended_tests
+  use types::diag
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat_check::builtin_names
+
+  use frontend::flat_check::const_checks
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::const_float
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::program
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  private function checkConstProgram(source: String) returns FlatIndex effects [alloc]
+  do
+    var sources: List<String> = listNew()
+    listPush(edit sources, source)
+    var parser = newProgramParser()
+    let _ = parseFile(edit parser, source, 0)
+    assertEq(listLength(parser.diagnostics), 0)
+    return indexProgram(take parser, sources, false)
+  end
+
+  private function constValueByName(index: FlatIndex, targetName: String) returns ConstantValue effects [alloc]
+  do
+    let file = listGet(index.files, 0)
+    for declaration in file.firstDeclaration..file.endDeclaration
+      let row = listGet(index.declarations, declaration)
+      if declarationKind(row) == declaredGlobal() and nodeTag(nodeAt(index.tree, row.node)) == tagConst()
+        if frontend::flat_check::type_text::pathName(index.types, row.path, "::") == targetName
+          let initializer = partOf(index.tree, rightOf(nodeAt(index.tree, row.node)), 1)
+          return evaluateForType(index, ConstantUse(initializer, refinedBase(index, row.valueType)))
+        end
+      end
+    end
+    return unknownConstant()
+  end
+
+  private function hasDiagnosticFragment(source: String, fragment: String) returns Bool effects [alloc]
+  do
+    let reports = checkFlatSource(source).diagnostics
+    for position in 0..listLength(reports)
+      if containsText(listGet(reports, position).message, fragment)
+        return true
+      end
+    end
+    return false
+  end
+
+  test "frontend.flat_check.const_extended folds Float32 and Float64 arithmetic, comparisons, and casts" effects [alloc]
+  do
+    let source = "const PI: Float64 = 3.141592653589793\nconst TAU: Float64 = PI * 2.0\nconst NEG_HALF: Float64 = -(1.0 / 2.0)\nconst SINGLE: Float32 = 1.5 + 2.25\nconst DOUBLE_FROM_INT: Float64 = 7 as Float64 / 2.0\nconst INT_FROM_FLOAT: Int = (3.75 * 2.0) as Int\nconst SINGLE_FROM_DOUBLE: Float32 = (DOUBLE_FROM_INT - 0.5) as Float32\nconst ORDERED: Bool = PI < TAU and TAU > 6.0 and NEG_HALF == -0.5 and SINGLE >= 3.75\nconst INFERRED_FLOAT = 2.5 * 4.0\n"
+    let index = checkConstProgram(source)
+    assertEq(listLength(programReports(index)), 0)
+    assertEq(constValueByName(index, "TAU").kind, constantFloat())
+    assert(floatConstantValue(constValueByName(index, "TAU")) > 6.28318 and floatConstantValue(constValueByName(index, "TAU")) < 6.28319)
+    assertEq(floatConstantValue(constValueByName(index, "NEG_HALF")), -0.5)
+    assertEq(constValueByName(index, "SINGLE").kind, constantFloat32())
+    assertEq(floatConstantValue(constValueByName(index, "SINGLE")), 3.75)
+    assertEq(floatConstantValue(constValueByName(index, "DOUBLE_FROM_INT")), 3.5)
+    assertEq(constValueByName(index, "INT_FROM_FLOAT").number, 7)
+    assertEq(constValueByName(index, "SINGLE_FROM_DOUBLE").kind, constantFloat32())
+    assertEq(floatConstantValue(constValueByName(index, "SINGLE_FROM_DOUBLE")), 3.0)
+    assertEq(constValueByName(index, "ORDERED").number, 1)
+    assertEq(floatConstantValue(constValueByName(index, "INFERRED_FLOAT")), 10.0)
+
+    assert(hasDiagnosticFragment("const BAD: Float64 = 1.0 / 0.0\n", "division by zero"))
+    assert(hasDiagnosticFragment("const BAD: Float64 = 0.0 / 0.0\n", "division by zero"))
+    assert(hasDiagnosticFragment("const BAD: Float64 = 1.0 / -0.0\n", "division by zero"))
+    assert(hasDiagnosticFragment("const BAD: Float64 = 1.0e308 * 10.0\n", "non-finite"))
+    assert(hasDiagnosticFragment("const BAD: Float32 = 1.0e38 * 10.0\n", "non-finite"))
+    assert(hasDiagnosticFragment("const BAD: Float32 = 1.0e300 as Float32\n", "overflows `Float32`"))
+    assert(hasDiagnosticFragment("const WIDE: Float64 = 1.0e300\nconst BAD: Float32 = WIDE as Float32\n", "overflows finite range"))
+    assert(hasDiagnosticFragment("const BAD: Float64 = 5.0 % 2.0\n", "not supported on floating-point"))
+    assert(hasDiagnosticFragment("const BAD: Int8 = 200.0 as Int8\n", "out of range"))
+    assert(hasDiagnosticFragment("const WIDE: Float64 = 1.5\nconst NARROW: Float32 = WIDE\n", "expects `Float32`, got `Float64`"))
+  end
+
+  test "frontend.flat_check.const_extended folds exact Decimal arithmetic, comparisons, and constructors" effects [alloc]
+  do
+    let source = "const TAX_RATE: Decimal = 0.0825\nconst NEG_RATE: Decimal = -TAX_RATE\nconst PRICE: Decimal = 100\nconst TOTAL: Decimal = PRICE * (1 + TAX_RATE)\nconst DIFF: Decimal = TOTAL - PRICE\nconst EXACT_SUM: Bool = (0.1 as Decimal) + (0.2 as Decimal) == (0.3 as Decimal)\nconst RATE_CHECK: Bool = 0.05 < TAX_RATE and TAX_RATE == 0.0825 and NEG_RATE < 0\nconst FROM_INT = decimalFromInt(42)\nconst FROM_SCALED = decimalFromScaled(825, 4)\nconst NEG_SCALED: Decimal = decimalFromScaled(-1250, 2)\nconst WIDE_A: Decimal = 12345678901234567890.0\nconst WIDE_HALF: Decimal = WIDE_A * 0.5\nconst TRUNCATED: Int = TOTAL as Int\nconst ZERO_NEG: Decimal = -0.0\n"
+    let index = checkConstProgram(source)
+    assertEq(listLength(programReports(index)), 0)
+    assertEq(constValueByName(index, "TAX_RATE").text, "0.0825")
+    assertEq(constValueByName(index, "NEG_RATE").text, "-0.0825")
+    assertEq(constValueByName(index, "TOTAL").text, "108.25")
+    assertEq(constValueByName(index, "DIFF").text, "8.25")
+    assertEq(constValueByName(index, "EXACT_SUM").number, 1)
+    assertEq(constValueByName(index, "RATE_CHECK").number, 1)
+    assertEq(constValueByName(index, "FROM_INT").text, "42")
+    assertEq(constValueByName(index, "FROM_SCALED").text, "0.0825")
+    assertEq(constValueByName(index, "NEG_SCALED").text, "-12.50")
+    assertEq(constValueByName(index, "WIDE_HALF").text, "6172839450617283945")
+    assertEq(constValueByName(index, "TRUNCATED").number, 108)
+    assertEq(constValueByName(index, "ZERO_NEG").text, "0")
+
+    assert(hasDiagnosticFragment("const A: Decimal = 1.0\nconst B: Decimal = A / 2.0\n", "not supported on exact `Decimal`"))
+    assert(hasDiagnosticFragment("const A: Decimal = 1.0\nconst B: Decimal = A % 2.0\n", "not supported on exact `Decimal`"))
+    assert(hasDiagnosticFragment("const MAX_DEC: Decimal = 9999999999999999999999999999999999\nconst OVER: Decimal = MAX_DEC + 1\n", "overflows 34-digit precision"))
+    assert(hasDiagnosticFragment("const TINY: Decimal = 0.0000000000000000000000000001\nconst OVER: Decimal = TINY * 0.1\n", "overflows 34-digit precision"))
+    assert(hasDiagnosticFragment("const BAD = decimalFromScaled(1, 29)\n", "scale must be in 0..=28"))
+    assert(hasDiagnosticFragment("const BAD = decimalFromScaled(1, -1)\n", "scale must be in 0..=28"))
+    assert(hasDiagnosticFragment("const BIG: Decimal = 500.5\nconst SMALL: Int8 = BIG as Int8\n", "out of range"))
+  end
+
+  test "frontend.flat_check.const_extended folds unit constants across Int, Float, and Decimal bases" effects [alloc]
+  do
+    let source = "unit Meters: Int\nunit Pixels: Int32\nunit Distance: Float64\nunit Seconds: Float32\nunit Cents: Decimal\nconst STEP: Meters = 5 Meters\nconst DOUBLE_STEP: Meters = STEP + STEP\nconst SCALED: Meters = STEP * 3\nconst LEFT_SCALED: Meters = 4 * STEP\nconst HALF: Meters = 10 Meters / 2\nconst NEG_STEP: Meters = -STEP\nconst AUTO_STEP = 7 Meters\nconst STEP_COMPARE: Bool = STEP < DOUBLE_STEP and HALF == 5 Meters and SCALED > DOUBLE_STEP\nconst UNWRAPPED: Int = STEP as Int\nconst REWRAPPED: Meters = 9 as Meters\nconst WIDTH: Pixels = 6 Pixels * 3 / 2\nconst SPAN: Distance = 2.0 * 4.5 Distance / 3.0\nconst ELAPSED: Seconds = 4.0 * 3.5 Seconds / 2.0\nconst PRICE: Cents = 12.50 Cents\nconst COMBINED: Cents = PRICE * 3 + 2 * PRICE + PRICE * 0.2\n"
+    let index = checkConstProgram(source)
+    assertEq(listLength(programReports(index)), 0)
+    assertEq(constValueByName(index, "DOUBLE_STEP").number, 10)
+    assertEq(constValueByName(index, "SCALED").number, 15)
+    assertEq(constValueByName(index, "LEFT_SCALED").number, 20)
+    assertEq(constValueByName(index, "HALF").number, 5)
+    assertEq(constValueByName(index, "NEG_STEP").number, -5)
+    assertEq(constValueByName(index, "AUTO_STEP").number, 7)
+    assertEq(constValueByName(index, "STEP_COMPARE").number, 1)
+    assertEq(constValueByName(index, "UNWRAPPED").number, 5)
+    assertEq(constValueByName(index, "REWRAPPED").number, 9)
+    assertEq(constValueByName(index, "WIDTH").number, 9)
+    assertEq(floatConstantValue(constValueByName(index, "SPAN")), 3.0)
+    assertEq(constValueByName(index, "ELAPSED").kind, constantFloat32())
+    assertEq(floatConstantValue(constValueByName(index, "ELAPSED")), 7.0)
+    assertEq(constValueByName(index, "COMBINED").text, "65")
+
+    assert(hasDiagnosticFragment("unit Meters: Int\nunit Feet: Int\nconst BAD: Meters = 5 Meters + 2 Feet\n", "cannot mix distinct unit types"))
+    assert(hasDiagnosticFragment("unit Meters: Int\nconst BAD: Meters = 5 Meters * 2 Meters\n", "two unit values"))
+    assert(hasDiagnosticFragment("unit Meters: Int\nconst BAD: Meters = 10 / 2 Meters\n", "cannot divide scalar by unit"))
+    assert(hasDiagnosticFragment("unit Cents: Decimal\nconst BAD: Cents = 10.0 Cents / 2\n", "not supported on exact `Decimal`"))
+    assert(hasDiagnosticFragment("unit Pixels: Int32\nconst BAD: Pixels = 2147483647 Pixels * 2\n", "overflows `Int32`"))
+    assert(hasDiagnosticFragment("unit Meters: Int\nconst BAD: Meters = 5\n", "expects `Meters`, got integer constant"))
+    assert(hasDiagnosticFragment("unit Meters: Int\nconst BAD: Int = 5 Meters\n", "expects `Int`, got unit `Meters`"))
+  end
+
+  test "frontend.flat_check.const_extended folds if conditionals and skips untaken branches" effects [alloc]
+  do
+    let source = "unit Meters: Int\ntype Port = Int where self > 0 and self < 65536\nconst DEBUG: Bool = true\nconst MODE: Int = 1\nconst CAP: Int = if DEBUG\n  64\nelse\n  1024\nend\nconst SAFE_INT: Int = if DEBUG\n  42\nelse\n  1 / 0\nend\nconst SAFE_FLOAT: Float64 = if not DEBUG\n  1.0 / 0.0\nelse\n  2.5\nend\nconst SAFE_DEC: Decimal = if DEBUG\n  0.0825\nelse\n  1.0 / 0.0\nend\nconst TIER: Int = if MODE == 0\n  10\nelse if MODE == 1\n  20\nelse\n  30\nend\nconst NESTED_UNIT: Meters = if DEBUG\n  if MODE == 1\n    10 Meters\n  else\n    5 Meters\n  end\nelse\n  100 Meters\nend\nconst ACTIVE_PORT: Port = if DEBUG\n  8080\nelse\n  0\nend\nconst INFERRED_IF = if DEBUG\n  1.5\nelse\n  2.5\nend\n"
+    let index = checkConstProgram(source)
+    assertEq(listLength(programReports(index)), 0)
+    assertEq(constValueByName(index, "CAP").number, 64)
+    assertEq(constValueByName(index, "SAFE_INT").number, 42)
+    assertEq(floatConstantValue(constValueByName(index, "SAFE_FLOAT")), 2.5)
+    assertEq(constValueByName(index, "SAFE_DEC").text, "0.0825")
+    assertEq(constValueByName(index, "TIER").number, 20)
+    assertEq(constValueByName(index, "NESTED_UNIT").number, 10)
+    assertEq(constValueByName(index, "ACTIVE_PORT").number, 8080)
+    assertEq(floatConstantValue(constValueByName(index, "INFERRED_IF")), 1.5)
+
+    assert(hasDiagnosticFragment("const BAD: Int = if 1\n  2\nelse\n  3\nend\n", "condition must be `Bool`"))
+    assert(hasDiagnosticFragment("const BAD: Int = if true\n  2\nend\n", "requires an `else` branch"))
+    assert(hasDiagnosticFragment("const SELF: Int = if true\n  SELF\nelse\n  1\nend\n", "cyclic constant"))
+    assert(hasDiagnosticFragment("type Port = Int where self > 0\nconst BAD_PORT: Port = if true\n  0\nelse\n  80\nend\n", "violates refinement predicate"))
+  end
+
+  test "frontend.flat_check.const_extended preserves negative zero, Decimal scale, and single-rounded Float32" effects [alloc]
+  do
+    let source = "const NEG_ZERO_F64: Float64 = -0.0\nconst MUL_NEG_ZERO_F64: Float64 = 0.0 * -1.0\nconst NEG_ZERO_F32: Float32 = -0.0\nconst MUL_NEG_ZERO_F32: Float32 = 0.0 * -1.0\nconst SCALED_KEEP: Decimal = decimalFromScaled(120, 2)\nconst SCALED_NEG_KEEP: Decimal = -decimalFromScaled(120, 2)\nconst SCALED_ZERO_FIVE: Decimal = decimalFromScaled(0, 5)\nconst SCALED_ZERO_NEG: Decimal = -decimalFromScaled(0, 2)\nconst SCALED_SUM: Decimal = SCALED_KEEP + decimalFromScaled(0, 2)\nconst SCALED_DIFF_ZERO: Decimal = SCALED_KEEP - SCALED_KEEP\nconst CAST_FLOAT_DEC: Decimal = 0.1234567890123456789 as Decimal\nconst DIRECT_DEC: Decimal = 0.1234567890123456789\nconst CAST_F32_DEC: Decimal = (1.23 as Float32) as Decimal\nconst TINY_F64: Float64 = 1.0e-28\nconst TINY_DEC: Decimal = TINY_F64 as Decimal\nconst BIG_F32: Float32 = 9007199791611905 as Float32\nconst BIG_F32_TIE: Float32 = 9007199791611904 as Float32\nconst NEG_BIG_F32: Float32 = -9007199791611905 as Float32\nconst BIG_U64: UInt64 = 9007199791611905\nconst BIG_U64_F32: Float32 = BIG_U64 as Float32\nconst LIT_F32: Float32 = 1.000000059604644775390626\nconst LIT_F32_CAST: Float32 = 1.000000059604644775390626 as Float32\nconst LIT_F32_TIE: Float32 = 1.000000059604644775390625\nconst WIDE_F64: Float64 = 1.000000059604644775390626\nconst FROM_F64: Float32 = WIDE_F64 as Float32\n"
+    let index = checkConstProgram(source)
+    assertEq(listLength(programReports(index)), 0)
+    assertEq(float64ToBits(floatConstantValue(constValueByName(index, "NEG_ZERO_F64"))), 9223372036854775808 as UInt64)
+    assertEq(float64ToBits(floatConstantValue(constValueByName(index, "MUL_NEG_ZERO_F64"))), 9223372036854775808 as UInt64)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "NEG_ZERO_F32")) as Float32), 2147483648 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "MUL_NEG_ZERO_F32")) as Float32), 2147483648 as UInt32)
+
+    assertEq(constValueByName(index, "SCALED_KEEP").text, "1.20")
+    assertEq(constValueByName(index, "SCALED_NEG_KEEP").text, "-1.20")
+    assertEq(constValueByName(index, "SCALED_ZERO_FIVE").text, "0.00000")
+    assertEq(constValueByName(index, "SCALED_ZERO_NEG").text, "0.00")
+    assertEq(constValueByName(index, "SCALED_SUM").text, "1.2")
+    assertEq(constValueByName(index, "SCALED_DIFF_ZERO").text, "0")
+    assertEq(constValueByName(index, "CAST_FLOAT_DEC").text, "0.12345678901234568")
+    assertEq(constValueByName(index, "DIRECT_DEC").text, "0.1234567890123456789")
+    assertEq(constValueByName(index, "CAST_F32_DEC").text, "1.2300000190734863")
+    assertEq(constValueByName(index, "TINY_DEC").text, "0.0000000000000000000000000001")
+
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "BIG_F32")) as Float32), 1509949441 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "BIG_F32_TIE")) as Float32), 1509949440 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "NEG_BIG_F32")) as Float32), 3657433089 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "BIG_U64_F32")) as Float32), 1509949441 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "LIT_F32")) as Float32), 1065353217 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "LIT_F32_CAST")) as Float32), 1065353217 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "LIT_F32_TIE")) as Float32), 1065353216 as UInt32)
+    assertEq(float32ToBits(floatConstantValue(constValueByName(index, "FROM_F64")) as Float32), 1065353216 as UInt32)
+
+    assert(hasDiagnosticFragment("const TOO_SMALL: Float64 = 1.0e-29\nconst BAD: Decimal = TOO_SMALL as Decimal\n", "out of range"))
+  end
+end

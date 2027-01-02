@@ -10,9 +10,11 @@ namespace backends::wasm::layout
   use backends::wasm::encode
 
   -- Linear memory, from low to high addresses:
-  --      0  zeros, the target of the null handle
+  --      0  zeros, the target of the null handle (64,992 bytes: 8,122 payload words)
+  --  64992  scratch words for 128-bit division (32 bytes)
+  --  65024  decimal digit and float-conversion scratch (496 bytes, zeroed on return)
   --  65536  free list heads, one i32 per size class
-  --  65664  scratch words for 128-bit division
+  --  65664  scratch words for double-double float routines
   --  65712  static blocks and tables, then the heap
   function staticBase() returns Int
   do
@@ -22,17 +24,19 @@ namespace backends::wasm::layout
   -- Words of an aggregate that the zero region can stand in for.
   function nullWords() returns Int
   do
-    return 8190
+    return 8122
   end
 
   -- How a value travels in locals and across calls. Integers up to 64 bits stay
-  -- sign- or zero-extended in an i64. Only handles carry a reference count.
+  -- sign- or zero-extended in an i64. Decimals travel inline as two packed i64
+  -- words with zero reference counting. Only handles carry a reference count.
   choice ValueKind
     KindNone
     KindFlag
     KindWord
     KindSingle
     KindDouble
+    KindDecimal
     KindHandle
     KindUnsupported
   end
@@ -85,6 +89,8 @@ namespace backends::wasm::layout
         KindSingle
       case MirTypeFloat64
         KindDouble
+      case MirTypeDecimal
+        KindDecimal
       case MirTypeBool
         KindFlag
       case MirTypeUnit
@@ -174,6 +180,24 @@ namespace backends::wasm::layout
   function managed(valueType: MirType) returns Bool effects [alloc]
   do
     return valueKind(valueType) == KindHandle
+  end
+
+  -- Whether an element stored in a single-word container (`List`, `Map`,
+  -- `Queue`, `Pool`) occupies a managed heap block. `Decimal` travels inline as
+  -- two `i64` words everywhere else and is boxed only inside container slots.
+  function containerManaged(valueType: MirType) returns Bool effects [alloc]
+  do
+    let kind = valueKind(valueType)
+    return kind == KindHandle or kind == KindDecimal
+  end
+
+  -- Number of 8-byte words occupied by a value inside an array, record, or choice.
+  function fieldWords(valueType: MirType) returns Int effects [alloc]
+  do
+    if valueKind(valueType) == KindDecimal
+      return 2
+    end
+    return 1
   end
 
   function wasmType(kind: ValueKind) returns WasmType
@@ -348,6 +372,10 @@ namespace backends::wasm::layout
     let word = MirTypeInteger(MirInt64)
     assert(valueKind(word) == KindWord)
     assert(valueKind(MirTypeOwn(own(word))) == KindWord)
+    assert(valueKind(MirTypeDecimal) == KindDecimal)
+    assert(not managed(MirTypeDecimal))
+    assert(containerManaged(MirTypeDecimal))
+    assertEq(fieldWords(MirTypeDecimal), 2)
     assert(valueKind(MirTypeInteger(MirUInt128)) == KindHandle)
     assert(valueKind(MirTypeSecret(own(MirTypeString))) == KindHandle)
     assert(valueKind(MirTypeContainer("Set", MirNil)) == KindHandle)

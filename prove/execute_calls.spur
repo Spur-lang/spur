@@ -183,8 +183,49 @@ namespace prove::execute_calls
 
   record LoopRange
     counter: FirBinding
-    first: Int
-    limit: Int
+    first: VmValue
+    limit: VmValue
+  end
+
+  private function integerInWidth(value: VmValue, width: BytecodeIntegerWidth) returns Option<VmValue>
+  do
+    let isInteger = match value
+      case VmInteger(_, _)
+        true
+      else
+        false
+    end
+    if not isInteger
+      return None
+    end
+    let negative = vmNegative(value)
+    let magnitude = vmMagnitude(value)
+    if magnitude > vmLimit(width, negative)
+      return None
+    end
+    return Some(vmFromMagnitude(magnitude, negative, width))
+  end
+
+  private function integerLessThan(left: VmValue, right: VmValue) returns Bool
+  do
+    let leftNegative = vmNegative(left)
+    let rightNegative = vmNegative(right)
+    if leftNegative != rightNegative
+      return leftNegative
+    end
+    if leftNegative
+      return vmMagnitude(left) > vmMagnitude(right)
+    end
+    return vmMagnitude(left) < vmMagnitude(right)
+  end
+
+  private function nextIntegerValue(value: VmValue, width: BytecodeIntegerWidth) returns VmValue
+  do
+    if vmNegative(value)
+      let nextMagnitude = vmMagnitude(value) - 1
+      return vmFromMagnitude(nextMagnitude, nextMagnitude > 0, width)
+    end
+    return vmFromMagnitude(vmMagnitude(value) + 1, false, width)
   end
 
   -- `None` when the body asks for the next iteration.
@@ -222,11 +263,28 @@ namespace prove::execute_calls
         for index in 2..listLength(row)
           listPush(edit initial, listGet(row, index))
         end
+        let width = counterWidth(counter)
+        let first = match integerInWidth(listGet(row, 0), width)
+          case Some(value)
+            value
+          case None
+            return EvaluatedStopped("unsupported range bound")
+        end
+        let limit = match integerInWidth(listGet(row, 1), width)
+          case Some(value)
+            value
+          case None
+            return EvaluatedStopped("unsupported range bound")
+        end
         var packed = packedValues(initial)
         let code = unbox(body)
-        for step in vmSignedWord(listGet(row, 0))..vmSignedWord(listGet(row, 1))
+        var step = first
+        while integerLessThan(step, limit)
+          if machine.fuel <= 0
+            return EvaluatedStopped("step budget")
+          end
           bindPacked(edit machine, state, packed)
-          bindSlot(edit machine, counter, vmNumber(step as Int128, counterWidth(counter)))
+          bindSlot(edit machine, counter, step)
           let outcome = runExpression(edit machine, code)
           match loopExit(outcome)
             case Some(exit)
@@ -234,6 +292,7 @@ namespace prove::execute_calls
             case None
               packed = nextState(outcome)
           end
+          step = nextIntegerValue(step, width)
         end
         return EvaluatedValue(packed)
       case FirExpressionWhile(condition, _, _, _, body, state, _)
@@ -261,10 +320,10 @@ namespace prove::execute_calls
         end
         return EvaluatedValue(packed)
       case FirExpressionForall(counter, _, _, body)
-        let range = LoopRange(counter, vmSignedWord(listGet(row, 0)), vmSignedWord(listGet(row, 1)))
+        let range = LoopRange(counter, listGet(row, 0), listGet(row, 1))
         return runQuantifier(edit machine, range, Quantifier(unbox(body), true))
       case FirExpressionExists(counter, _, _, body)
-        let range = LoopRange(counter, vmSignedWord(listGet(row, 0)), vmSignedWord(listGet(row, 1)))
+        let range = LoopRange(counter, listGet(row, 0), listGet(row, 1))
         return runQuantifier(edit machine, range, Quantifier(unbox(body), false))
       else
         return EvaluatedStopped("unsupported expression")
@@ -279,18 +338,37 @@ namespace prove::execute_calls
   private function runQuantifier(edit machine: Machine, range: LoopRange, quantifier: Quantifier) returns Evaluated
     effects [alloc]
   do
-    for step in range.first..range.limit
-      bindSlot(edit machine, range.counter, vmNumber(step as Int128, counterWidth(range.counter)))
+    let width = counterWidth(range.counter)
+    let first = match integerInWidth(range.first, width)
+      case Some(value)
+        value
+      case None
+        return EvaluatedStopped("unsupported quantifier bound")
+    end
+    let limit = match integerInWidth(range.limit, width)
+      case Some(value)
+        value
+      case None
+        return EvaluatedStopped("unsupported quantifier bound")
+    end
+    var holds = quantifier.isUniversal
+    var step = first
+    while integerLessThan(step, limit)
+      if machine.fuel <= 0
+        return EvaluatedStopped("step budget")
+      end
+      bindSlot(edit machine, range.counter, step)
       let outcome = runExpression(edit machine, quantifier.body)
       match outcome
         case EvaluatedValue(flag)
           if vmTruth(flag) != quantifier.isUniversal
-            return outcome
+            holds = not quantifier.isUniversal
           end
         else
           return outcome
       end
+      step = nextIntegerValue(step, width)
     end
-    return EvaluatedValue(VmBool(quantifier.isUniversal))
+    return EvaluatedValue(VmBool(holds))
   end
 end

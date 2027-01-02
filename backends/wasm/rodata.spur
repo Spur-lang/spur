@@ -3,6 +3,8 @@ namespace backends::wasm::rodata
 
   use ir::mir_util
 
+  use ir::decimal_pack
+
   use util::text
 
   use util::text_index
@@ -47,33 +49,21 @@ namespace backends::wasm::rodata
     return true
   end
 
-  -- Allocates a fresh heap block for a 128-bit integer (16 payload bytes) or decimal (24 payload bytes with scale at +32) inside `Secret<...>`.
-  function emitHeapSecretWords(edit emitter: Emitter, valueBits: UInt128, scale: Int) returns Bool effects [alloc]
+  -- Allocates a fresh heap block for a 128-bit integer (16 payload bytes) inside `Secret<...>`.
+  function emitHeapSecretWords(edit emitter: Emitter, valueBits: UInt128, _unusedScale: Int) returns Bool effects [alloc]
   do
-    let payloadSize = if scale >= 0
-      24
-    else
-      16
-    end
-    let lowHalf = lowBits(valueBits as Int128)
-    let highHalf = lowBits((valueBits >> 64) as Int128)
     let block = takeLocal(edit emitter, KindHandle)
-    pushFlag(edit emitter, payloadSize)
+    pushFlag(edit emitter, 16)
     pushFlag(edit emitter, 0)
     pushFlag(edit emitter, 0)
     runtimeCall(edit emitter, "allocate")
     writeLocal(edit emitter, block)
     readLocal(edit emitter, block)
-    pushWord(edit emitter, lowHalf)
+    pushWord(edit emitter, lowBits(valueBits as Int128))
     storeAt(edit emitter, KindWord, 16)
     readLocal(edit emitter, block)
-    pushWord(edit emitter, highHalf)
+    pushWord(edit emitter, lowBits((valueBits >> 64) as Int128))
     storeAt(edit emitter, KindWord, 24)
-    if scale >= 0
-      readLocal(edit emitter, block)
-      pushWord(edit emitter, scale)
-      storeAt(edit emitter, KindWord, 32)
-    end
     readLocal(edit emitter, block)
     returnLocal(edit emitter, block)
     return true
@@ -182,7 +172,7 @@ namespace backends::wasm::rodata
       case MirExpressionString(_)
         true
       case MirExpressionDecimalLiteral(text)
-        decimalText(text).valid
+        packDecimalLiteral(text).valid
       case MirExpressionZero
         true
       case MirExpressionOwnNew(inner)
@@ -196,13 +186,32 @@ namespace backends::wasm::rodata
     end
   end
 
+  private function staticDecimalWords(expression: MirExpression) returns Option<PackedDecimalLiteral> effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionDecimalLiteral(text)
+        let packed = packDecimalLiteral(text)
+        if packed.valid
+          Some(packed)
+        else
+          None
+        end
+      case MirExpressionZero
+        Some(PackedDecimalLiteral(0 as UInt64, 0 as UInt64, 0 as UInt128, true))
+      case MirExpressionOwnNew(inner)
+        staticDecimalWords(unbox(inner))
+      else
+        None
+    end
+  end
+
   private function staticConstantWord(edit emitter: Emitter, expression: MirExpression) returns Option<UInt64> effects [alloc]
   do
     if emitter.secretDepth > 0 or typeHasSecret(emitter, expression.valueType)
       return None
     end
     let kind = valueKind(expression.valueType)
-    if kind == KindNone or kind == KindUnsupported
+    if kind == KindNone or kind == KindUnsupported or kind == KindDecimal
       return None
     end
     return match expression.kind
@@ -226,13 +235,6 @@ namespace backends::wasm::rodata
         end
       case MirExpressionString(text)
         Some(placeText(edit emitter.data, text) as UInt64)
-      case MirExpressionDecimalLiteral(text)
-        let parsed = decimalText(text)
-        if parsed.valid
-          Some(placeWords(edit emitter.data, parsed.coefficient, parsed.scale) as UInt64)
-        else
-          None
-        end
       case MirExpressionZero
         Some(0 as UInt64)
       case MirExpressionOwnNew(inner)
@@ -269,12 +271,13 @@ namespace backends::wasm::rodata
     end
     let arrayShape = match storedType(valueType)
       case MirTypeArray(element, length)
-        let managedFlag = if managed(unbox(element))
+        let elementType = unbox(element)
+        let managedFlag = if managed(elementType)
           1
         else
           0
         end
-        Some(StaticBlock(managedFlag, length as Int, bytesNew()))
+        Some(StaticBlock(managedFlag, length as Int * fieldWords(elementType), bytesNew()))
       else
         None
     end
@@ -294,11 +297,22 @@ namespace backends::wasm::rodata
         case MirNil
           break
         case MirCons(head, tail)
-          match staticConstantWord(edit emitter, unbox(head))
-            case Some(wordBits)
-              appendLittleEndian(edit payload, wordBits, 8)
-            case None
-              return None
+          let item = unbox(head)
+          if valueKind(item.valueType) == KindDecimal
+            match staticDecimalWords(item)
+              case Some(packed)
+                appendLittleEndian(edit payload, packed.lowWord, 8)
+                appendLittleEndian(edit payload, packed.highWord, 8)
+              case None
+                return None
+            end
+          else
+            match staticConstantWord(edit emitter, item)
+              case Some(wordBits)
+                appendLittleEndian(edit payload, wordBits, 8)
+              case None
+                return None
+            end
           end
           cursor = unbox(tail)
       end
@@ -348,7 +362,20 @@ namespace backends::wasm::rodata
           end
           match fieldSlot(layout, field.name)
             case Some(slot)
-              if valueKind(field.value.valueType) != KindNone
+              let fieldKind = valueKind(field.value.valueType)
+              if fieldKind == KindDecimal
+                match staticDecimalWords(field.value)
+                  case Some(packed)
+                    let wordIndex = (slot.offset - 16) / 8
+                    if wordIndex < 0 or wordIndex + 1 >= wordCount
+                      return None
+                    end
+                    listSet(edit words, wordIndex, packed.lowWord)
+                    listSet(edit words, wordIndex + 1, packed.highWord)
+                  case None
+                    return None
+                end
+              else if fieldKind != KindNone
                 match staticConstantWord(edit emitter, field.value)
                   case Some(wordBits)
                     let wordIndex = (slot.offset - 16) / 8

@@ -28,13 +28,7 @@ namespace prove::trial
 
   function functionSubject(concrete: FirFunction) returns TrialSubject effects [alloc]
   do
-    -- The result of an `edit` function has no fixed shape for its `ensures`.
-    let promises: FirSeq<FirClause> = if hasEditParameter(concrete)
-      FirNil
-    else
-      concrete.ensuresClauses
-    end
-    return TrialSubject(ProofOwner(OwnerFunction, concrete.name), parameterBindings(concrete.parameters), concrete.requiresClauses, promises, FirNil, FirCons(own(concrete), own(FirNil)))
+    return TrialSubject(ProofOwner(OwnerFunction, concrete.name), parameterBindings(concrete.parameters), concrete.requiresClauses, concrete.ensuresClauses, FirNil, FirCons(own(concrete), own(FirNil)))
   end
 
   function lawSubject(statement: FirLaw) returns TrialSubject effects [alloc]
@@ -119,13 +113,72 @@ namespace prove::trial
     end
   end
 
+  private function extendedEditValues(concrete: FirFunction, values: List<VmValue>, outcome: Evaluated) returns Extension
+    effects [alloc]
+  do
+    return match outcome
+      case EvaluatedValue(VmArray(parts))
+        var exitValues: List<VmValue> = listNew()
+        var parameterCursor = concrete.parameters
+        var parameterIndex = 0
+        var editIndex = 0
+        while true
+          match parameterCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              if unbox(head).isEdit
+                if 1 + editIndex >= listLength(parts)
+                  return Extension(values, Some(TrialStopped("mismatched edit return tuple")))
+                end
+                listPush(edit exitValues, listGet(parts, 1 + editIndex))
+                editIndex = editIndex + 1
+              else
+                listPush(edit exitValues, listGet(values, parameterIndex))
+              end
+              parameterIndex = parameterIndex + 1
+              parameterCursor = unbox(tail)
+          end
+        end
+        var oldCursor = concrete.parameters
+        var oldIndex = 0
+        while true
+          match oldCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              if unbox(head).isEdit
+                listPush(edit exitValues, listGet(values, oldIndex))
+              end
+              oldIndex = oldIndex + 1
+              oldCursor = unbox(tail)
+          end
+        end
+        if listLength(parts) == 0
+          return Extension(values, Some(TrialStopped("empty edit return tuple")))
+        end
+        listPush(edit exitValues, listGet(parts, 0))
+        Extension(exitValues, None)
+      case EvaluatedFault(site)
+        Extension(values, Some(oneFailure(site)))
+      case EvaluatedStopped(reason)
+        Extension(values, Some(TrialStopped(reason)))
+      else
+        Extension(values, Some(TrialStopped("exit outside a body")))
+    end
+  end
+
   -- Arguments followed by the result, or by each law `let`.
   private function promisedValues(edit machine: Machine, subject: TrialSubject, values: List<VmValue>) returns Extension
     effects [alloc]
   do
     match subject.body
       case FirCons(head, _)
-        let outcome = runBody(edit machine, unbox(head), values)
+        let concrete = unbox(head)
+        let outcome = runBody(edit machine, concrete, values)
+        if hasEditParameter(concrete)
+          return extendedEditValues(concrete, values, outcome)
+        end
         return extended(values, outcome)
       case FirNil
     end

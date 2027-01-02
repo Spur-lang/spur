@@ -75,6 +75,13 @@ namespace frontend::flat::parse_patterns
     let token = parser.current
     let kind = rawKind(token)
     if kind == kindIdentifier()
+      if atVariableModifier(edit parser)
+        let offset = tokenOffset(token)
+        let span = spanBetween(edit parser, offset, offset + 3)
+        pushFailure(edit parser, makeError(2001, span, "`var` pattern bindings are only supported in `let`/`var` record destructuring"))
+        step(edit parser)
+        return parseSinglePattern(edit parser, isNested)
+      end
       step(edit parser)
       if tokenPayload(token) == wordUnderscore()
         return addBinding(edit parser, token)
@@ -173,13 +180,32 @@ namespace frontend::flat::parse_patterns
   -- A name in a pattern, where `_` binds nothing.
   function addBinding(edit parser: FlatParser, token: Int) returns Int effects [alloc]
   do
+    return addPatternBinding(edit parser, token, false)
+  end
+
+  private function addPatternBinding(edit parser: FlatParser, token: Int, isMutable: Bool) returns Int effects [alloc]
+  do
     let symbol = tokenPayload(token)
-    let tag = if symbol == wordUnderscore()
-      tagPatternWildcard()
-    else
-      tagPatternBind()
+    if symbol == wordUnderscore()
+      return addNode(edit parser.tree, headAt(tagPatternWildcard(), tokenOffset(token)), symbol)
     end
-    return addNode(edit parser.tree, headAt(tag, tokenOffset(token)), symbol)
+    var head = headAt(tagPatternBind(), tokenOffset(token))
+    if isMutable
+      head = head | flagSecond()
+    end
+    return addNode(edit parser.tree, head, symbol)
+  end
+
+  private function atVariableModifier(edit parser: FlatParser) returns Bool
+  do
+    return isWord(parser.current, wordVariable()) and rawKind(tokenAhead(edit parser, 1)) == kindIdentifier()
+  end
+
+  private function rejectMutableWildcard(edit parser: FlatParser, token: Int) effects [alloc]
+  do
+    let offset = tokenOffset(token)
+    let span = spanBetween(edit parser, offset, offset + 1)
+    pushFailure(edit parser, makeError(2001, span, "cannot bind wildcard `_` with `var`"))
   end
 
   private record ConstructorHead
@@ -293,21 +319,27 @@ namespace frontend::flat::parse_patterns
     return addNode(edit parser.tree, nodeHead, linked(fields, head.name))
   end
 
-  -- `Record(` or `a::Record(` ahead.
-  function atRecordPattern(edit parser: FlatParser) returns Bool
+  -- `Record(` or `a::Record(` starting at `start` tokens ahead.
+  function atRecordPatternAt(edit parser: FlatParser, start: Int) returns Bool
   do
-    if rawKind(parser.current) != kindIdentifier()
+    if rawKind(tokenAhead(edit parser, start)) != kindIdentifier()
       return false
     end
-    var distance = 1
+    var distance = start + 1
     while rawKind(tokenAhead(edit parser, distance)) == kindColonColon() and rawKind(tokenAhead(edit parser, distance + 1)) == kindIdentifier()
       distance = distance + 2
     end
     return rawKind(tokenAhead(edit parser, distance)) == kindLeftParen()
   end
 
-  -- `Record(field, field: name, field: Nested(..))`. Only called at `atRecordPattern`.
-  function parseRecordPattern(edit parser: FlatParser) returns Int effects [alloc]
+  -- `Record(` or `a::Record(` ahead.
+  function atRecordPattern(edit parser: FlatParser) returns Bool
+  do
+    return atRecordPatternAt(edit parser, 0)
+  end
+
+  -- `Record(field, var field, field: var name, var field:, field: Nested(..))`. Only called at `atRecordPattern`.
+  function parseRecordPattern(edit parser: FlatParser, defaultMutable: Bool) returns Int effects [alloc]
   do
     let token = parser.current
     var head = headAt(tagPatternRecord(), tokenOffset(token))
@@ -321,27 +353,11 @@ namespace frontend::flat::parse_patterns
     requireKind(edit parser, kindLeftParen(), "`(`")
     let mark = parser.pendingCount
     while rawKind(parser.current) != kindRightParen() and rawKind(parser.current) != kindEndOfFile()
-      if atRecordPattern(edit parser)
-        if not enterDepth(edit parser)
-          break
-        end
-        let offset = tokenOffset(parser.current)
-        let nested = parseRecordPattern(edit parser)
-        leaveDepth(edit parser)
-        let node = addNode(edit parser.tree, headAt(tagPatternField(), offset), linked(0, nested))
-        holdChild(edit parser, node)
-        if not eatKind(edit parser, kindComma())
-          break
-        end
-        continue
-      end
-      let field = parser.current
-      if requireName(edit parser, "record field") == 0
+      let item = parseRecordFieldItem(edit parser, defaultMutable)
+      if item == 0
         break
       end
-      let pattern = parseFieldBinding(edit parser, field)
-      let node = addNode(edit parser.tree, headAt(tagPatternField(), tokenOffset(field)), linked(tokenPayload(field), pattern))
-      holdChild(edit parser, node)
+      holdChild(edit parser, item)
       if not eatKind(edit parser, kindComma())
         break
       end
@@ -353,21 +369,58 @@ namespace frontend::flat::parse_patterns
     return addNode(edit parser.tree, head, linked(fields, max(name, 0)))
   end
 
-  -- Behind a field's name: `: Nested(..)`, `: name`, `:`, or nothing, which binds the field's own name.
-  function parseFieldBinding(edit parser: FlatParser, field: Int) returns Int effects [alloc]
+  private function parseRecordFieldItem(edit parser: FlatParser, defaultMutable: Bool) returns Int effects [alloc]
   do
-    if not eatKind(edit parser, kindColon())
-      return addBinding(edit parser, field)
+    let hasExplicitVariable = atVariableModifier(edit parser)
+    if hasExplicitVariable
+      step(edit parser)
     end
-    let nextKind = rawKind(parser.current)
-    if nextKind == kindComma() or nextKind == kindRightParen()
-      return addBinding(edit parser, field)
-    end
+    let itemMutable = defaultMutable or hasExplicitVariable
     if atRecordPattern(edit parser)
       if not enterDepth(edit parser)
         return 0
       end
-      let nested = parseRecordPattern(edit parser)
+      let offset = tokenOffset(parser.current)
+      let nested = parseRecordPattern(edit parser, itemMutable)
+      leaveDepth(edit parser)
+      return addNode(edit parser.tree, headAt(tagPatternField(), offset), linked(0, nested))
+    end
+    let field = parser.current
+    if requireName(edit parser, "record field") == 0
+      return 0
+    end
+    if hasExplicitVariable and tokenPayload(field) == wordUnderscore()
+      rejectMutableWildcard(edit parser, field)
+    end
+    let isExplicitColon = rawKind(parser.current) == kindColon()
+    let pattern = parseFieldBinding(edit parser, field, itemMutable)
+    var fieldHead = headAt(tagPatternField(), tokenOffset(field))
+    if isExplicitColon
+      fieldHead = fieldHead | flagSecond()
+    end
+    return addNode(edit parser.tree, fieldHead, linked(tokenPayload(field), pattern))
+  end
+
+  -- Behind a field's name: `: Nested(..)`, `: [var] name`, `:`, or nothing, which binds the field's own name.
+  function parseFieldBinding(edit parser: FlatParser, field: Int, defaultMutable: Bool) returns Int effects [alloc]
+  do
+    if not eatKind(edit parser, kindColon())
+      return addPatternBinding(edit parser, field, defaultMutable)
+    end
+    let nextKind = rawKind(parser.current)
+    if nextKind == kindComma() or nextKind == kindRightParen()
+      return addPatternBinding(edit parser, field, defaultMutable)
+    end
+    let hasExplicitVariable = atVariableModifier(edit parser)
+    if hasExplicitVariable
+      step(edit parser)
+    end
+    let bindingMutable = defaultMutable or hasExplicitVariable
+    if atRecordPattern(edit parser)
+      if not enterDepth(edit parser)
+        return 0
+      end
+      let nested = parseRecordPattern(edit parser, bindingMutable)
       leaveDepth(edit parser)
       return nested
     end
@@ -375,6 +428,9 @@ namespace frontend::flat::parse_patterns
     if requireName(edit parser, "field binding") == 0
       return 0
     end
-    return addBinding(edit parser, binding)
+    if hasExplicitVariable and tokenPayload(binding) == wordUnderscore()
+      rejectMutableWildcard(edit parser, binding)
+    end
+    return addPatternBinding(edit parser, binding, bindingMutable)
   end
 end

@@ -1,12 +1,8 @@
 namespace runtime::spur::runtime_values_queue
-  -- Pure-SPUR drop-in replacement for decimal comparisons, accessors, hashing, drop,
-  -- and pool stubs formerly provided by `runtime/c_shim/spur_runtime_values.c`.
+  -- Zero-alloc pure-SPUR decimal comparisons, accessors, hashing, drop no-op,
+  -- pool stubs, and lock descriptor helpers.
 
   extern function drop_block(handle: UInt64, kind: Int32) returns UInt64 effects [ffi]
-
-  extern function new_block(kind: Int32, width: UInt64) returns UInt64 effects [ffi]
-
-  extern function retain_alias(handle: UInt64, kind: Int32) returns UInt64 effects [ffi]
 
   extern function spur_collections_pool_new_bounded(capacity: UInt64) returns UInt64 effects [ffi]
 
@@ -61,48 +57,6 @@ namespace runtime::spur::runtime_values_queue
     return 0 as UInt64
   end
 
-  private function readValueByte(address: UInt64) returns UInt8 effects [hw]
-  do
-    return unsafe do
-      -- Safety: Caller guarantees `address` is readable.
-      atomicLoad<UInt8>(address, Relaxed)
-    end
-  end
-
-  private function readValueWord(address: UInt64) returns UInt64 effects [hw]
-  do
-    return unsafe do
-      -- Safety: Caller guarantees `address` is 8-byte aligned and readable.
-      atomicLoad<UInt64>(address, Relaxed)
-    end
-  end
-
-  private function valueByteToWord(byteValue: UInt8) returns UInt64
-  do
-    var result: UInt64 = 0 as UInt64
-    var remaining = byteValue
-    while remaining > 0 as UInt8
-      result = wrappingAdd(result, 1 as UInt64)
-      remaining = wrappingSub(remaining, 1 as UInt8)
-    end
-    return result
-  end
-
-  private function resolveValueData(handle: UInt64) returns UInt64 effects [hw]
-  do
-    if handle == 0 as UInt64 or handle >= 9223372036854775808 as UInt64
-      return 0 as UInt64
-    end
-    var blockAddress = handle
-    if handle & 1 as UInt64 != 0 as UInt64
-      blockAddress = readValueWord(wrappingSub(handle, 1 as UInt64))
-    end
-    if blockAddress == 0 as UInt64 or readValueByte(wrappingAdd(blockAddress, 44 as UInt64)) != 5 as UInt8
-      return 0 as UInt64
-    end
-    return readValueWord(wrappingAdd(blockAddress, 16 as UInt64))
-  end
-
   private function wideMulHigh64(left: UInt64, right: UInt64) returns UInt64
   do
     let lowHigh = wrappingMul(left & 4294967295 as UInt64, right >> 32 as UInt32)
@@ -143,18 +97,6 @@ namespace runtime::spur::runtime_values_queue
     return PairWords(lowWord: lowQuotient, highWord: highQuotient)
   end
 
-  private function loadMagnitudeLimbs(address: UInt64) returns WideFourLimbs effects [hw]
-  do
-    var lowWord = readValueWord(address)
-    var highWord = readValueWord(wrappingAdd(address, 8 as UInt64))
-    if highWord >= 9223372036854775808 as UInt64
-      let originalLow = lowWord
-      lowWord = wrappingSub(0 as UInt64, originalLow)
-      highWord = wrappingSub(wrappingSub(0 as UInt64, highWord), valueFlagBit(originalLow != 0 as UInt64))
-    end
-    return WideFourLimbs(limbZero: lowWord, limbOne: highWord, limbTwo: 0 as UInt64, limbThree: 0 as UInt64)
-  end
-
   private function compareWideFourLimbs(left: WideFourLimbs, right: WideFourLimbs) returns Int64
   do
     if left.limbThree != right.limbThree
@@ -184,22 +126,27 @@ namespace runtime::spur::runtime_values_queue
     return 0 as Int64
   end
 
-  private function compareDecimalValues(first: UInt64, second: UInt64) returns Int64 effects [hw]
+  private function comparePackedDecimals(first: PairWords, second: PairWords) returns Int64
   do
-    var firstMagnitude = loadMagnitudeLimbs(first)
-    var secondMagnitude = loadMagnitudeLimbs(second)
-    let firstIsZero = firstMagnitude.limbZero | firstMagnitude.limbOne == 0 as UInt64
-    let secondIsZero = secondMagnitude.limbZero | secondMagnitude.limbOne == 0 as UInt64
-    let firstNegative = not firstIsZero and readValueWord(wrappingAdd(first, 8 as UInt64)) >= 9223372036854775808 as UInt64
-    let secondNegative = not secondIsZero and readValueWord(wrappingAdd(second, 8 as UInt64)) >= 9223372036854775808 as UInt64
+    let firstMagHigh = first.highWord & 562949953421311 as UInt64
+    let secondMagHigh = second.highWord & 562949953421311 as UInt64
+    let firstIsZero = first.lowWord | firstMagHigh == 0 as UInt64
+    let secondIsZero = second.lowWord | secondMagHigh == 0 as UInt64
+    if firstIsZero and secondIsZero
+      return 0 as Int64
+    end
+    let firstNegative = not firstIsZero and first.highWord >= 9223372036854775808 as UInt64
+    let secondNegative = not secondIsZero and second.highWord >= 9223372036854775808 as UInt64
     if firstNegative != secondNegative
       if firstNegative
         return -1 as Int64
       end
       return 1 as Int64
     end
-    var firstScale = valueByteToWord(readValueByte(wrappingAdd(first, 16 as UInt64)))
-    var secondScale = valueByteToWord(readValueByte(wrappingAdd(second, 16 as UInt64)))
+    var firstMagnitude = WideFourLimbs(first.lowWord, firstMagHigh, 0 as UInt64, 0 as UInt64)
+    var secondMagnitude = WideFourLimbs(second.lowWord, secondMagHigh, 0 as UInt64, 0 as UInt64)
+    var firstScale = first.highWord >> 56 as UInt32 & 127 as UInt64
+    var secondScale = second.highWord >> 56 as UInt32 & 127 as UInt64
     while firstScale < secondScale
       firstMagnitude = wideScaleByTen(firstMagnitude)
       firstScale = wrappingAdd(firstScale, 1 as UInt64)
@@ -215,35 +162,19 @@ namespace runtime::spur::runtime_values_queue
     return magnitudeOrder
   end
 
-  export "spur_runtime_dec_equals" function runtimeDecimalEquals(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_equals" function runtimeDecimalEquals(leftLow: UInt64, leftHigh: UInt64, rightLow: UInt64, rightHigh: UInt64) returns UInt64
   do
-    let first = resolveValueData(left)
-    let second = resolveValueData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    return valueFlagBit(compareDecimalValues(first, second) == 0 as Int64)
+    return valueFlagBit(comparePackedDecimals(PairWords(leftLow, leftHigh), PairWords(rightLow, rightHigh)) == 0 as Int64)
   end
 
-  export "spur_runtime_dec_less_than" function runtimeDecimalLessThan(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_less_than" function runtimeDecimalLessThan(leftLow: UInt64, leftHigh: UInt64, rightLow: UInt64, rightHigh: UInt64) returns UInt64
   do
-    let first = resolveValueData(left)
-    let second = resolveValueData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    return valueFlagBit(compareDecimalValues(first, second) < 0 as Int64)
+    return valueFlagBit(comparePackedDecimals(PairWords(leftLow, leftHigh), PairWords(rightLow, rightHigh)) < 0 as Int64)
   end
 
-  export "spur_runtime_dec_cmp" function runtimeDecimalCompare(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_cmp" function runtimeDecimalCompare(leftLow: UInt64, leftHigh: UInt64, rightLow: UInt64, rightHigh: UInt64) returns UInt64
   do
-    let first = resolveValueData(left)
-    let second = resolveValueData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      let ignored = retain_alias(0 as UInt64, 0 as Int32)
-      return wrappingSub(ignored, 2 as UInt64)
-    end
-    let ordering = compareDecimalValues(first, second)
+    let ordering = comparePackedDecimals(PairWords(leftLow, leftHigh), PairWords(rightLow, rightHigh))
     if ordering < 0 as Int64
       return wrappingSub(0 as UInt64, 1 as UInt64)
     end
@@ -253,80 +184,74 @@ namespace runtime::spur::runtime_values_queue
     return 0 as UInt64
   end
 
-  export "spur_runtime_dec_eq" function runtimeDecimalEq(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_eq" function runtimeDecimalEq(leftLow: UInt64, leftHigh: UInt64, rightLow: UInt64, rightHigh: UInt64) returns UInt64
   do
-    let first = resolveValueData(left)
-    let second = resolveValueData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    return valueFlagBit(compareDecimalValues(first, second) == 0 as Int64)
+    return valueFlagBit(comparePackedDecimals(PairWords(leftLow, leftHigh), PairWords(rightLow, rightHigh)) == 0 as Int64)
   end
 
-  export "spur_runtime_dec_lt" function runtimeDecimalLt(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_lt" function runtimeDecimalLt(leftLow: UInt64, leftHigh: UInt64, rightLow: UInt64, rightHigh: UInt64) returns UInt64
   do
-    let first = resolveValueData(left)
-    let second = resolveValueData(right)
-    if first == 0 as UInt64 or second == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    return valueFlagBit(compareDecimalValues(first, second) < 0 as Int64)
+    return valueFlagBit(comparePackedDecimals(PairWords(leftLow, leftHigh), PairWords(rightLow, rightHigh)) < 0 as Int64)
   end
 
-  export "spur_runtime_dec_drop" function runtimeDecimalDrop(handle: UInt64) returns UInt64 effects [ffi]
+  export "spur_runtime_dec_drop" function runtimeDecimalDrop(lowWord: UInt64, highWord: UInt64) returns UInt64
   do
-    return drop_block(handle, 5 as Int32)
+    let _ = lowWord | highWord
+    return 1 as UInt64
   end
 
-  export "spur_runtime_dec_mantissa" function runtimeDecimalMantissa(handle: UInt64) returns UInt64 effects [ffi, hw]
+  export "spur_runtime_dec_mantissa" function runtimeDecimalMantissa(lowWord: UInt64, highWord: UInt64, outAddress: UInt64) returns UInt64 effects [hw]
   do
-    let pointer = resolveValueData(handle)
-    if pointer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
+    if outAddress == 0 as UInt64
+      return 0 as UInt64
     end
-    let lowWord = readValueWord(pointer)
-    let highWord = readValueWord(wrappingAdd(pointer, 8 as UInt64))
-    let positiveFits = highWord == 0 as UInt64 and lowWord < 9223372036854775808 as UInt64
-    let negativeFits = highWord == 18446744073709551615 as UInt64 and lowWord >= 9223372036854775808 as UInt64
-    if not positiveFits and not negativeFits
-      return retain_alias(0 as UInt64, 0 as Int32)
+    let magHigh = highWord & 562949953421311 as UInt64
+    if magHigh != 0 as UInt64
+      return 0 as UInt64
     end
-    return lowWord
-  end
-
-  export "spur_runtime_dec_scale" function runtimeDecimalScale(handle: UInt64) returns UInt64 effects [ffi, hw]
-  do
-    let pointer = resolveValueData(handle)
-    if pointer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    return valueByteToWord(readValueByte(wrappingAdd(pointer, 16 as UInt64)))
-  end
-
-  export "spur_runtime_dec_hash" function runtimeDecimalHash(accumulator: UInt64, handle: UInt64) returns UInt64 effects [ffi, hw]
-  do
-    let pointer = resolveValueData(handle)
-    if pointer == 0 as UInt64
-      return retain_alias(0 as UInt64, 0 as Int32)
-    end
-    let rawLow = readValueWord(pointer)
-    let rawHigh = readValueWord(wrappingAdd(pointer, 8 as UInt64))
-    let isNegative = rawHigh >= 9223372036854775808 as UInt64
-    var magnitudeLow = rawLow
-    var magnitudeHigh = rawHigh
-    if isNegative
-      magnitudeLow = wrappingSub(0 as UInt64, rawLow)
-      magnitudeHigh = wrappingSub(wrappingSub(0 as UInt64, rawHigh), valueFlagBit(rawLow != 0 as UInt64))
-    end
-    var scaleValue = valueByteToWord(readValueByte(wrappingAdd(pointer, 16 as UInt64)))
-    while scaleValue > 0 as UInt64
-      let nextPair = pairDivideByTen(PairWords(lowWord: magnitudeLow, highWord: magnitudeHigh))
-      if wrappingSub(magnitudeLow, wrappingMul(nextPair.lowWord, 10 as UInt64)) != 0 as UInt64
-        break
+    let negative = highWord >= 9223372036854775808 as UInt64 and lowWord != 0 as UInt64
+    var result = lowWord
+    if negative
+      if lowWord > 9223372036854775808 as UInt64
+        return 0 as UInt64
       end
-      magnitudeLow = nextPair.lowWord
-      magnitudeHigh = nextPair.highWord
-      scaleValue = wrappingSub(scaleValue, 1 as UInt64)
+      result = wrappingSub(0 as UInt64, lowWord)
+    else if lowWord > 9223372036854775807 as UInt64
+      return 0 as UInt64
+    end
+    unsafe do
+      -- Safety: Caller guarantees `outAddress` is 8-byte aligned and writable.
+      atomicStore<UInt64>(outAddress, result, Relaxed)
+    end
+    return 1 as UInt64
+  end
+
+  export "spur_runtime_dec_scale" function runtimeDecimalScale(lowWord: UInt64, highWord: UInt64) returns UInt64
+  do
+    let _ = lowWord
+    return highWord >> 56 as UInt32 & 127 as UInt64
+  end
+
+  export "spur_runtime_dec_hash" function runtimeDecimalHash(accumulator: UInt64, lowWord: UInt64, highWord: UInt64) returns UInt64
+  do
+    var magnitudeLow = lowWord
+    var magnitudeHigh = highWord & 562949953421311 as UInt64
+    var scaleValue = highWord >> 56 as UInt32 & 127 as UInt64
+    let isZero = magnitudeLow | magnitudeHigh == 0 as UInt64
+    var isNegative = not isZero and highWord >= 9223372036854775808 as UInt64
+    if isZero
+      scaleValue = 0 as UInt64
+      isNegative = false
+    else
+      while scaleValue > 0 as UInt64
+        let nextPair = pairDivideByTen(PairWords(lowWord: magnitudeLow, highWord: magnitudeHigh))
+        if wrappingSub(magnitudeLow, wrappingMul(nextPair.lowWord, 10 as UInt64)) != 0 as UInt64
+          break
+        end
+        magnitudeLow = nextPair.lowWord
+        magnitudeHigh = nextPair.highWord
+        scaleValue = wrappingSub(scaleValue, 1 as UInt64)
+      end
     end
     var bitsLow = magnitudeLow
     var bitsHigh = magnitudeHigh
@@ -352,20 +277,6 @@ namespace runtime::spur::runtime_values_queue
   export "spur_runtime_pool_get" function runtimePoolGet(handle: UInt64, key: UInt64) returns UInt64 effects [ffi]
   do
     return spur_collections_pool_get(handle, key)
-  end
-
-  export "spur_collections_dec_equals" function collectionsDecimalEquals(left: UInt64, right: UInt64) returns UInt64 effects [ffi, hw]
-  do
-    return unsafe do
-      runtimeDecimalEquals(left, right)
-    end
-  end
-
-  export "spur_collections_dec_hash" function collectionsDecimalHash(seed: UInt64, handle: UInt64) returns UInt64 effects [ffi, hw]
-  do
-    return unsafe do
-      runtimeDecimalHash(seed, handle)
-    end
   end
 
   export "spur_os_open_lock_fd" function osOpenLockDescriptor(pathHandle: Int64) returns Int64 effects [ffi, hw]

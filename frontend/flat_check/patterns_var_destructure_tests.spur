@@ -1,0 +1,115 @@
+namespace frontend::flat_check::patterns_var_destructure_tests
+  use util::text
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat_check::driver
+
+  use frontend::fmt::format
+
+  private function hasDiagnostic(source: String, expected: String) returns Bool effects [alloc]
+  do
+    let diagnostics = checkFlatSource(source).diagnostics
+    for index in 0..listLength(diagnostics)
+      if containsText(listGet(diagnostics, index).message, expected)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function hasParseDiagnostic(source: String, expected: String) returns Bool effects [alloc]
+  do
+    var parser = newParser()
+    let _ = parseFile(edit parser, source, 0)
+    for index in 0..listLength(parser.diagnostics)
+      if containsText(listGet(parser.diagnostics, index).message, expected)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function roundTripFormat(source: String) returns String effects [alloc]
+  do
+    return match formatSource(source)
+      case FormatSuccess(text)
+        text
+      case FormatFailure(diagnostic)
+        "ERR: " + diagnostic.message
+    end
+  end
+
+  test "frontend.flat_check.var_destructure parses and formats var record destructuring forms" effects [alloc]
+  do
+    let formatted = "record Inner\n  first: Int\n  second: Int\nend\n\nrecord Outer\n  inner: Inner\n  label: Int\nend\n\nfunction unpackAll(outer: Outer, take owned: Outer) returns Int\ndo\n  let Outer(Inner(var alpha, beta), var gamma) = outer\n  let Outer(inner: Inner(first: var left, second: right), var label:) = outer\n  let Outer(var inner, label: count) = take owned\n  alpha = alpha + 1\n  gamma = gamma + 2\n  left = left + 3\n  label = label + 4\n  inner.first = inner.first + 5\n  return alpha + beta + gamma + left + right + label + inner.first + count\nend\n"
+    assertEq(roundTripFormat(formatted), formatted)
+    assertEq(listLength(checkFlatSource(formatted).diagnostics), 0)
+
+    let wholePatternMutable = "record Point\n  horizontal: Int\n  vertical: Int\nend\n\nfunction bump(point: Point) returns Int\ndo\n  var Point(first, second) = point\n  var Point(_, kept) = point\n  first = first + 1\n  second = second + 2\n  kept = kept + 3\n  return first + second + kept\nend\n"
+    let canonical = roundTripFormat(wholePatternMutable)
+    assert(containsText(canonical, "let Point(var first, var second) = point"))
+    assert(containsText(canonical, "let Point(_, var kept) = point"))
+    assertEq(roundTripFormat(canonical), canonical)
+    assertEq(listLength(checkFlatSource(wholePatternMutable).diagnostics), 0)
+
+    let badWildcardPositional = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(var _, second) = point\n  return second\nend\n"
+    assert(hasParseDiagnostic(badWildcardPositional, "cannot bind wildcard `_` with `var`"))
+
+    let badWildcardNamed = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(horizontal: var _, vertical) = point\n  return vertical\nend\n"
+    assert(hasParseDiagnostic(badWildcardNamed, "cannot bind wildcard `_` with `var`"))
+
+    let badMatchMutable = "function bad(maybeValue: Option<Int>) returns Int\ndo\n  match maybeValue\n    case Some(var item)\n      return item\n    case None\n      return 0\n  end\nend\n"
+    assert(hasParseDiagnostic(badMatchMutable, "`var` pattern bindings are only supported in `let`/`var` record destructuring"))
+
+    let badIfLetMutable = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  if let Point(var first, second) = point\n    return first + second\n  end\n  return 0\nend\n"
+    assert(hasParseDiagnostic(badIfLetMutable, "`var` pattern bindings are only supported in `let`/`var` record destructuring"))
+  end
+
+  test "frontend.flat_check.var_destructure enforces mutability, naming, and ghost rules" effects [alloc]
+  do
+    let validForms = "namespace geometry\n  record Point\n    horizontal: Int\n    vertical: Int\n  end\nend\nfunction bumpNumber(edit number: Int)\ndo\n  number = number + 10\nend\nfunction exercise(point: geometry::Point) returns Int\ndo\n  let geometry::Point(var first, second) = point\n  bumpNumber(edit first)\n  let geometry::Point(horizontal: var left, vertical: right) = point\n  left = left + right\n  let geometry::Point(var horizontal:, vertical) = point\n  horizontal = horizontal + vertical\n  var geometry::Point(deltaLeft, deltaRight) = point\n  deltaLeft = deltaLeft + 1\n  deltaRight = deltaRight + 2\n  return first + second + left + horizontal + deltaLeft + deltaRight\nend\nghost function ghostUnpack(point: geometry::Point) returns Int\ndo\n  var geometry::Point(left, right) = point\n  left = left + right\n  return left\nend\n"
+    assertEq(listLength(checkFlatSource(validForms).diagnostics), 0)
+
+    let assignReadOnly = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(var first, second) = point\n  first = first + 1\n  second = second + 1\n  return first + second\nend\n"
+    assert(hasDiagnostic(assignReadOnly, "cannot assign to immutable binding `second`"))
+
+    let editReadOnly = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bump(edit number: Int)\ndo\n  number = number + 1\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(var horizontal:, vertical) = point\n  bump(edit horizontal)\n  bump(edit vertical)\n  return horizontal + vertical\nend\n"
+    assert(hasDiagnostic(editReadOnly, "cannot pass immutable binding `vertical` as `edit`"))
+
+    let mixedMutablePunnedAndWildcard = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(var horizontal:, _) = point\n  return horizontal\nend\n"
+    assert(hasDiagnostic(mixedMutablePunnedAndWildcard, "cannot mix positional and named fields in record pattern `Point`"))
+
+    let unknownMutablePunnedField = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(var missing:, vertical) = point\n  return missing + vertical\nend\n"
+    assert(hasDiagnostic(unknownMutablePunnedField, "record `Point` has no field `missing`"))
+
+    let duplicateMutableBinding = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(point: Point) returns Int\ndo\n  let Point(var first, first) = point\n  return first\nend\n"
+    assert(hasDiagnostic(duplicateMutableBinding, "duplicate binding `first` in pattern"))
+  end
+
+  test "frontend.flat_check.var_destructure preserves linearity, secrets, and borrow rules" effects [alloc]
+  do
+    let validLinear = "must record Sender\n  slot: Int\nend\nmust record Receiver\n  slot: Int\nend\nmust record ChannelPair\n  sender: Sender\n  receiver: Receiver\nend\nfunction makePair(slot: Int) returns ChannelPair\ndo\n  return ChannelPair(Sender(slot), Receiver(slot))\nend\nfunction touchSender(edit sender: Sender)\ndo\n  sender.slot = sender.slot + 1\nend\nfunction touchReceiver(edit receiver: Receiver)\ndo\n  receiver.slot = receiver.slot + 2\nend\nfunction closeSender(take sender: Sender) returns Int\ndo\n  let Sender(slot) = take sender\n  return slot\nend\nfunction closeReceiver(take receiver: Receiver) returns Int\ndo\n  let Receiver(slot) = take receiver\n  return slot\nend\nfunction useAll(take existing: ChannelPair, take secondPair: ChannelPair) returns Int\ndo\n  let ChannelPair(var firstSender, var firstReceiver) = makePair(10)\n  touchSender(edit firstSender)\n  touchReceiver(edit firstReceiver)\n  let totalOne = closeSender(take firstSender) + closeReceiver(take firstReceiver)\n  let ChannelPair(sender: var namedSender, receiver: var namedReceiver) = take existing\n  touchSender(edit namedSender)\n  let totalTwo = closeSender(take namedSender) + closeReceiver(take namedReceiver)\n  var ChannelPair(thirdSender, thirdReceiver) = take secondPair\n  touchReceiver(edit thirdReceiver)\n  let consumedThird = closeSender(take thirdSender)\n  thirdSender = Sender(50)\n  touchSender(edit thirdSender)\n  return totalOne + totalTwo + consumedThird + closeSender(take thirdSender) + closeReceiver(take thirdReceiver)\nend\n"
+    assertEq(listLength(checkFlatSource(validLinear).diagnostics), 0)
+
+    let unconsumedLinearMutable = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  let Holder(var ticket, var tag) = take holder\n  tag = tag + 1\n  return tag\nend\n"
+    assert(hasDiagnostic(unconsumedLinearMutable, "linear `must`"))
+
+    let overwriteUnconsumedLinearMutable = "must record Ticket\n  code: Int\nend\nmust record Holder\n  ticket: Ticket\n  tag: Int\nend\nfunction consume(take ticket: Ticket) returns Int\ndo\n  let Ticket(code) = take ticket\n  return code\nend\nfunction bad(take holder: Holder) returns Int\ndo\n  let Holder(var ticket, var tag) = take holder\n  ticket = Ticket(99)\n  return consume(take ticket) + tag\nend\n"
+    assert(hasDiagnostic(overwriteUnconsumedLinearMutable, "cannot be discarded outside a consuming sink"))
+
+    let linearLocalWithoutTake = "must record Ticket\n  code: Int\nend\nfunction bad(take ticket: Ticket) returns Int\ndo\n  var Ticket(code) = ticket\n  code = code + 1\n  return code\nend\n"
+    assert(hasDiagnostic(linearLocalWithoutTake, "destructuring linear `must` record `Ticket` requires `take`"))
+
+    let secretValidAndInvalid = "record Vault\n  token: Secret<Int>\n  label: Int\nend\nfunction rotate(vault: Vault, nextToken: Secret<Int>) returns Secret<Int>\ndo\n  let Vault(var token, label) = vault\n  token = nextToken\n  let _ = label\n  return token\nend\n"
+    assertEq(listLength(checkFlatSource(secretValidAndInvalid).diagnostics), 0)
+
+    let secretLeak = "record Vault\n  token: Secret<Int>\n  label: Int\nend\nfunction bad(vault: Vault) returns Int\ndo\n  let Vault(var token, label) = vault\n  if token == label\n    return 1\n  end\n  return 0\nend\n"
+    assert(listLength(checkFlatSource(secretLeak).diagnostics) > 0)
+
+    let takeReadParameter = "record Point\n  horizontal: Int\n  vertical: Int\nend\nfunction bad(read point: Point) returns Int\ndo\n  var Point(first, second) = take point\n  return first + second\nend\n"
+    assert(hasDiagnostic(takeReadParameter, "cannot move (`take`) borrowed `read` parameter"))
+  end
+end

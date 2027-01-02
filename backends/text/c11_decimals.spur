@@ -1,0 +1,310 @@
+namespace backends::text::c11_decimals
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::decimal_pack
+
+  use backends::llvm::conversion
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  use backends::text::c11
+
+  record C11DecimalRuntimeRequest
+    symbol: String
+    valueType: MirType
+  end
+
+  function defineDecimal(edit builder: SourceBuilder) effects [alloc]
+  do
+    if claimName(edit builder.defined, "type dec")
+      writeLine(edit builder.types, "typedef unsigned __int128 spur_dec;\n")
+    end
+  end
+
+  function c11DecimalLiteral(edit builder: SourceBuilder, text: String) returns PendingValue effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let packed = packDecimalLiteral(text)
+    if packed.valid
+      if packed.bits == 0 as UInt128
+        return pendingAtom("(spur_dec)0", EffectNone)
+      end
+      let highText = unsignedText(packed.highWord as UInt128)
+      let lowText = unsignedText(packed.lowWord as UInt128)
+      let expression = "((spur_dec)((spur_dec)UINT64_C(" + highText + ") << 64 | (spur_dec)UINT64_C(" + lowText + ")))"
+      return pendingAtom(expression, EffectNone)
+    end
+    let helper = c11DecimalFromStringHelper(edit builder)
+    let call = helper + "(" + quotedText(LanguageC11, text) + ", " + integerText(stringLength(text)) + ")"
+    return pendingAtom(call, EffectTraps)
+  end
+
+  function c11DecimalFromStringHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_from_str"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "uint64_t out[2] = {0, 0};")
+      openBrace(edit builder.output, "if (spur_runtime_dec_from_str(text, (uint64_t)length, (uint64_t)(uintptr_t)out) == 0)")
+      line(edit builder, "spur_trap(3);")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return ((spur_dec)out[1] << 64) | (spur_dec)out[0];")
+      finishHelper(edit builder, body, "static spur_dec spur_dec_from_str(const char *text, int64_t length)")
+    end
+    return name
+  end
+
+  function c11DecimalNegateHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_neg"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "spur_dec mag_mask = ((spur_dec)UINT64_C(562949953421311) << 64) | (spur_dec)UINT64_MAX;")
+      openBrace(edit builder.output, "if ((value & mag_mask) == 0)")
+      line(edit builder, "return value;")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return value ^ ((spur_dec)1 << 127);")
+      finishHelper(edit builder, body, "static spur_dec spur_dec_neg(spur_dec value)")
+    end
+    return name
+  end
+
+  function c11DecimalScaleHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_scale"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "return (int64_t)((value >> 120) & 127u);")
+      finishHelper(edit builder, body, "static int64_t spur_dec_scale(spur_dec value)")
+    end
+    return name
+  end
+
+  function c11DecimalMantissaHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_mantissa"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "spur_dec mag_mask = ((spur_dec)UINT64_C(562949953421311) << 64) | (spur_dec)UINT64_MAX;")
+      line(edit builder, "spur_dec magnitude = value & mag_mask;")
+      line(edit builder, "bool negative = (value >> 127) != 0;")
+      line(edit builder, "spur_dec limit = negative ? (spur_dec)UINT64_C(9223372036854775808) : (spur_dec)UINT64_C(9223372036854775807);")
+      openBrace(edit builder.output, "if (magnitude > limit)")
+      line(edit builder, "spur_trap(1);")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "uint64_t low = (uint64_t)magnitude;")
+      line(edit builder, "return negative ? (int64_t)(UINT64_C(0) - low) : (int64_t)low;")
+      finishHelper(edit builder, body, "static int64_t spur_dec_mantissa(spur_dec value)")
+    end
+    return name
+  end
+
+  function c11DecimalFromSignedHelper(edit builder: SourceBuilder, wide: Bool) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = if wide
+      "spur_dec_from_i128"
+    else
+      "spur_dec_from_i64"
+    end
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if wide
+        line(edit builder, "spur_dec limit = ((spur_dec)UINT64_C(542101086242752) << 64) | (spur_dec)UINT64_C(4003012203950112768);")
+        line(edit builder, "bool negative = value < 0;")
+        line(edit builder, "spur_dec magnitude = negative ? ((spur_dec)0 - (spur_dec)value) : (spur_dec)value;")
+        openBrace(edit builder.output, "if (magnitude >= limit)")
+        line(edit builder, "spur_trap(3);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return negative ? (((spur_dec)1 << 127) | magnitude) : magnitude;")
+        finishHelper(edit builder, body, "static spur_dec spur_dec_from_i128(__int128 value)")
+      else
+        openBrace(edit builder.output, "if (value < 0)")
+        line(edit builder, "return ((spur_dec)1 << 127) | (spur_dec)(UINT64_C(0) - (uint64_t)value);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return (spur_dec)(uint64_t)value;")
+        finishHelper(edit builder, body, "static spur_dec spur_dec_from_i64(int64_t value)")
+      end
+    end
+    return name
+  end
+
+  function c11DecimalFromUnsignedHelper(edit builder: SourceBuilder, wide: Bool) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = if wide
+      "spur_dec_from_u128"
+    else
+      "spur_dec_from_u64"
+    end
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if wide
+        line(edit builder, "spur_dec limit = ((spur_dec)UINT64_C(542101086242752) << 64) | (spur_dec)UINT64_C(4003012203950112768);")
+        openBrace(edit builder.output, "if (value >= limit)")
+        line(edit builder, "spur_trap(3);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return (spur_dec)value;")
+        finishHelper(edit builder, body, "static spur_dec spur_dec_from_u128(unsigned __int128 value)")
+      else
+        line(edit builder, "return (spur_dec)value;")
+        finishHelper(edit builder, body, "static spur_dec spur_dec_from_u64(uint64_t value)")
+      end
+    end
+    return name
+  end
+
+  function c11DecimalFromScaledHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_from_scaled"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      openBrace(edit builder.output, "if ((uint64_t)scale > UINT64_C(28))")
+      line(edit builder, "spur_trap(3);")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "spur_dec scale_bits = (spur_dec)(uint64_t)scale << 120;")
+      openBrace(edit builder.output, "if (mantissa < 0)")
+      line(edit builder, "return ((spur_dec)1 << 127) | scale_bits | (spur_dec)(UINT64_C(0) - (uint64_t)mantissa);")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return scale_bits | (spur_dec)(uint64_t)mantissa;")
+      finishHelper(edit builder, body, "static spur_dec spur_dec_from_scaled(int64_t mantissa, int64_t scale)")
+    end
+    return name
+  end
+
+  function c11DecimalToWideHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_to_i128"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "spur_dec mag_mask = ((spur_dec)UINT64_C(562949953421311) << 64) | (spur_dec)UINT64_MAX;")
+      line(edit builder, "spur_dec magnitude = value & mag_mask;")
+      line(edit builder, "uint64_t scale = (uint64_t)((value >> 120) & 127u);")
+      line(edit builder, "bool negative = (value >> 127) != 0;")
+      openBrace(edit builder.output, "while (scale > 0u)")
+      line(edit builder, "magnitude /= 10u;")
+      line(edit builder, "--scale;")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return negative ? (__int128)((spur_dec)0 - magnitude) : (__int128)magnitude;")
+      finishHelper(edit builder, body, "static __int128 spur_dec_to_i128(spur_dec value)")
+    end
+    return name
+  end
+
+  function c11DecimalFloatHelper(edit builder: SourceBuilder, fromFloat: Bool) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = if fromFloat
+      "spur_dec_from_f64"
+    else
+      "spur_dec_to_f64"
+    end
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if fromFloat
+        line(edit builder, "uint64_t out[2] = {0, 0};")
+        openBrace(edit builder.output, "if (spur_runtime_dec_from_f64(value, (uint64_t)(uintptr_t)out) == 0)")
+        line(edit builder, "spur_trap(3);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return ((spur_dec)out[1] << 64) | (spur_dec)out[0];")
+        finishHelper(edit builder, body, "static spur_dec spur_dec_from_f64(double value)")
+      else
+        line(edit builder, "return spur_runtime_dec_to_f64((uint64_t)value, (uint64_t)(value >> 64));")
+        finishHelper(edit builder, body, "static double spur_dec_to_f64(spur_dec value)")
+      end
+    end
+    return name
+  end
+
+  function c11DecimalBinaryHelper(edit builder: SourceBuilder, operation: String) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_" + operation
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if operation == "eq" or operation == "lt" or operation == "cmp"
+        line(edit builder, "return (int64_t)spur_runtime_dec_" + operation + "((uint64_t)left, (uint64_t)(left >> 64), (uint64_t)right, (uint64_t)(right >> 64));")
+        finishHelper(edit builder, body, "static int64_t " + name + "(spur_dec left, spur_dec right)")
+      else
+        line(edit builder, "uint64_t out[2] = {0, 0};")
+        openBrace(edit builder.output, "if (spur_runtime_dec_" + operation + "((uint64_t)left, (uint64_t)(left >> 64), (uint64_t)right, (uint64_t)(right >> 64), (uint64_t)(uintptr_t)out) == 0)")
+        line(edit builder, "spur_trap(1);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return ((spur_dec)out[1] << 64) | (spur_dec)out[0];")
+        finishHelper(edit builder, body, "static spur_dec " + name + "(spur_dec left, spur_dec right)")
+      end
+    end
+    return name
+  end
+
+  function c11DecimalHashHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    defineDecimal(edit builder)
+    let name = "spur_dec_hash"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "return spur_runtime_dec_hash(accumulator, (uint64_t)value, (uint64_t)(value >> 64));")
+      finishHelper(edit builder, body, "static uint64_t spur_dec_hash(uint64_t accumulator, spur_dec value)")
+    end
+    return name
+  end
+
+  function c11DecimalRuntime(
+    edit builder: SourceBuilder,
+    request: C11DecimalRuntimeRequest,
+    operands: MirSeq<MirExpression>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    let values = borrowedOperands(edit builder, operands)
+    if symbol == "spur_runtime_dec_from_int" or symbol == "spur_runtime_dec_from_i64"
+      return invocation(c11DecimalFromSignedHelper(edit builder, false), values, EffectNone)
+    else if symbol == "spur_runtime_dec_from_u64"
+      return invocation(c11DecimalFromUnsignedHelper(edit builder, false), values, EffectNone)
+    else if symbol == "spur_runtime_dec_from_scaled"
+      return invocation(c11DecimalFromScaledHelper(edit builder), values, EffectTraps)
+    else if symbol == "spur_runtime_dec_from_f64"
+      return invocation(c11DecimalFloatHelper(edit builder, true), values, EffectTraps)
+    else if symbol == "spur_runtime_dec_to_f64"
+      return invocation(c11DecimalFloatHelper(edit builder, false), values, EffectNone)
+    else if symbol == "spur_runtime_dec_neg"
+      return invocation(c11DecimalNegateHelper(edit builder), values, EffectNone)
+    else if symbol == "spur_runtime_dec_scale"
+      return invocation(c11DecimalScaleHelper(edit builder), values, EffectNone)
+    else if symbol == "spur_runtime_dec_mantissa"
+      return invocation(c11DecimalMantissaHelper(edit builder), values, EffectTraps)
+    else if symbol == "spur_runtime_dec_add"
+      return invocation(c11DecimalBinaryHelper(edit builder, "add"), values, EffectTraps)
+    else if symbol == "spur_runtime_dec_sub"
+      return invocation(c11DecimalBinaryHelper(edit builder, "sub"), values, EffectTraps)
+    else if symbol == "spur_runtime_dec_mul"
+      return invocation(c11DecimalBinaryHelper(edit builder, "mul"), values, EffectTraps)
+    else if symbol == "spur_runtime_dec_eq" or symbol == "spur_runtime_dec_equals"
+      let call = invocation(c11DecimalBinaryHelper(edit builder, "eq"), values, EffectNone)
+      return fromWord(edit builder, call, request.valueType)
+    else if symbol == "spur_runtime_dec_lt" or symbol == "spur_runtime_dec_less_than"
+      let call = invocation(c11DecimalBinaryHelper(edit builder, "lt"), values, EffectNone)
+      return fromWord(edit builder, call, request.valueType)
+    else if symbol == "spur_runtime_dec_cmp"
+      return invocation(c11DecimalBinaryHelper(edit builder, "cmp"), values, EffectNone)
+    else if symbol == "spur_runtime_dec_hash"
+      return invocation(c11DecimalHashHelper(edit builder), values, EffectNone)
+    else if symbol == "spur_runtime_dec_drop"
+      return pendingAtom("1", EffectNone)
+    end
+    return pendingAtom(rejectSource(edit builder, "unsupported decimal runtime " + symbol), EffectNone)
+  end
+end
