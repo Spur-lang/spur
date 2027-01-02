@@ -17,12 +17,14 @@ namespace frontend.flat_check.phase1_rules_tests
 
   test "frontend.flat_check.phase1 decreases clauses accept integer measures and reject booleans" effects [alloc]
   do
-    let good = "function countDown(value: Int) returns Int\n  decreases value\ndo\n  if value <= 0\n    return 0\n  end\n  return countDown(value - 1)\nend\nfunction countWide(value: Int64, unsignedValue: UInt64) returns Int64\n  decreases value\n  decreases unsignedValue\ndo\n  return value\nend\n"
+    let good = "function countDown(value: Int) returns Int\n  decreases value\ndo\n  if value <= 0\n    return 0\n  end\n  return countDown(value - 1)\nend\nfunction countWide(value: Int64, unsignedValue: UInt64) returns Int64\n  decreases value\n  decreases unsignedValue\ndo\n  return value\nend\nfunction countAllIntegers(signedSmall: Int8, signedMid: Int32, unsignedSmall: UInt8, unsignedMid: UInt32, wideSigned: Int128, wideUnsigned: UInt128) returns Int\n  decreases signedSmall\n  decreases signedMid\n  decreases unsignedSmall\n  decreases unsignedMid\n  decreases wideSigned\n  decreases wideUnsigned\ndo\n  var remaining = unsignedSmall\n  while remaining > 0\n    decreases remaining\n    remaining = remaining - 1\n  end\n  return 0\nend\n"
     assertEq(listLength(checkFlatSource(good).diagnostics), 0)
     let badBool = "function badMeasure(flag: Bool) returns Int\n  decreases flag\ndo\n  return 0\nend\n"
-    assert(hasDiagnostic(badBool, "`decreases` measure must be `Int`, `Int64`, or `UInt64`"))
+    assert(hasDiagnostic(badBool, "`decreases` measure must be an integer"))
     let badText = "function badText(text: String) returns Int\n  decreases text\ndo\n  return 0\nend\n"
-    assert(hasDiagnostic(badText, "`decreases` measure must be `Int`, `Int64`, or `UInt64`"))
+    assert(hasDiagnostic(badText, "`decreases` measure must be an integer"))
+    let badWhileBool = "function badLoop(flag: Bool) returns Int\ndo\n  while flag\n    decreases flag\n    break\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(badWhileBool, "`decreases` measure must be an integer"))
   end
 
   test "frontend.flat_check.phase1 unsafe functions and assume require unsafe block" effects [alloc]
@@ -75,11 +77,15 @@ namespace frontend.flat_check.phase1_rules_tests
     assert(hasDiagnostic(badFieldCall, "field `action` of record `vault::Hook` is private to its owning namespace"))
     let badInvariant = "record Counter\n  count: Int\n  invariant count\nend\n"
     assert(hasDiagnostic(badInvariant, "record `Counter` invariant must evaluate to `Bool`"))
+    let selfInvariant = "record Account\n  balance: Int\n  limit: Int\n  invariant self.balance >= 0\n  invariant balance <= self.limit\nend\nrecord Box<item>\n  value: item\n  count: Int\n  invariant self.count >= 0\nend\n"
+    assertEq(listLength(checkFlatSource(selfInvariant).diagnostics), 0)
+    let badSelfInvariant = "record Account\n  balance: Int\n  invariant self.balance\nend\n"
+    assert(hasDiagnostic(badSelfInvariant, "record `Account` invariant must evaluate to `Bool`"))
   end
 
   test "frontend.flat_check.phase1 ghost functions must be pure, total, and terminating" effects [alloc]
   do
-    let good = "ghost function sumDown(value: Int) returns Int\n  decreases value\ndo\n  if value <= 0\n    return 0\n  end\n  return value + sumDown(value - 1)\nend\nfunction checked(value: Int) returns Int\n  ensures result == sumDown(value)\ndo\n  return value\nend\n"
+    let good = "function pureUserHelper(value: Int) returns Int\ndo\n  return value + 1\nend\nghost function leafHelper(value: Int) returns Int\ndo\n  return pureUserHelper(value)\nend\nghost function sumDown(value: Int) returns Int\n  decreases value\ndo\n  if value <= 0\n    return 0\n  end\n  return value + sumDown(value - 1)\nend\nghost function nonRecursiveCaller(value: Int) returns Int\ndo\n  return leafHelper(value) + sumDown(value)\nend\nfunction checked(value: Int) returns Int\n  ensures result == nonRecursiveCaller(value)\ndo\n  return value\nend\n"
     assertEq(listLength(checkFlatSource(good).diagnostics), 0)
     let impureGhost = "ghost function badEffect(value: Int) returns Int effects [io]\ndo\n  return value\nend\n"
     assert(hasDiagnostic(impureGhost, "ghost function `badEffect` must be pure (no effects)"))
@@ -87,8 +93,8 @@ namespace frontend.flat_check.phase1_rules_tests
     assert(hasDiagnostic(nonTerminating, "recursive ghost function `spin` must declare a `decreases` clause for termination"))
     let mutualRecursion = "ghost function firstEven(value: Int) returns Bool\ndo\n  if value <= 0\n    return true\n  end\n  return secondOdd(value - 1)\nend\nghost function secondOdd(value: Int) returns Bool\ndo\n  if value <= 0\n    return false\n  end\n  return firstEven(value - 1)\nend\n"
     assert(hasDiagnostic(mutualRecursion, "recursive ghost function `firstEven` must declare a `decreases` clause for termination"))
-    let callsNonGhost = "function runtimeHelper(value: Int) returns Int\ndo\n  return value\nend\nghost function badGhost(value: Int) returns Int\ndo\n  return runtimeHelper(value)\nend\n"
-    assert(hasDiagnostic(callsNonGhost, "ghost function cannot call non-ghost function `runtimeHelper`"))
+    let callsImpure = "function impureHelper(value: Int) returns Int effects [io]\ndo\n  return printInt(value)\nend\nghost function badGhost(value: Int) returns Int\ndo\n  return impureHelper(value)\nend\n"
+    assert(hasDiagnostic(callsImpure, "ghost function cannot call impure or foreign function `impureHelper`"))
     let badLoop = "ghost function spinLoop(value: Int) returns Int\ndo\n  var current = value\n  while current > 0\n    current = current - 1\n  end\n  return current\nend\n"
     assert(hasDiagnostic(badLoop, "while loop in ghost function must declare a `decreases` clause for termination"))
   end

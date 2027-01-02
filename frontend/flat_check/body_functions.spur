@@ -1,6 +1,8 @@
 namespace frontend.flat_check.body_functions
   use frontend::flat::ast
 
+  use frontend::flat::tags
+
   use frontend::flat_check::body_state
 
   use frontend::flat_check::expr_core
@@ -11,9 +13,13 @@ namespace frontend.flat_check.body_functions
 
   use frontend::flat_check::expr_special
 
+  use frontend::flat_check::imports
+
   use frontend::flat_check::locals_scope
 
   use frontend::flat_check::notes
+
+  use frontend::flat_check::resolve_values
 
   use frontend::flat_check::scalar_types
 
@@ -71,9 +77,13 @@ namespace frontend.flat_check.body_functions
     else
       typeBool()
     end
-    if kind != declaredFunction() and kind != declaredLaw()
-      return
+    if kind == declaredLaw()
+      pushDeclarationParameters(edit checker, row)
     end
+  end
+
+  private function pushDeclarationParameters(edit checker: BodyChecker, row: DeclarationRow) effects [alloc]
+  do
     var position = row.firstMember + row.memberCount
     while position > row.firstMember
       position = position - 1
@@ -93,10 +103,12 @@ namespace frontend.flat_check.body_functions
       let name = declarationName(checker.index, checker.index.site.declaration)
       reportBody(edit checker, row.node, "ghost function `" + name + "` must be pure (no effects)")
     end
+    frontend::flat_check::calls_matching::checkDefaultParameters(edit checker, row)
+    checker.hasReturned = false
+    pushDeclarationParameters(edit checker, row)
     let parts = rightOf(functionNode)
     let piece = partOf(checker.index.tree, parts, 3)
     checkContracts(edit checker, piece)
-    frontend::flat_check::calls_matching::checkDefaultParameters(edit checker, row)
     if declarationHas(row, declarationExtern())
       return
     end
@@ -112,21 +124,114 @@ namespace frontend.flat_check.body_functions
     end
     checker.inGhostContext = false
     checker.inUnsafeBlock = false
-    if isGhost and checker.calledSelf
+    if isGhost
       var hasDecreases = false
       for position in 0..childListLength(checker.index.tree, piece)
         let clause = childAt(checker.index.tree, piece, position)
-        if nodeTag(bodyNode(checker, clause)) == frontend::flat::tags::tagDecreases()
+        if nodeTag(bodyNode(checker, clause)) == tagDecreases()
           hasDecreases = true
           break
         end
       end
-      if not hasDecreases
-        let name = declarationName(checker.index, checker.index.site.declaration)
+      let currentDeclaration = checker.index.site.declaration
+      if not hasDecreases and (checker.calledSelf or ghostIsRecursive(edit checker, currentDeclaration))
+        let name = declarationName(checker.index, currentDeclaration)
         let message = "recursive ghost function `" + name + "` must declare a `decreases` clause for termination"
         reportBody(edit checker, row.node, message)
       end
     end
+  end
+
+  private function hasDeclaration(items: List<Int>, target: Int) returns Bool
+  do
+    for position in 0..listLength(items)
+      if listGet(items, position) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function isParameterName(checker: BodyChecker, row: DeclarationRow, symbol: Int) returns Bool
+  do
+    for position in row.firstMember..row.firstMember + row.memberCount
+      if listGet(checker.index.parameters, position).symbol == symbol
+        return true
+      end
+    end
+    return false
+  end
+
+  private function ghostCalleeAt(edit checker: BodyChecker, row: DeclarationRow, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let tag = nodeTag(node)
+    if tag == tagName()
+      if not hasFlag(node, flagQualified()) and isParameterName(checker, row, rightOf(node))
+        return 0
+      end
+      let request = NameRequest(rightOf(node), hasFlag(node, flagQualified()), id, wantsValue())
+      let meaning = resolveNameSilent(edit checker.index, request)
+      if meaning.kind == meansFunction()
+        return meaning.row
+      end
+      return 0
+    end
+    if tag == tagFieldAccess()
+      let local = memberEntry(checker.index, checker.index.site.namespacePath, rightOf(node)).functionRow
+      if local != 0
+        return local
+      end
+      return memberEntry(checker.index, 0, rightOf(node)).functionRow
+    end
+    return 0
+  end
+
+  -- Whether ghost declaration `origin` can reach itself directly or through mutual ghost recursion.
+  private function ghostIsRecursive(edit checker: BodyChecker, origin: Int) returns Bool effects [alloc]
+  do
+    let savedSite = checker.index.site
+    var queue: List<Int> = listNew()
+    var visited: List<Int> = listNew()
+    listPush(edit queue, origin)
+    var cursor = 0
+    while cursor < listLength(queue)
+      let current = listGet(queue, cursor)
+      cursor = cursor + 1
+      let row = listGet(checker.index.declarations, current)
+      let functionNode = bodyNode(checker, row.node)
+      if partOf(checker.index.tree, rightOf(functionNode), 4) == 0 and partOf(checker.index.tree, rightOf(functionNode), 5) == 0
+        continue
+      end
+      let fileIndex = listGet(checker.index.importScopes.rows, row.scope).file
+      let contracts = partOf(checker.index.tree, rightOf(functionNode), 3)
+      let contractCount = childListLength(checker.index.tree, contracts)
+      let firstBodyNode = if contractCount > 0
+        childAt(checker.index.tree, contracts, contractCount - 1) + 1
+      else
+        listGet(checker.index.files, fileIndex).firstNode
+      end
+      let startOffset = nodeOffset(functionNode)
+      checker.index.site = CheckSite(fileIndex, current, row.scope, declarationNamespace(checker.index, row), row.typeParameters)
+      var scan = row.node - 1
+      while scan >= firstBodyNode and nodeOffset(bodyNode(checker, scan)) >= startOffset
+        let callee = ghostCalleeAt(edit checker, row, scan)
+        if callee == origin
+          checker.index.site = savedSite
+          return true
+        end
+        if callee > 0 and callee < checker.index.builtins.firstDeclaration and not hasDeclaration(visited, callee)
+          let calleeRow = listGet(checker.index.declarations, callee)
+          if declarationKind(calleeRow) == declaredFunction() and calleeRow.node != 0 and hasFlag(bodyNode(checker, calleeRow.node), flagGhost())
+            listPush(edit visited, callee)
+            listPush(edit queue, callee)
+          end
+        end
+        scan = scan - 1
+      end
+    end
+    checker.index.site = savedSite
+    return false
   end
 
   -- Every path through the body of a function has to return what the function promises.
