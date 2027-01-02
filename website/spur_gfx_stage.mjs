@@ -1,6 +1,6 @@
 // Zero-dependency ES2022 live GPU backdrop stage for spur-lang.org.
 // WebGPU-first (deferred probe, zero canvas lockout) with automatic WebGL2 fallback.
-// Executes pure Spur-authored shaders compiled via `spur3 emit wgsl` & `spur3 emit glsl --es300`.
+// Executes pure Spur-authored shaders compiled via `spur3 emit wgsl` & `spur3 emit glsl`.
 
 const UNIFORM_FLOATS = 40;
 const UNIFORM_BYTES = UNIFORM_FLOATS * 4;

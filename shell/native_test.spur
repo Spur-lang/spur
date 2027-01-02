@@ -15,9 +15,9 @@ namespace shell.native_entry
 
   use shell::outcome
 
-  use shell::law_tests
+  use kernels::scan
 
-  use shell::native_laws
+  use shell::law_tests
 
   use shell::proc
 
@@ -328,9 +328,54 @@ namespace shell.native_entry
     return refused
   end
 
+  private function lawFilterWords(filterPattern: String) returns List<String> effects [alloc]
+  do
+    var wordsFound: List<String> = listNew()
+    var start = 0
+    for index in 0..stringLength(filterPattern) + 1
+      if not isIdentifierContinueAscii(byteAt(filterPattern, index))
+        if index > start
+          listPush(edit wordsFound, stringSlice(filterPattern, start, index))
+        end
+        start = index + 1
+      end
+    end
+    return wordsFound
+  end
+
+  private function textContainsAllWords(source: String, wanted: List<String>) returns Bool
+  do
+    for index in 0..listLength(wanted)
+      if not containsText(source, listGet(wanted, index))
+        return false
+      end
+    end
+    return true
+  end
+
+  -- Cheap text pre-check for whether target files may contain a matching `law`,
+  -- avoiding redundant archive checks when no laws can match.
+  function targetFilesMayHaveLaw(files: List<SourceFile>, filterPattern: String, fileLimit: Int) returns Bool
+    effects [alloc]
+  do
+    let limit = if fileLimit > 0 and fileLimit < listLength(files)
+      fileLimit
+    else
+      listLength(files)
+    end
+    let wanted = lawFilterWords(filterPattern)
+    for index in 0..limit
+      let text = listGet(files, index).text
+      if containsText(text, "law") and textContainsAllWords(text, wanted)
+        return true
+      end
+    end
+    return false
+  end
+
   -- `test --native`: compiles the selected tests to one program and runs them
-  -- in parallel processes. Laws always forward `PropertyTestOptions` and the
-  -- `.spur-cache/regressions/` disk cache (both default and custom `--prop-*` flags).
+  -- in parallel processes. Laws always run through `runSelectedLawsWithDiskCache`
+  -- with `PropertyTestOptions` and `.spur-cache/regressions/`.
   function nativeTest(command: ShellCommand, files: List<SourceFile>, executablePath: String) returns ShellOutcome
     effects [alloc, ffi]
   do
@@ -347,18 +392,16 @@ namespace shell.native_entry
         validated
     end
     let targetCount = command.testTargetCount
-    let rawLawPlan = planNativeLawsInFiles(files, command.filterPattern, targetCount)
-    let lawPlan = NativeLawPlan(files, listNew(), listNew(), rawLawPlan.lawNames)
-    let plan = planTestsAndLawsInFiles(lawPlan, command.filterPattern, targetCount)
-    let maybeLaws = listLength(rawLawPlan.lawNames) > 0 or listLength(rawLawPlan.remainingNames) > 0
+    let plan = planNativeTestsInFiles(files, command.filterPattern, targetCount)
+    let maybeLaws = targetFilesMayHaveLaw(files, command.filterPattern, targetCount)
     if listLength(plan.tests) == 0
       let archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, false))
       if listLength(archiveProblems(archive)) > 0
         return shellDiagnostics(files, archiveProblems(archive), command.outputJson)
       end
-      if maybeLaws and hasMatchingLawsInFiles(archive.checked, command.filterPattern, targetCount)
+      if hasMatchingLawsInFiles(archive.checked, command.filterPattern, targetCount)
         let skipped = skipNonTargetLaws(archive.checked.program.index, listNew(), targetCount)
-        return runRemainingModuleLawsWithOptions(archive.checked, LawSelection(command.filterPattern, skipped), propertyOptions)
+        return runSelectedLawsWithDiskCache(archive.checked, LawSelection(command.filterPattern, skipped), propertyOptions)
       end
       return shellLine("no matching tests", 1)
     end
@@ -375,7 +418,7 @@ namespace shell.native_entry
           let archive = loadSourceArchiveWithOrigins(listClone(files), ArchiveLoadRequest(command.inputPaths, command.inputOrigins, false))
           if listLength(archiveProblems(archive)) == 0 and hasMatchingLawsInFiles(archive.checked, command.filterPattern, targetCount)
             let skipped = skipNonTargetLaws(archive.checked.program.index, listNew(), targetCount)
-            return combineShellOutcomes(finished, runRemainingModuleLawsWithOptions(archive.checked, LawSelection(command.filterPattern, skipped), propertyOptions))
+            return combineShellOutcomes(finished, runSelectedLawsWithDiskCache(archive.checked, LawSelection(command.filterPattern, skipped), propertyOptions))
           end
         end
         return finished

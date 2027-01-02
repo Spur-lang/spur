@@ -1,0 +1,86 @@
+namespace docgen.extract_stdlib_tests
+  use util::text
+
+  use diag::render
+
+  use docgen::driver
+
+  use docgen::extract
+
+  use docgen::render
+
+  private function stdlibRuntimeExternSource() returns String effects [alloc]
+  do
+    return "namespace stdlib.concurrent\n" + "  -- Initializes the runtime fiber scheduler.\n" + "  extern function spur_runtime_sched_init(workers: Int) effects [concurrent]\n\n" + "  -- Enters a structured concurrency scope.\n" + "  extern function spur_runtime_scope_enter() returns Int effects [concurrent]\n\n" + "  -- Creates a bounded runtime channel.\n" + "  extern function spur_runtime_chan_new(capacity: Int) returns Int effects [concurrent]\n" + "end\n"
+  end
+
+  private function stdlibStandardExternSource() returns String effects [alloc]
+  do
+    return "namespace stdlib.crypto.compat\n" + "  -- Generates an Ed25519 keypair under the requested policy.\n" + "  extern function spur_std_crypto_compat_ed25519_keygen(policy: Int) returns Result<Secret<Bytes>, Int32> effects [alloc]\n" + "end\n"
+  end
+
+  private function findDocArtifact(artifacts: List<DocArtifact>, relativePath: String) returns Option<String>
+  do
+    for index in 0..listLength(artifacts)
+      let artifact = listGet(artifacts, index)
+      if artifact.relativePath == relativePath
+        return Some(artifact.content)
+      end
+    end
+    return None
+  end
+
+  test "docgen.extract accepts audited spur_runtime_* and spur_std_* externs under stdlib paths" effects [alloc]
+  do
+    var sources: List<SourceFile> = listNew()
+    listPush(edit sources, SourceFile("stdlib/concurrent/ffi.spur", stdlibRuntimeExternSource()))
+    listPush(edit sources, SourceFile("stdlib/crypto/compat.spur", stdlibStandardExternSource()))
+    let site = extractDocumentation(sources, defaultDocExtractOptions("SPUR Standard Library"))
+    assert(not site.hasErrors)
+    assertEq(listLength(site.diagnostics), 0)
+    assertEq(listLength(site.modules), 2)
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "--ai-index")
+    listPush(edit arguments, "--exclude-tests")
+    let outcome = executeDocCommand(arguments, sources)
+    assertEq(outcome.exitCode, 0)
+    assertEq(listLength(outcome.stderrLines), 0)
+    match findDocArtifact(outcome.artifacts, "SPUR_STDLIB_INDEX.md")
+      case Some(indexText)
+        assert(containsText(indexText, "stdlib.concurrent::spur_runtime_sched_init"))
+        assert(containsText(indexText, "stdlib.crypto.compat::spur_std_crypto_compat_ed25519_keygen"))
+      case None
+        assert(false)
+    end
+  end
+
+  test "docgen.extract normalizes relative absolute and backslash stdlib paths alongside user files" effects [alloc]
+  do
+    var sources: List<SourceFile> = listNew()
+    listPush(edit sources, SourceFile("./stdlib/concurrent/ffi.spur", stdlibRuntimeExternSource()))
+    listPush(edit sources, SourceFile("/opt/spur/share/spur/stdlib/crypto/compat.spur", stdlibStandardExternSource()))
+    listPush(edit sources, SourceFile("stdlib\\bytes\\leak.spur", "namespace stdlib.bytes\n  extern function spur_runtime_live_allocations() returns Int effects [ffi]\nend\n"))
+    listPush(edit sources, SourceFile("app/main.spur", "namespace app.main\n  function answer() returns Int\n  do\n    return 42\n  end\nend\n"))
+    let site = extractDocumentation(sources, defaultDocExtractOptions("Mixed Docs"))
+    assert(not site.hasErrors)
+    assertEq(listLength(site.diagnostics), 0)
+    assertEq(listLength(site.modules), 4)
+  end
+
+  test "docgen.extract keeps OriginUser checks for user projects and path traversal spoofs" effects [alloc]
+  do
+    var userSources: List<SourceFile> = listNew()
+    listPush(edit userSources, SourceFile("user_project/src/crypto.spur", stdlibStandardExternSource()))
+    let userSite = extractDocumentation(userSources, defaultDocExtractOptions("User Project"))
+    assert(userSite.hasErrors)
+    assert(listLength(userSite.diagnostics) > 0)
+    assert(containsText(listGet(userSite.diagnostics, 0), "E3000"))
+
+    var traversalSources: List<SourceFile> = listNew()
+    listPush(edit traversalSources, SourceFile("stdlib/../evil/ffi.spur", stdlibRuntimeExternSource()))
+    let traversalSite = extractDocumentation(traversalSources, defaultDocExtractOptions("Spoof"))
+    assert(traversalSite.hasErrors)
+    assert(listLength(traversalSite.diagnostics) > 0)
+    assert(containsText(listGet(traversalSite.diagnostics, 0), "E3000"))
+  end
+end

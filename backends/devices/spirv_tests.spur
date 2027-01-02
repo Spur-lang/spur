@@ -147,7 +147,7 @@ namespace backends.devices.spirv_tests
     let lowered = lowerFlatCheckedProgram(edit checked, take request)
     assertEq(listLength(lowered.errors), 0)
     let shaders = extractGpuShaders(checked.index, lowered.module)
-    let uncheckedModule = backends::devices::wgsl_unchecked::stripWgslModuleFaults(lowered.module)
+    let uncheckedModule = ir::gpu_fault_strip::stripGpuModuleFaults(lowered.module)
     let advancedConfig = SpirvConfig(
       enablePushConstants: true,
       pushConstantByteSize: 64,
@@ -369,6 +369,69 @@ namespace backends.devices.spirv_tests
         assert(spirvContainsOpcodeWithFirst(binary, 15, 0))
         assert(entryPointInterfaceCount(binary) >= 3)
         assert(verifyHoistedFunctionVariables(binary))
+    end
+  end
+
+  private function spirvContainsDebugName(binary: Bytes, targetName: String) returns Bool effects [alloc]
+  do
+    let expectedWords = spirvEncodeStringWords(targetName)
+    let expectedCount = listLength(expectedWords)
+    let totalWords = bytesLength(binary) / 4
+    var cursor = 5
+    while cursor < totalWords
+      let header = spirvReadWord(binary, cursor)
+      let opcode = header & 65535
+      let width = (header >> 16) as Int
+      if opcode == 5 and width == expectedCount + 2
+        var matched = true
+        for wordIndex in 0..expectedCount
+          if spirvReadWord(binary, cursor + 2 + wordIndex) != listGet(expectedWords, wordIndex)
+            matched = false
+          end
+        end
+        if matched
+          return true
+        end
+      end
+      cursor = cursor + width
+    end
+    return false
+  end
+
+  test "A46: emitSpirvUnchecked strips checked arithmetic overflow and divide-by-zero traps with zero spur_fault" effects [alloc]
+  do
+    let source = "gpu compute(workgroup = (32, 1, 1)) function checkedArithmetic(left: StorageRead<Int32>, right: StorageRead<Int32>, edit output: StorageReadWrite<Int32>)\n" + "do\n" + "  let lane = vec3uGet(globalInvocationId(), 0)\n" + "  let first = storageReadAt(left, lane)\n" + "  let second = storageReadAt(right, lane)\n" + "  let quotient = (first + second) / second\n" + "  storageWriteAt(edit output, lane, quotient)\n" + "end\n"
+    var checked = checkFlatSource("namespace demo\n" + source + "end\n")
+    assertEq(listLength(checked.diagnostics), 0)
+    let request = LowerRequest(listNew(), capabilitiesFor(TargetSpirv), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take request)
+    assertEq(listLength(lowered.errors), 0)
+    let shaders = extractGpuShaders(checked.index, lowered.module)
+    match emitSpirvShaders(lowered.module, shaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(checkedBinary)
+        match spirvValidateBinary(checkedBinary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(spirvContainsOpcode(checkedBinary, 230))
+        assert(spirvContainsOpcode(checkedBinary, 68))
+        assert(spirvContainsDebugName(checkedBinary, "spur_fault"))
+    end
+    match emitSpirvUnchecked(lowered.module, shaders)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(uncheckedBinary)
+        match spirvValidateBinary(uncheckedBinary)
+          case Err(reason)
+            assertEq(reason, "")
+          case Ok(_)
+        end
+        assert(not spirvContainsOpcode(uncheckedBinary, 230))
+        assert(not spirvContainsOpcode(uncheckedBinary, 68))
+        assert(not spirvContainsDebugName(uncheckedBinary, "spur_fault"))
     end
   end
 end

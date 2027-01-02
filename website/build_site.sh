@@ -133,8 +133,8 @@ fi
 # 3. Emit live WGSL & GLSL ES 300 shaders directly from pure Spur shader sources before SSR hashing
 mkdir -p "$BUILD_TMP/shaders"
 "$SPUR3_BIN" emit wgsl --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$BUILD_TMP/shaders/spur_backdrop_frag.wgsl"
-"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$BUILD_TMP/shaders/spur_backdrop_frag.glsl"
-"$SPUR3_BIN" emit glsl --es300 --no-fault "$SITE_DIR/shaders/spur_backdrop_vert.spur" -o "$BUILD_TMP/shaders/spur_backdrop_vert.glsl"
+"$SPUR3_BIN" emit glsl --no-fault "$SITE_DIR/shaders/spur_backdrop_frag.spur" -o "$BUILD_TMP/shaders/spur_backdrop_frag.glsl"
+"$SPUR3_BIN" emit glsl --no-fault "$SITE_DIR/shaders/spur_backdrop_vert.spur" -o "$BUILD_TMP/shaders/spur_backdrop_vert.glsl"
 echo "    emitted shaders: wgsl=$(file_bytes "$BUILD_TMP/shaders/spur_backdrop_frag.wgsl") B, glsl_frag=$(file_bytes "$BUILD_TMP/shaders/spur_backdrop_frag.glsl") B, glsl_vert=$(file_bytes "$BUILD_TMP/shaders/spur_backdrop_vert.glsl") B"
 
 # 4. Stage SPA bundle + Zero-FOUC SSR + RC=0 verification + atomic build-hash wiring
