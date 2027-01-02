@@ -1,0 +1,332 @@
+namespace frontend::flat::parse_math_types
+  use frontend::flat::ast
+
+  use frontend::flat::kinds
+
+  use frontend::flat::parse_failures
+
+  use frontend::flat::parse_messages
+
+  use frontend::flat::parse_types
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat::words
+
+  -- Where a type stands: inside `<...>` (stops contract clauses at `>`), and whether `* / ^`
+  -- extend a unit name into a dimension expression (disabled in `as` casts).
+  record TypeContext
+    inTypeArguments: Bool
+    allowUnitAlgebra: Bool
+  end
+
+  -- Integer generic parameters, type-level integer expressions, symbolic array lengths,
+  -- and unit-dimension algebra in type position.
+  function isTypeArithmeticOperator(kind: Int) returns Bool
+  do
+    return kind == kindPlus() or kind == kindMinus() or kind == kindStar() or kind == kindSlash() or kind == kindPercent()
+  end
+
+  function isUnitDimensionOperator(kind: Int) returns Bool
+  do
+    return kind == kindStar() or kind == kindSlash() or kind == kindCaret()
+  end
+
+  -- Lowercase check and duplicate check across both plain (`symbol`) and integer (`-symbol`) parameters.
+  private function checkMathTypeParameter(edit parser: FlatParser, mark: Int, token: Int) effects [alloc]
+  do
+    let symbol = tokenPayload(token)
+    let first = stringByteAt(parser.lexer.source, tokenOffset(token))
+    if first < 97 or first > 122
+      let name = nameText(parser, symbol)
+      failPrevious(edit parser, 2011, "type parameter `" + name + "` must be a lowercase identifier (Gleam-style, e.g. `a`, `elem`)")
+    end
+    for index in mark..parser.pendingCount
+      let existing = listGet(parser.pending, index)
+      if existing == symbol or existing == -symbol
+        let name = nameText(parser, symbol)
+        failPrevious(edit parser, 2012, "duplicate type parameter `" + name + "`")
+      end
+    end
+  end
+
+  -- `<a, n: Int, b>` behind a declared name; integer generic parameters are stored as `-symbol`.
+  function parseMathTypeParameters(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    if not eatKind(edit parser, kindLess())
+      return 0
+    end
+    let mark = parser.pendingCount
+    var more = true
+    while more
+      let token = parser.current
+      let symbol = requireName(edit parser, "type parameter name")
+      if symbol != 0
+        checkMathTypeParameter(edit parser, mark, token)
+        var encoded = symbol
+        if eatKind(edit parser, kindColon())
+          if isWord(parser.current, wordInteger())
+            step(edit parser)
+            encoded = -symbol
+          else
+            let parameterName = nameText(parser, symbol)
+            let found = describeCurrent(parser)
+            failAt(edit parser, 2011, "integer generic parameter `" + parameterName + "` must have type `Int`, found " + found)
+          end
+        end
+        holdChild(edit parser, encoded)
+      end
+      more = symbol != 0 and parser.failures == 0 and eatKind(edit parser, kindComma())
+    end
+    consumeTypeClose(edit parser)
+    return closeList(edit parser, mark)
+  end
+
+  private function parseTypeIntegerPrimary(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    if not enterDepth(edit parser)
+      return 0
+    end
+    let token = parser.current
+    let kind = rawKind(token)
+    var node = 0
+    if kind == kindInteger()
+      step(edit parser)
+      node = addInteger(edit parser, token)
+    else if kind == kindIdentifier()
+      step(edit parser)
+      var head = headAt(tagName(), tokenOffset(token))
+      var target = tokenPayload(token)
+      if rawKind(parser.current) == kindColonColon()
+        let path = parseQualifiedRest(edit parser, target)
+        if path > 0
+          head = head | flagQualified()
+          target = path
+        end
+      end
+      node = addNode(edit parser.tree, head, target)
+    else if kind == kindLeftParen()
+      step(edit parser)
+      node = parseTypeIntegerExpression(edit parser)
+      requireKind(edit parser, kindRightParen(), "`)` to close type integer expression")
+    else if kind == kindMinus()
+      step(edit parser)
+      let operand = parseTypeIntegerPrimary(edit parser)
+      node = addNode(edit parser.tree, headAt(tagUnary(), tokenOffset(token)) | kindMinus() << 8, linked(operand, 0))
+    else
+      failExpected(edit parser, "integer expression")
+    end
+    leaveDepth(edit parser)
+    return node
+  end
+
+  private function parseTypeIntegerTerm(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    var left = parseTypeIntegerPrimary(edit parser)
+    while left != 0
+      let operator = parser.current
+      let kind = rawKind(operator)
+      if kind != kindStar() and kind != kindSlash() and kind != kindPercent()
+        break
+      end
+      step(edit parser)
+      let right = parseTypeIntegerPrimary(edit parser)
+      left = addNode(edit parser.tree, headAt(tagBinary(), tokenOffset(operator)) | kind << 8, linked(left, right))
+    end
+    return left
+  end
+
+  -- Simple arithmetic expression (`3`, `n`, `rows + 1`, `rows * cols`, `(rows + 1) * cols`) in type position.
+  function parseTypeIntegerExpression(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    var left = parseTypeIntegerTerm(edit parser)
+    while left != 0
+      let operator = parser.current
+      let kind = rawKind(operator)
+      if kind != kindPlus() and kind != kindMinus()
+        break
+      end
+      step(edit parser)
+      let right = parseTypeIntegerTerm(edit parser)
+      left = addNode(edit parser.tree, headAt(tagBinary(), tokenOffset(operator)) | kind << 8, linked(left, right))
+    end
+    return left
+  end
+
+  -- Distinguishes parenthesized integer expressions `(rows + 1)` from unit groups `(Meters / Seconds)`.
+  private function isParenthesizedIntegerExpression(edit parser: FlatParser) returns Bool
+  do
+    var distance = 1
+    while rawKind(tokenAhead(edit parser, distance)) == kindLeftParen()
+      distance = distance + 1
+    end
+    let inner = tokenAhead(edit parser, distance)
+    let kind = rawKind(inner)
+    if kind == kindInteger()
+      let next = tokenAhead(edit parser, distance + 1)
+      let afterNext = tokenAhead(edit parser, distance + 2)
+      if not hasMark(inner) and tokenPayload(inner) == 1 and rawKind(next) == kindSlash() and rawKind(afterNext) == kindIdentifier() and hasMark(afterNext)
+        return false
+      end
+      return true
+    end
+    if kind == kindMinus()
+      return true
+    end
+    return kind == kindIdentifier() and not hasMark(inner)
+  end
+
+  -- One argument inside `<...>`: a type, unit-dimension expression, integer literal, or integer expression.
+  function parseTypeArgument(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let token = parser.current
+    let kind = rawKind(token)
+    if kind == kindInteger() or kind == kindMinus()
+      return parseTypeIntegerExpression(edit parser)
+    end
+    if kind == kindLeftParen() and isParenthesizedIntegerExpression(edit parser)
+      return parseTypeIntegerExpression(edit parser)
+    end
+    if kind == kindIdentifier() and not hasMark(token) and isTypeArithmeticOperator(rawKind(tokenAhead(edit parser, 1)))
+      return parseTypeIntegerExpression(edit parser)
+    end
+    return parseTypeInContext(edit parser, true)
+  end
+
+  -- Size argument of `Array<Item, size>`: integer literal, symbolic name, or integer expression.
+  function parseArraySizeNode(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let size = parser.current
+    let kind = rawKind(size)
+    let nextIsArithmetic = isTypeArithmeticOperator(rawKind(tokenAhead(edit parser, 1)))
+    if kind == kindInteger() and not nextIsArithmetic
+      step(edit parser)
+      let count = addInteger(edit parser, size)
+      checkArraySize(edit parser, size)
+      return count
+    end
+    let isBareInferredName = parser.inferring and kind == kindIdentifier() and not hasMark(size) and not nextIsArithmetic
+    if not isBareInferredName and (kind == kindInteger() or kind == kindIdentifier() or kind == kindLeftParen())
+      return parseTypeIntegerExpression(edit parser)
+    end
+    let found = describeCurrent(parser)
+    failAt(edit parser, 2013, "expected positive integer size in `Array<Item, size>`, found " + found)
+    return 0
+  end
+
+  private function parseUnitDimensionAtom(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    let token = parser.current
+    let kind = rawKind(token)
+    if kind == kindLeftParen()
+      step(edit parser)
+      let inner = parseUnitDimension(edit parser)
+      requireKind(edit parser, kindRightParen(), "`)` to close unit dimension group")
+      return inner
+    end
+    if kind == kindIdentifier()
+      step(edit parser)
+      return parseNamedType(edit parser, token, TypeContext(false, false))
+    end
+    failExpected(edit parser, "unit name or `(` in unit dimension expression")
+    return 0
+  end
+
+  private function parseUnitDimensionPower(edit parser: FlatParser, baseNode: Int) returns Int effects [alloc]
+  do
+    var node = baseNode
+    while rawKind(parser.current) == kindCaret()
+      let caretOffset = tokenOffset(parser.current)
+      step(edit parser)
+      var flags = 0
+      if eatKind(edit parser, kindMinus())
+        flags = flagNegative()
+      end
+      let exponentToken = parser.current
+      if rawKind(exponentToken) != kindInteger() or hasMark(exponentToken)
+        let found = describeCurrent(parser)
+        failAt(edit parser, 2001, "expected integer exponent after `^` in unit dimension expression, found " + found)
+        return node
+      end
+      let magnitude = tokenPayload(exponentToken)
+      step(edit parser)
+      let head = headAt(tagUnitDimensionExpression(), caretOffset) | flags | unitDimensionPower() << 16
+      node = addNode(edit parser.tree, head, linked(node, magnitude))
+    end
+    return node
+  end
+
+  -- Extends `firstNode` with `^`, `*`, and `/` dimension operators.
+  function parseUnitDimensionTail(edit parser: FlatParser, firstNode: Int) returns Int effects [alloc]
+  do
+    var left = parseUnitDimensionPower(edit parser, firstNode)
+    while true
+      let kind = rawKind(parser.current)
+      if kind != kindStar() and kind != kindSlash()
+        break
+      end
+      let operatorOffset = tokenOffset(parser.current)
+      step(edit parser)
+      let rightAtom = parseUnitDimensionAtom(edit parser)
+      if rightAtom == 0
+        break
+      end
+      let right = parseUnitDimensionPower(edit parser, rightAtom)
+      let operatorCode = if kind == kindStar()
+        unitDimensionMultiply()
+      else
+        unitDimensionDivide()
+      end
+      let head = headAt(tagUnitDimensionExpression(), operatorOffset) | operatorCode << 16
+      left = addNode(edit parser.tree, head, linked(left, right))
+    end
+    return left
+  end
+
+  -- Full unit-dimension expression (`Kilograms * Meters / Seconds^2`, `1 / Seconds`, `(Meters / Seconds)^2`).
+  function parseUnitDimension(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    if not enterDepth(edit parser)
+      return 0
+    end
+    let token = parser.current
+    var result = 0
+    if rawKind(token) == kindInteger() and not hasMark(token) and tokenPayload(token) == 1 and rawKind(tokenAhead(edit parser, 1)) == kindSlash()
+      step(edit parser)
+      let slashOffset = tokenOffset(parser.current)
+      step(edit parser)
+      let rightAtom = parseUnitDimensionAtom(edit parser)
+      let right = if rightAtom != 0
+        parseUnitDimensionPower(edit parser, rightAtom)
+      else
+        0
+      end
+      let head = headAt(tagUnitDimensionExpression(), slashOffset) | unitDimensionDivide() << 16
+      let reciprocal = addNode(edit parser.tree, head, linked(0, right))
+      result = parseUnitDimensionTail(edit parser, reciprocal)
+    else
+      let atom = parseUnitDimensionAtom(edit parser)
+      if atom != 0
+        result = parseUnitDimensionTail(edit parser, atom)
+      end
+    end
+    leaveDepth(edit parser)
+    return result
+  end
+
+  -- Parenthesized unit dimension in type position: `(Meters / Seconds)` or `(Meters / Seconds)^2`.
+  function parseParenthesizedUnitDimension(edit parser: FlatParser, allowTail: Bool) returns Int effects [alloc]
+  do
+    step(edit parser)
+    let inner = parseUnitDimension(edit parser)
+    requireKind(edit parser, kindRightParen(), "`)` to close unit dimension group")
+    if inner == 0 or not allowTail
+      return inner
+    end
+    return parseUnitDimensionTail(edit parser, inner)
+  end
+end

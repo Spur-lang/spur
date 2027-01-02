@@ -194,18 +194,88 @@ namespace prove::gpu_elision
     return orderedMir(sites)
   end
 
+  private function isGpuShaderRoutine(index: FlatIndex, routineName: String) returns Bool effects [alloc]
+  do
+    let limit = index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(index.declarations, declaration)
+      if row.node != 0 and row.path != 0 and frontend::flat_check::table::declarationKind(row) == frontend::flat_check::declared_kinds::declaredFunction()
+        if frontend::flat::ast::hasFlag(frontend::flat::ast::nodeAt(index.tree, row.node), frontend::flat::ast::flagGpu()) and frontend::flat_check::type_text::pathName(index.types, row.path, "::") == routineName
+          return true
+        end
+      end
+    end
+    return false
+  end
+
+  private function collectFloatDomainSitesForRoutineWithIndex(
+    index: Option<FlatIndex>,
+    executable: MirModule,
+    routineBox: Own<MirFunction>
+  ) returns MirSeq<ProvedSite>
+    effects [alloc]
+  do
+    let routine = unbox(routineBox)
+    if not prove::float_domain::functionHasFloatDomainCheck(routine)
+      return MirNil
+    end
+    let singleModule = MirModule(executable.records, executable.choices, executable.externs, MirCons(routineBox, own(MirNil)), listNew())
+    let lowered = ir::lower_request::LoweredProgram(singleModule, MirNil, listNew())
+    let prepared = match index
+      case Some(flatIndex)
+        prove::float_domain::prepareFloatDomainForIndex(flatIndex, lowered)
+      case None
+        prove::float_domain::prepareFloatDomainLowered(lowered)
+    end
+    let fir = ir::fir_lower::lowerFirModule(prepared.module, prepared.contracts)
+    if listLength(fir.errors) > 0
+      return MirNil
+    end
+    let report = prove::driver::proveTier0Module(fir.module)
+    return elisionFacts(ElisionInputs(fir.module, report, singleModule), gpuElisionSecret()).sites
+  end
+
+  -- Proves and collects Tier-0-certified `"float_domain:..."` traps inside GPU shader MIR.
+  function collectGpuFloatDomainSites(executable: MirModule) returns MirSeq<ProvedSite> effects [alloc]
+  do
+    var sites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          sites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutineWithIndex(None, executable, head)), sites)
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(sites)
+  end
+
   -- Convenience entrypoint used by `prove::release_elision` directly from `FlatIndex` + `MirModule`.
   function collectGpuBoundsSitesForIndex(index: FlatIndex, executable: MirModule) returns MirSeq<ProvedSite>
     effects [alloc]
   do
     let report = analyzeGpuMirBounds(index, executable)
-    return collectGpuBoundsElisionSites(report, executable)
+    let boundsSites = collectGpuBoundsElisionSites(report, executable)
+    var floatSites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if isGpuShaderRoutine(index, unbox(head).name)
+            floatSites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutineWithIndex(Some(index), executable, head)), floatSites)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return reverseOnto(orderedMir(boundsSites), orderedMir(floatSites))
   end
 
-  -- Signs proved GPU bounds elision sites into an authenticated `ProvedFactSet` for `ir::elide_apply`.
-  function gpuBoundsElisionFacts(report: GpuBoundsReport, executable: MirModule) returns ProvedFactSet effects [alloc]
+  private function signGpuElisionSites(sites: MirSeq<ProvedSite>) returns ProvedFactSet effects [alloc]
   do
-    let sites = collectGpuBoundsElisionSites(report, executable)
     match sites
       case MirNil
         return noProvedFacts()
@@ -228,12 +298,34 @@ namespace prove::gpu_elision
     return ProvedFactSet(hash, hash, signature, Some(signature), sites)
   end
 
+  -- Signs proved GPU bounds elision sites into an authenticated `ProvedFactSet` for `ir::elide_apply`.
+  function gpuBoundsElisionFacts(report: GpuBoundsReport, executable: MirModule) returns ProvedFactSet effects [alloc]
+  do
+    let boundsSites = collectGpuBoundsElisionSites(report, executable)
+    let floatSites = collectGpuFloatDomainSites(executable)
+    return signGpuElisionSites(reverseOnto(orderedMir(boundsSites), floatSites))
+  end
+
   -- Proves GPU bounds obligations directly on MIR and applies authenticated elision to `executable`.
   function proveGpuBoundsElision(program: CheckedFlatProgram, executable: MirModule) returns GpuElisionResult
     effects [alloc]
   do
     let report = analyzeGpuMirBounds(program.index, executable)
-    let facts = gpuBoundsElisionFacts(report, executable)
+    let boundsSites = collectGpuBoundsElisionSites(report, executable)
+    var floatSites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if isGpuShaderRoutine(program.index, unbox(head).name)
+            floatSites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutineWithIndex(Some(program.index), executable, head)), floatSites)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let facts = signGpuElisionSites(reverseOnto(orderedMir(boundsSites), orderedMir(floatSites)))
     let elided = applyElision(executable, facts)
     return GpuElisionResult(report, facts, elided)
   end

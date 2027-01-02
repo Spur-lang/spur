@@ -1,0 +1,221 @@
+namespace kernels::bitmath
+  -- ROLE: Verified bit-level spatial Morton encoding/decoding and IEEE-754 float sort keys.
+  -- Pure, allocation-free, zero-RC, deterministic bitmath microkernel mirrored in `proofs/Spur/Bitmath.lean`.
+
+  record MortonTriple
+    first: UInt32
+    second: UInt32
+    third: UInt32
+  end
+
+  -- Dilates the low 21 bits of `value` so bit `k` moves to bit `3 * k` in the 64-bit output.
+  function partByTwo21(value: UInt32) returns UInt64
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    var bits = value as UInt64 & 2097151 as UInt64
+    bits = (bits | bits << 32 as UInt32) & 8725724278095871 as UInt64
+    bits = (bits | bits << 16 as UInt32) & 8725728556220671 as UInt64
+    bits = (bits | bits << 8 as UInt32) & 1157144660301377551 as UInt64
+    bits = (bits | bits << 4 as UInt32) & 1207822528635744451 as UInt64
+    bits = (bits | bits << 2 as UInt32) & 1317624576693539401 as UInt64
+    return bits
+  end
+
+  -- Compacts every third bit (`3 * k` for `k in 0..21`) of `code` back into a 21-bit `UInt32`.
+  function compactByTwo21(code: UInt64) returns UInt32
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    var bits = code & 1317624576693539401 as UInt64
+    bits = (bits ^ bits >> 2 as UInt32) & 1207822528635744451 as UInt64
+    bits = (bits ^ bits >> 4 as UInt32) & 1157144660301377551 as UInt64
+    bits = (bits ^ bits >> 8 as UInt32) & 8725728556220671 as UInt64
+    bits = (bits ^ bits >> 16 as UInt32) & 8725724278095871 as UInt64
+    bits = (bits ^ bits >> 32 as UInt32) & 2097151 as UInt64
+    return bits as UInt32
+  end
+
+  -- Interleaves three 21-bit coordinates into a single 63-bit Z-order Morton code.
+  function mortonEncodeTriple(point: MortonTriple) returns UInt64
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let laneFirst = partByTwo21(point.first)
+    let laneSecond = partByTwo21(point.second) << 1 as UInt32
+    let laneThird = partByTwo21(point.third) << 2 as UInt32
+    return laneFirst | laneSecond | laneThird
+  end
+
+  -- Extracts the three 21-bit coordinates from a 63-bit Z-order Morton code.
+  function mortonDecodeTriple(code: UInt64) returns MortonTriple
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let first = compactByTwo21(code)
+    let second = compactByTwo21(code >> 1 as UInt32)
+    let third = compactByTwo21(code >> 2 as UInt32)
+    return MortonTriple(first: first, second: second, third: third)
+  end
+
+  -- Order-preserving bijection from IEEE-754 binary64 bits to unsigned `UInt64` sort keys.
+  -- Normalizes `-0.0` (`0x8000_0000_0000_0000`) to the `+0.0` key (`0x8000_0000_0000_0000`).
+  function float64BitsToSortKey(bits: UInt64) returns UInt64
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let signBit = 9223372036854775808 as UInt64
+    if bits == signBit
+      return signBit
+    end
+    if bits & signBit != 0 as UInt64
+      return ~bits
+    end
+    return bits ^ signBit
+  end
+
+  -- Inverse of `float64BitsToSortKey` (maps the zero key `0x8000_0000_0000_0000` back to `+0.0`).
+  function sortKeyToFloat64Bits(key: UInt64) returns UInt64
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let signBit = 9223372036854775808 as UInt64
+    if key & signBit != 0 as UInt64
+      return key ^ signBit
+    end
+    return ~key
+  end
+
+  -- Order-preserving bijection from IEEE-754 binary32 bits to unsigned `UInt32` sort keys.
+  -- Normalizes `-0.0` (`0x8000_0000`) to the `+0.0` key (`0x8000_0000`).
+  function float32BitsToSortKey(bits: UInt32) returns UInt32
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let signBit = 2147483648 as UInt32
+    if bits == signBit
+      return signBit
+    end
+    if bits & signBit != 0 as UInt32
+      return ~bits
+    end
+    return bits ^ signBit
+  end
+
+  -- Inverse of `float32BitsToSortKey` (maps the zero key `0x8000_0000` back to `+0.0`).
+  function sortKeyToFloat32Bits(key: UInt32) returns UInt32
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let signBit = 2147483648 as UInt32
+    if key & signBit != 0 as UInt32
+      return key ^ signBit
+    end
+    return ~key
+  end
+
+  law compactPartRoundTrip(value: UInt32)
+    requires value <= 2097151 as UInt32
+    ensures compactByTwo21(partByTwo21(value)) == value
+  end
+
+  law mortonRoundTrip(first: UInt32, second: UInt32, third: UInt32)
+    requires first <= 2097151 as UInt32
+    requires second <= 2097151 as UInt32
+    requires third <= 2097151 as UInt32
+    let encoded = mortonEncodeTriple(MortonTriple(first: first, second: second, third: third))
+    let decoded = mortonDecodeTriple(encoded)
+    ensures decoded.first == first and decoded.second == second and decoded.third == third
+  end
+
+  law float64SortKeyZeroNormalized()
+    ensures float64BitsToSortKey(9223372036854775808 as UInt64) == float64BitsToSortKey(0 as UInt64)
+    ensures sortKeyToFloat64Bits(float64BitsToSortKey(0 as UInt64)) == 0 as UInt64
+  end
+
+  law float32SortKeyZeroNormalized()
+    ensures float32BitsToSortKey(2147483648 as UInt32) == float32BitsToSortKey(0 as UInt32)
+    ensures sortKeyToFloat32Bits(float32BitsToSortKey(0 as UInt32)) == 0 as UInt32
+  end
+
+  law float64SortKeyRoundTrip(bits: UInt64)
+    requires bits != 9223372036854775808 as UInt64
+    ensures sortKeyToFloat64Bits(float64BitsToSortKey(bits)) == bits
+  end
+
+  law float32SortKeyRoundTrip(bits: UInt32)
+    requires bits != 2147483648 as UInt32
+    ensures sortKeyToFloat32Bits(float32BitsToSortKey(bits)) == bits
+  end
+
+  test "bitmath morton dilation, compaction, and 3D encode/decode hit 21-bit edges" effects none
+  do
+    assertEq(partByTwo21(0 as UInt32), 0 as UInt64)
+    assertEq(partByTwo21(1 as UInt32), 1 as UInt64)
+    assertEq(partByTwo21(2 as UInt32), 8 as UInt64)
+    assertEq(partByTwo21(2097151 as UInt32), 1317624576693539401 as UInt64)
+    assertEq(compactByTwo21(0 as UInt64), 0 as UInt32)
+    assertEq(compactByTwo21(1 as UInt64), 1 as UInt32)
+    assertEq(compactByTwo21(8 as UInt64), 2 as UInt32)
+    assertEq(compactByTwo21(1317624576693539401 as UInt64), 2097151 as UInt32)
+
+    let origin = mortonEncodeTriple(MortonTriple(first: 0 as UInt32, second: 0 as UInt32, third: 0 as UInt32))
+    assertEq(origin, 0 as UInt64)
+    let unitFirst = mortonEncodeTriple(MortonTriple(first: 1 as UInt32, second: 0 as UInt32, third: 0 as UInt32))
+    let unitSecond = mortonEncodeTriple(MortonTriple(first: 0 as UInt32, second: 1 as UInt32, third: 0 as UInt32))
+    let unitThird = mortonEncodeTriple(MortonTriple(first: 0 as UInt32, second: 0 as UInt32, third: 1 as UInt32))
+    assertEq(unitFirst, 1 as UInt64)
+    assertEq(unitSecond, 2 as UInt64)
+    assertEq(unitThird, 4 as UInt64)
+
+    let upper = MortonTriple(first: 2097151 as UInt32, second: 2097151 as UInt32, third: 2097151 as UInt32)
+    let upperCode = mortonEncodeTriple(upper)
+    assertEq(upperCode, 9223372036854775807 as UInt64)
+    let upperDecoded = mortonDecodeTriple(upperCode)
+    assertEq(upperDecoded.first, 2097151 as UInt32)
+    assertEq(upperDecoded.second, 2097151 as UInt32)
+    assertEq(upperDecoded.third, 2097151 as UInt32)
+
+    let mixed = MortonTriple(first: 1234567 as UInt32, second: 654321 as UInt32, third: 1048576 as UInt32)
+    let mixedCode = mortonEncodeTriple(mixed)
+    let mixedDecoded = mortonDecodeTriple(mixedCode)
+    assertEq(mixedDecoded.first, 1234567 as UInt32)
+    assertEq(mixedDecoded.second, 654321 as UInt32)
+    assertEq(mixedDecoded.third, 1048576 as UInt32)
+  end
+
+  test "bitmath float64 and float32 sort keys preserve order and normalize signed zero" effects none
+  do
+    let negativeInfinity64 = 18442240474082181120 as UInt64
+    let negativeTwo64 = 13835058055282163712 as UInt64
+    let negativeOne64 = 13830554455654793216 as UInt64
+    let negativeSubnormal64 = 9223372036854775809 as UInt64
+    let negativeZero64 = 9223372036854775808 as UInt64
+    let positiveZero64 = 0 as UInt64
+    let positiveSubnormal64 = 1 as UInt64
+    let positiveOne64 = 4607182418800017408 as UInt64
+    let positiveTwo64 = 4611686018427387904 as UInt64
+    let positiveInfinity64 = 9218868437227405312 as UInt64
+
+    assertEq(float64BitsToSortKey(negativeZero64), float64BitsToSortKey(positiveZero64))
+    assertEq(sortKeyToFloat64Bits(float64BitsToSortKey(negativeZero64)), positiveZero64)
+    assert(float64BitsToSortKey(negativeInfinity64) < float64BitsToSortKey(negativeTwo64))
+    assert(float64BitsToSortKey(negativeTwo64) < float64BitsToSortKey(negativeOne64))
+    assert(float64BitsToSortKey(negativeOne64) < float64BitsToSortKey(negativeSubnormal64))
+    assert(float64BitsToSortKey(negativeSubnormal64) < float64BitsToSortKey(positiveZero64))
+    assert(float64BitsToSortKey(positiveZero64) < float64BitsToSortKey(positiveSubnormal64))
+    assert(float64BitsToSortKey(positiveSubnormal64) < float64BitsToSortKey(positiveOne64))
+    assert(float64BitsToSortKey(positiveOne64) < float64BitsToSortKey(positiveTwo64))
+    assert(float64BitsToSortKey(positiveTwo64) < float64BitsToSortKey(positiveInfinity64))
+    assertEq(sortKeyToFloat64Bits(float64BitsToSortKey(negativeOne64)), negativeOne64)
+    assertEq(sortKeyToFloat64Bits(float64BitsToSortKey(positiveTwo64)), positiveTwo64)
+
+    let negativeOne32 = 3212836864 as UInt32
+    let negativeSubnormal32 = 2147483649 as UInt32
+    let negativeZero32 = 2147483648 as UInt32
+    let positiveZero32 = 0 as UInt32
+    let positiveSubnormal32 = 1 as UInt32
+    let positiveOne32 = 1065353216 as UInt32
+
+    assertEq(float32BitsToSortKey(negativeZero32), float32BitsToSortKey(positiveZero32))
+    assertEq(sortKeyToFloat32Bits(float32BitsToSortKey(negativeZero32)), positiveZero32)
+    assert(float32BitsToSortKey(negativeOne32) < float32BitsToSortKey(negativeSubnormal32))
+    assert(float32BitsToSortKey(negativeSubnormal32) < float32BitsToSortKey(positiveZero32))
+    assert(float32BitsToSortKey(positiveZero32) < float32BitsToSortKey(positiveSubnormal32))
+    assert(float32BitsToSortKey(positiveSubnormal32) < float32BitsToSortKey(positiveOne32))
+    assertEq(sortKeyToFloat32Bits(float32BitsToSortKey(negativeOne32)), negativeOne32)
+    assertEq(sortKeyToFloat32Bits(float32BitsToSortKey(positiveOne32)), positiveOne32)
+  end
+end

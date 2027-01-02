@@ -80,6 +80,9 @@ namespace frontend::flat_check::constant_predicates
     if tag == tagBinary()
       return evaluatePredicatePair(index, node, scope)
     end
+    if tag == frontend::flat_check::math_ast_tags::tagChainedCompare()
+      return evaluatePredicateChain(index, node, scope)
+    end
     if tag != tagCast() and tag != tagUnary()
       return PredicateUnknown
     end
@@ -240,6 +243,8 @@ namespace frontend::flat_check::constant_predicates
       return isCyclicConstAt(index, leftOf(node), nextTarget)
     else if tag == tagBinary()
       return isCyclicConstAt(index, leftOf(node), nextTarget) or isCyclicConstAt(index, rightOf(node), nextTarget)
+    else if tag == frontend::flat_check::math_ast_tags::tagChainedCompare()
+      return isCyclicConstList(index, leftOf(node), nextTarget)
     else if tag == tagIf()
       if isCyclicConstAt(index, leftOf(node), nextTarget) or isCyclicConstList(index, partOf(index.tree, rightOf(node), 0), nextTarget)
         return true
@@ -249,5 +254,183 @@ namespace frontend::flat_check::constant_predicates
       return isCyclicConstList(index, rightOf(node), nextTarget)
     end
     return false
+  end
+
+  private function evaluatePredicateChain(index: FlatIndex, node: AstNode, scope: PredicateScope) returns PredicateValue
+    effects [alloc]
+  do
+    let operands = leftOf(node)
+    let operandCount = childListLength(index.tree, operands)
+    let operatorCount = nodeExtra(node)
+    if operandCount < 2
+      return PredicateUnknown
+    end
+    var previous = evaluatePredicateNode(index, childAt(index.tree, operands, 0), scope)
+    for position in 0..operatorCount
+      if position + 1 >= operandCount
+        break
+      end
+      let next = evaluatePredicateNode(index, childAt(index.tree, operands, position + 1), scope)
+      let code = rightOf(node) >> (position * 3 & 63) & 7
+      let operator = frontend::flat_check::chained_compare_check::comparisonTokenOfCode(code)
+      let step = match previous
+        case PredicateInteger(left)
+          match next
+            case PredicateInteger(right)
+              evaluateIntegers(operator, WidePair(left, right), scope.base)
+            case PredicateBoolean(_)
+              PredicateUnknown
+            case PredicateUnknown
+              PredicateUnknown
+          end
+        case PredicateBoolean(left)
+          match next
+            case PredicateBoolean(right)
+              if operator == kindEqualEqual() or operator == kindNotEqual()
+                PredicateBoolean((left == right) == (operator == kindEqualEqual()))
+              else
+                PredicateUnknown
+              end
+            case PredicateInteger(_)
+              PredicateUnknown
+            case PredicateUnknown
+              PredicateUnknown
+          end
+        case PredicateUnknown
+          PredicateUnknown
+      end
+      match step
+        case PredicateBoolean(flag)
+          if not flag
+            return PredicateBoolean(false)
+          end
+        case PredicateInteger(_)
+          return PredicateUnknown
+        case PredicateUnknown
+          return PredicateUnknown
+      end
+      previous = next
+    end
+    return PredicateBoolean(true)
+  end
+
+  function evaluateChainedCompareIn(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let operands = leftOf(node)
+    let operandCount = childListLength(index.tree, operands)
+    let operatorCount = nodeExtra(node)
+    if operandCount < 2
+      return unknownConstant()
+    end
+    var previousNode = childAt(index.tree, operands, 0)
+    var previous = evaluateInContext(index, previousNode, EvalContext(0, context.file, context.namespacePath, context.depth + 1))
+    if not isConstant(previous)
+      return previous
+    end
+    for position in 0..operatorCount
+      if position + 1 >= operandCount
+        break
+      end
+      let nextNode = childAt(index.tree, operands, position + 1)
+      let rightHint = frontend::flat_check::const_eval_extended::operandHintOf(index, previous)
+      let next = evaluateInContext(index, nextNode, EvalContext(rightHint, context.file, context.namespacePath, context.depth + 1))
+      if not isConstant(next)
+        return next
+      end
+      let inferredLeftHint = frontend::flat_check::const_eval_extended::operandHintOf(index, next)
+      if previous.kind != next.kind and inferredLeftHint != 0 and frontend::flat_check::const_eval_extended::isBareNumericNode(index, previousNode)
+        previous = evaluateInContext(index, previousNode, EvalContext(inferredLeftHint, context.file, context.namespacePath, context.depth + 1))
+        if not isConstant(previous)
+          return previous
+        end
+      end
+      let code = rightOf(node) >> (position * 3 & 63) & 7
+      let operator = frontend::flat_check::chained_compare_check::comparisonTokenOfCode(code)
+      let compared = if previous.unitDeclaration != 0 or next.unitDeclaration != 0 or frontend::flat_check::const_float::isFloatConstant(previous) or previous.kind == constantDecimal()
+        frontend::flat_check::const_eval_extended::foldExtendedBinary(index, operator, frontend::flat_check::const_eval_extended::ExtendedBinary(previous, next, id))
+      else
+        foldBinary(operator, ConstantPair(previous, next), id)
+      end
+      if not isConstant(compared)
+        return compared
+      end
+      if compared.kind != constantBoolean()
+        return unknownConstant()
+      end
+      if compared.number == 0
+        return booleanConstant(false)
+      end
+      previous = next
+      previousNode = nextNode
+    end
+    return booleanConstant(true)
+  end
+
+  function isAffineUnitDeclaration(index: FlatIndex, unitDeclaration: Int) returns Bool
+  do
+    if unitDeclaration <= 0 or unitDeclaration >= listLength(index.declarations)
+      return false
+    end
+    let declaredOrdinal = listGet(index.declarations, unitDeclaration).declared
+    return frontend::flat_check::math_type_store::unitMetadataOf(index.types.mathTypes, declaredOrdinal).isAffine
+  end
+
+  function deltaDeclarationOfAffine(index: FlatIndex, unitDeclaration: Int) returns Int
+  do
+    if unitDeclaration <= 0 or unitDeclaration >= listLength(index.declarations)
+      return 0
+    end
+    let declaredOrdinal = listGet(index.declarations, unitDeclaration).declared
+    let deltaOrdinal = frontend::flat_check::math_type_store::unitMetadataOf(index.types.mathTypes, declaredOrdinal).deltaDeclared
+    if deltaOrdinal <= 0 or deltaOrdinal >= listLength(index.types.declared)
+      return 0
+    end
+    return listGet(index.types.declared, deltaOrdinal).declaration
+  end
+
+  function foldAffineConstantBinary(
+    index: FlatIndex,
+    operator: Int,
+    request: frontend::flat_check::const_eval_extended::ExtendedBinary
+  ) returns ConstantValue
+    effects [alloc]
+  do
+    let left = request.left
+    let right = request.right
+    let leftUnit = left.unitDeclaration
+    let rightUnit = right.unitDeclaration
+    let leftAffine = isAffineUnitDeclaration(index, leftUnit)
+    let rightAffine = isAffineUnitDeclaration(index, rightUnit)
+    if leftAffine and rightAffine and leftUnit == rightUnit
+      if operatorLevel(operator) == 3
+        return frontend::flat_check::const_eval_extended::foldRawScalarBinary(operator, ConstantPair(left, right), request.node)
+      end
+      if operator == kindMinus()
+        let deltaDeclaration = deltaDeclarationOfAffine(index, leftUnit)
+        let raw = frontend::flat_check::const_eval_extended::foldRawScalarBinary(operator, ConstantPair(left, right), request.node)
+        if deltaDeclaration != 0
+          return frontend::flat_check::const_eval_extended::checkUnitRange(index, raw, deltaDeclaration)
+        end
+        return raw
+      end
+      if operator == kindPlus()
+        return ConstantValue(constantFailure(), 3001, "cannot add two affine unit values in constant expression", request.node, 0)
+      end
+      return ConstantValue(constantFailure(), 3001, "cannot apply `" + operatorSymbol(operator) + "` to affine unit in constant expression", request.node, 0)
+    end
+    if leftAffine and rightUnit != 0 and rightUnit == deltaDeclarationOfAffine(index, leftUnit)
+      if operator == kindPlus() or operator == kindMinus()
+        let raw = frontend::flat_check::const_eval_extended::foldRawScalarBinary(operator, ConstantPair(left, right), request.node)
+        return frontend::flat_check::const_eval_extended::checkUnitRange(index, raw, leftUnit)
+      end
+    end
+    if rightAffine and leftUnit != 0 and leftUnit == deltaDeclarationOfAffine(index, rightUnit)
+      if operator == kindPlus()
+        let raw = frontend::flat_check::const_eval_extended::foldRawScalarBinary(operator, ConstantPair(left, right), request.node)
+        return frontend::flat_check::const_eval_extended::checkUnitRange(index, raw, rightUnit)
+      end
+    end
+    return ConstantValue(constantFailure(), 3001, "cannot apply `" + operatorSymbol(operator) + "` to affine unit in constant expression", request.node, 0)
   end
 end

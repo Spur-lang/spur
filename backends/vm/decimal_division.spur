@@ -1,0 +1,117 @@
+namespace backends::vm::decimal_division
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::decimal_math
+
+  use types::span
+
+  use kernels::decimal
+
+  private function vmRoundModeCode(modeValue: VmValue) returns Int
+  do
+    return match modeValue
+      case VmChoice(_, tag, _)
+        tag
+      else
+        vmIndex(modeValue)
+    end
+  end
+
+  private function vmMagnitudeToDecimal(magnitude: UInt128, targetScale: Int, negative: Bool) returns VmValue effects [alloc]
+  do
+    var digits: List<Int> = listNew()
+    var remaining = magnitude
+    while remaining > 0 as UInt128
+      listPush(edit digits, (remaining % 10 as UInt128) as Int)
+      remaining = remaining / 10 as UInt128
+    end
+    let signedNegative = negative and magnitude != 0 as UInt128
+    return VmDecimal(VmCoefficient(digits, targetScale, signedNegative))
+  end
+
+  private record VmDivisionQuotient
+    quotient: UInt128
+    remainder: UInt128
+    divisor: UInt128
+  end
+
+  private function vmRoundQuotient(state: VmDivisionQuotient, modeCode: Int) returns UInt128
+  do
+    if modeCode == 0 or state.remainder == 0 as UInt128
+      return state.quotient
+    end
+    let complement = state.divisor - state.remainder
+    if state.remainder > complement
+      return state.quotient + 1 as UInt128
+    end
+    if state.remainder == complement
+      if modeCode == 2 or state.quotient & 1 as UInt128 != 0 as UInt128
+        return state.quotient + 1 as UInt128
+      end
+    end
+    return state.quotient
+  end
+
+  function vmDecimalDivRound(arguments: List<VmValue>) returns VmResult effects [alloc]
+  do
+    if listLength(arguments) != 4
+      return vmFault(Contract)
+    end
+    let left = vmCoefficient(listGet(arguments, 0))
+    let right = vmCoefficient(listGet(arguments, 1))
+    let targetScale = vmIndex(listGet(arguments, 2))
+    let modeCode = vmRoundModeCode(listGet(arguments, 3))
+    if not scaleValid(targetScale) or modeCode < 0 or modeCode > 2
+      return vmFault(Cast)
+    end
+    let divisor = vmDecimalMagnitude(right, 0)
+    if divisor == 0 as UInt128
+      return vmFault(DivZero)
+    end
+    let dividend = vmDecimalMagnitude(left, 0)
+    if dividend == 0 as UInt128
+      return VmSuccess(VmDecimal(VmCoefficient(listNew(), targetScale, false)))
+    end
+    let shift = targetScale + right.scale - left.scale
+    var quotient = dividend / divisor
+    var remainder = dividend % divisor
+    if shift >= 0
+      var remaining = shift
+      while remaining > 0
+        if quotient >= 1000000000000000000000000000000000 as UInt128
+          return vmFault(Overflow)
+        end
+        remainder = remainder * 10 as UInt128
+        let digit = remainder / divisor
+        remainder = remainder % divisor
+        quotient = quotient * 10 as UInt128 + digit
+        remaining = remaining - 1
+      end
+      quotient = vmRoundQuotient(VmDivisionQuotient(quotient, remainder, divisor), modeCode)
+    else
+      var sticky = remainder != 0 as UInt128
+      var dropCount = 0 - shift
+      while dropCount > 1
+        if quotient % 10 as UInt128 != 0 as UInt128
+          sticky = true
+        end
+        quotient = quotient / 10 as UInt128
+        dropCount = dropCount - 1
+      end
+      let droppedDigit = quotient % 10 as UInt128
+      quotient = quotient / 10 as UInt128
+      if modeCode != 0
+        if droppedDigit > 5 as UInt128 or droppedDigit == 5 as UInt128 and (sticky or modeCode == 2 or quotient & 1 as UInt128 != 0 as UInt128)
+          quotient = quotient + 1 as UInt128
+        end
+      end
+    end
+    if quotient >= 10000000000000000000000000000000000 as UInt128
+      return vmFault(Overflow)
+    end
+    let resultNegative = left.negative != right.negative and quotient != 0 as UInt128
+    return VmSuccess(vmMagnitudeToDecimal(quotient, targetScale, resultNegative))
+  end
+end

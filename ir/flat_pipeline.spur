@@ -3,6 +3,12 @@ namespace ir::flat_pipeline
 
   use types::mir
 
+  use frontend::flat::ast
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
   use frontend::flat_check::driver
 
   use ir::flat_guarantees
@@ -14,6 +20,12 @@ namespace ir::flat_pipeline
   use ir::pipeline
 
   use ir::verify_state
+
+  use pkg::resolve
+
+  use util::text
+
+  use util::text_index
 
   -- From source files or a checked flat program to MIR and FIR. The results, the stages and the
   -- order of names are those of `ir::pipeline`.
@@ -76,10 +88,266 @@ namespace ir::flat_pipeline
   ) returns List<String>
     effects [alloc]
   do
-    if not programHasGuarantees(program)
+    let plan = collectGuaranteeLoweringPlan(program.index)
+    if not plan.hasGeneric and listLength(plan.entries) == 0
       return listNew()
     end
-    let request = LowerRequest(listNew(), target, ExecutableMir)
+    let entries: List<String> = if plan.hasGeneric
+      listNew()
+    else
+      plan.entries
+    end
+    let request = LowerRequest(entries, target, ExecutableMir)
     return lowerFlatCheckedProgram(edit program, take request).errors
+  end
+
+  record GuaranteeWorkspaceScan
+    fileNamespaces: List<List<String>>
+    namespaceLookup: TextIndex
+    namespaceBuckets: List<List<Int>>
+    uniqueNamespaces: List<String>
+    rootFiles: List<Int>
+    seedFiles: List<Int>
+    hasGeneric: Bool
+  end
+
+  record GuaranteeClosureWalker
+    selected: List<Int>
+    queue: List<Int>
+    cursor: Int
+    expanded: TextIndex
+  end
+
+  record GuaranteeClosureStep
+    fileIndex: Int
+    source: String
+  end
+
+  function newGuaranteeWorkspaceScan() returns GuaranteeWorkspaceScan effects [alloc]
+  do
+    return GuaranteeWorkspaceScan(listNew(), newTextIndex(), listNew(), listNew(), listNew(), listNew(), false)
+  end
+
+  private function registerWorkspaceNamespace(edit scan: GuaranteeWorkspaceScan, fileIndex: Int, namespaceName: String)
+    effects [alloc]
+  do
+    if namespaceName == "root"
+      listPush(edit scan.rootFiles, fileIndex)
+      return
+    end
+    let existing = textPosition(scan.namespaceLookup, namespaceName)
+    if existing < 0
+      let bucketSlot = listLength(scan.namespaceBuckets)
+      let _ = indexFirstText(edit scan.namespaceLookup, namespaceName, bucketSlot)
+      var bucket: List<Int> = listNew()
+      listPush(edit bucket, fileIndex)
+      listPush(edit scan.namespaceBuckets, bucket)
+      listPush(edit scan.uniqueNamespaces, namespaceName)
+    else
+      var bucket = listGet(scan.namespaceBuckets, existing)
+      listPush(edit bucket, fileIndex)
+      listSet(edit scan.namespaceBuckets, existing, bucket)
+    end
+  end
+
+  function recordGuaranteeWorkspaceFile(edit scan: GuaranteeWorkspaceScan, fileIndex: Int, source: String) effects [alloc]
+  do
+    let namespaces = fastDeclaredNamespaces(source)
+    listPush(edit scan.fileNamespaces, namespaces)
+    for index in 0..listLength(namespaces)
+      registerWorkspaceNamespace(edit scan, fileIndex, listGet(namespaces, index))
+    end
+    if containsText(source, "guarantees")
+      let scanned = scanSourceGuarantees(source)
+      if scanned.hasGeneric
+        scan.hasGeneric = true
+      end
+      if scanned.hasNonGeneric or scanned.hasGeneric
+        listPush(edit scan.seedFiles, fileIndex)
+      end
+    end
+  end
+
+  private function enqueueClosureFile(edit walker: GuaranteeClosureWalker, fileIndex: Int) effects [alloc]
+  do
+    if fileIndex >= 0 and fileIndex < listLength(walker.selected) and listGet(walker.selected, fileIndex) == 0
+      listSet(edit walker.selected, fileIndex, 1)
+      listPush(edit walker.queue, fileIndex)
+    end
+  end
+
+  private function enqueueClosureNamespace(
+    scan: GuaranteeWorkspaceScan,
+    edit walker: GuaranteeClosureWalker,
+    namespaceName: String
+  )
+    effects [alloc]
+  do
+    let slot = textPosition(scan.namespaceLookup, namespaceName)
+    if slot < 0
+      return
+    end
+    let bucket = listGet(scan.namespaceBuckets, slot)
+    for index in 0..listLength(bucket)
+      enqueueClosureFile(edit walker, listGet(bucket, index))
+    end
+  end
+
+  private function enqueueClosurePathMatches(
+    scan: GuaranteeWorkspaceScan,
+    edit walker: GuaranteeClosureWalker,
+    targetPath: String
+  )
+    effects [alloc]
+  do
+    let canonical = normalizeModulePath(targetPath)
+    if canonical == "" or indexFirstText(edit walker.expanded, canonical, 1) >= 0
+      return
+    end
+    var ancestor = canonical
+    for _ in 0..3
+      if ancestor == ""
+        break
+      end
+      enqueueClosureNamespace(scan, edit walker, ancestor)
+      ancestor = parentPath(ancestor)
+    end
+    for index in 0..listLength(scan.uniqueNamespaces)
+      let candidate = listGet(scan.uniqueNamespaces, index)
+      if hasPrefixSegment(candidate, canonical)
+        enqueueClosureNamespace(scan, edit walker, candidate)
+      end
+    end
+  end
+
+  function startGuaranteeClosure(scan: GuaranteeWorkspaceScan, fileCount: Int) returns GuaranteeClosureWalker
+    effects [alloc]
+  do
+    var selected: List<Int> = listNew()
+    for _ in 0..fileCount
+      listPush(edit selected, 0)
+    end
+    var walker = GuaranteeClosureWalker(selected, listNew(), 0, newTextIndex())
+    for index in 0..listLength(scan.seedFiles)
+      enqueueClosureFile(edit walker, listGet(scan.seedFiles, index))
+    end
+    for index in 0..listLength(scan.rootFiles)
+      enqueueClosureFile(edit walker, listGet(scan.rootFiles, index))
+    end
+    return walker
+  end
+
+  function nextGuaranteeClosureFile(edit walker: GuaranteeClosureWalker) returns Int
+  do
+    if walker.cursor >= listLength(walker.queue)
+      return -1
+    end
+    let fileIndex = listGet(walker.queue, walker.cursor)
+    walker.cursor = walker.cursor + 1
+    return fileIndex
+  end
+
+  private function collectAllQualifiedReferences(parser: FlatParser, syntax: FileSyntax) returns List<ReferenceSite>
+    effects [alloc]
+  do
+    let items = scopedItems(parser, syntax)
+    var references: List<ReferenceSite> = listNew()
+    var seen: Set<Int> = setNew()
+    var scope = ""
+    var nextNode = syntax.firstNode
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      if item.scope != scope
+        scope = item.scope
+        seen = setNew()
+      end
+      let limit = item.node + 1
+      for nodeId in nextNode..limit
+        let node = nodeAt(parser.tree, nodeId)
+        let pathId = rightOf(node)
+        if hasFlag(node, flagQualified()) and pathId > 0 and pathId < listLength(parser.paths.rows)
+          if setInsert(edit seen, pathId) == 1
+            listPush(edit references, ReferenceSite(scope, pathSpelling(parser, pathId)))
+          end
+        end
+      end
+      nextNode = limit
+    end
+    return references
+  end
+
+  function collectSourceDependencies(source: String) returns List<String> effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFile(edit parser, source, 0 as UInt32)
+    let uses = syntaxUses(parser, syntax)
+    var paths: List<String> = listNew()
+    var seen = newTextIndex()
+    for index in 0..listLength(uses.imports)
+      let importPath = listGet(uses.imports, index)
+      if importPath != "" and indexFirstText(edit seen, importPath, index) < 0
+        listPush(edit paths, importPath)
+      end
+    end
+    let references = collectAllQualifiedReferences(parser, syntax)
+    let referenced = referencedNamespaces(references, uses.aliases)
+    for index in 0..listLength(referenced)
+      let target = listGet(referenced, index)
+      if target != "" and indexFirstText(edit seen, target, index) < 0
+        listPush(edit paths, target)
+      end
+    end
+    return paths
+  end
+
+  function expandGuaranteeClosureFile(
+    scan: GuaranteeWorkspaceScan,
+    edit walker: GuaranteeClosureWalker,
+    step: GuaranteeClosureStep
+  )
+    effects [alloc]
+  do
+    if step.fileIndex >= 0 and step.fileIndex < listLength(scan.fileNamespaces)
+      let declared = listGet(scan.fileNamespaces, step.fileIndex)
+      for index in 0..listLength(declared)
+        enqueueClosureNamespace(scan, edit walker, listGet(declared, index))
+      end
+    end
+    let dependencies = collectSourceDependencies(step.source)
+    for index in 0..listLength(dependencies)
+      enqueueClosurePathMatches(scan, edit walker, listGet(dependencies, index))
+    end
+  end
+
+  function selectGuaranteeClosure(files: List<SourceFile>) returns List<Int> effects [alloc]
+  do
+    let fileCount = listLength(files)
+    var scan = newGuaranteeWorkspaceScan()
+    for index in 0..fileCount
+      recordGuaranteeWorkspaceFile(edit scan, index, listGet(files, index).text)
+    end
+    var result: List<Int> = listNew()
+    if not scan.hasGeneric and listLength(scan.seedFiles) == 0
+      return result
+    end
+    if scan.hasGeneric
+      for index in 0..fileCount
+        listPush(edit result, index)
+      end
+      return result
+    end
+    var walker = startGuaranteeClosure(scan, fileCount)
+    var nextFile = nextGuaranteeClosureFile(edit walker)
+    while nextFile >= 0
+      let source = listGet(files, nextFile).text
+      expandGuaranteeClosureFile(scan, edit walker, GuaranteeClosureStep(nextFile, source))
+      nextFile = nextGuaranteeClosureFile(edit walker)
+    end
+    for index in 0..fileCount
+      if listGet(walker.selected, index) != 0
+        listPush(edit result, index)
+      end
+    end
+    return result
   end
 end

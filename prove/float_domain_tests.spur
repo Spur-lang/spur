@@ -1,0 +1,469 @@
+namespace prove::float_domain_tests
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use kernels::effect
+
+  use ir::check_lower
+
+  use ir::elide_apply
+
+  use ir::fir_lower
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use prove::atoms
+
+  use prove::driver
+
+  use prove::elision
+
+  use prove::float_domain
+
+  use prove::gpu_elision
+
+  use prove::gpu_elision_types
+
+  use prove::queries
+
+  use prove::release_elision
+
+  use prove::source
+
+  use prove::stages
+
+  use prove::terms
+
+  use prove::tier0_intervals
+
+  use prove::types
+
+  private function exactFloat64RangeTrap(parameterName: String, origin: String) returns MirStatement effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let local = MirExpression(MirExpressionLocal(parameterName), word)
+    let lower = MirExpression(MirExpressionInteger(-9007199254740992), word)
+    let upper = MirExpression(MirExpressionInteger(9007199254740992), word)
+    let tooSmall = MirExpression(MirExpressionBinary(MirOperatorLess, own(local), own(lower)), MirTypeBool)
+    let tooLarge = MirExpression(MirExpressionBinary(MirOperatorGreater, own(local), own(upper)), MirTypeBool)
+    let outOfRange = MirExpression(MirExpressionBinary(MirOperatorOr, own(tooSmall), own(tooLarge)), MirTypeBool)
+    return MirTrapIf(outOfRange, Contract, origin)
+  end
+
+  private function integerBoundsRequiresClause(
+    parameterName: String,
+    lowerValue: Int128,
+    upperValue: Int128
+  ) returns PredicateBody
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let local = MirExpression(MirExpressionLocal(parameterName), word)
+    let lower = MirExpression(MirExpressionInteger(lowerValue), word)
+    let upper = MirExpression(MirExpressionInteger(upperValue), word)
+    let above = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(local), own(lower)), MirTypeBool)
+    let below = MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(local), own(upper)), MirTypeBool)
+    let inRange = MirExpression(MirExpressionBinary(MirOperatorAnd, own(above), own(below)), MirTypeBool)
+    let body: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(inRange))), own(MirNil))
+    return PredicateBody(false, body, dummySpan(), "requires")
+  end
+
+  private function buildExactFloat64Program(functionName: String, withValidRequires: Bool) returns LoweredProgram effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let parameter = MirParameter("count", word, MirModeRead)
+    let trap = exactFloat64RangeTrap("count", "float_domain:exact_f64:10")
+    let callArguments: MirSeq<MirExpression> = MirCons(own(MirExpression(MirExpressionLocal("count"), word)), own(MirNil))
+    let converted = MirExpression(MirExpressionRuntime(mathExactFloat64Symbol(), callArguments, true), MirTypeFloat64)
+    let body: MirSeq<MirStatement> = MirCons(own(trap), own(MirCons(own(MirReturn(Some(converted))), own(MirNil))))
+    let routine = MirFunction(
+      name: functionName,
+      parameters: MirCons(own(parameter), own(MirNil)),
+      returnType: MirTypeFloat64,
+      effectMask: effectNone(),
+      body: body,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    let predicates: MirSeq<PredicateBody> = if withValidRequires
+      MirCons(own(integerBoundsRequiresClause("count", -9007199254740992, 9007199254740992)), own(MirNil))
+    else
+      MirNil
+    end
+    let contracts: MirSeq<ProofInput> = MirCons(own(ProofInput(functionName, predicates, false, false)), own(MirNil))
+    return LoweredProgram(moduleValue, contracts, listNew())
+  end
+
+  private function countRemainingContractTraps(moduleValue: MirModule) returns Int effects [alloc]
+  do
+    return contractTrapCount(moduleValue)
+  end
+
+  private function countFactsForOwner(report: ProveReport, ownerName: String) returns Int
+  do
+    var total = 0
+    for index in 0..listLength(report.facts)
+      let fact = listGet(report.facts, index)
+      if fact.owner.name == ownerName
+        total = total + 1
+      end
+    end
+    return total
+  end
+
+  private function hasRefutedSiteForOwner(report: ProveReport, ownerName: String, expectedKind: SiteKind) returns Bool
+  do
+    for index in 0..listLength(report.results)
+      let item = listGet(report.results, index)
+      if item.owner.name == ownerName and item.site.kind == expectedKind
+        match item.verdict
+          case VerdictRefuted(_)
+            return true
+          else
+        end
+      end
+    end
+    return false
+  end
+
+  private function hasProvedSiteForOwner(report: ProveReport, ownerName: String, expectedKind: SiteKind) returns Bool
+  do
+    for index in 0..listLength(report.results)
+      let item = listGet(report.results, index)
+      if item.owner.name == ownerName and item.site.kind == expectedKind
+        match item.verdict
+          case VerdictProved(_)
+            return true
+          else
+        end
+      end
+    end
+    return false
+  end
+
+  private function countFloatDomainTrapsInStatements(body: MirSeq<MirStatement>) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, code, origin)
+              if code == Contract and prove::float_domain::isFloatDomainOrigin(origin)
+                total = total + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countFloatDomainTrapsInStatements(thenBody) + countFloatDomainTrapsInStatements(elseBody)
+            case MirWhile(_, inner)
+              total = total + countFloatDomainTrapsInStatements(inner)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countFloatDomainTrapsInStatements(inner)
+            case MirMatch(_, arms)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    total = total + countFloatDomainTrapsInStatements(unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countFloatDomainTraps(moduleValue: MirModule) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(head, tail)
+          total = total + countFloatDomainTrapsInStatements(unbox(head).body)
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function releaseElideSource(sourceText: String) returns MirModule effects [alloc]
+  do
+    var checked = checkFlatSource(sourceText)
+    assertEq(listLength(checked.diagnostics), 0)
+    let target = capabilitiesFor(TargetLlvm)
+    let lowerRequest = LowerRequest(listNew(), target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    var expandTarget = target
+    expandTarget.hasCheckedOperations = false
+    let expanded = match lowerCheckedOperations(lowered.module, expandTarget)
+      case Ok(moduleValue)
+        moduleValue
+      case Err(_)
+        lowered.module
+    end
+    let elideRequest = ReleaseElisionRequest(listNew(), target, expanded)
+    return elideReleaseModule(edit checked, take elideRequest)
+  end
+
+  test "tier0_intervals float domain helpers preserve IEEE-754 order and exact bounds" effects [alloc]
+  do
+    assertEq(exactFloat64IntegerLimit(), 9007199254740992)
+    assert(orderedFloat64Key(-2.0) < orderedFloat64Key(-1.0))
+    assert(orderedFloat64Key(-1.0) < orderedFloat64Key(-0.5))
+    assert(orderedFloat64Key(-0.5) < orderedFloat64Key(0.0))
+    assertEq(orderedFloat64Key(-0.0), orderedFloat64Key(0.0))
+    assert(orderedFloat64Key(0.0) < orderedFloat64Key(0.5))
+    assert(orderedFloat64Key(0.5) < orderedFloat64Key(1.0))
+    assert(orderedFloat64Key(1.0) < orderedFloat64Key(2.0))
+
+    let exactValid = intervalFromBounds(knownBound(-9007199254740992), knownBound(9007199254740992))
+    let exactTooWide = intervalFromBounds(knownBound(-9007199254740993), knownBound(9007199254740992))
+    assert(intervalFitsExactFloat64(exactValid))
+    assert(not intervalFitsExactFloat64(exactTooWide))
+
+    let safeFloatRange = intervalFromBounds(knownBound(orderedFloat64Key(-1000.0) as Int128), knownBound(orderedFloat64Key(1000.0) as Int128))
+    let unsafeFloatRange = intervalFromBounds(knownBound(orderedFloat64Key(-100000000000000000000.0) as Int128), knownBound(orderedFloat64Key(1000.0) as Int128))
+    assert(intervalFitsFloatToInt64(safeFloatRange))
+    assert(not intervalFitsFloatToInt64(unsafeFloatRange))
+    assert(intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(-0.5) as Int128), knownBound(orderedFloat64Key(0.5) as Int128)), "acos"))
+    assert(not intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(-1.5) as Int128), knownBound(orderedFloat64Key(0.5) as Int128)), "acos"))
+    assert(intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(0.25) as Int128), knownBound(orderedFloat64Key(4.0) as Int128)), "ln"))
+    assert(not intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(0.0) as Int128), knownBound(orderedFloat64Key(4.0) as Int128)), "ln"))
+  end
+
+  test "proved exactFloat64 discharges in Tier 0 and elides trap while unproved exactFloat64 retains trap" effects [alloc]
+  do
+    let provedProgram = buildExactFloat64Program("sample::toExactProved", true)
+    let preparedProved = prepareFloatDomainLowered(provedProgram)
+    let firProved = lowerFirModule(preparedProved.module, preparedProved.contracts)
+    assertEq(listLength(firProved.errors), 0)
+    let provedReport = proveTier0Module(firProved.module)
+    assertEq(listLength(provedReport.facts), 1)
+    assertEq(listGet(provedReport.facts, 0).trust, TrustTier0)
+    let provedFacts = elisionFacts(ElisionInputs(firProved.module, provedReport, provedProgram.module), "test-secret")
+    let elidedProved = applyElision(provedProgram.module, provedFacts)
+    assertEq(countRemainingContractTraps(provedProgram.module), 1)
+    assertEq(countRemainingContractTraps(elidedProved), 0)
+
+    let unprovedProgram = buildExactFloat64Program("sample::toExactUnproved", false)
+    let preparedUnproved = prepareFloatDomainLowered(unprovedProgram)
+    let firUnproved = lowerFirModule(preparedUnproved.module, preparedUnproved.contracts)
+    assertEq(listLength(firUnproved.errors), 0)
+    let unprovedReport = proveTier0Module(firUnproved.module)
+    assertEq(listLength(unprovedReport.facts), 0)
+    let unprovedFacts = elisionFacts(ElisionInputs(firUnproved.module, unprovedReport, unprovedProgram.module), "test-secret")
+    let elidedUnproved = applyElision(unprovedProgram.module, unprovedFacts)
+    assertEq(countRemainingContractTraps(elidedUnproved), 1)
+  end
+
+  test "P2-1: negative float literals prove f64Acos and floorToInt on FiniteFloat64 and elide only when proved" effects [alloc]
+  do
+    let goodSource = "namespace sample\n  function safeFloor(sample: FiniteFloat64) returns Int\n    requires sample >= -1000.0 and sample <= 1000.0\n  do\n    return floorToInt(sample)\n  end\n\n  function safeAcos(sample: FiniteFloat64) returns FiniteFloat64\n    requires sample >= -1.0 and sample <= 1.0\n  do\n    return f64Acos(sample)\n  end\n\n  function unsafeAcos(sample: FiniteFloat64) returns FiniteFloat64\n    requires sample >= -2.0 and sample <= 0.5\n  do\n    return f64Acos(sample)\n  end\nend\n"
+    let loaded = loadProofModule(goodSource)
+    assertEq(listLength(loaded.errors), 0)
+    let report = proveTier0Module(loaded.module)
+    assertEq(countFactsForOwner(report, "sample::safeFloor"), 1)
+    assertEq(countFactsForOwner(report, "sample::safeAcos"), 1)
+    assertEq(countFactsForOwner(report, "sample::unsafeAcos"), 0)
+
+    let elided = releaseElideSource(goodSource)
+    -- Only `unsafeAcos`'s float-domain trap remains; `safeFloor` and `safeAcos` traps are elided.
+    assertEq(countFloatDomainTraps(elided), 1)
+  end
+
+  test "P0-1: plain Float64 NaN repros never prove reflexive equality or total order and preserve runtime traps" effects [alloc]
+  do
+    let guardedSource = "namespace repro_nan\n  function guarded(value: Float64) returns Int\n    ensures value == value\n  do\n    let dropped = exactFloat64(2)\n    return 77\n  end\nend\n"
+    let guardedLoaded = loadProofModule(guardedSource)
+    assertEq(listLength(guardedLoaded.errors), 0)
+    let guardedReport = proveTier0Module(guardedLoaded.module)
+    assertEq(countFactsForOwner(guardedReport, "repro_nan::guarded"), 0)
+    let guardedElided = releaseElideSource(guardedSource)
+    assert(countRemainingContractTraps(guardedElided) >= 1)
+
+    let selfEqualSource = "namespace repro_nan\n  function selfEqual(value: Float64) returns Bool\n    ensures result == true\n  do\n    if value >= 0.0 and value <= 9.0\n      let _ = floorToInt(value)\n    end\n    return value == value\n  end\nend\n"
+    let selfEqualLoaded = loadProofModule(selfEqualSource)
+    assertEq(listLength(selfEqualLoaded.errors), 0)
+    let selfEqualReport = proveTier0Module(selfEqualLoaded.module)
+    assertEq(countFactsForOwner(selfEqualReport, "repro_nan::selfEqual"), 0)
+    let selfEqualElided = releaseElideSource(selfEqualSource)
+    assert(countRemainingContractTraps(selfEqualElided) >= 1)
+
+    let divSource = "namespace repro_nan\n  function divideByBranch(value: Float64, fallback: Int) returns Int\n  do\n    var divisor = fallback\n    if value < 0.0\n      divisor = 1\n    end\n    if value >= 0.0\n      divisor = 2\n      if value <= 9.0\n        let _ = floorToInt(value)\n      end\n    end\n    return 100 / divisor\n  end\nend\n"
+    let divLoaded = loadProofModule(divSource)
+    assertEq(listLength(divLoaded.errors), 0)
+    let divReport = proveTier0Module(divLoaded.module)
+    assertEq(countFactsForOwner(divReport, "repro_nan::divideByBranch"), 0)
+    let divElided = releaseElideSource(divSource)
+    assertEq(trapCount(divElided, DivZero), 1)
+  end
+
+  test "P0-2: edit FiniteFloat64 argument mutation invalidates prior facts and preserves ensures trap" effects [alloc]
+  do
+    let editSource = "namespace repro_edit\n  function zero(edit target: FiniteFloat64) returns Int\n  do\n    target = 0.0\n    return 0\n  end\n\n  function editCaller(edit target: FiniteFloat64) returns Int\n    ensures result == 0\n  do\n    if target <= 0.0\n      return 0\n    end\n    let _ = f64Sqrt(target)\n    let _ = zero(edit target)\n    if target > 0.0\n      return 0\n    end\n    return 7\n  end\nend\n"
+    let loaded = loadProofModule(editSource)
+    assertEq(listLength(loaded.errors), 0)
+    let tier0Report = proveTier0Module(loaded.module)
+    assert(not hasProvedSiteForOwner(tier0Report, "repro_edit::editCaller", SiteEnsures))
+    let elided = releaseElideSource(editSource)
+    -- The `ensures result == 0` trap MUST NOT be elided.
+    assert(countRemainingContractTraps(elided) >= 1)
+  end
+
+  test "P0-3: callee requires on FiniteFloat64 is checked and refuted on invalid literal call" effects [alloc]
+  do
+    let requiresSource = "namespace repro_requires\n  function half(value: FiniteFloat64, count: Int) returns Int\n    requires value >= 0.0\n    requires count >= 0\n  do\n    return count\n  end\n\n  function badCaller(sample: FiniteFloat64) returns Int\n    requires sample >= 0.0\n  do\n    let _ = f64Sqrt(sample)\n    return half(-1.0, 7)\n  end\nend\n"
+    let loaded = loadProofModule(requiresSource)
+    assertEq(listLength(loaded.errors), 0)
+    assertEq(util::text::joinText(loaded.skipped, " | "), "")
+    let tier0Report = proveTier0Module(loaded.module)
+    assert(not hasProvedSiteForOwner(tier0Report, "repro_requires::badCaller", SiteRequires))
+    var options = defaultProveOptions("")
+    options.queries = smtQueries(loaded.module)
+    let fullReport = proveLoaded(loaded, options)
+    assert(hasRefutedSiteForOwner(fullReport, "repro_requires::badCaller", SiteRequires))
+  end
+
+  test "P1-1: whole module with main calling float functions, float record fields, and match arms has zero MIR verification errors" effects [alloc]
+  do
+    let wholeModuleSource = "namespace repro_whole\n  record Reading\n    safe: FiniteFloat64\n    raw: Float64\n  end\n\n  function guarded(value: Float64) returns Int\n    ensures value == value\n  do\n    let _ = exactFloat64(2)\n    return 77\n  end\n\n  function half(value: FiniteFloat64, count: Int) returns Int\n    requires value >= 0.0\n    requires count >= 0\n  do\n    return count\n  end\n\n  function readSqrt(reading: Reading, choiceValue: Option<Int>) returns FiniteFloat64\n    requires reading.safe >= 0.0\n  do\n    match choiceValue\n      case Some(_)\n        return f64Sqrt(reading.safe)\n      case None\n        return 0.0\n    end\n  end\n\n  function main() returns Int\n  do\n    let reading = Reading(4.0, 0.0 / 0.0)\n    let _ = readSqrt(reading, Some(1))\n    let _ = half(4.0, 7)\n    return guarded(reading.raw)\n  end\nend\n"
+    let loaded = loadProofModule(wholeModuleSource)
+    assertEq(listLength(loaded.errors), 0)
+    let report = proveTier0Module(loaded.module)
+    assertEq(countFactsForOwner(report, "repro_whole::readSqrt"), 1)
+    assertEq(countFactsForOwner(report, "repro_whole::guarded"), 0)
+  end
+
+  test "GPU float domain elision elides guarded FiniteFloat32 traps and preserves unguarded traps" effects [alloc]
+  do
+    let shaderSource = "namespace gpu_sample\n  gpu compute(workgroup = (64, 1, 1)) function mixedSqrt(bits: UInt32)\n  do\n    let value = float32FromSortKey(bits)\n    if value >= 0.0\n      let _ = f32Sqrt(value)\n    end\n    let _ = f32Sqrt(value)\n  end\nend\n"
+    var checked = checkFlatSource(shaderSource)
+    assertEq(listLength(checked.diagnostics), 0)
+    let lowerRequest = LowerRequest(listNew(), capabilitiesFor(TargetWgsl), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    assertEq(countRemainingContractTraps(lowered.module), 2)
+    let outcome = proveGpuBoundsElision(checked, lowered.module)
+    assertEq(countRemainingContractTraps(outcome.elidedModule), 1)
+  end
+
+  test "float.domain_check lowers into SiteContract with stable origin and mixed proved/unproved elides only proved" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let valueLocal = MirExpression(MirExpressionLocal("value"), word)
+    let positive = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(valueLocal), own(MirExpression(MirExpressionInteger(0), word))), MirTypeBool)
+    let originLiteral = MirExpression(MirExpressionString("float_domain:custom_marker:7"), MirTypeString)
+    let domainCall = MirExpression(MirExpressionRuntime(floatDomainCheckSymbol(), MirCons(own(positive), own(MirCons(own(originLiteral), own(MirNil)))), true), MirTypeUnit)
+    let checkBody: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(domainCall)), own(MirCons(own(MirReturn(None)), own(MirNil))))
+    let markerRoutine = MirFunction(
+      name: "sample::domainMarker",
+      parameters: MirCons(own(MirParameter("value", word, MirModeRead)), own(MirNil)),
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: checkBody,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let markerModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(markerRoutine), own(MirNil)), listNew())
+    let markerFir = lowerFirModule(markerModule, MirNil)
+    assertEq(listLength(markerFir.errors), 0)
+    match markerFir.module.functions
+      case FirCons(head, _)
+        match unbox(head).sites
+          case FirCons(siteHead, _)
+            let site = unbox(siteHead)
+            assertEq(site.kind, SiteContract)
+            assertEq(site.origin, "float_domain:custom_marker:7")
+          case FirNil
+            assert(false)
+        end
+      case FirNil
+        assert(false)
+    end
+
+    let mixedParameters: MirSeq<MirParameter> = MirCons(own(MirParameter("small", word, MirModeRead)), own(MirCons(own(MirParameter("wild", word, MirModeRead)), own(MirNil))))
+    let provedTrap = exactFloat64RangeTrap("small", "float_domain:exact_f64:51")
+    let unprovedTrap = exactFloat64RangeTrap("wild", "float_domain:exact_f64:52")
+    let mixedBody: MirSeq<MirStatement> = MirCons(own(provedTrap), own(MirCons(own(unprovedTrap), own(MirCons(own(MirReturn(None)), own(MirNil))))))
+    let mixedRoutine = MirFunction(
+      name: "sample::mixedExact",
+      parameters: mixedParameters,
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: mixedBody,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let mixedModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(mixedRoutine), own(MirNil)), listNew())
+    let mixedRequires = integerBoundsRequiresClause("small", -100, 100)
+    let mixedContracts: MirSeq<ProofInput> = MirCons(own(ProofInput("sample::mixedExact", MirCons(own(mixedRequires), own(MirNil)), false, false)), own(MirNil))
+    let mixedPrepared = prepareFloatDomainLowered(LoweredProgram(mixedModule, mixedContracts, listNew()))
+    let mixedFir = lowerFirModule(mixedPrepared.module, mixedPrepared.contracts)
+    assertEq(listLength(mixedFir.errors), 0)
+    let mixedReport = proveTier0Module(mixedFir.module)
+    assertEq(listLength(mixedReport.facts), 1)
+    let mixedElided = applyElision(mixedModule, elisionFacts(ElisionInputs(mixedFir.module, mixedReport, mixedModule), "test-secret"))
+    assertEq(countRemainingContractTraps(mixedModule), 2)
+    assertEq(countRemainingContractTraps(mixedElided), 1)
+  end
+
+  test "P2: trapping FiniteFloat casts, arithmetic overflow, and floatFromSortKey never report 0 skipped" effects [alloc]
+  do
+    let castToIntegerSource = "namespace repro_trap\n  function toint(value: FiniteFloat64) returns Int\n  do\n    return value as Int\n  end\nend\n"
+    let castLoaded = loadProofModule(castToIntegerSource)
+    assertEq(listLength(castLoaded.errors), 0)
+    assert(listLength(castLoaded.skipped) > 0)
+
+    let multiplySource = "namespace repro_trap\n  function square(value: FiniteFloat64) returns FiniteFloat64\n  do\n    return value * value\n  end\nend\n"
+    let multiplyLoaded = loadProofModule(multiplySource)
+    assertEq(listLength(multiplyLoaded.errors), 0)
+    assert(listLength(multiplyLoaded.skipped) > 0)
+
+    let narrowSource = "namespace repro_trap\n  function narrow(value: FiniteFloat64) returns FiniteFloat32\n  do\n    return value as FiniteFloat32\n  end\nend\n"
+    let narrowLoaded = loadProofModule(narrowSource)
+    assertEq(listLength(narrowLoaded.errors), 0)
+    assert(listLength(narrowLoaded.skipped) > 0)
+
+    let sortKeySource = "namespace repro_trap\n  function badKey() returns FiniteFloat64\n  do\n    return floatFromSortKey(0)\n  end\n  function goodKey() returns FiniteFloat64\n  do\n    return floatFromSortKey(9223372036854775808)\n  end\nend\n"
+    let sortKeyLoaded = loadProofModule(sortKeySource)
+    assertEq(listLength(sortKeyLoaded.errors), 0)
+    assertEq(listLength(sortKeyLoaded.skipped), 0)
+    let sortKeyTier0 = proveTier0Module(sortKeyLoaded.module)
+    assertEq(countFactsForOwner(sortKeyTier0, "repro_trap::badKey"), 0)
+    assertEq(countFactsForOwner(sortKeyTier0, "repro_trap::goodKey"), 1)
+    var sortKeyOptions = defaultProveOptions("")
+    sortKeyOptions.queries = smtQueries(sortKeyLoaded.module)
+    let sortKeyFull = proveLoaded(sortKeyLoaded, sortKeyOptions)
+    assert(hasRefutedSiteForOwner(sortKeyFull, "repro_trap::badKey", SiteContract))
+
+    let discardedSource = "namespace repro_trap\n  function dropCast(value: FiniteFloat64) returns Int\n  do\n    let _ = value as Int\n    return 0\n  end\n  function dropMul(value: FiniteFloat64) returns Int\n  do\n    let _ = value * value\n    return 0\n  end\nend\n"
+    let discardedLoaded = loadProofModule(discardedSource)
+    assertEq(listLength(discardedLoaded.errors), 0)
+    let discardedText = util::text::joinText(discardedLoaded.skipped, "\n")
+    assert(util::text::containsText(discardedText, "repro_trap::dropCast"))
+    assert(util::text::containsText(discardedText, "repro_trap::dropMul"))
+  end
+end

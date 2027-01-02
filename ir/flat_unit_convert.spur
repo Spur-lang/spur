@@ -1,0 +1,434 @@
+namespace ir::flat_unit_convert
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::math_type_store
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use ir::flat_builtins_math
+
+  use ir::flat_emit
+
+  use ir::flat_mono_integer_generics
+
+  use ir::flat_state
+
+  use ir::mir_operations
+
+  -- Exact rational scaling + affine offset descriptor for `convertUnit<Target>(value)`.
+  -- Value transforms as: `((value + preOffset) * scaleNumerator / scaleDenominator) + postOffset`.
+  record UnitConversionFactor
+    found: Bool
+    scaleNumerator: Float64
+    scaleDenominator: Float64
+    preOffset: Float64
+    postOffset: Float64
+    piExponent: Int
+    exactScaleNumerator: Int
+    exactScaleDenominator: Int
+    exactPreNumerator: Int
+    exactPreDenominator: Int
+    exactPostNumerator: Int
+    exactPostDenominator: Int
+  end
+
+  record UnitConvertRequest
+    nodeId: Int
+    argumentNodes: List<Int>
+    operands: MirSeq<MirExpression>
+    output: MirType
+  end
+
+  private record UnitScaleEntry
+    group: Int
+    toBaseNumerator: Int
+    toBaseDenominator: Int
+    piExponent: Int
+  end
+
+  private record RationalScale
+    numerator: Int
+    denominator: Int
+    piExponent: Int
+  end
+
+  private record RationalOffset
+    preNumerator: Int
+    preDenominator: Int
+    postNumerator: Int
+    postDenominator: Int
+  end
+
+  private function piConstant() returns Float64
+  do
+    return 3.141592653589793
+  end
+
+  private function greatestCommonDivisor(first: Int, second: Int) returns Int
+  do
+    var left = max(first, -first)
+    var right = max(second, -second)
+    while right != 0
+      let remainder = left % right
+      left = right
+      right = remainder
+    end
+    return max(left, 1)
+  end
+
+  private function makeFactor(scale: RationalScale, offset: RationalOffset) returns UnitConversionFactor
+  do
+    let scaleDivisor = greatestCommonDivisor(scale.numerator, scale.denominator)
+    let reducedNumerator = scale.numerator / scaleDivisor
+    let reducedDenominator = scale.denominator / scaleDivisor
+    var floatNumerator = reducedNumerator as Float64
+    var floatDenominator = reducedDenominator as Float64
+    for _ in 0..max(scale.piExponent, 0)
+      floatNumerator = floatNumerator * piConstant()
+    end
+    for _ in 0..max(-scale.piExponent, 0)
+      floatDenominator = floatDenominator * piConstant()
+    end
+    let floatPre = offset.preNumerator as Float64 / offset.preDenominator as Float64
+    let floatPost = offset.postNumerator as Float64 / offset.postDenominator as Float64
+    return UnitConversionFactor(true, floatNumerator, floatDenominator, floatPre, floatPost, scale.piExponent, reducedNumerator, reducedDenominator, offset.preNumerator, offset.preDenominator, offset.postNumerator, offset.postDenominator)
+  end
+
+  private function identityFactor() returns UnitConversionFactor
+  do
+    return makeFactor(RationalScale(1, 1, 0), RationalOffset(0, 1, 0, 1))
+  end
+
+  private function missingFactor() returns UnitConversionFactor
+  do
+    return UnitConversionFactor(false, 1.0, 1.0, 0.0, 0.0, 0, 1, 1, 0, 1, 0, 1)
+  end
+
+  private function trailingSegment(fullName: String) returns String effects [alloc]
+  do
+    let segments = splitText(fullName, "::")
+    let count = listLength(segments)
+    if count == 0
+      return fullName
+    end
+    return listGet(segments, count - 1)
+  end
+
+  private function unitTypeSimpleName(table: TypeTable, typeId: Int) returns String effects [alloc]
+  do
+    if typeId <= 0 or typeId >= listLength(table.rows)
+      return ""
+    end
+    let canonical = canonicalOf(table, typeId)
+    let row = typeAt(table, canonical)
+    if rowKind(row) != kindNamedType()
+      return ""
+    end
+    if isDimensionTypeRow(row)
+      if row.first > 0 and row.first < listLength(table.declared)
+        return trailingSegment(pathName(table, listGet(table.declared, row.first).path, "::"))
+      end
+      return ""
+    end
+    let declared = declaredOf(table, canonical)
+    if declared.kind == declaredUnit() or declared.kind == declaredAlias()
+      return trailingSegment(pathName(table, declared.path, "::"))
+    end
+    return ""
+  end
+
+  private function unitDeclaredOrdinal(table: TypeTable, typeId: Int) returns Int
+  do
+    if typeId <= 0 or typeId >= listLength(table.rows)
+      return 0
+    end
+    let canonical = canonicalOf(table, typeId)
+    let row = typeAt(table, canonical)
+    if rowKind(row) != kindNamedType() or isDimensionTypeRow(row)
+      return 0
+    end
+    let declared = declaredOf(table, canonical)
+    if declared.kind != declaredUnit()
+      return 0
+    end
+    return row.first
+  end
+
+  private function conversionFactorFromRule(rule: UnitConversionRule) returns UnitConversionFactor
+  do
+    var preNumerator = 0
+    var preDenominator = 1
+    var postNumerator = 0
+    var postDenominator = 1
+    if rule.offsetNumerator != 0 and rule.offsetDenominator != 0
+      let preDivisor = rule.offsetDenominator * rule.scaleNumerator
+      let preDividend = rule.offsetNumerator * rule.scaleDenominator
+      if rule.piExponent == 0 and rule.scaleDenominator != 1 and preDivisor != 0 and preDividend % preDivisor == 0
+        preNumerator = preDividend / preDivisor
+      else
+        postNumerator = rule.offsetNumerator
+        postDenominator = rule.offsetDenominator
+      end
+    end
+    return makeFactor(RationalScale(rule.scaleNumerator, rule.scaleDenominator, rule.piExponent), RationalOffset(preNumerator, preDenominator, postNumerator, postDenominator))
+  end
+
+  -- Queries W2's single-source-of-truth `table.mathTypes` conversion rules (custom + built-in).
+  function lookupTableUnitConversion(
+    state: FlatState,
+    sourceTypeId: Int,
+    targetTypeId: Int
+  ) returns Option<UnitConversionFactor>
+    effects [alloc]
+  do
+    if state.file < 0 or sourceTypeId <= 0 or targetTypeId <= 0
+      return None
+    end
+    let table = state.index.types
+    let sourceOrdinal = unitDeclaredOrdinal(table, sourceTypeId)
+    let targetOrdinal = unitDeclaredOrdinal(table, targetTypeId)
+    if sourceOrdinal == 0 or targetOrdinal == 0
+      return None
+    end
+    return match lookupUnitConversion(table.mathTypes, sourceOrdinal, targetOrdinal)
+      case Some(rule)
+        Some(conversionFactorFromRule(rule))
+      case None
+        None
+    end
+  end
+
+  private function lookupUnitScaleEntry(name: String) returns UnitScaleEntry effects [alloc]
+  do
+    let names = words("Meters Kilometers Centimeters Millimeters Micrometers Nanometers Inches Feet Yards Miles NauticalMiles Kilograms Grams Milligrams MetricTons Pounds Ounces Seconds Milliseconds Microseconds Nanoseconds Minutes Hours Days Radians Degrees Turns Arcminutes Arcseconds")
+    let slot = listIndexOf(names, name)
+    if slot < 0
+      return UnitScaleEntry(0, 1, 1, 0)
+    end
+    let groups = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4]
+    let numerators = [1, 1000, 1, 1, 1, 1, 127, 381, 1143, 201168, 1852, 1, 1, 1, 1000, 45359237, 45359237, 1, 1, 1, 1, 60, 3600, 86400, 1, 1, 2, 1, 1]
+    let denominators = [1, 1, 100, 1000, 1000000, 1000000000, 5000, 1250, 1250, 125, 1, 1, 1000, 1000000, 1, 100000000, 1600000000, 1, 1000, 1000000, 1000000000, 1, 1, 1, 1, 180, 1, 10800, 648000]
+    let piExponents = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+    return UnitScaleEntry(arrayGet(groups, slot), arrayGet(numerators, slot), arrayGet(denominators, slot), arrayGet(piExponents, slot))
+  end
+
+  private function lookupTemperatureConversion(sourceName: String, targetName: String) returns UnitConversionFactor
+    effects [alloc]
+  do
+    let pairs = words("Celsius->Kelvin Kelvin->Celsius Celsius->Fahrenheit Fahrenheit->Celsius Fahrenheit->Kelvin Kelvin->Fahrenheit DeltaCelsius->DeltaKelvin DeltaKelvin->DeltaCelsius DeltaCelsius->DeltaFahrenheit DeltaKelvin->DeltaFahrenheit DeltaFahrenheit->DeltaCelsius DeltaFahrenheit->DeltaKelvin")
+    let slot = listIndexOf(pairs, sourceName + "->" + targetName)
+    if slot < 0
+      return missingFactor()
+    end
+    let scaleNumerators = [1, 1, 9, 5, 5, 9, 1, 1, 9, 9, 5, 5]
+    let scaleDenominators = [1, 1, 5, 9, 9, 5, 1, 1, 5, 5, 9, 9]
+    let preNumerators = [0, 0, 0, -32, -32, -5463, 0, 0, 0, 0, 0, 0]
+    let preDenominators = [1, 1, 1, 1, 1, 20, 1, 1, 1, 1, 1, 1]
+    let postNumerators = [5463, -5463, 32, 0, 5463, 32, 0, 0, 0, 0, 0, 0]
+    let postDenominators = [20, 20, 1, 1, 20, 1, 1, 1, 1, 1, 1, 1]
+    return makeFactor(RationalScale(arrayGet(scaleNumerators, slot), arrayGet(scaleDenominators, slot), 0), RationalOffset(arrayGet(preNumerators, slot), arrayGet(preDenominators, slot), arrayGet(postNumerators, slot), arrayGet(postDenominators, slot)))
+  end
+
+  -- Built-in SI, imperial, angular, time, mass, and affine temperature conversion ratios.
+  function builtinUnitConversion(sourceName: String, targetName: String) returns UnitConversionFactor effects [alloc]
+  do
+    if sourceName == "" or targetName == "" or sourceName == targetName
+      return identityFactor()
+    end
+    let temperature = lookupTemperatureConversion(sourceName, targetName)
+    if temperature.found
+      return temperature
+    end
+    let sourceEntry = lookupUnitScaleEntry(sourceName)
+    let targetEntry = lookupUnitScaleEntry(targetName)
+    if sourceEntry.group != 0 and sourceEntry.group == targetEntry.group
+      let numerator = sourceEntry.toBaseNumerator * targetEntry.toBaseDenominator
+      let denominator = sourceEntry.toBaseDenominator * targetEntry.toBaseNumerator
+      let piExponent = sourceEntry.piExponent - targetEntry.piExponent
+      return makeFactor(RationalScale(numerator, denominator, piExponent), RationalOffset(0, 1, 0, 1))
+    end
+    return missingFactor()
+  end
+
+  private function decimalLiteral(digits: String) returns MirExpression effects [alloc]
+  do
+    return MirExpression(MirExpressionDecimalLiteral(digits), MirTypeDecimal)
+  end
+
+  private function decimalDivRoundCall(numerator: MirExpression, denominator: MirExpression) returns MirExpression effects [alloc]
+  do
+    let scale = MirExpression(MirExpressionInteger(12), MirTypeInteger(MirInt64))
+    let mode = MirExpression(MirExpressionInteger(1), MirTypeInteger(MirInt64))
+    let operands = MirCons(own(numerator), own(MirCons(own(denominator), own(MirCons(own(scale), own(MirCons(own(mode), own(MirNil))))))))
+    return MirExpression(MirExpressionRuntime(decimalDivideRoundSymbol(), operands, true), MirTypeDecimal)
+  end
+
+  private function decimalRational(edit state: FlatState, numerator: Int, denominator: Int) returns MirExpression effects [alloc]
+  do
+    let numeratorLiteral = decimalLiteral(integerText(numerator))
+    if denominator == 1
+      return numeratorLiteral
+    end
+    return savedValue(edit state, decimalDivRoundCall(numeratorLiteral, decimalLiteral(integerText(denominator))))
+  end
+
+  private function applyDecimalConversion(
+    edit state: FlatState,
+    operand: MirExpression,
+    factor: UnitConversionFactor
+  ) returns MirExpression
+    effects [alloc]
+  do
+    var current = operand
+    if factor.exactPreNumerator != 0
+      let shift = decimalRational(edit state, factor.exactPreNumerator, factor.exactPreDenominator)
+      current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorAdd, own(current), own(shift)), MirTypeDecimal))
+    end
+    if factor.exactScaleNumerator != factor.exactScaleDenominator
+      if factor.exactScaleNumerator != 1
+        let multiplier = decimalLiteral(integerText(factor.exactScaleNumerator))
+        current = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(multiplier)), MirTypeDecimal)
+      end
+      if factor.exactScaleDenominator != 1
+        let savedScaled = savedValue(edit state, current)
+        let divisor = decimalLiteral(integerText(factor.exactScaleDenominator))
+        current = decimalDivRoundCall(savedScaled, divisor)
+      end
+    end
+    for _ in 0..max(factor.piExponent, 0)
+      let savedScaled = savedValue(edit state, current)
+      current = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(savedScaled), own(decimalLiteral("3.141592653589793238462643383"))), MirTypeDecimal)
+    end
+    for _ in 0..max(-factor.piExponent, 0)
+      let savedScaled = savedValue(edit state, current)
+      current = decimalDivRoundCall(savedScaled, decimalLiteral("3.141592653589793238462643383"))
+    end
+    if factor.exactPostNumerator != 0
+      let savedScaled = savedValue(edit state, current)
+      let offset = decimalRational(edit state, factor.exactPostNumerator, factor.exactPostDenominator)
+      current = MirExpression(MirExpressionBinary(MirOperatorAdd, own(savedScaled), own(offset)), MirTypeDecimal)
+    end
+    return current
+  end
+
+  private function applyIntegerConversion(
+    edit state: FlatState,
+    operand: MirExpression,
+    factor: UnitConversionFactor
+  ) returns MirExpression
+    effects [alloc]
+  do
+    if factor.piExponent != 0
+      let _ = flatFailure(edit state, "cannot convert integer unit with irrational pi factor")
+      return operand
+    end
+    let valueType = operand.valueType
+    var current = operand
+    if factor.preOffset != 0.0
+      let shift = MirExpression(MirExpressionInteger(factor.preOffset as Int64 as Int128), valueType)
+      current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorAdd, own(current), own(shift)), valueType))
+    end
+    if factor.exactScaleNumerator != factor.exactScaleDenominator
+      if factor.exactScaleNumerator != 1
+        let multiplier = MirExpression(MirExpressionInteger(factor.exactScaleNumerator as Int128), valueType)
+        current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(multiplier)), valueType))
+      end
+      if factor.exactScaleDenominator != 1
+        let divisor = MirExpression(MirExpressionInteger(factor.exactScaleDenominator as Int128), valueType)
+        current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorDivide, own(current), own(divisor)), valueType))
+      end
+    end
+    if factor.postOffset != 0.0
+      let savedScaled = savedValue(edit state, current)
+      let offset = MirExpression(MirExpressionInteger(factor.postOffset as Int64 as Int128), valueType)
+      current = MirExpression(MirExpressionBinary(MirOperatorAdd, own(savedScaled), own(offset)), valueType)
+    end
+    return current
+  end
+
+  -- Emits inline single-rounded rational `mul`/`div`/`add` + affine offset MIR for `factor`.
+  function applyUnitConversionFactor(
+    edit state: FlatState,
+    operand: MirExpression,
+    factor: UnitConversionFactor
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let valueType = operand.valueType
+    if valueType == MirTypeDecimal
+      return applyDecimalConversion(edit state, operand, factor)
+    end
+    var current = operand
+    if valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+      if factor.preOffset != 0.0
+        let shift = MirExpression(MirExpressionFloat(factor.preOffset), valueType)
+        current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorAdd, own(current), own(shift)), valueType))
+      end
+      if factor.scaleNumerator != factor.scaleDenominator
+        if factor.scaleDenominator == 1.0
+          let scale = MirExpression(MirExpressionFloat(factor.scaleNumerator), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(scale)), valueType)
+        else if factor.scaleNumerator == 1.0
+          let divisor = MirExpression(MirExpressionFloat(factor.scaleDenominator), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorDivide, own(current), own(divisor)), valueType)
+        else
+          let combinedRatio = factor.scaleNumerator / factor.scaleDenominator
+          let scale = MirExpression(MirExpressionFloat(combinedRatio), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(scale)), valueType)
+        end
+      end
+      if factor.postOffset != 0.0
+        let savedScaled = savedValue(edit state, current)
+        let offset = MirExpression(MirExpressionFloat(factor.postOffset), valueType)
+        current = MirExpression(MirExpressionBinary(MirOperatorAdd, own(savedScaled), own(offset)), valueType)
+      end
+      return current
+    end
+    return match valueType
+      case MirTypeInteger(_)
+        applyIntegerConversion(edit state, operand, factor)
+      else
+        current
+    end
+  end
+
+  function lowerConvertUnit(edit state: FlatState, request: UnitConvertRequest) returns MirExpression effects [alloc]
+  do
+    let operand = argumentAt(request.operands, 0)
+    let sourceTypeId = if listLength(request.argumentNodes) > 0
+      nodeType(edit state, listGet(request.argumentNodes, 0))
+    else
+      0
+    end
+    let targetTypeId = nodeType(edit state, request.nodeId)
+    let factor = match lookupTableUnitConversion(state, sourceTypeId, targetTypeId)
+      case Some(tableFactor)
+        tableFactor
+      case None
+        let sourceName = unitTypeSimpleName(state.index.types, sourceTypeId)
+        let targetName = unitTypeSimpleName(state.index.types, targetTypeId)
+        let builtinFactor = builtinUnitConversion(sourceName, targetName)
+        if builtinFactor.found
+          builtinFactor
+        else
+          identityFactor()
+        end
+    end
+    var converted = applyUnitConversionFactor(edit state, operand, factor)
+    if converted.valueType != request.output
+      converted = MirExpression(MirExpressionCast(own(converted)), request.output)
+    end
+    if isFiniteFloatInState(state, targetTypeId)
+      return wrapFiniteFloatCheck(edit state, converted)
+    end
+    return converted
+  end
+end

@@ -1,0 +1,403 @@
+namespace frontend::flat_check::calls_math_builtins
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::builtin_ids
+
+  use frontend::flat_check::calls_arguments
+
+  use frontend::flat_check::calls_matching
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::expr_core
+
+  use frontend::flat_check::expr_literals
+
+  use frontend::flat_check::generics_instantiate
+
+  use frontend::flat_check::math_type_store
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::unit_dimensions
+
+  -- Specialized checking for Batch D PR #1 math builtins:
+  --   - `convertUnit<Target>(value)`
+  --   - `decimalDivRound(left, right, scale, mode)` (validating scale 0..=28)
+  --   - `near(left, right, abs, rel)` (positional & named, accepting `Float64` / `FiniteFloat64`)
+  --   - `roundToInt` / `floorToInt` / `ceilToInt` (accepting `Float64` / `FiniteFloat64`)
+  --   - `f32Sqrt` / `f64Sqrt` on Level 3 units (`Meters^2 -> Meters`, rejecting odd exponents)
+  --   - `f32*` / `f64*` preserving `FiniteFloat32` / `FiniteFloat64`.
+  function builtinFloat64Sqrt() returns Int
+  do
+    return 125
+  end
+
+  function isCoreFloatMathBuiltin(builtin: Int) returns Bool
+  do
+    return builtin >= builtinFloat32Sqrt() and builtin < builtinUnwrapOrResult()
+  end
+
+  function isPhaseOneMathBuiltin(name: String) returns Bool
+  do
+    return name == "convertUnit" or name == "decimalDivRound" or name == "near" or name == "roundToInt" or name == "floorToInt" or name == "ceilToInt" or name == "f32Acos" or name == "f64Acos" or name == "f32Asin" or name == "f64Asin"
+  end
+
+  record FloatMathProfile
+    name: String
+    isSingle: Bool
+    isBinary: Bool
+    isSqrt: Bool
+  end
+
+  record SqrtUnitTarget
+    nodeId: Int
+    unitType: Int
+  end
+
+  function checkCoreFloatMathBuiltin(edit checker: BodyChecker, id: Int, builtin: Int) returns Int effects [alloc]
+  do
+    let isSingle = builtin < builtinFloat64Sqrt()
+    let isBinary = builtin >= 121 and builtin <= 124 or builtin >= 135 and builtin <= 138
+    let isSqrt = builtin == builtinFloat32Sqrt() or builtin == builtinFloat64Sqrt()
+    let declaration = checker.index.builtins.firstDeclaration + builtin - 1
+    let name = declarationName(checker.index, declaration)
+    return checkFloatMathCall(edit checker, id, FloatMathProfile(name, isSingle, isBinary, isSqrt))
+  end
+
+  function checkPhaseOneMathBuiltin(edit checker: BodyChecker, id: Int, declaration: Int) returns Int effects [alloc]
+  do
+    let row = listGet(checker.index.declarations, declaration)
+    let name = symbolName(checker.index, pathSymbol(checker.index, row.path))
+    if name == "convertUnit"
+      return checkConvertUnitCall(edit checker, id)
+    end
+    if name == "decimalDivRound"
+      return checkDecimalDivRoundCall(edit checker, id, declaration)
+    end
+    if name == "near"
+      return checkNearCall(edit checker, id)
+    end
+    if name == "roundToInt" or name == "floorToInt" or name == "ceilToInt"
+      return checkFloatToIntegerCall(edit checker, id, name)
+    end
+    let isSingle = name == "f32Acos" or name == "f32Asin"
+    return checkFloatMathCall(edit checker, id, FloatMathProfile(name, isSingle, false, false))
+  end
+
+  private function checkFloatMathCall(edit checker: BodyChecker, id: Int, profile: FloatMathProfile) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let typeArgumentCount = nodeExtra(node)
+    if typeArgumentCount > 0
+      reportBody(edit checker, id, "`" + profile.name + "` is not generic and takes no type arguments")
+    end
+    let list = rightOf(node)
+    let argumentCount = childListLength(checker.index.tree, list) - typeArgumentCount
+    let defaultType = if profile.isSingle
+      typeFloat32()
+    else
+      typeFloat64()
+    end
+    let finiteType = if profile.isSingle
+      typeFiniteFloat32()
+    else
+      typeFiniteFloat64()
+    end
+    let expectedCount = if profile.isBinary
+      2
+    else
+      1
+    end
+    if argumentCount != expectedCount
+      let message = "`" + profile.name + "` expects " + integerText(expectedCount) + " argument(s), got " + integerText(argumentCount)
+      reportBody(edit checker, id, message)
+      let totalChildren = childListLength(checker.index.tree, list)
+      for position in typeArgumentCount..totalChildren
+        let itemNode = childAt(checker.index.tree, list, position)
+        let _ = checkPassed(edit checker, itemNode, PassedAs(WantedArgument(0, 0, 0), 0))
+      end
+      return defaultType
+    end
+    let firstNode = childAt(checker.index.tree, list, typeArgumentCount)
+    let firstValueNode = argumentValue(checker, firstNode)
+    let firstHint = if isBareFloat(checker, firstValueNode)
+      defaultType
+    else
+      0
+    end
+    let firstActual = checkPassed(edit checker, firstNode, PassedAs(WantedArgument(0, 0, 0), firstHint))
+    let firstPlain = plainType(checker, firstActual)
+    if profile.isSqrt and hasFact(checker.index.types, firstPlain, factHasUnit())
+      return checkSqrtUnitArgument(edit checker, SqrtUnitTarget(id, firstPlain), profile)
+    end
+    let isFirstValid = sameType(checker.index.types, firstPlain, defaultType) or sameType(checker.index.types, firstPlain, finiteType)
+    if not isFirstValid and firstPlain != typeUnknown() and firstPlain != typeNever()
+      let message = "argument 1 of `" + profile.name + "` expects " + quotedType(checker, defaultType) + " or " + quotedType(checker, finiteType) + ", got " + quotedType(checker, firstActual)
+      reportBody(edit checker, firstNode, message)
+    end
+    let resultType = if sameType(checker.index.types, firstPlain, finiteType)
+      finiteType
+    else
+      defaultType
+    end
+    if not profile.isBinary
+      return resultType
+    end
+    let secondNode = childAt(checker.index.tree, list, typeArgumentCount + 1)
+    let secondHint = if isFirstValid
+      resultType
+    else
+      defaultType
+    end
+    let secondActual = checkPassed(edit checker, secondNode, PassedAs(WantedArgument(0, 0, 0), secondHint))
+    let secondPlain = plainType(checker, secondActual)
+    if not sameType(checker.index.types, secondPlain, resultType) and secondPlain != typeUnknown() and secondPlain != typeNever()
+      let message = "argument 2 of `" + profile.name + "` expects " + quotedType(checker, resultType) + ", got " + quotedType(checker, secondActual)
+      reportBody(edit checker, secondNode, message)
+    end
+    return resultType
+  end
+
+  private function checkSqrtUnitArgument(edit checker: BodyChecker, target: SqrtUnitTarget, profile: FloatMathProfile) returns Int
+    effects [alloc]
+  do
+    let id = target.nodeId
+    let unitType = target.unitType
+    let table = checker.index.types
+    let defaultType = if profile.isSingle
+      typeFloat32()
+    else
+      typeFloat64()
+    end
+    let finiteType = if profile.isSingle
+      typeFiniteFloat32()
+    else
+      typeFiniteFloat64()
+    end
+    if unitIsAffineType(table, unitType)
+      let message = "cannot apply `" + profile.name + "` to affine unit " + quotedType(checker, unitType)
+      reportHinted(edit checker, Note(id, message, "subtract two affine points to obtain a linear delta unit first"))
+      return unitType
+    end
+    let dimension = unitDimensionOfType(table, unitType)
+    let baseMatches = sameType(table, dimension.second, defaultType) or sameType(table, dimension.second, finiteType)
+    if not baseMatches
+      let message = "`" + profile.name + "` requires a unit with base type " + quotedType(checker, defaultType) + " or " + quotedType(checker, finiteType) + ", got " + quotedType(checker, unitType)
+      reportBody(edit checker, id, message)
+      return unitType
+    end
+    match dimensionSqrt(edit checker.index.types.mathTypes, dimension.first)
+      case Some(halvedDimension)
+        return typeForDimension(edit checker.index, halvedDimension, dimension.second)
+      case None
+        let message = "cannot take square root of unit " + quotedType(checker, unitType) + ": all dimension exponents must be even"
+        reportBody(edit checker, id, message)
+        return unitType
+    end
+  end
+
+  private function checkConvertUnitCall(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let list = rightOf(node)
+    let typeArgumentCount = nodeExtra(node)
+    let argumentCount = childListLength(checker.index.tree, list) - typeArgumentCount
+    if typeArgumentCount < 1 or typeArgumentCount > 2
+      reportBody(edit checker, id, "`convertUnit` expects 1 target unit type argument, e.g. `convertUnit<Target>(value)`")
+      let totalChildren = childListLength(checker.index.tree, list)
+      for position in typeArgumentCount..totalChildren
+        let itemNode = childAt(checker.index.tree, list, position)
+        let _ = checkPassed(edit checker, itemNode, PassedAs(WantedArgument(0, 0, 0), 0))
+      end
+      return typeUnknown()
+    end
+    let targetType = plainType(checker, nodeTypeOf(checker, childAt(checker.index.tree, list, 0)))
+    if argumentCount != 1
+      reportBody(edit checker, id, "`convertUnit` expects 1 argument(s), got " + integerText(argumentCount))
+      let totalChildren = childListLength(checker.index.tree, list)
+      for position in typeArgumentCount..totalChildren
+        let itemNode = childAt(checker.index.tree, list, position)
+        let _ = checkPassed(edit checker, itemNode, PassedAs(WantedArgument(0, 0, 0), 0))
+      end
+      return targetType
+    end
+    let argumentNode = childAt(checker.index.tree, list, typeArgumentCount)
+    let sourceHint = if typeArgumentCount == 2
+      plainType(checker, nodeTypeOf(checker, childAt(checker.index.tree, list, 1)))
+    else
+      0
+    end
+    let actualSource = checkPassed(edit checker, argumentNode, PassedAs(WantedArgument(0, 0, 0), sourceHint))
+    let sourceType = plainType(checker, actualSource)
+    if sourceHint != 0 and not sameType(checker.index.types, sourceHint, sourceType)
+      let message = "argument 1 of `convertUnit` expects " + quotedType(checker, sourceHint) + ", got " + quotedType(checker, actualSource)
+      reportBody(edit checker, argumentNode, message)
+    end
+    let sourceDeclared = declaredOf(checker.index.types, sourceType)
+    let targetDeclared = declaredOf(checker.index.types, targetType)
+    if sourceDeclared.kind != declaredUnit()
+      let sourceMessage = "`convertUnit` requires a unit value, got " + quotedType(checker, actualSource)
+      reportBody(edit checker, argumentNode, sourceMessage)
+      return targetType
+    end
+    if targetDeclared.kind != declaredUnit()
+      let targetMessage = "`convertUnit` target must be a `unit` type, got " + quotedType(checker, targetType)
+      reportBody(edit checker, id, targetMessage)
+      return targetType
+    end
+    let sourceOrdinal = typeAt(checker.index.types, sourceType).first
+    let targetOrdinal = typeAt(checker.index.types, targetType).first
+    match lookupUnitConversion(checker.index.types.mathTypes, sourceOrdinal, targetOrdinal)
+      case None
+        let message = "no unit conversion from " + quotedType(checker, sourceType) + " to " + quotedType(checker, targetType)
+        reportBody(edit checker, id, message)
+      case Some(rule)
+        if rule.piExponent != 0
+          let sourceBase = unitMetadataOf(checker.index.types.mathTypes, sourceOrdinal).baseScalar
+          let targetBase = unitMetadataOf(checker.index.types.mathTypes, targetOrdinal).baseScalar
+          if not isAnyFloatScalar(sourceBase) or not isAnyFloatScalar(targetBase)
+            let message = "cannot convert irrational pi-scaled units from " + quotedType(checker, sourceType) + " to " + quotedType(checker, targetType) + " on non-floating-point base type"
+            reportHinted(edit checker, Note(id, message, "use `Float32`, `Float64`, `FiniteFloat32`, or `FiniteFloat64` base types for angular `Radians`/`Degrees` conversions"))
+          end
+        end
+    end
+    return targetType
+  end
+
+  private function checkDecimalDivRoundCall(edit checker: BodyChecker, id: Int, declaration: Int) returns Int effects [alloc]
+  do
+    var plan = planCall(checker, id, declaration)
+    if nodeExtra(bodyNode(checker, id)) > 0
+      reportBody(edit checker, id, "`decimalDivRound` is not generic and takes no type arguments")
+    end
+    checkArguments(edit checker, edit plan)
+    let returned = finishCall(edit checker, plan)
+    let node = bodyNode(checker, id)
+    let list = rightOf(node)
+    let start = nodeExtra(node)
+    if childListLength(checker.index.tree, list) - start == 4
+      let scaleNode = argumentValue(checker, childAt(checker.index.tree, list, start + 2))
+      let evaluated = evaluateConstant(checker.index, scaleNode)
+      if evaluated.kind == constantInteger() and (evaluated.number < 0 or evaluated.number > 28)
+        let message = "`decimalDivRound` scale `" + integerText(evaluated.number) + "` is out of range (valid range 0..=28)"
+        reportBody(edit checker, scaleNode, message)
+      end
+    end
+    return returned
+  end
+
+  private function nearSlotForName(name: String) returns Int
+  do
+    if name == "left"
+      return 0
+    end
+    if name == "right"
+      return 1
+    end
+    if name == "abs"
+      return 2
+    end
+    if name == "rel"
+      return 3
+    end
+    return -1
+  end
+
+  private function checkNearCall(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let start = nodeExtra(node)
+    if start > 0
+      reportBody(edit checker, id, "`near` is not generic and takes no type arguments")
+    end
+    let list = rightOf(node)
+    let count = childListLength(checker.index.tree, list) - start
+    var supplied: List<Bool> = listNew()
+    for _ in 0..4
+      listPush(edit supplied, false)
+    end
+    var positional = 0
+    var seenNamed = false
+    for offset in 0..count
+      let argumentNode = childAt(checker.index.tree, list, start + offset)
+      let child = bodyNode(checker, argumentNode)
+      let hasLabel = nodeTag(child) == tagArgument() and rightOf(child) != 0
+      if hasLabel
+        seenNamed = true
+        let labelName = symbolName(checker.index, rightOf(child))
+        let slot = nearSlotForName(labelName)
+        if slot < 0
+          reportBody(edit checker, argumentNode, "`near` has no parameter `" + labelName + "`")
+        else if listGet(supplied, slot)
+          reportBody(edit checker, argumentNode, "duplicate argument `" + labelName + "` in call to `near`")
+        else
+          listSet(edit supplied, slot, true)
+        end
+      else if seenNamed
+        reportBody(edit checker, argumentNode, "positional argument cannot follow a named argument in call to `near`")
+      else if positional < 4
+        listSet(edit supplied, positional, true)
+        positional = positional + 1
+      end
+      let actual = checkPassed(edit checker, argumentNode, PassedAs(WantedArgument(0, 0, 0), 0))
+      let plain = plainType(checker, actual)
+      let valid = sameType(checker.index.types, plain, typeFloat64()) or sameType(checker.index.types, plain, typeFiniteFloat64()) or plain == typeUnknown() or plain == typeNever()
+      if not valid
+        let message = "argument " + integerText(offset + 1) + " of `near` expects `Float64` or `FiniteFloat64`, got " + quotedType(checker, actual)
+        reportBody(edit checker, argumentNode, message)
+      end
+    end
+    if count < 2 or count > 4
+      reportBody(edit checker, id, "`near` expects 2..4 argument(s), got " + integerText(count))
+    else if not listGet(supplied, 0) or not listGet(supplied, 1)
+      reportBody(edit checker, id, "`near` requires `left` and `right` arguments")
+    end
+    return typeBool()
+  end
+
+  private function checkFloatToIntegerCall(edit checker: BodyChecker, id: Int, name: String) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let start = nodeExtra(node)
+    if start > 0
+      reportBody(edit checker, id, "`" + name + "` is not generic and takes no type arguments")
+    end
+    let list = rightOf(node)
+    let count = childListLength(checker.index.tree, list) - start
+    if count != 1
+      reportBody(edit checker, id, "`" + name + "` expects 1 argument(s), got " + integerText(count))
+      let totalChildren = childListLength(checker.index.tree, list)
+      for position in start..totalChildren
+        let itemNode = childAt(checker.index.tree, list, position)
+        let _ = checkPassed(edit checker, itemNode, PassedAs(WantedArgument(0, 0, 0), 0))
+      end
+      return typeInteger()
+    end
+    let argumentNode = childAt(checker.index.tree, list, start)
+    let actual = checkPassed(edit checker, argumentNode, PassedAs(WantedArgument(0, 0, 0), 0))
+    let plain = plainType(checker, actual)
+    let valid = sameType(checker.index.types, plain, typeFloat64()) or sameType(checker.index.types, plain, typeFiniteFloat64()) or plain == typeUnknown() or plain == typeNever()
+    if not valid
+      let message = "argument 1 of `" + name + "` expects `Float64` or `FiniteFloat64`, got " + quotedType(checker, actual)
+      reportBody(edit checker, argumentNode, message)
+    end
+    return typeInteger()
+  end
+end

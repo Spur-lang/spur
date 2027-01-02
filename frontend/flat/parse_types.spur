@@ -9,6 +9,8 @@ namespace frontend::flat::parse_types
 
   use frontend::flat::parse_messages
 
+  use frontend::flat::parse_math_types
+
   use frontend::flat::parser
 
   use frontend::flat::tags
@@ -21,10 +23,21 @@ namespace frontend::flat::parse_types
   -- One type, one nesting level deep; 0 after an error.
   function parseType(edit parser: FlatParser) returns Int effects [alloc]
   do
-    return parseTypeInContext(edit parser, false)
+    return parseTypeWithContext(edit parser, TypeContext(false, true))
+  end
+
+  -- Target type of an `as` cast: does not steal trailing `*`, `/` or `^` from the outer expression.
+  function parseCastType(edit parser: FlatParser) returns Int effects [alloc]
+  do
+    return parseTypeWithContext(edit parser, TypeContext(false, false))
   end
 
   function parseTypeInContext(edit parser: FlatParser, inTypeArguments: Bool) returns Int effects [alloc]
+  do
+    return parseTypeWithContext(edit parser, TypeContext(inTypeArguments, true))
+  end
+
+  function parseTypeWithContext(edit parser: FlatParser, context: TypeContext) returns Int effects [alloc]
   do
     if not enterDepth(edit parser)
       return 0
@@ -33,7 +46,9 @@ namespace frontend::flat::parse_types
     var node = 0
     if rawKind(token) == kindIdentifier()
       step(edit parser)
-      node = parseNamedType(edit parser, token, inTypeArguments)
+      node = parseNamedType(edit parser, token, context)
+    else if rawKind(token) == kindLeftParen()
+      node = parseParenthesizedUnitDimension(edit parser, context.allowUnitAlgebra)
     else
       failExpected(edit parser, "type name")
     end
@@ -41,8 +56,8 @@ namespace frontend::flat::parse_types
     return node
   end
 
-  -- `Name`, `a::Name`, `Name<T, U>`, `Array<T, N>` or `Fn(T) [returns U]`, behind its first name.
-  function parseNamedType(edit parser: FlatParser, token: Int, inTypeArguments: Bool) returns Int effects [alloc]
+  -- `Name`, `a::Name`, `Name<T, U>`, `Array<T, N>`, unit algebra, or `Fn(T) [returns U]`.
+  function parseNamedType(edit parser: FlatParser, token: Int, context: TypeContext) returns Int effects [alloc]
   do
     let head = headAt(tagTypeName(), tokenOffset(token))
     var name = tokenPayload(token)
@@ -50,12 +65,16 @@ namespace frontend::flat::parse_types
     if following == kindColonColon()
       let path = parseQualifiedRest(edit parser, name)
       if path > 0
-        return parseGenericRest(edit parser, head | flagQualified(), path)
+        let qualifiedNode = parseGenericRest(edit parser, head | flagQualified(), path)
+        if context.allowUnitAlgebra and isUnitDimensionOperator(rawKind(parser.current))
+          return parseUnitDimensionTail(edit parser, qualifiedNode)
+        end
+        return qualifiedNode
       end
       following = rawKind(parser.current)
     end
     if following == kindLeftParen() and (name == wordFunctionType() or name == wordFunctionOnceType())
-      return parseFunctionType(edit parser, token, inTypeArguments)
+      return parseFunctionType(edit parser, token, context.inTypeArguments)
     end
     if following == kindLess() and name == wordArray()
       return parseArrayType(edit parser, head)
@@ -63,7 +82,11 @@ namespace frontend::flat::parse_types
     if parser.inferring and following != kindLess() and not hasMark(token)
       noteInferred(edit parser, token)
     end
-    return parseGenericRest(edit parser, head, name)
+    let result = parseGenericRest(edit parser, head, name)
+    if context.allowUnitAlgebra and isUnitDimensionOperator(rawKind(parser.current))
+      return parseUnitDimensionTail(edit parser, result)
+    end
+    return result
   end
 
   function parseGenericRest(edit parser: FlatParser, head: Int, name: Int) returns Int effects [alloc]
@@ -83,7 +106,7 @@ namespace frontend::flat::parse_types
     step(edit parser)
     var more = true
     while more
-      let argument = parseTypeInContext(edit parser, true)
+      let argument = parseTypeArgument(edit parser)
       holdChild(edit parser, argument)
       more = eatKind(edit parser, kindComma())
     end
@@ -127,16 +150,7 @@ namespace frontend::flat::parse_types
       let arguments = closeList(edit parser, mark)
       return addNode(edit parser.tree, head, linked(arguments, wordArray()))
     end
-    let size = parser.current
-    var count = 0
-    if rawKind(size) == kindInteger()
-      step(edit parser)
-      count = addInteger(edit parser, size)
-      checkArraySize(edit parser, size)
-    else
-      let found = describeCurrent(parser)
-      failAt(edit parser, 2013, "expected positive integer size in `Array<Item, size>`, found " + found)
-    end
+    let count = parseArraySizeNode(edit parser)
     consumeTypeClose(edit parser)
     return addNode(edit parser.tree, head - tagTypeName() + tagTypeArray(), linked(element, count))
   end
@@ -303,25 +317,10 @@ namespace frontend::flat::parse_types
     return set
   end
 
-  -- `<a, b>` behind a declared name, as a list of symbols.
+  -- `<a, n: Int, b>` behind a declared name, as a list of symbols (`-symbol` for integer params).
   function parseTypeParameters(edit parser: FlatParser) returns Int effects [alloc]
   do
-    if not eatKind(edit parser, kindLess())
-      return 0
-    end
-    let mark = parser.pendingCount
-    var more = true
-    while more
-      let token = parser.current
-      let symbol = requireName(edit parser, "type parameter name")
-      if symbol != 0
-        checkTypeParameter(edit parser, mark, token)
-        holdChild(edit parser, symbol)
-      end
-      more = symbol != 0 and eatKind(edit parser, kindComma())
-    end
-    consumeTypeClose(edit parser)
-    return closeList(edit parser, mark)
+    return parseMathTypeParameters(edit parser)
   end
 
   -- `(mode name: Type, ...)` of a function, law or closure.

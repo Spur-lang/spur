@@ -1,0 +1,449 @@
+namespace frontend::flat_check::math_type_store
+  use util::text
+
+  use frontend::flat_check::scalar_types
+
+  -- Reused `TypeRow.head` bits inside `identityMask()` (bits 4..5, unused on non-function rows).
+  function dimensionTypeBit() returns Int
+  do
+    return 16
+  end
+
+  function integerGenericParameterBit() returns Int
+  do
+    return 16
+  end
+
+  function integerGenericConstantBit() returns Int
+  do
+    return 32
+  end
+
+  function arrayExpressionLengthBit() returns Int
+  do
+    return 16
+  end
+
+  -- One canonical factor in a Level 3 unit dimension: `baseDeclared ^ exponent`, `exponent != 0`.
+  record UnitDimensionFactor
+    baseDeclared: Int
+    exponent: Int
+  end
+
+  -- One interned unit dimension as a sorted slice of `dimensionFactors`. Row 0 is dimensionless.
+  record UnitDimensionRow
+    firstFactor: Int
+    factorCount: Int
+  end
+
+  -- Metadata for a declared unit (base, derived, affine, or auto-declared delta).
+  record UnitMetadataRow
+    declaredOrdinal: Int
+    dimensionId: Int
+    baseScalar: Int
+    isAffine: Bool
+    deltaDeclared: Int
+    isDerived: Bool
+    unitName: String
+  end
+
+  -- Exact rational (and optional affine / pi-scaled) unit conversion rule:
+  -- `target = source * (scaleNumerator / scaleDenominator) * (pi? or 1) + (offsetNumerator / offsetDenominator)`.
+  record UnitConversionRule
+    sourceDeclared: Int
+    targetDeclared: Int
+    scaleNumerator: Int
+    scaleDenominator: Int
+    offsetNumerator: Int
+    offsetDenominator: Int
+    piExponent: Int
+    isAffine: Bool
+  end
+
+  -- Hash-consed integer generic expression node. Row 0 is absent.
+  record IntegerExpressionRow
+    kind: Int
+    left: Int
+    right: Int
+  end
+
+  record MathTypeStore
+    dimensions: List<UnitDimensionRow>
+    dimensionFactors: List<UnitDimensionFactor>
+    unitMetadata: List<UnitMetadataRow>
+    unitMetadataIndex: List<Int>
+    customConversions: List<UnitConversionRule>
+    integerExpressions: List<IntegerExpressionRow>
+  end
+
+  function emptyMathTypeStore() returns MathTypeStore effects [alloc]
+  do
+    var dimensions: List<UnitDimensionRow> = listNew()
+    listPush(edit dimensions, UnitDimensionRow(0, 0))
+    var unitMetadata: List<UnitMetadataRow> = listNew()
+    listPush(edit unitMetadata, UnitMetadataRow(0, 0, 0, false, 0, false, ""))
+    var integerExpressions: List<IntegerExpressionRow> = listNew()
+    listPush(edit integerExpressions, IntegerExpressionRow(0, 0, 0))
+    return MathTypeStore(dimensions, listNew(), unitMetadata, listNew(), listNew(), integerExpressions)
+  end
+
+  -- Integer generic expression node kinds.
+  function integerExpressionConstant() returns Int
+  do
+    return 1
+  end
+
+  function integerExpressionParameter() returns Int
+  do
+    return 2
+  end
+
+  function integerExpressionAdd() returns Int
+  do
+    return 3
+  end
+
+  function integerExpressionSubtract() returns Int
+  do
+    return 4
+  end
+
+  function integerExpressionMultiply() returns Int
+  do
+    return 5
+  end
+
+  function integerExpressionDivide() returns Int
+  do
+    return 6
+  end
+
+  function integerExpressionNegate() returns Int
+  do
+    return 7
+  end
+
+  function internIntegerExpression(edit store: MathTypeStore, candidate: IntegerExpressionRow) returns Int effects [alloc]
+  do
+    for index in 1..listLength(store.integerExpressions)
+      let existing = listGet(store.integerExpressions, index)
+      if existing.kind == candidate.kind and existing.left == candidate.left and existing.right == candidate.right
+        return index
+      end
+    end
+    let identifier = listLength(store.integerExpressions)
+    listPush(edit store.integerExpressions, candidate)
+    return identifier
+  end
+
+  function integerExpressionAt(store: MathTypeStore, expressionId: Int) returns IntegerExpressionRow
+  do
+    if expressionId <= 0 or expressionId >= listLength(store.integerExpressions)
+      return IntegerExpressionRow(0, 0, 0)
+    end
+    return listGet(store.integerExpressions, expressionId)
+  end
+
+  -- Sorts and combines factors by `baseDeclared`, dropping zero exponents.
+  private function canonicalizeFactors(rawFactors: List<UnitDimensionFactor>) returns List<UnitDimensionFactor> effects [alloc]
+  do
+    var combined: List<UnitDimensionFactor> = listNew()
+    for index in 0..listLength(rawFactors)
+      let factor = listGet(rawFactors, index)
+      if factor.baseDeclared <= 0 or factor.exponent == 0
+        continue
+      end
+      var merged = false
+      for target in 0..listLength(combined)
+        let current = listGet(combined, target)
+        if current.baseDeclared == factor.baseDeclared
+          listSet(edit combined, target, UnitDimensionFactor(current.baseDeclared, current.exponent + factor.exponent))
+          merged = true
+          break
+        end
+      end
+      if not merged
+        listPush(edit combined, factor)
+      end
+    end
+    var cleaned: List<UnitDimensionFactor> = listNew()
+    for index in 0..listLength(combined)
+      let key = listGet(combined, index)
+      if key.exponent == 0
+        continue
+      end
+      var scan = listLength(cleaned)
+      listPush(edit cleaned, key)
+      while scan > 0 and listGet(cleaned, scan - 1).baseDeclared > key.baseDeclared
+        let shifted = listGet(cleaned, scan - 1)
+        listSet(edit cleaned, scan, shifted)
+        scan = scan - 1
+      end
+      listSet(edit cleaned, scan, key)
+    end
+    return cleaned
+  end
+
+  private function matchesDimensionRow(
+    store: MathTypeStore,
+    row: UnitDimensionRow,
+    factors: List<UnitDimensionFactor>
+  ) returns Bool
+  do
+    if row.factorCount != listLength(factors)
+      return false
+    end
+    for offset in 0..row.factorCount
+      let existing = listGet(store.dimensionFactors, row.firstFactor + offset)
+      let wanted = listGet(factors, offset)
+      if existing.baseDeclared != wanted.baseDeclared or existing.exponent != wanted.exponent
+        return false
+      end
+    end
+    return true
+  end
+
+  -- Interns a dimension from arbitrary factors; returns 0 when dimensionless.
+  function internDimension(edit store: MathTypeStore, rawFactors: List<UnitDimensionFactor>) returns Int effects [alloc]
+  do
+    let factors = canonicalizeFactors(rawFactors)
+    if listLength(factors) == 0
+      return 0
+    end
+    for dimensionId in 1..listLength(store.dimensions)
+      if matchesDimensionRow(store, listGet(store.dimensions, dimensionId), factors)
+        return dimensionId
+      end
+    end
+    let firstFactor = listLength(store.dimensionFactors)
+    for index in 0..listLength(factors)
+      listPush(edit store.dimensionFactors, listGet(factors, index))
+    end
+    let dimensionId = listLength(store.dimensions)
+    listPush(edit store.dimensions, UnitDimensionRow(firstFactor, listLength(factors)))
+    return dimensionId
+  end
+
+  function singleUnitDimension(edit store: MathTypeStore, declaredOrdinal: Int) returns Int effects [alloc]
+  do
+    var factors: List<UnitDimensionFactor> = listNew()
+    listPush(edit factors, UnitDimensionFactor(declaredOrdinal, 1))
+    return internDimension(edit store, factors)
+  end
+
+  function dimensionFactorsOf(store: MathTypeStore, dimensionId: Int) returns List<UnitDimensionFactor> effects [alloc]
+  do
+    var result: List<UnitDimensionFactor> = listNew()
+    if dimensionId <= 0 or dimensionId >= listLength(store.dimensions)
+      return result
+    end
+    let row = listGet(store.dimensions, dimensionId)
+    for offset in 0..row.factorCount
+      listPush(edit result, listGet(store.dimensionFactors, row.firstFactor + offset))
+    end
+    return result
+  end
+
+  -- Returns the single declared unit ordinal if `dimensionId` is `U^1`, or 0 otherwise.
+  function dimensionSingleDeclared(store: MathTypeStore, dimensionId: Int) returns Int
+  do
+    if dimensionId <= 0 or dimensionId >= listLength(store.dimensions)
+      return 0
+    end
+    let row = listGet(store.dimensions, dimensionId)
+    if row.factorCount == 1 and listGet(store.dimensionFactors, row.firstFactor).exponent == 1
+      return listGet(store.dimensionFactors, row.firstFactor).baseDeclared
+    end
+    return 0
+  end
+
+  record DimensionPair
+    left: Int
+    right: Int
+  end
+
+  function dimensionMultiply(edit store: MathTypeStore, pair: DimensionPair) returns Int effects [alloc]
+  do
+    var factors = dimensionFactorsOf(store, pair.left)
+    let rightFactors = dimensionFactorsOf(store, pair.right)
+    for index in 0..listLength(rightFactors)
+      listPush(edit factors, listGet(rightFactors, index))
+    end
+    return internDimension(edit store, factors)
+  end
+
+  function dimensionDivide(edit store: MathTypeStore, pair: DimensionPair) returns Int effects [alloc]
+  do
+    var factors = dimensionFactorsOf(store, pair.left)
+    let rightFactors = dimensionFactorsOf(store, pair.right)
+    for index in 0..listLength(rightFactors)
+      let factor = listGet(rightFactors, index)
+      listPush(edit factors, UnitDimensionFactor(factor.baseDeclared, -factor.exponent))
+    end
+    return internDimension(edit store, factors)
+  end
+
+  function dimensionPower(edit store: MathTypeStore, dimensionId: Int, exponent: Int) returns Int effects [alloc]
+  do
+    if dimensionId == 0 or exponent == 0
+      return 0
+    end
+    let sourceFactors = dimensionFactorsOf(store, dimensionId)
+    var scaled: List<UnitDimensionFactor> = listNew()
+    for index in 0..listLength(sourceFactors)
+      let factor = listGet(sourceFactors, index)
+      listPush(edit scaled, UnitDimensionFactor(factor.baseDeclared, factor.exponent * exponent))
+    end
+    return internDimension(edit store, scaled)
+  end
+
+  -- Halves every exponent in `dimensionId`; returns `None` if any exponent is odd.
+  function dimensionSqrt(edit store: MathTypeStore, dimensionId: Int) returns Option<Int> effects [alloc]
+  do
+    if dimensionId == 0
+      return Some(0)
+    end
+    let sourceFactors = dimensionFactorsOf(store, dimensionId)
+    var halved: List<UnitDimensionFactor> = listNew()
+    for index in 0..listLength(sourceFactors)
+      let factor = listGet(sourceFactors, index)
+      if factor.exponent % 2 != 0
+        return None
+      end
+      listPush(edit halved, UnitDimensionFactor(factor.baseDeclared, factor.exponent / 2))
+    end
+    return Some(internDimension(edit store, halved))
+  end
+
+  function registerUnitMetadata(edit store: MathTypeStore, metadata: UnitMetadataRow) effects [alloc]
+  do
+    while listLength(store.unitMetadataIndex) <= metadata.declaredOrdinal
+      listPush(edit store.unitMetadataIndex, 0)
+    end
+    let existingSlot = listGet(store.unitMetadataIndex, metadata.declaredOrdinal)
+    if existingSlot != 0
+      listSet(edit store.unitMetadata, existingSlot, metadata)
+      return
+    end
+    let slot = listLength(store.unitMetadata)
+    listPush(edit store.unitMetadata, metadata)
+    listSet(edit store.unitMetadataIndex, metadata.declaredOrdinal, slot)
+  end
+
+  function hasUnitMetadata(store: MathTypeStore, declaredOrdinal: Int) returns Bool
+  do
+    return declaredOrdinal > 0 and declaredOrdinal < listLength(store.unitMetadataIndex) and listGet(store.unitMetadataIndex, declaredOrdinal) != 0
+  end
+
+  function unitMetadataOf(store: MathTypeStore, declaredOrdinal: Int) returns UnitMetadataRow
+  do
+    if not hasUnitMetadata(store, declaredOrdinal)
+      return listGet(store.unitMetadata, 0)
+    end
+    return listGet(store.unitMetadata, listGet(store.unitMetadataIndex, declaredOrdinal))
+  end
+
+  function registerUnitConversion(edit store: MathTypeStore, rule: UnitConversionRule) effects [alloc]
+  do
+    listPush(edit store.customConversions, rule)
+  end
+
+  private record UnitAnchorEntry
+    family: Int
+    scaleNumerator: Int
+    scaleDenominator: Int
+    offsetNumerator: Int
+    offsetDenominator: Int
+    piExponent: Int
+  end
+
+  private function greatestCommonDivisor(first: Int, second: Int) returns Int
+  do
+    var left = max(first, -first)
+    var right = max(second, -second)
+    while right != 0
+      let remainder = left % right
+      left = right
+      right = remainder
+    end
+    return max(left, 1)
+  end
+
+  -- Built-in SI, angular, time, mass, and temperature rational/affine conversion anchors.
+  private function builtinUnitAnchor(name: String) returns Option<UnitAnchorEntry> effects [alloc]
+  do
+    let names = words("Meters Kilometers Millimeters Feet Inches Miles Radians Degrees Seconds Milliseconds Minutes Hours Kelvin Celsius Fahrenheit DeltaKelvin DeltaCelsius DeltaFahrenheit Kilograms Grams")
+    let index = listIndexOf(names, name)
+    if index < 0
+      return None
+    end
+    let families = [1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6]
+    let scaleNumerators = [1, 1000, 1, 381, 127, 201168, 1, 1, 1, 1, 60, 3600, 1, 1, 5, 1, 1, 5, 1, 1]
+    let scaleDenominators = [1, 1, 1000, 1250, 5000, 125, 1, 180, 1, 1000, 1, 1, 1, 1, 9, 1, 1, 9, 1, 1000]
+    let offsetNumerators = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5463, 45967, 0, 0, 0, 0, 0]
+    let offsetDenominators = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 20, 180, 1, 1, 1, 1, 1]
+    let piExponents = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    return Some(UnitAnchorEntry(arrayGet(families, index), arrayGet(scaleNumerators, index), arrayGet(scaleDenominators, index), arrayGet(offsetNumerators, index), arrayGet(offsetDenominators, index), arrayGet(piExponents, index)))
+  end
+
+  private function composeAnchorRule(
+    pair: DimensionPair,
+    sourceAnchor: UnitAnchorEntry,
+    targetAnchor: UnitAnchorEntry
+  ) returns UnitConversionRule
+  do
+    let rawScaleNumerator = sourceAnchor.scaleNumerator * targetAnchor.scaleDenominator
+    let rawScaleDenominator = sourceAnchor.scaleDenominator * targetAnchor.scaleNumerator
+    let scaleDivisor = greatestCommonDivisor(rawScaleNumerator, rawScaleDenominator)
+    let deltaOffsetNumerator = sourceAnchor.offsetNumerator * targetAnchor.offsetDenominator - targetAnchor.offsetNumerator * sourceAnchor.offsetDenominator
+    let rawOffsetNumerator = deltaOffsetNumerator * targetAnchor.scaleDenominator
+    let rawOffsetDenominator = sourceAnchor.offsetDenominator * targetAnchor.offsetDenominator * targetAnchor.scaleNumerator
+    let offsetDivisor = greatestCommonDivisor(rawOffsetNumerator, rawOffsetDenominator)
+    return UnitConversionRule(pair.left, pair.right, rawScaleNumerator / scaleDivisor, rawScaleDenominator / scaleDivisor, rawOffsetNumerator / offsetDivisor, rawOffsetDenominator / offsetDivisor, sourceAnchor.piExponent - targetAnchor.piExponent, sourceAnchor.family == 4)
+  end
+
+  function lookupUnitConversion(
+    store: MathTypeStore,
+    sourceDeclared: Int,
+    targetDeclared: Int
+  ) returns Option<UnitConversionRule>
+    effects [alloc]
+  do
+    if sourceDeclared <= 0 or targetDeclared <= 0
+      return None
+    end
+    if sourceDeclared == targetDeclared
+      return Some(UnitConversionRule(sourceDeclared, targetDeclared, 1, 1, 0, 1, 0, false))
+    end
+    for index in 0..listLength(store.customConversions)
+      let rule = listGet(store.customConversions, index)
+      if rule.sourceDeclared == sourceDeclared and rule.targetDeclared == targetDeclared
+        return Some(rule)
+      end
+    end
+    let sourceMetadata = unitMetadataOf(store, sourceDeclared)
+    let targetMetadata = unitMetadataOf(store, targetDeclared)
+    if sourceMetadata.declaredOrdinal == 0 or targetMetadata.declaredOrdinal == 0
+      return None
+    end
+    if not isAnyFloatScalar(sourceMetadata.baseScalar) and not isAnyFloatScalar(targetMetadata.baseScalar) and sourceMetadata.baseScalar != targetMetadata.baseScalar
+      return None
+    end
+    let sourceOption = builtinUnitAnchor(sourceMetadata.unitName)
+    let targetOption = builtinUnitAnchor(targetMetadata.unitName)
+    if isSome(sourceOption) and isSome(targetOption)
+      let fallback = UnitAnchorEntry(0, 1, 1, 0, 1, 0)
+      let sourceAnchor = unwrapOr(sourceOption, fallback)
+      let targetAnchor = unwrapOr(targetOption, fallback)
+      if sourceAnchor.family == targetAnchor.family
+        return Some(composeAnchorRule(DimensionPair(sourceDeclared, targetDeclared), sourceAnchor, targetAnchor))
+      end
+    end
+    return None
+  end
+
+  function hasUnitConversion(store: MathTypeStore, sourceDeclared: Int, targetDeclared: Int) returns Bool effects [alloc]
+  do
+    return isSome(lookupUnitConversion(store, sourceDeclared, targetDeclared))
+  end
+end

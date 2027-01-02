@@ -1,0 +1,1797 @@
+namespace prove::float_domain
+  use types::fir
+
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::table
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  use prove::tier0_intervals
+
+  use prove::types
+
+  function isFloatDomainOrigin(origin: String) returns Bool
+  do
+    return ir::mir_operations::isFloatDomainOrigin(origin)
+  end
+
+  private function factIsCertifiedForSite(facts: List<ProvedFact>, siteId: UInt32) returns Bool
+  do
+    for index in 0..listLength(facts)
+      let fact = listGet(facts, index)
+      if fact.site == siteId and (fact.trust == TrustTier0 or fact.trust == TrustKernel)
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Counts certified `SiteContract` obligations matching `origin`; fails closed to 0 if any match is unproved.
+  function certifiedFloatDomainSiteCount(
+    facts: List<ProvedFact>,
+    sites: FirSeq<ObligationSite>,
+    origin: String
+  ) returns Int
+    effects [alloc]
+  do
+    if not isFloatDomainOrigin(origin)
+      return 0
+    end
+    var total = 0
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return total
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.kind == SiteContract and site.origin == origin
+            if not factIsCertifiedForSite(facts, site.id)
+              return 0
+            end
+            total = total + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  -- Verifies every non-`float_domain:` proof-only site is certified before eliding a body float-domain trap.
+  function nonFloatDomainProofOnlyCertified(facts: List<ProvedFact>, sites: FirSeq<ObligationSite>) returns Bool
+    effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return true
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let isProofOnly = site.kind == SiteRequires or site.kind == SiteRuntime or site.kind == SiteContract and not isFloatDomainOrigin(site.origin)
+          if isProofOnly and not factIsCertifiedForSite(facts, site.id)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function isScalarFloat(valueType: MirType) returns Bool
+  do
+    return valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+  end
+
+  private function isFiniteCheckSymbol(symbol: String) returns Bool
+  do
+    return symbol == floatCheckFinite32Symbol() or symbol == floatCheckFinite64Symbol()
+  end
+
+  private function isCertifiedFiniteRuntime(symbol: String) returns Bool
+  do
+    return symbol == mathExactFloat64Symbol() or symbol == mathApproxFloat64Symbol() or symbol == "$math.f64_acos" or symbol == "$math.f32_acos" or symbol == "$math.f64_asin" or symbol == "$math.f32_asin" or symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_from_sort_key_32"
+  end
+
+  private function isTotalFiniteMathOperation(operation: MirFloatOperation) returns Bool
+  do
+    return operation == MirFloatSquareRoot or operation == MirFloatNaturalLog or operation == MirFloatAbsolute or operation == MirFloatFloor or operation == MirFloatCeiling or operation == MirFloatTruncate or operation == MirFloatMinimum or operation == MirFloatMaximum or operation == MirFloatSine or operation == MirFloatCosine
+  end
+
+  private function isOpaqueFloatRuntime(symbol: String) returns Bool
+  do
+    return symbol == "$float.neg" or symbol == "$float.math_op" or symbol == mathExactFloat64Symbol() or symbol == mathApproxFloat64Symbol() or symbol == "$math.f64_acos" or symbol == "$math.f32_acos" or symbol == "$math.f64_asin" or symbol == "$math.f32_asin" or symbol == "$math.near" or symbol == "$math.morton_encode_3d" or symbol == "$math.morton_decode_3d" or symbol == "$math.float_sort_key_64" or symbol == "$math.float_sort_key_32"
+  end
+
+  private function checkedTemporaryLocal(arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    return match arguments
+      case MirCons(head, tail)
+        match unbox(tail)
+          case MirNil
+            match unbox(head).kind
+              case MirExpressionLocal(name)
+                name
+              else
+                ""
+            end
+          else
+            ""
+        end
+      case MirNil
+        ""
+    end
+  end
+
+  private function expressionHasFloatDomainCheck(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, _, _)
+        symbol == floatDomainCheckSymbol() or symbol == mathExactFloat64Symbol() or symbol == mathRoundToIntegerSymbol() or symbol == mathFloorToIntegerSymbol() or symbol == mathCeilToIntegerSymbol() or isFiniteCheckSymbol(symbol)
+      case MirExpressionUnary(_, operand)
+        expressionHasFloatDomainCheck(unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionHasFloatDomainCheck(unbox(left)) or expressionHasFloatDomainCheck(unbox(right))
+      case MirExpressionCast(operand)
+        expressionHasFloatDomainCheck(unbox(operand))
+      else
+        false
+    end
+  end
+
+  private function armsHaveFloatDomainCheck(arms: MirSeq<MirArm>) returns Bool effects [alloc]
+  do
+    return match arms
+      case MirNil
+        false
+      case MirCons(head, tail)
+        statementsHaveFloatDomainCheck(unbox(head).body) or armsHaveFloatDomainCheck(unbox(tail))
+    end
+  end
+
+  private function statementsHaveFloatDomainCheck(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    return match body
+      case MirNil
+        false
+      case MirCons(head, tail)
+        let found = match unbox(head)
+          case MirTrapIf(_, code, origin)
+            code == types::span::Contract and isFloatDomainOrigin(origin)
+          case MirLet(_, _, value)
+            expressionHasFloatDomainCheck(value)
+          case MirAssign(_, value)
+            expressionHasFloatDomainCheck(value)
+          case MirExpressionStatement(value)
+            expressionHasFloatDomainCheck(value)
+          case MirReturn(Some(value))
+            expressionHasFloatDomainCheck(value)
+          case MirIf(condition, thenBody, elseBody)
+            expressionHasFloatDomainCheck(condition) or statementsHaveFloatDomainCheck(thenBody) or statementsHaveFloatDomainCheck(elseBody)
+          case MirWhile(condition, inner)
+            expressionHasFloatDomainCheck(condition) or statementsHaveFloatDomainCheck(inner)
+          case MirForRange(_, _, lower, upper, inner)
+            expressionHasFloatDomainCheck(lower) or expressionHasFloatDomainCheck(upper) or statementsHaveFloatDomainCheck(inner)
+          case MirMatch(scrutinee, arms)
+            expressionHasFloatDomainCheck(scrutinee) or armsHaveFloatDomainCheck(arms)
+          else
+            false
+        end
+        found or statementsHaveFloatDomainCheck(unbox(tail))
+    end
+  end
+
+  function functionHasFloatDomainCheck(routine: MirFunction) returns Bool effects [alloc]
+  do
+    return statementsHaveFloatDomainCheck(routine.body)
+  end
+
+  private function parametersHaveFloat(parameters: MirSeq<MirParameter>) returns Bool effects [alloc]
+  do
+    return match parameters
+      case MirNil
+        false
+      case MirCons(head, tail)
+        isScalarFloat(unbox(head).valueType) or parametersHaveFloat(unbox(tail))
+    end
+  end
+
+  private function moduleHasScalarFloat(functions: MirSeq<MirFunction>) returns Bool effects [alloc]
+  do
+    return match functions
+      case MirNil
+        false
+      case MirCons(head, tail)
+        let routine = unbox(head)
+        isScalarFloat(routine.returnType) or parametersHaveFloat(routine.parameters) or statementsHaveFloatDomainCheck(routine.body) or moduleHasScalarFloat(unbox(tail))
+    end
+  end
+
+  private record FiniteSchema
+    finiteKeys: List<String>
+    excludedKeys: List<String>
+    records: MirNameIndex<MirRecordDeclaration>
+    choices: MirNameIndex<MirChoiceDeclaration>
+    callables: MirNameIndex<MirExtern>
+  end
+
+  private function hasKey(schema: FiniteSchema, key: String) returns Bool
+  do
+    return listHas(schema.finiteKeys, key) and not listHas(schema.excludedKeys, key)
+  end
+
+  private function pushUnique(edit items: List<String>, value: String) returns Bool effects [alloc]
+  do
+    if value == "" or listHas(items, value)
+      return false
+    end
+    listPush(edit items, value)
+    return true
+  end
+
+  private function isCertifiedFiniteType(index: FlatIndex, typeId: Int) returns Bool
+  do
+    var current = typeId
+    for _ in 0..16
+      if current <= 0 or current >= listLength(index.types.rows)
+        return false
+      end
+      current = frontend::flat_check::types::canonicalOf(index.types, current)
+      if current < frontend::flat_check::scalar_types::scalarTypeCount()
+        return frontend::flat_check::scalar_types::isFiniteFloatScalar(current)
+      end
+      let row = frontend::flat_check::types::typeAt(index.types, current)
+      let kind = frontend::flat_check::types::rowKind(row)
+      if kind == frontend::flat_check::type_kinds::kindScalarType()
+        return frontend::flat_check::scalar_types::isFiniteFloatScalar(row.first)
+      end
+      if kind == frontend::flat_check::type_kinds::kindNamedType()
+        if ir::flat_mono_integer_generics::isDimensionTypeRow(row)
+          current = row.second
+          continue
+        end
+        let declared = frontend::flat_check::types::declaredOf(index.types, current)
+        if declared.kind == frontend::flat_check::declared_kinds::declaredUnit() or declared.kind == frontend::flat_check::declared_kinds::declaredAlias()
+          current = listGet(index.declarations, declared.declaration).valueType
+          continue
+        end
+      end
+      return false
+    end
+    return false
+  end
+
+  private function buildSchemaFromIndex(index: FlatIndex) returns FiniteSchema effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    for declaration in 1..listLength(index.declarations)
+      let row = listGet(index.declarations, declaration)
+      if row.path == 0 or row.typeParameters != 0 or declarationHas(row, declarationDuplicate())
+        continue
+      end
+      let kind = declarationKind(row)
+      let fullName = frontend::flat_check::type_text::pathName(index.types, row.path, "::")
+      if kind == frontend::flat_check::declared_kinds::declaredFunction()
+        for offset in 0..row.memberCount
+          if isCertifiedFiniteType(index, listGet(index.parameters, row.firstMember + offset).valueType)
+            listPush(edit keys, "P:" + fullName + "#" + integerText(offset))
+          end
+        end
+        if isCertifiedFiniteType(index, row.valueType)
+          listPush(edit keys, "R:" + fullName)
+        end
+      else if kind == frontend::flat_check::declared_kinds::declaredRecord()
+        for offset in 0..row.memberCount
+          let field = listGet(index.fields, row.firstMember + offset)
+          if isCertifiedFiniteType(index, field.valueType)
+            listPush(edit keys, "F:" + fullName + "::" + frontend::flat::interner::symbolText(index.types.names, field.symbol))
+          end
+        end
+      else if kind == frontend::flat_check::declared_kinds::declaredChoice()
+        for variantOffset in 0..row.memberCount
+          let variant = listGet(index.variants, row.firstMember + variantOffset)
+          let prefix = "V:" + fullName + "::" + frontend::flat::interner::symbolText(index.types.names, variant.symbol) + "::"
+          for fieldOffset in 0..variant.fieldCount
+            let field = listGet(index.fields, variant.firstField + fieldOffset)
+            if isCertifiedFiniteType(index, field.valueType)
+              listPush(edit keys, prefix + frontend::flat::interner::symbolText(index.types.names, field.symbol))
+            end
+          end
+        end
+      end
+    end
+    return FiniteSchema(keys, listNew(), MirNameEmpty, MirNameEmpty, MirNameEmpty)
+  end
+
+  private function returnsOnlyCertifiedRuntime(body: MirSeq<MirStatement>, sawReturn: Bool) returns Bool effects [alloc]
+  do
+    return match body
+      case MirNil
+        sawReturn
+      case MirCons(head, tail)
+        match unbox(head)
+          case MirReturn(Some(value))
+            match value.kind
+              case MirExpressionRuntime(symbol, _, _)
+                isCertifiedFiniteRuntime(symbol) and returnsOnlyCertifiedRuntime(unbox(tail), true)
+              else
+                false
+            end
+          case MirIf(_, _, _)
+            false
+          case MirMatch(_, _)
+            false
+          else
+            returnsOnlyCertifiedRuntime(unbox(tail), sawReturn)
+        end
+    end
+  end
+
+  private function buildFallbackSchema(functions: MirSeq<MirFunction>) returns FiniteSchema effects [alloc]
+  do
+    var keys: List<String> = listNew()
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          return FiniteSchema(keys, listNew(), MirNameEmpty, MirNameEmpty, MirNameEmpty)
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if isScalarFloat(routine.returnType) and returnsOnlyCertifiedRuntime(routine.body, false)
+            listPush(edit keys, "R:" + routine.name)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return FiniteSchema(keys, listNew(), MirNameEmpty, MirNameEmpty, MirNameEmpty)
+  end
+
+  private function extractFiniteFloatConstant(expression: MirExpression) returns Option<Float64> effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionFloat(number)
+        if isFiniteFloat64Value(number)
+          Some(number)
+        else
+          None
+        end
+      case MirExpressionUnary(MirOperatorNegate, operand)
+        match extractFiniteFloatConstant(unbox(operand))
+          case Some(number)
+            let negated = 0.0 - number
+            if isFiniteFloat64Value(negated)
+              Some(negated)
+            else
+              None
+            end
+          case None
+            None
+        end
+      else
+        None
+    end
+  end
+
+  private function parameterPosition(parameters: MirSeq<MirParameter>, targetName: String, offset: Int) returns Int
+    effects [alloc]
+  do
+    return match parameters
+      case MirNil
+        -1
+      case MirCons(head, tail)
+        if unbox(head).name == targetName
+          offset
+        else
+          parameterPosition(unbox(tail), targetName, offset + 1)
+        end
+    end
+  end
+
+  private function reconcileEditCall(edit schema: FiniteSchema, routine: MirFunction, expression: MirExpression) returns Bool
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(callee, arguments)
+        var changed = false
+        var cursor = arguments
+        var position = 0
+        while true
+          match cursor
+            case MirNil
+              return changed
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentPlace(place)
+                  if isScalarFloat(placeType(place))
+                    let calleeKey = "P:" + callee + "#" + integerText(position)
+                    let calleeFinite = hasKey(schema, calleeKey)
+                    match place
+                      case PlaceField(base, fieldName, _)
+                        match placeType(unbox(base))
+                          case MirTypeRecord(recordName)
+                            let fieldKey = "F:" + recordName + "::" + fieldName
+                            let fieldFinite = hasKey(schema, fieldKey)
+                            if calleeFinite != fieldFinite
+                              changed = pushUnique(edit schema.excludedKeys, if calleeFinite
+                                calleeKey
+                              else
+                                fieldKey
+                              end) or changed
+                            end
+                          else
+                        end
+                      case PlaceLocal(localName, _)
+                        let callerPosition = parameterPosition(routine.parameters, localName, 0)
+                        if callerPosition >= 0
+                          let callerKey = "P:" + routine.name + "#" + integerText(callerPosition)
+                          let callerFinite = hasKey(schema, callerKey)
+                          if calleeFinite != callerFinite
+                            changed = pushUnique(edit schema.excludedKeys, if calleeFinite
+                              calleeKey
+                            else
+                              callerKey
+                            end) or changed
+                          end
+                        end
+                    end
+                  end
+                case MirArgumentValue(_)
+              end
+              position = position + 1
+              cursor = unbox(tail)
+          end
+        end
+        return changed
+      else
+        return false
+    end
+  end
+
+  private function reconcileEditArms(edit schema: FiniteSchema, routine: MirFunction, arms: MirSeq<MirArm>) returns Bool
+    effects [alloc]
+  do
+    return match arms
+      case MirNil
+        false
+      case MirCons(head, tail)
+        let first = reconcileEditBody(edit schema, routine, unbox(head).body)
+        reconcileEditArms(edit schema, routine, unbox(tail)) or first
+    end
+  end
+
+  private function reconcileEditBody(edit schema: FiniteSchema, routine: MirFunction, body: MirSeq<MirStatement>) returns Bool
+    effects [alloc]
+  do
+    return match body
+      case MirNil
+        false
+      case MirCons(head, tail)
+        let stepChanged = match unbox(head)
+          case MirLet(_, _, value)
+            reconcileEditCall(edit schema, routine, value)
+          case MirAssign(_, value)
+            reconcileEditCall(edit schema, routine, value)
+          case MirExpressionStatement(value)
+            reconcileEditCall(edit schema, routine, value)
+          case MirReturn(Some(value))
+            reconcileEditCall(edit schema, routine, value)
+          case MirIf(_, thenBody, elseBody)
+            let leftChanged = reconcileEditBody(edit schema, routine, thenBody)
+            reconcileEditBody(edit schema, routine, elseBody) or leftChanged
+          case MirWhile(_, inner)
+            reconcileEditBody(edit schema, routine, inner)
+          case MirForRange(_, _, _, _, inner)
+            reconcileEditBody(edit schema, routine, inner)
+          case MirMatch(_, arms)
+            reconcileEditArms(edit schema, routine, arms)
+          else
+            false
+        end
+        reconcileEditBody(edit schema, routine, unbox(tail)) or stepChanged
+    end
+  end
+
+  private function rewriteFields(schema: FiniteSchema, keyPrefix: String, fields: MirSeq<MirField>) returns MirSeq<MirField>
+    effects [alloc]
+  do
+    return match fields
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let field = unbox(head)
+        let valueType = if isScalarFloat(field.valueType) and hasKey(schema, keyPrefix + field.name)
+          MirTypeInteger(MirInt64)
+        else
+          field.valueType
+        end
+        MirCons(own(MirField(field.name, valueType, field.offset)), own(rewriteFields(schema, keyPrefix, unbox(tail))))
+    end
+  end
+
+  private function rewriteParameters(
+    schema: FiniteSchema,
+    routineName: String,
+    parameters: MirSeq<MirParameter>
+  ) returns MirSeq<MirParameter>
+    effects [alloc]
+  do
+    var cursor = parameters
+    var position = 0
+    var reverse: MirSeq<MirParameter> = MirNil
+    while true
+      match cursor
+        case MirNil
+          return orderedMir(reverse)
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          let valueType = if isScalarFloat(parameter.valueType) and hasKey(schema, "P:" + routineName + "#" + integerText(position))
+            MirTypeInteger(MirInt64)
+          else
+            parameter.valueType
+          end
+          reverse = MirCons(own(MirParameter(parameter.name, valueType, parameter.mode)), own(reverse))
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    return MirNil
+  end
+
+  private function rewriteRecords(schema: FiniteSchema, items: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration>
+    effects [alloc]
+  do
+    return match items
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let declaration = unbox(head)
+        let updated = MirRecordDeclaration(declaration.name, rewriteFields(schema, "F:" + declaration.name + "::", declaration.fields), declaration.size, declaration.align, declaration.cLayout, declaration.explicitAlign)
+        MirCons(own(updated), own(rewriteRecords(schema, unbox(tail))))
+    end
+  end
+
+  private function rewriteVariants(
+    schema: FiniteSchema,
+    choicePrefix: String,
+    items: MirSeq<MirVariantDeclaration>
+  ) returns MirSeq<MirVariantDeclaration>
+    effects [alloc]
+  do
+    return match items
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let variant = unbox(head)
+        let updated = MirVariantDeclaration(variant.name, variant.tag, rewriteFields(schema, choicePrefix + variant.name + "::", variant.fields))
+        MirCons(own(updated), own(rewriteVariants(schema, choicePrefix, unbox(tail))))
+    end
+  end
+
+  private function rewriteChoices(schema: FiniteSchema, items: MirSeq<MirChoiceDeclaration>) returns MirSeq<MirChoiceDeclaration>
+    effects [alloc]
+  do
+    return match items
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let declaration = unbox(head)
+        let updated = MirChoiceDeclaration(declaration.name, rewriteVariants(schema, "V:" + declaration.name + "::", declaration.variants), declaration.size, declaration.align, declaration.tagBytes, declaration.choiceKind)
+        MirCons(own(updated), own(rewriteChoices(schema, unbox(tail))))
+    end
+  end
+
+  private function rewriteExterns(schema: FiniteSchema, items: MirSeq<MirExtern>) returns MirSeq<MirExtern> effects [alloc]
+  do
+    return match items
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let declaration = unbox(head)
+        let returnType = if isScalarFloat(declaration.returnType) and hasKey(schema, "R:" + declaration.name)
+          MirTypeInteger(MirInt64)
+        else
+          declaration.returnType
+        end
+        MirCons(own(MirExtern(declaration.name, rewriteParameters(schema, declaration.name, declaration.parameters), returnType, declaration.trustedForSecrets)), own(rewriteExterns(schema, unbox(tail))))
+    end
+  end
+
+  private function rewriteFunctionHeaders(schema: FiniteSchema, items: MirSeq<MirFunction>) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    return match items
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let routine = unbox(head)
+        let returnType = if isScalarFloat(routine.returnType) and hasKey(schema, "R:" + routine.name)
+          MirTypeInteger(MirInt64)
+        else
+          routine.returnType
+        end
+        MirCons(own(MirFunction(routine.name, rewriteParameters(schema, routine.name, routine.parameters), returnType, routine.effectMask, routine.body, routine.span, routine.origin)), own(rewriteFunctionHeaders(schema, unbox(tail))))
+    end
+  end
+
+  private record LocalAnalysis
+    fixedFinite: List<String>
+    fixedPlain: List<String>
+    candidates: List<String>
+    checkTemporaries: List<String>
+    rejected: List<String>
+  end
+
+  private function expressionChecksLocal(expression: MirExpression, targetName: String) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, MirCons(head, tail), _)
+        if isFiniteCheckSymbol(symbol)
+          match unbox(tail)
+            case MirNil
+              match unbox(head).kind
+                case MirExpressionLocal(name)
+                  name == targetName
+                else
+                  false
+              end
+            else
+              false
+          end
+        else
+          false
+        end
+      else
+        false
+    end
+  end
+
+  private function nextChecksLocal(tail: MirSeq<MirStatement>, targetName: String) returns Bool effects [alloc]
+  do
+    if not startsWith(targetName, "saved$")
+      return false
+    end
+    return match tail
+      case MirNil
+        false
+      case MirCons(head, _)
+        match unbox(head)
+          case MirLet(_, _, value)
+            expressionChecksLocal(value, targetName)
+          case MirAssign(_, value)
+            expressionChecksLocal(value, targetName)
+          case MirReturn(Some(value))
+            expressionChecksLocal(value, targetName)
+          case MirExpressionStatement(value)
+            expressionChecksLocal(value, targetName)
+          else
+            false
+        end
+    end
+  end
+
+  private record VariantBindingsInput
+    prefix: String
+    bindings: MirSeq<MirBinding>
+  end
+
+  private function collectVariantLocals(edit analysis: LocalAnalysis, schema: FiniteSchema, input: VariantBindingsInput)
+    effects [alloc]
+  do
+    match input.bindings
+      case MirNil
+      case MirCons(head, tail)
+        let binding = unbox(head)
+        if isScalarFloat(binding.valueType)
+          if hasKey(schema, input.prefix + binding.field)
+            let _ = pushUnique(edit analysis.fixedFinite, binding.local)
+          else
+            let _ = pushUnique(edit analysis.fixedPlain, binding.local)
+          end
+        end
+        collectVariantLocals(edit analysis, schema, VariantBindingsInput(input.prefix, unbox(tail)))
+    end
+  end
+
+  private function collectCandidates(edit analysis: LocalAnalysis, schema: FiniteSchema, body: MirSeq<MirStatement>)
+    effects [alloc]
+  do
+    match body
+      case MirNil
+      case MirCons(head, tail)
+        let rest = unbox(tail)
+        match unbox(head)
+          case MirLet(name, valueType, _)
+            if isScalarFloat(valueType) and not listHas(analysis.fixedFinite, name) and not listHas(analysis.fixedPlain, name)
+              let _ = pushUnique(edit analysis.candidates, name)
+              if nextChecksLocal(rest, name)
+                let _ = pushUnique(edit analysis.checkTemporaries, name)
+              end
+            end
+          case MirIf(_, thenBody, elseBody)
+            collectCandidates(edit analysis, schema, thenBody)
+            collectCandidates(edit analysis, schema, elseBody)
+          case MirWhile(_, inner)
+            collectCandidates(edit analysis, schema, inner)
+          case MirForRange(_, _, _, _, inner)
+            collectCandidates(edit analysis, schema, inner)
+          case MirMatch(scrutinee, arms)
+            let choiceName = match scrutinee.valueType
+              case MirTypeChoice(name)
+                name
+              else
+                ""
+            end
+            var armCursor = arms
+            while true
+              match armCursor
+                case MirNil
+                  break
+                case MirCons(armHead, armTail)
+                  let arm = unbox(armHead)
+                  match arm.pattern
+                    case MirPatternVariant(variantName, _, bindings)
+                      collectVariantLocals(edit analysis, schema, VariantBindingsInput("V:" + choiceName + "::" + variantName + "::", bindings))
+                    else
+                  end
+                  collectCandidates(edit analysis, schema, arm.body)
+                  armCursor = unbox(armTail)
+              end
+            end
+          else
+        end
+        collectCandidates(edit analysis, schema, rest)
+    end
+  end
+
+  private function expressionIsFinite(schema: FiniteSchema, analysis: LocalAnalysis, expression: MirExpression) returns Bool
+    effects [alloc]
+  do
+    if isSome(extractFiniteFloatConstant(expression))
+      return true
+    end
+    return match expression.kind
+      case MirExpressionLocal(name)
+        listHas(analysis.fixedFinite, name) or listHas(analysis.candidates, name) and not listHas(analysis.rejected, name)
+      case MirExpressionUnary(MirOperatorNegate, operand)
+        expressionIsFinite(schema, analysis, unbox(operand))
+      case MirExpressionField(base, field)
+        match unbox(base).valueType
+          case MirTypeRecord(name)
+            hasKey(schema, "F:" + name + "::" + field)
+          else
+            false
+        end
+      case MirExpressionCall(callee, _)
+        hasKey(schema, "R:" + callee)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if isFiniteCheckSymbol(symbol)
+          let localName = checkedTemporaryLocal(arguments)
+          localName != "" and listHas(analysis.checkTemporaries, localName) and not listHas(analysis.rejected, localName)
+        else
+          isCertifiedFiniteRuntime(symbol) and floatItemsFinite(schema, analysis, arguments)
+        end
+      else
+        false
+    end
+  end
+
+  private function floatItemsFinite(schema: FiniteSchema, analysis: LocalAnalysis, items: MirSeq<MirExpression>) returns Bool
+    effects [alloc]
+  do
+    return match items
+      case MirNil
+        true
+      case MirCons(head, tail)
+        let item = unbox(head)
+        (not isScalarFloat(item.valueType) or expressionIsFinite(schema, analysis, item)) and floatItemsFinite(schema, analysis, unbox(tail))
+    end
+  end
+
+  private function temporaryIsFinite(schema: FiniteSchema, analysis: LocalAnalysis, expression: MirExpression) returns Bool
+    effects [alloc]
+  do
+    if expressionIsFinite(schema, analysis, expression)
+      return true
+    end
+    return match expression.kind
+      case MirExpressionFloatMath(operation, arguments)
+        isTotalFiniteMathOperation(operation) and floatItemsFinite(schema, analysis, arguments)
+      case MirExpressionRuntime(symbol, arguments, _)
+        isCertifiedFiniteRuntime(symbol) and floatItemsFinite(schema, analysis, arguments)
+      else
+        false
+    end
+  end
+
+  private function pruneEditCall(schema: FiniteSchema, edit analysis: LocalAnalysis, expression: MirExpression) returns Bool
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCall(callee, arguments)
+        var changed = false
+        var cursor = arguments
+        var position = 0
+        while true
+          match cursor
+            case MirNil
+              return changed
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentPlace(PlaceLocal(name, valueType))
+                  if isScalarFloat(valueType) and listHas(analysis.candidates, name) and not hasKey(schema, "P:" + callee + "#" + integerText(position))
+                    changed = pushUnique(edit analysis.rejected, name) or changed
+                  end
+                else
+              end
+              position = position + 1
+              cursor = unbox(tail)
+          end
+        end
+        return changed
+      else
+        return false
+    end
+  end
+
+  private function pruneBody(schema: FiniteSchema, edit analysis: LocalAnalysis, body: MirSeq<MirStatement>) returns Bool
+    effects [alloc]
+  do
+    return match body
+      case MirNil
+        false
+      case MirCons(head, tail)
+        let stepChanged = match unbox(head)
+          case MirLet(name, valueType, value)
+            var localChanged = pruneEditCall(schema, edit analysis, value)
+            if isScalarFloat(valueType) and listHas(analysis.candidates, name) and not listHas(analysis.rejected, name)
+              let valid = if listHas(analysis.checkTemporaries, name)
+                temporaryIsFinite(schema, analysis, value)
+              else
+                expressionIsFinite(schema, analysis, value)
+              end
+              if not valid
+                localChanged = pushUnique(edit analysis.rejected, name) or localChanged
+              end
+            end
+            localChanged
+          case MirAssign(place, value)
+            var localChanged = pruneEditCall(schema, edit analysis, value)
+            match place
+              case PlaceLocal(name, valueType)
+                if isScalarFloat(valueType) and listHas(analysis.candidates, name) and not expressionIsFinite(schema, analysis, value)
+                  localChanged = pushUnique(edit analysis.rejected, name) or localChanged
+                end
+              else
+            end
+            localChanged
+          case MirExpressionStatement(value)
+            pruneEditCall(schema, edit analysis, value)
+          case MirReturn(Some(value))
+            pruneEditCall(schema, edit analysis, value)
+          case MirIf(_, thenBody, elseBody)
+            let leftChanged = pruneBody(schema, edit analysis, thenBody)
+            pruneBody(schema, edit analysis, elseBody) or leftChanged
+          case MirWhile(_, inner)
+            pruneBody(schema, edit analysis, inner)
+          case MirForRange(_, _, _, _, inner)
+            pruneBody(schema, edit analysis, inner)
+          case MirMatch(_, arms)
+            var armChanged = false
+            var armCursor = arms
+            while true
+              match armCursor
+                case MirNil
+                  break
+                case MirCons(armHead, armTail)
+                  armChanged = pruneBody(schema, edit analysis, unbox(armHead).body) or armChanged
+                  armCursor = unbox(armTail)
+              end
+            end
+            armChanged
+          else
+            false
+        end
+        pruneBody(schema, edit analysis, unbox(tail)) or stepChanged
+    end
+  end
+
+  private record LocalRequest
+    routine: MirFunction
+    body: MirSeq<MirStatement>
+    isPromise: Bool
+  end
+
+  private record FiniteLocalsResult
+    finiteLocals: List<String>
+    safeCheckTemporaries: List<String>
+  end
+
+  private function buildFiniteLocals(schema: FiniteSchema, request: LocalRequest) returns FiniteLocalsResult effects [alloc]
+  do
+    var analysis = LocalAnalysis(listNew(), listNew(), listNew(), listNew(), listNew())
+    var cursor = request.routine.parameters
+    var position = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          if isScalarFloat(parameter.valueType)
+            if hasKey(schema, "P:" + request.routine.name + "#" + integerText(position))
+              let _ = pushUnique(edit analysis.fixedFinite, parameter.name)
+              if request.isPromise and parameter.mode == MirModeEdit
+                let _ = pushUnique(edit analysis.fixedFinite, "old$" + parameter.name)
+              end
+            else
+              let _ = pushUnique(edit analysis.fixedPlain, parameter.name)
+              if request.isPromise and parameter.mode == MirModeEdit
+                let _ = pushUnique(edit analysis.fixedPlain, "old$" + parameter.name)
+              end
+            end
+          end
+          position = position + 1
+          cursor = unbox(tail)
+      end
+    end
+    if request.isPromise and isScalarFloat(request.routine.returnType)
+      if hasKey(schema, "R:" + request.routine.name)
+        let _ = pushUnique(edit analysis.fixedFinite, "result")
+      else
+        let _ = pushUnique(edit analysis.fixedPlain, "result")
+      end
+    end
+    collectCandidates(edit analysis, schema, request.body)
+    while pruneBody(schema, edit analysis, request.body)
+    end
+    var locals = analysis.fixedFinite
+    for index in 0..listLength(analysis.candidates)
+      let name = listGet(analysis.candidates, index)
+      if not listHas(analysis.rejected, name)
+        let _ = pushUnique(edit locals, name)
+      end
+    end
+    var safeTemporaries: List<String> = listNew()
+    for index in 0..listLength(analysis.checkTemporaries)
+      let name = listGet(analysis.checkTemporaries, index)
+      if not listHas(analysis.rejected, name)
+        let _ = pushUnique(edit safeTemporaries, name)
+      end
+    end
+    return FiniteLocalsResult(locals, safeTemporaries)
+  end
+
+  private record RewriteContext
+    schema: FiniteSchema
+    finiteLocals: List<String>
+    safeCheckTemporaries: List<String>
+    returnType: MirType
+  end
+
+  private function coerceFloatKey(expression: MirExpression, targetType: MirType) returns MirExpression effects [alloc]
+  do
+    if expression.valueType == targetType
+      return expression
+    end
+    if targetType == MirTypeInteger(MirInt64) and isScalarFloat(expression.valueType)
+      match extractFiniteFloatConstant(expression)
+        case Some(number)
+          return MirExpression(MirExpressionInteger(orderedFloat64Key(number) as Int128), targetType)
+        case None
+      end
+      return match expression.kind
+        case MirExpressionRuntime(symbol, arguments, checked)
+          MirExpression(MirExpressionRuntime(symbol, arguments, checked), targetType)
+        else
+          MirExpression(MirExpressionRuntime("$float.cast", MirCons(own(expression), own(MirNil)), false), targetType)
+      end
+    end
+    if isScalarFloat(targetType) and expression.valueType == MirTypeInteger(MirInt64)
+      return MirExpression(MirExpressionRuntime("$float.cast", MirCons(own(expression), own(MirNil)), false), targetType)
+    end
+    return expression
+  end
+
+  private function fieldTypeOf(fields: MirSeq<MirField>, name: String) returns Option<MirType> effects [alloc]
+  do
+    return match fields
+      case MirNil
+        None
+      case MirCons(head, tail)
+        if unbox(head).name == name
+          Some(unbox(head).valueType)
+        else
+          fieldTypeOf(unbox(tail), name)
+        end
+    end
+  end
+
+  private function recordFieldType(schema: FiniteSchema, owner: MirType, fieldName: String) returns Option<MirType>
+    effects [alloc]
+  do
+    return match owner
+      case MirTypeRecord(name)
+        match indexedName(schema.records, name)
+          case Some(declaration)
+            fieldTypeOf(declaration.fields, fieldName)
+          case None
+            None
+        end
+      else
+        None
+    end
+  end
+
+  private function variantFields(schema: FiniteSchema, choiceName: String, tag: Int64) returns Option<MirSeq<MirField>>
+    effects [alloc]
+  do
+    return match indexedName(schema.choices, choiceName)
+      case Some(declaration)
+        match findVariantDeclaration(declaration.variants, tag)
+          case Some(variant)
+            Some(variant.fields)
+          case None
+            None
+        end
+      case None
+        None
+    end
+  end
+
+  private function rewritePlace(context: RewriteContext, place: MirPlace) returns MirPlace effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, valueType)
+        PlaceLocal(name, if isScalarFloat(valueType) and listHas(context.finiteLocals, name)
+          MirTypeInteger(MirInt64)
+        else
+          valueType
+        end)
+      case PlaceField(base, field, valueType)
+        let baseNew = rewritePlace(context, unbox(base))
+        PlaceField(own(baseNew), field, unwrapOr(recordFieldType(context.schema, placeType(baseNew), field), valueType))
+    end
+  end
+
+  private function rewriteExpressionList(context: RewriteContext, items: MirSeq<MirExpression>) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    return match items
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        MirCons(own(rewriteExpression(context, unbox(head))), own(rewriteExpressionList(context, unbox(tail))))
+    end
+  end
+
+  private function rewriteFieldInitializers(
+    context: RewriteContext,
+    fields: MirSeq<MirFieldInitializer>,
+    declared: Option<MirSeq<MirField>>
+  ) returns MirSeq<MirFieldInitializer>
+    effects [alloc]
+  do
+    return match fields
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let item = unbox(head)
+        let rewritten = rewriteExpression(context, item.value)
+        let aligned = match declared
+          case Some(declaredFields)
+            match fieldTypeOf(declaredFields, item.name)
+              case Some(targetType)
+                coerceFloatKey(rewritten, targetType)
+              case None
+                rewritten
+            end
+          case None
+            rewritten
+        end
+        MirCons(own(MirFieldInitializer(item.name, aligned)), own(rewriteFieldInitializers(context, unbox(tail), declared)))
+    end
+  end
+
+  private function rewriteCallArguments(
+    context: RewriteContext,
+    arguments: MirSeq<MirArgument>,
+    formals: MirSeq<MirParameter>
+  ) returns MirSeq<MirArgument>
+    effects [alloc]
+  do
+    return match arguments
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let nextFormals = match formals
+          case MirCons(_, formalTail)
+            unbox(formalTail)
+          case MirNil
+            MirNil
+        end
+        let updated = match unbox(head)
+          case MirArgumentValue(value)
+            let rewritten = rewriteExpression(context, value)
+            MirArgumentValue(match formals
+              case MirCons(formalHead, _)
+                coerceFloatKey(rewritten, unbox(formalHead).valueType)
+              case MirNil
+                rewritten
+            end)
+          case MirArgumentPlace(place)
+            MirArgumentPlace(rewritePlace(context, place))
+        end
+        MirCons(own(updated), own(rewriteCallArguments(context, unbox(tail), nextFormals)))
+    end
+  end
+
+  private function buildBinaryFloatKey(
+    operator: MirBinaryOperator,
+    leftKey: MirExpression,
+    rightKey: MirExpression
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let isCompare = operator == MirOperatorEqual or operator == MirOperatorNotEqual or operator == MirOperatorLess or operator == MirOperatorLessEqual or operator == MirOperatorGreater or operator == MirOperatorGreaterEqual
+    if isCompare
+      return MirExpression(MirExpressionBinary(operator, own(leftKey), own(rightKey)), MirTypeBool)
+    end
+    return MirExpression(MirExpressionRuntime("$float.arith_binary", MirCons(own(leftKey), own(MirCons(own(rightKey), own(MirNil)))), false), MirTypeInteger(MirInt64))
+  end
+
+  private function rewriteBinaryFloat(
+    operator: MirBinaryOperator,
+    leftNew: MirExpression,
+    rightNew: MirExpression
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let leftIsKey = leftNew.valueType == word
+    let rightIsKey = rightNew.valueType == word
+    if leftIsKey and rightIsKey
+      return buildBinaryFloatKey(operator, leftNew, rightNew)
+    end
+    if leftIsKey and isSome(extractFiniteFloatConstant(rightNew))
+      return buildBinaryFloatKey(operator, leftNew, coerceFloatKey(rightNew, word))
+    end
+    if rightIsKey and isSome(extractFiniteFloatConstant(leftNew))
+      return buildBinaryFloatKey(operator, coerceFloatKey(leftNew, word), rightNew)
+    end
+    let alignedLeft = if leftIsKey
+      coerceFloatKey(leftNew, rightNew.valueType)
+    else
+      leftNew
+    end
+    let alignedRight = if rightIsKey
+      coerceFloatKey(rightNew, leftNew.valueType)
+    else
+      rightNew
+    end
+    let isCompare = operator == MirOperatorEqual or operator == MirOperatorNotEqual or operator == MirOperatorLess or operator == MirOperatorLessEqual or operator == MirOperatorGreater or operator == MirOperatorGreaterEqual
+    let output = if isCompare
+      MirTypeBool
+    else
+      alignedLeft.valueType
+    end
+    return MirExpression(MirExpressionBinary(operator, own(alignedLeft), own(alignedRight)), output)
+  end
+
+  private function sequenceHasInt64(values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    return match values
+      case MirNil
+        false
+      case MirCons(head, tail)
+        unbox(head).valueType == MirTypeInteger(MirInt64) or sequenceHasInt64(unbox(tail))
+    end
+  end
+
+  private function sequenceHasScalarFloat(values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    return match values
+      case MirNil
+        false
+      case MirCons(head, tail)
+        isScalarFloat(unbox(head).valueType) or sequenceHasScalarFloat(unbox(tail))
+    end
+  end
+
+  private function rewriteArrayElements(
+    context: RewriteContext,
+    elements: MirSeq<MirExpression>,
+    elementType: MirType
+  ) returns MirSeq<MirExpression>
+    effects [alloc]
+  do
+    return match elements
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        MirCons(own(coerceFloatKey(rewriteExpression(context, unbox(head)), elementType)), own(rewriteArrayElements(context, unbox(tail), elementType)))
+    end
+  end
+
+  private function rewriteExpression(context: RewriteContext, expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(name)
+        if isScalarFloat(expression.valueType) and listHas(context.finiteLocals, name)
+          MirExpression(MirExpressionLocal(name), MirTypeInteger(MirInt64))
+        else
+          expression
+        end
+      case MirExpressionUnary(operator, operand)
+        if operator == MirOperatorNegate and isScalarFloat(expression.valueType) and isSome(extractFiniteFloatConstant(expression))
+          expression
+        else
+          let rewritten = rewriteExpression(context, unbox(operand))
+          if isScalarFloat(unbox(operand).valueType) and rewritten.valueType == MirTypeInteger(MirInt64)
+            MirExpression(MirExpressionRuntime("$float.neg", MirCons(own(rewritten), own(MirNil)), false), MirTypeInteger(MirInt64))
+          else
+            MirExpression(MirExpressionUnary(operator, own(rewritten)), expression.valueType)
+          end
+        end
+      case MirExpressionBinary(operator, left, right)
+        let leftNew = rewriteExpression(context, unbox(left))
+        let rightNew = rewriteExpression(context, unbox(right))
+        if isScalarFloat(unbox(left).valueType) or isScalarFloat(unbox(right).valueType)
+          rewriteBinaryFloat(operator, leftNew, rightNew)
+        else
+          MirExpression(MirExpressionBinary(operator, own(leftNew), own(rightNew)), expression.valueType)
+        end
+      case MirExpressionCast(operand)
+        let rewritten = rewriteExpression(context, unbox(operand))
+        if isScalarFloat(unbox(operand).valueType) and rewritten.valueType == MirTypeInteger(MirInt64)
+          MirExpression(MirExpressionRuntime("$float.cast", MirCons(own(rewritten), own(MirNil)), false), expression.valueType)
+        else
+          MirExpression(MirExpressionCast(own(rewritten)), expression.valueType)
+        end
+      case MirExpressionFloatMath(operation, arguments)
+        let rewritten = rewriteExpressionList(context, arguments)
+        if isTotalFiniteMathOperation(operation) and sequenceHasInt64(rewritten) and not sequenceHasScalarFloat(rewritten)
+          MirExpression(MirExpressionRuntime("$float.math_op", rewritten, false), MirTypeInteger(MirInt64))
+        else
+          MirExpression(MirExpressionFloatMath(operation, rewritten), expression.valueType)
+        end
+      case MirExpressionRuntime(symbol, arguments, checked)
+        if isFiniteCheckSymbol(symbol)
+          let localName = checkedTemporaryLocal(arguments)
+          if localName != "" and listHas(context.safeCheckTemporaries, localName)
+            MirExpression(MirExpressionLocal(localName), MirTypeInteger(MirInt64))
+          else
+            MirExpression(MirExpressionRuntime(symbol, rewriteExpressionList(context, arguments), checked), expression.valueType)
+          end
+        else
+          let rewritten = rewriteExpressionList(context, arguments)
+          let output = if isScalarFloat(expression.valueType) and isCertifiedFiniteRuntime(symbol) and not sequenceHasScalarFloat(rewritten)
+            MirTypeInteger(MirInt64)
+          else
+            expression.valueType
+          end
+          MirExpression(MirExpressionRuntime(symbol, rewritten, checked), output)
+        end
+      case MirExpressionCall(callee, arguments)
+        match ir::verify_calls::findCallable(context.schema.callables, callee)
+          case Some(callable)
+            MirExpression(MirExpressionCall(callee, rewriteCallArguments(context, arguments, callable.parameters)), callable.returnType)
+          case None
+            MirExpression(MirExpressionCall(callee, rewriteCallArguments(context, arguments, MirNil)), expression.valueType)
+        end
+      case MirExpressionField(base, field)
+        let baseNew = rewriteExpression(context, unbox(base))
+        MirExpression(MirExpressionField(own(baseNew), field), unwrapOr(recordFieldType(context.schema, baseNew.valueType, field), expression.valueType))
+      case MirExpressionRecord(name, fields)
+        let declared = match indexedName(context.schema.records, name)
+          case Some(declaration)
+            Some(declaration.fields)
+          case None
+            None
+        end
+        MirExpression(MirExpressionRecord(name, rewriteFieldInitializers(context, fields, declared)), expression.valueType)
+      case MirExpressionVariant(choiceName, tag, fields)
+        MirExpression(MirExpressionVariant(choiceName, tag, rewriteFieldInitializers(context, fields, variantFields(context.schema, choiceName, tag))), expression.valueType)
+      case MirExpressionArrayLiteral(elements)
+        match expression.valueType
+          case MirTypeArray(inner, _)
+            MirExpression(MirExpressionArrayLiteral(rewriteArrayElements(context, elements, unbox(inner))), expression.valueType)
+          else
+            MirExpression(MirExpressionArrayLiteral(rewriteExpressionList(context, elements)), expression.valueType)
+        end
+      case MirExpressionArrayGet(array, index)
+        MirExpression(MirExpressionArrayGet(own(rewriteExpression(context, unbox(array))), own(rewriteExpression(context, unbox(index)))), expression.valueType)
+      case MirExpressionOwnNew(value)
+        let rewritten = rewriteExpression(context, unbox(value))
+        MirExpression(MirExpressionOwnNew(own(match expression.valueType
+          case MirTypeOwn(inner)
+            coerceFloatKey(rewritten, unbox(inner))
+          else
+            rewritten
+        end)), expression.valueType)
+      case MirExpressionUnbox(boxed, consumeBox)
+        MirExpression(MirExpressionUnbox(own(rewriteExpression(context, unbox(boxed))), consumeBox), expression.valueType)
+      case MirExpressionDeepClone(value)
+        MirExpression(MirExpressionDeepClone(own(rewriteExpression(context, unbox(value)))), expression.valueType)
+      case MirExpressionView(operator, arguments)
+        MirExpression(MirExpressionView(operator, rewriteExpressionList(context, arguments)), expression.valueType)
+      case MirExpressionWrapping(operator, left, right)
+        MirExpression(MirExpressionWrapping(operator, own(rewriteExpression(context, unbox(left))), own(rewriteExpression(context, unbox(right)))), expression.valueType)
+      case MirExpressionRotate(rotateLeft, value, count)
+        MirExpression(MirExpressionRotate(rotateLeft, own(rewriteExpression(context, unbox(value))), own(rewriteExpression(context, unbox(count)))), expression.valueType)
+      case MirExpressionBitCount(kind, operand)
+        MirExpression(MirExpressionBitCount(kind, own(rewriteExpression(context, unbox(operand)))), expression.valueType)
+      case MirExpressionQuantifier(isForall, binding, bindingType, lower, upper, preamble, body)
+        MirExpression(MirExpressionQuantifier(isForall, binding, bindingType, own(rewriteExpression(context, unbox(lower))), own(rewriteExpression(context, unbox(upper))), rewriteStatements(context, preamble), own(rewriteExpression(context, unbox(body)))), expression.valueType)
+      else
+        expression
+    end
+  end
+
+  private function rewritePatternBindings(
+    fields: Option<MirSeq<MirField>>,
+    bindings: MirSeq<MirBinding>
+  ) returns MirSeq<MirBinding>
+    effects [alloc]
+  do
+    return match bindings
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let binding = unbox(head)
+        let updatedType = match fields
+          case Some(declared)
+            unwrapOr(fieldTypeOf(declared, binding.field), binding.valueType)
+          case None
+            binding.valueType
+        end
+        MirCons(own(MirBinding(binding.local, binding.field, updatedType)), own(rewritePatternBindings(fields, unbox(tail))))
+    end
+  end
+
+  private function rewriteArms(context: RewriteContext, choiceName: String, arms: MirSeq<MirArm>) returns MirSeq<MirArm>
+    effects [alloc]
+  do
+    return match arms
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let arm = unbox(head)
+        let pattern = match arm.pattern
+          case MirPatternVariant(variantName, tag, bindings)
+            MirPatternVariant(variantName, tag, rewritePatternBindings(variantFields(context.schema, choiceName, tag), bindings))
+          else
+            arm.pattern
+        end
+        MirCons(own(MirArm(pattern, rewriteStatements(context, arm.body))), own(rewriteArms(context, choiceName, unbox(tail))))
+    end
+  end
+
+  private function rewriteStatements(context: RewriteContext, body: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    return match body
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let updated = match unbox(head)
+          case MirLet(name, valueType, value)
+            let targetType = if isScalarFloat(valueType) and listHas(context.finiteLocals, name)
+              MirTypeInteger(MirInt64)
+            else
+              valueType
+            end
+            MirLet(name, targetType, coerceFloatKey(rewriteExpression(context, value), targetType))
+          case MirAssign(place, value)
+            let placeNew = rewritePlace(context, place)
+            MirAssign(placeNew, coerceFloatKey(rewriteExpression(context, value), placeType(placeNew)))
+          case MirArraySet(place, index, value)
+            let placeNew = rewritePlace(context, place)
+            let elementType = match placeType(placeNew)
+              case MirTypeArray(inner, _)
+                unbox(inner)
+              else
+                value.valueType
+            end
+            MirArraySet(placeNew, rewriteExpression(context, index), coerceFloatKey(rewriteExpression(context, value), elementType))
+          case MirIf(condition, thenBody, elseBody)
+            MirIf(rewriteExpression(context, condition), rewriteStatements(context, thenBody), rewriteStatements(context, elseBody))
+          case MirWhile(condition, inner)
+            MirWhile(rewriteExpression(context, condition), rewriteStatements(context, inner))
+          case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, inner)
+            MirForRange(loopVariable, valueType, rewriteExpression(context, rangeStart), rewriteExpression(context, rangeEnd), rewriteStatements(context, inner))
+          case MirMatch(scrutinee, arms)
+            let scrutineeNew = rewriteExpression(context, scrutinee)
+            let choiceName = match scrutineeNew.valueType
+              case MirTypeChoice(name)
+                name
+              else
+                ""
+            end
+            MirMatch(scrutineeNew, rewriteArms(context, choiceName, arms))
+          case MirReturn(Some(value))
+            MirReturn(Some(coerceFloatKey(rewriteExpression(context, value), context.returnType)))
+          case MirExpressionStatement(value)
+            MirExpressionStatement(rewriteExpression(context, value))
+          case MirTrapIf(condition, code, origin)
+            MirTrapIf(rewriteExpression(context, condition), code, origin)
+          case MirDrop(place)
+            MirDrop(rewritePlace(context, place))
+          else
+            unbox(head)
+        end
+        MirCons(own(updated), own(rewriteStatements(context, unbox(tail))))
+    end
+  end
+
+  private function expressionHasCall(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionCall(_, _)
+        true
+      case MirExpressionUnary(_, operand)
+        expressionHasCall(unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionHasCall(unbox(left)) or expressionHasCall(unbox(right))
+      case MirExpressionCast(operand)
+        expressionHasCall(unbox(operand))
+      case MirExpressionRuntime(_, arguments, _)
+        listHasCall(arguments)
+      else
+        false
+    end
+  end
+
+  private function listHasCall(items: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    return match items
+      case MirNil
+        false
+      case MirCons(head, tail)
+        expressionHasCall(unbox(head)) or listHasCall(unbox(tail))
+    end
+  end
+
+  private function isDroppableFloatRuntime(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionLocal(_)
+        true
+      case MirExpressionRuntime(symbol, arguments, _)
+        isOpaqueFloatRuntime(symbol) and not listHasCall(arguments)
+      else
+        false
+    end
+  end
+
+  private function markPlaceReads(edit used: List<String>, place: MirPlace) effects [alloc]
+  do
+    match place
+      case PlaceLocal(name, _)
+        let _ = pushUnique(edit used, name)
+      case PlaceField(base, _, _)
+        markPlaceReads(edit used, unbox(base))
+    end
+  end
+
+  private function markExpressionReads(edit used: List<String>, expression: MirExpression) effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionLocal(name)
+        let _ = pushUnique(edit used, name)
+      case MirExpressionUnary(_, operand)
+        markExpressionReads(edit used, unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        markExpressionReads(edit used, unbox(left))
+        markExpressionReads(edit used, unbox(right))
+      case MirExpressionCast(operand)
+        markExpressionReads(edit used, unbox(operand))
+      case MirExpressionField(base, _)
+        markExpressionReads(edit used, unbox(base))
+      case MirExpressionArrayGet(array, index)
+        markExpressionReads(edit used, unbox(array))
+        markExpressionReads(edit used, unbox(index))
+      case MirExpressionOwnNew(value)
+        markExpressionReads(edit used, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        markExpressionReads(edit used, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        markExpressionReads(edit used, unbox(value))
+      case MirExpressionWrapping(_, left, right)
+        markExpressionReads(edit used, unbox(left))
+        markExpressionReads(edit used, unbox(right))
+      case MirExpressionRotate(_, value, count)
+        markExpressionReads(edit used, unbox(value))
+        markExpressionReads(edit used, unbox(count))
+      case MirExpressionBitCount(_, operand)
+        markExpressionReads(edit used, unbox(operand))
+      case MirExpressionRuntime(_, arguments, _)
+        markListReads(edit used, arguments)
+      case MirExpressionFloatMath(_, arguments)
+        markListReads(edit used, arguments)
+      case MirExpressionArrayLiteral(elements)
+        markListReads(edit used, elements)
+      case MirExpressionView(_, arguments)
+        markListReads(edit used, arguments)
+      case MirExpressionRecord(_, fields)
+        markFieldsReads(edit used, fields)
+      case MirExpressionVariant(_, _, fields)
+        markFieldsReads(edit used, fields)
+      case MirExpressionCall(_, arguments)
+        var cursor = arguments
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              match unbox(head)
+                case MirArgumentValue(value)
+                  markExpressionReads(edit used, value)
+                case MirArgumentPlace(place)
+                  markPlaceReads(edit used, place)
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case MirExpressionQuantifier(_, _, _, lower, upper, preamble, body)
+        markExpressionReads(edit used, unbox(lower))
+        markExpressionReads(edit used, unbox(upper))
+        markStatementsReads(edit used, preamble)
+        markExpressionReads(edit used, unbox(body))
+      else
+    end
+  end
+
+  private function markListReads(edit used: List<String>, items: MirSeq<MirExpression>) effects [alloc]
+  do
+    match items
+      case MirNil
+      case MirCons(head, tail)
+        markExpressionReads(edit used, unbox(head))
+        markListReads(edit used, unbox(tail))
+    end
+  end
+
+  private function markFieldsReads(edit used: List<String>, items: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    match items
+      case MirNil
+      case MirCons(head, tail)
+        markExpressionReads(edit used, unbox(head).value)
+        markFieldsReads(edit used, unbox(tail))
+    end
+  end
+
+  private function markStatementsReads(edit used: List<String>, body: MirSeq<MirStatement>) effects [alloc]
+  do
+    match body
+      case MirNil
+      case MirCons(head, tail)
+        match unbox(head)
+          case MirLet(_, _, value)
+            markExpressionReads(edit used, value)
+          case MirAssign(place, value)
+            markPlaceReads(edit used, place)
+            markExpressionReads(edit used, value)
+          case MirArraySet(place, index, value)
+            markPlaceReads(edit used, place)
+            markExpressionReads(edit used, index)
+            markExpressionReads(edit used, value)
+          case MirIf(condition, thenBody, elseBody)
+            markExpressionReads(edit used, condition)
+            markStatementsReads(edit used, thenBody)
+            markStatementsReads(edit used, elseBody)
+          case MirWhile(condition, inner)
+            markExpressionReads(edit used, condition)
+            markStatementsReads(edit used, inner)
+          case MirForRange(_, _, lower, upper, inner)
+            markExpressionReads(edit used, lower)
+            markExpressionReads(edit used, upper)
+            markStatementsReads(edit used, inner)
+          case MirMatch(scrutinee, arms)
+            markExpressionReads(edit used, scrutinee)
+            var armCursor = arms
+            while true
+              match armCursor
+                case MirNil
+                  break
+                case MirCons(armHead, armTail)
+                  markStatementsReads(edit used, unbox(armHead).body)
+                  armCursor = unbox(armTail)
+              end
+            end
+          case MirReturn(Some(value))
+            markExpressionReads(edit used, value)
+          case MirExpressionStatement(value)
+            markExpressionReads(edit used, value)
+          case MirTrapIf(condition, _, _)
+            markExpressionReads(edit used, condition)
+          case MirDrop(place)
+            markPlaceReads(edit used, place)
+          else
+        end
+        markStatementsReads(edit used, unbox(tail))
+    end
+  end
+
+  private function dropDeadFloatArms(used: List<String>, arms: MirSeq<MirArm>) returns MirSeq<MirArm> effects [alloc]
+  do
+    return match arms
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let arm = unbox(head)
+        MirCons(own(MirArm(arm.pattern, dropDeadFloatStatements(used, arm.body))), own(dropDeadFloatArms(used, unbox(tail))))
+    end
+  end
+
+  private function dropDeadFloatStatements(used: List<String>, body: MirSeq<MirStatement>) returns MirSeq<MirStatement>
+    effects [alloc]
+  do
+    return match body
+      case MirNil
+        MirNil
+      case MirCons(head, tail)
+        let rest = dropDeadFloatStatements(used, unbox(tail))
+        match unbox(head)
+          case MirExpressionStatement(value)
+            if isDroppableFloatRuntime(value)
+              rest
+            else
+              MirCons(head, own(rest))
+            end
+          case MirLet(name, MirTypeInteger(MirInt64), value)
+            if not listHas(used, name) and isDroppableFloatRuntime(value)
+              rest
+            else
+              MirCons(head, own(rest))
+            end
+          case MirIf(condition, thenBody, elseBody)
+            MirCons(own(MirIf(condition, dropDeadFloatStatements(used, thenBody), dropDeadFloatStatements(used, elseBody))), own(rest))
+          case MirWhile(condition, inner)
+            MirCons(own(MirWhile(condition, dropDeadFloatStatements(used, inner))), own(rest))
+          case MirForRange(loopVariable, valueType, lower, upper, inner)
+            MirCons(own(MirForRange(loopVariable, valueType, lower, upper, dropDeadFloatStatements(used, inner))), own(rest))
+          case MirMatch(scrutinee, arms)
+            MirCons(own(MirMatch(scrutinee, dropDeadFloatArms(used, arms))), own(rest))
+          else
+            MirCons(head, own(rest))
+        end
+    end
+  end
+
+  private function pruneDeadOpaqueFloatBody(body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var current = body
+    for _ in 0..3
+      var used: List<String> = listNew()
+      markStatementsReads(edit used, current)
+      current = dropDeadFloatStatements(used, current)
+    end
+    return current
+  end
+
+  private function prepareWithSchema(lowered: LoweredProgram, edit schema: FiniteSchema) returns LoweredProgram effects [alloc]
+  do
+    if listLength(schema.finiteKeys) == 0
+      return lowered
+    end
+    for _ in 0..8
+      var changed = false
+      var cursor = lowered.module.functions
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            changed = reconcileEditBody(edit schema, unbox(head), unbox(head).body) or changed
+            cursor = unbox(tail)
+        end
+      end
+      if not changed
+        break
+      end
+    end
+    let records = rewriteRecords(schema, lowered.module.records)
+    let choices = rewriteChoices(schema, lowered.module.choices)
+    let externs = rewriteExterns(schema, lowered.module.externs)
+    let headers = rewriteFunctionHeaders(schema, lowered.module.functions)
+    schema.records = indexRecords(records)
+    schema.choices = indexChoices(choices)
+    schema.callables = ir::verify_calls::callableSignatures(headers, externs)
+    let originalByName = indexFunctions(lowered.module.functions)
+    var functions: MirSeq<MirFunction> = MirNil
+    var bodyCursor = headers
+    while true
+      match bodyCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let header = unbox(head)
+          let original = unwrapOr(indexedName(originalByName, header.name), header)
+          let locals = buildFiniteLocals(schema, LocalRequest(original, original.body, false))
+          let rewritten = rewriteStatements(RewriteContext(schema, locals.finiteLocals, locals.safeCheckTemporaries, header.returnType), original.body)
+          functions = MirCons(own(MirFunction(header.name, header.parameters, header.returnType, header.effectMask, pruneDeadOpaqueFloatBody(rewritten), header.span, header.origin)), own(functions))
+          bodyCursor = unbox(tail)
+      end
+    end
+    var contracts: MirSeq<ProofInput> = MirNil
+    var contractCursor = lowered.contracts
+    while true
+      match contractCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let input = unbox(head)
+          var updated = input
+          match indexedName(originalByName, input.name)
+            case Some(original)
+              var predicateCursor = input.predicates
+              var predicates: MirSeq<PredicateBody> = MirNil
+              while true
+                match predicateCursor
+                  case MirNil
+                    break
+                  case MirCons(predicateHead, predicateTail)
+                    let predicate = unbox(predicateHead)
+                    let locals = buildFiniteLocals(schema, LocalRequest(original, predicate.body, predicate.isPromise))
+                    let rewritten = rewriteStatements(RewriteContext(schema, locals.finiteLocals, locals.safeCheckTemporaries, MirTypeBool), predicate.body)
+                    predicates = MirCons(own(PredicateBody(predicate.isPromise, rewritten, predicate.span, predicate.origin)), own(predicates))
+                    predicateCursor = unbox(predicateTail)
+                end
+              end
+              updated = ProofInput(input.name, orderedMir(predicates), input.hasOverrides, input.isMonomorphized)
+            case None
+          end
+          contracts = MirCons(own(updated), own(contracts))
+          contractCursor = unbox(tail)
+      end
+    end
+    return LoweredProgram(MirModule(records, choices, externs, orderedMir(functions), lowered.module.trapSites), orderedMir(contracts), lowered.errors)
+  end
+
+  -- Rewrites ONLY certified finite-float types (`FiniteFloat32`/`FiniteFloat64` and finite-backed units)
+  -- consistently across the entire proof-MIR module using `FlatIndex` source types.
+  -- Plain `Float32`/`Float64` variables and comparisons are NEVER rewritten to ordered integers.
+  function prepareFloatDomainForIndex(index: FlatIndex, lowered: LoweredProgram) returns LoweredProgram effects [alloc]
+  do
+    if not moduleHasScalarFloat(lowered.module.functions)
+      return lowered
+    end
+    var schema = buildSchemaFromIndex(index)
+    return prepareWithSchema(lowered, edit schema)
+  end
+
+  function prepareFloatDomainForSources(sources: List<String>, lowered: LoweredProgram) returns LoweredProgram
+    effects [alloc]
+  do
+    if not moduleHasScalarFloat(lowered.module.functions)
+      return lowered
+    end
+    var files: List<diag::render::SourceFile> = listNew()
+    for index in 0..listLength(sources)
+      listPush(edit files, diag::render::SourceFile("source_" + integerText(index) + ".spur", listGet(sources, index)))
+    end
+    let checked = frontend::flat_check::driver::checkFlatSources(files, false)
+    if listLength(checked.diagnostics) > 0
+      return prepareFloatDomainLowered(lowered)
+    end
+    var schema = buildSchemaFromIndex(checked.index)
+    return prepareWithSchema(lowered, edit schema)
+  end
+
+  function prepareFloatDomainLowered(lowered: LoweredProgram) returns LoweredProgram effects [alloc]
+  do
+    if not moduleHasScalarFloat(lowered.module.functions)
+      return lowered
+    end
+    var schema = buildFallbackSchema(lowered.module.functions)
+    return prepareWithSchema(lowered, edit schema)
+  end
+end

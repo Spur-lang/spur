@@ -11,6 +11,8 @@ namespace frontend::flat_check::generics_instantiate
 
   use frontend::flat_check::generics_linear
 
+  use frontend::flat_check::integer_generics
+
   use frontend::flat_check::notes
 
   use frontend::flat_check::scalar_types
@@ -32,7 +34,8 @@ namespace frontend::flat_check::generics_instantiate
     let tree = checker.index.tree
     for position in 0..min(nodeExtra(bodyNode(checker, plan.node)), childListLength(tree, plan.typeParameters))
       let given = nodeTypeOf(checker, childAt(tree, plan.list, position))
-      bindType(edit plan.bindings, childAt(tree, plan.typeParameters, position), given)
+      let entry = typeParameterEntry(tree, childAt(tree, plan.typeParameters, position))
+      bindType(edit plan.bindings, entry.symbol, given)
     end
   end
 
@@ -59,9 +62,10 @@ namespace frontend::flat_check::generics_instantiate
       let message = "`" + calleeName(checker, plan) + "` expects " + integerText(count) + " type argument(s), got " + integerText(explicit)
       reportBody(edit checker, plan.node, message)
       solved.bindings = bindingsOfArguments(edit checker, plan)
-    else if not bindsAll(checker, plan.typeParameters, plan.bindings)
+    else if not bindsAllParameters(checker, plan.typeParameters, plan.bindings)
       solved.bindings = bindingsOfArguments(edit checker, plan)
     end
+    materializeIntegerBindings(edit checker.index.types, edit solved.bindings)
     checkCount(edit checker, plan)
     let scheme = TypeScheme(plan.node, plan.typeParameters, solved.bindings)
     if not isSound(edit checker, scheme)
@@ -77,9 +81,9 @@ namespace frontend::flat_check::generics_instantiate
     if not isGpuCallee
       let callee = calleeName(checker, solved)
       for position in 0..count
-        let symbol = childAt(checker.index.tree, solved.typeParameters, position)
+        let symbol = typeParameterSymbol(checker.index.tree, childAt(checker.index.tree, solved.typeParameters, position))
         let bound = boundType(solved.bindings, symbol)
-        if bound >= scalarTypeCount() and frontend::flat_check::container_slots::containsGpuResourceType(edit checker.index, bound)
+        if bound >= scalarTypeCount() and not isIntegerGenericType(checker.index.types, bound) and frontend::flat_check::container_slots::containsGpuResourceType(edit checker.index, bound)
           let name = symbolName(checker.index, symbol)
           let message = "type parameter `" + name + "` of `" + callee + "` cannot be instantiated with GPU resource type " + quotedType(checker, bound)
           reportHinted(edit checker, Note(solved.node, message, "opaque GPU resources and records containing them cannot be passed to generic CPU functions"))
@@ -122,11 +126,24 @@ namespace frontend::flat_check::generics_instantiate
     let actual = plainType(checker, pair.actual)
     let wanted = typeAt(checker.index.types, pattern)
     let given = typeAt(checker.index.types, actual)
-    let _ = if rowKind(wanted) == kindArrayType() and rowKind(given) == kindArrayType() and wanted.second == 1
+    let _ = if rowKind(wanted) == kindArrayType() and rowKind(given) == kindArrayType() and wanted.second == 1 and not isArrayExpressionRow(wanted)
       unifyOrRestore(checker, TypePair(wanted.first, given.first), edit bindings)
     else
       unifyOrRestore(checker, TypePair(pattern, actual), edit bindings)
     end
+    materializeIntegerBindings(edit checker.index.types, edit bindings)
+  end
+
+  -- Whether every type or integer-generic parameter has a binding.
+  private function bindsAllParameters(checker: BodyChecker, typeParameters: Int, bindings: TypeBindings) returns Bool
+  do
+    for position in 0..childListLength(checker.index.tree, typeParameters)
+      let symbol = typeParameterSymbol(checker.index.tree, childAt(checker.index.tree, typeParameters, position))
+      if boundType(bindings, symbol) < 0
+        return false
+      end
+    end
+    return true
   end
 
   -- What the type parameters of a call or a constructor stand for.
@@ -140,8 +157,18 @@ namespace frontend::flat_check::generics_instantiate
   function isSound(edit checker: BodyChecker, scheme: TypeScheme) returns Bool effects [alloc]
   do
     for position in 0..childListLength(checker.index.tree, scheme.typeParameters)
-      let bound = boundType(scheme.bindings, childAt(checker.index.tree, scheme.typeParameters, position))
+      let entry = typeParameterEntry(checker.index.tree, childAt(checker.index.tree, scheme.typeParameters, position))
+      let bound = boundType(scheme.bindings, entry.symbol)
       if bound < 0
+        return false
+      end
+      if entry.isInteger
+        if not isIntegerBinding(bound) and not isIntegerGenericType(checker.index.types, bound)
+          return false
+        end
+        continue
+      end
+      if isIntegerBinding(bound) or isIntegerGenericType(checker.index.types, bound)
         return false
       end
       if not isPrimitive(bound) and stringLength(nestedViolation(edit checker.index, bound, false)) > 0
@@ -155,11 +182,22 @@ namespace frontend::flat_check::generics_instantiate
   do
     var missing = ""
     for position in 0..childListLength(checker.index.tree, scheme.typeParameters)
-      let symbol = childAt(checker.index.tree, scheme.typeParameters, position)
+      let entry = typeParameterEntry(checker.index.tree, childAt(checker.index.tree, scheme.typeParameters, position))
+      let symbol = entry.symbol
       let bound = boundType(scheme.bindings, symbol)
       let name = symbolName(checker.index, symbol)
       if bound >= 0
-        checkTypeArgument(edit checker, TypeArgument(scheme.node, name, bound), callee)
+        if entry.isInteger
+          if not isIntegerBinding(bound) and not isIntegerGenericType(checker.index.types, bound)
+            let message = "integer generic parameter `" + name + "` of `" + callee + "` expects a constant integer argument, got " + quotedType(checker, bound)
+            reportBody(edit checker, scheme.node, message)
+          end
+        else if isIntegerBinding(bound) or isIntegerGenericType(checker.index.types, bound)
+          let message = "type parameter `" + name + "` of `" + callee + "` expects a type, got integer argument"
+          reportBody(edit checker, scheme.node, message)
+        else
+          checkTypeArgument(edit checker, TypeArgument(scheme.node, name, bound), callee)
+        end
       else if stringLength(missing) == 0
         missing = name
       else
@@ -214,7 +252,7 @@ namespace frontend::flat_check::generics_instantiate
         checker.recheckSlots = true
       end
     end
-    if not checker.recheckSlots and not plan.hasMismatch
+    if not checker.recheckSlots and not plan.hasMismatch and not hasIntegerGenericParameterInList(checker.index.tree, plan.typeParameters)
       return
     end
     let row = listGet(checker.index.declarations, plan.declaration)
@@ -229,6 +267,15 @@ namespace frontend::flat_check::generics_instantiate
     end
   end
 
+  function checkConstructedInstance(edit checker: BodyChecker, node: Int, instance: Int) effects [alloc]
+  do
+    let reason = typeViolation(edit checker.index, instance)
+    if stringLength(reason) > 0
+      let message = "invalid instantiation " + quotedType(checker, instance) + ": " + reason
+      reportBody(edit checker, node, message)
+    end
+  end
+
   -- A parameter `value: item` without `take` may be copied, so it cannot be a linear value.
   function checkCopies(edit checker: BodyChecker, plan: CallPlan) effects [alloc]
   do
@@ -237,9 +284,13 @@ namespace frontend::flat_check::generics_instantiate
     end
     let row = listGet(checker.index.declarations, plan.declaration)
     for position in 0..childListLength(checker.index.tree, plan.typeParameters)
-      let symbol = childAt(checker.index.tree, plan.typeParameters, position)
+      let entry = typeParameterEntry(checker.index.tree, childAt(checker.index.tree, plan.typeParameters, position))
+      if entry.isInteger
+        continue
+      end
+      let symbol = entry.symbol
       let instance = boundType(plan.bindings, symbol)
-      if instance < scalarTypeCount() or not isLinearType(edit checker, instance)
+      if instance < scalarTypeCount() or isIntegerGenericType(checker.index.types, instance) or not isLinearType(edit checker, instance)
         continue
       end
       var hasTaken = false

@@ -5,6 +5,12 @@ namespace ir::flat_guarantees
 
   use frontend::flat::ast
 
+  use frontend::flat::headers
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
   use frontend::flat::tags
 
   use frontend::flat_check::declared_kinds
@@ -17,7 +23,13 @@ namespace ir::flat_guarantees
 
   use ir::guarantees
 
+  use ir::guarantees_prune
+
   use ir::secret_lower
+
+  use pkg::resolve
+
+  use util::text
 
   record GuaranteeCheckInput
     module: MirModule
@@ -66,9 +78,44 @@ namespace ir::flat_guarantees
     return false
   end
 
+  record GuaranteeLoweringPlan
+    entries: List<String>
+    hasGeneric: Bool
+  end
+
   function programHasGuarantees(program: CheckedFlatProgram) returns Bool
   do
     return indexHasGuarantees(program.index)
+  end
+
+  function collectGuaranteeLoweringPlan(index: FlatIndex) returns GuaranteeLoweringPlan effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    var hasGeneric = false
+    let total = listLength(index.declarations)
+    let limit = if index.builtins.firstDeclaration > 0 and index.builtins.firstDeclaration <= total
+      index.builtins.firstDeclaration
+    else
+      total
+    end
+    for declaration in 1..limit
+      let row = listGet(index.declarations, declaration)
+      if declarationKind(row) != declaredFunction() or declarationHas(row, declarationExtern())
+        continue
+      end
+      if not declarationHasGuarantees(index, row)
+        continue
+      end
+      if row.node != 0 and hasFlag(nodeAt(index.tree, row.node), flagGhost())
+        continue
+      end
+      if childListLength(index.tree, row.typeParameters) > 0
+        hasGeneric = true
+      else if row.path != 0
+        listPush(edit entries, frontend::flat_check::type_text::pathName(index.types, row.path, "::"))
+      end
+    end
+    return GuaranteeLoweringPlan(entries, hasGeneric)
   end
 
   private function hasCheckedDeclaration(items: List<Int>, target: Int) returns Bool
@@ -193,10 +240,193 @@ namespace ir::flat_guarantees
     if listLength(requirements) == 0
       return
     end
-    let owned = lowerCow(lowerSecrets(input.module, input.target))
+    let pruned = ir::guarantees_prune::pruneModuleForGuarantees(input.module, requirements)
+    let owned = lowerCow(lowerSecrets(pruned, input.target))
     let violations = checkModuleGuarantees(owned, requirements)
     for index in 0..listLength(violations)
       listPush(edit errors, formatGuaranteeViolation(listGet(violations, index)))
     end
+  end
+
+  record GuaranteeSourceScan
+    hasNonGeneric: Bool
+    hasGeneric: Bool
+  end
+
+  function scanSourceGuarantees(source: String) returns GuaranteeSourceScan effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFile(edit parser, source, 0 as UInt32)
+    var hasNonGeneric = false
+    var hasGeneric = false
+    for nodeId in syntax.firstNode..syntax.endNode
+      let node = nodeAt(parser.tree, nodeId)
+      if nodeTag(node) != tagFunction() or hasFlag(node, flagExtern()) or hasFlag(node, flagGhost())
+        continue
+      end
+      let parts = rightOf(node)
+      let contracts = partOf(parser.tree, parts, 3)
+      if contracts == 0
+        continue
+      end
+      var hasClause = false
+      for position in 0..childListLength(parser.tree, contracts)
+        let clauseNode = nodeAt(parser.tree, childAt(parser.tree, contracts, position))
+        if nodeTag(clauseNode) == tagGuarantees()
+          hasClause = true
+          break
+        end
+      end
+      if hasClause
+        let typeParameters = partOf(parser.tree, parts, 1)
+        if childListLength(parser.tree, typeParameters) > 0
+          hasGeneric = true
+        else
+          hasNonGeneric = true
+        end
+      end
+    end
+    return GuaranteeSourceScan(hasNonGeneric, hasGeneric)
+  end
+
+  private function isIdentifierStartByte(byteValue: Int) returns Bool
+  do
+    return byteValue >= 65 and byteValue <= 90 or byteValue >= 97 and byteValue <= 122 or byteValue == 95
+  end
+
+  private function isIdentifierByte(byteValue: Int) returns Bool
+  do
+    return isIdentifierStartByte(byteValue) or byteValue >= 48 and byteValue <= 57
+  end
+
+  private function isHorizontalSpace(byteValue: Int) returns Bool
+  do
+    return byteValue == 32 or byteValue == 9 or byteValue == 13
+  end
+
+  private function isTrailingLineCommentOrBlank(source: String, start: Int, finish: Int) returns Bool
+  do
+    var cursor = start
+    while cursor < finish and isHorizontalSpace(byteAt(source, cursor))
+      cursor = cursor + 1
+    end
+    if cursor == finish
+      return true
+    end
+    return cursor + 1 < finish and byteAt(source, cursor) == 45 and byteAt(source, cursor + 1) == 45
+  end
+
+  private function extractLineNamespacePath(source: String, start: Int, finish: Int) returns String effects [alloc]
+  do
+    if finish - start < 10 or not matchAt(source, start, "namespace") or not isHorizontalSpace(byteAt(source, start + 9))
+      return ""
+    end
+    var pathStart = start + 9
+    while pathStart < finish and isHorizontalSpace(byteAt(source, pathStart))
+      pathStart = pathStart + 1
+    end
+    var pathEnd = pathStart
+    while pathEnd < finish
+      let byteValue = byteAt(source, pathEnd)
+      if not isIdentifierByte(byteValue) and byteValue != 58
+        break
+      end
+      pathEnd = pathEnd + 1
+    end
+    if pathEnd == pathStart or not isTrailingLineCommentOrBlank(source, pathEnd, finish)
+      return ""
+    end
+    return normalizeModulePath(stringSlice(source, pathStart, pathEnd))
+  end
+
+  private function containsNamespaceKeywordBeforeComment(source: String, start: Int, finish: Int) returns Bool
+  do
+    var cursor = start
+    while cursor < finish
+      let byteValue = byteAt(source, cursor)
+      if byteValue == 45 and cursor + 1 < finish and byteAt(source, cursor + 1) == 45
+        return false
+      end
+      if byteValue == 110 and finish - cursor >= 9 and matchAt(source, cursor, "namespace")
+        let beforeClear = cursor == start or not isIdentifierByte(byteAt(source, cursor - 1))
+        let afterClear = cursor + 9 == finish or not isIdentifierByte(byteAt(source, cursor + 9))
+        if beforeClear and afterClear
+          return true
+        end
+      end
+      cursor = cursor + 1
+    end
+    return false
+  end
+
+  private function parseDeclaredNamespacesFallback(source: String) returns List<String> effects [alloc]
+  do
+    var parser = newParser()
+    let syntax = parseFileHeaders(edit parser, source, 0 as UInt32)
+    var found = syntaxDeclaredNamespaces(parser, syntax)
+    var hasTopLevelItem = false
+    for position in 0..childListLength(parser.tree, syntax.items)
+      let child = nodeAt(parser.tree, childAt(parser.tree, syntax.items, position))
+      if nodeTag(child) != tagNamespace()
+        hasTopLevelItem = true
+        break
+      end
+    end
+    if hasTopLevelItem and not listHas(found, "root")
+      listPush(edit found, "root")
+    end
+    return found
+  end
+
+  function fastDeclaredNamespaces(source: String) returns List<String> effects [alloc]
+  do
+    let length = stringLength(source)
+    var cursor = 0
+    var primary = ""
+    var closed = false
+    var fallback = false
+    while cursor < length and not fallback
+      let lineStart = cursor
+      while cursor < length and byteAt(source, cursor) != 10
+        cursor = cursor + 1
+      end
+      let lineEnd = cursor
+      if cursor < length
+        cursor = cursor + 1
+      end
+      var first = lineStart
+      while first < lineEnd and isHorizontalSpace(byteAt(source, first))
+        first = first + 1
+      end
+      if first == lineEnd or first + 1 < lineEnd and byteAt(source, first) == 45 and byteAt(source, first + 1) == 45
+        continue
+      end
+      if closed
+        fallback = true
+      else if primary == ""
+        if first != lineStart
+          fallback = true
+        else
+          primary = extractLineNamespacePath(source, first, lineEnd)
+          if primary == ""
+            fallback = true
+          end
+        end
+      else if first == lineStart
+        if lineEnd - first >= 3 and matchAt(source, first, "end") and isTrailingLineCommentOrBlank(source, first + 3, lineEnd)
+          closed = true
+        else
+          fallback = true
+        end
+      else if containsNamespaceKeywordBeforeComment(source, first, lineEnd)
+        fallback = true
+      end
+    end
+    if not fallback and closed and primary != ""
+      var found: List<String> = listNew()
+      listPush(edit found, primary)
+      return found
+    end
+    return parseDeclaredNamespacesFallback(source)
   end
 end

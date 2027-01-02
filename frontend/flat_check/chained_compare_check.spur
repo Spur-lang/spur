@@ -1,0 +1,91 @@
+namespace frontend::flat_check::chained_compare_check
+  use frontend::flat::ast
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::expr_core
+
+  use frontend::flat_check::expr_operands
+
+  use frontend::flat_check::expr_operators
+
+  use frontend::flat_check::scalar_types
+
+  -- Decodes a 3-bit packed comparison operator code (`1..6`) from `tagChainedCompare`.
+  function comparisonTokenOfCode(code: Int) returns Int
+  do
+    if code == 1
+      return kindEqualEqual()
+    end
+    if code == 2
+      return kindNotEqual()
+    end
+    if code == 3
+      return kindLessEqual()
+    end
+    if code == 4
+      return kindGreaterEqual()
+    end
+    if code == 5
+      return kindLess()
+    end
+    return kindGreater()
+  end
+
+  -- Typechecks chained comparisons (`a < b < c`, `0 <= index < count`) by checking every
+  -- operand once and validating each adjacent pair `(operator_i, left_i, right_i)` with
+  -- the exact same comparison rules as binary comparisons.
+  function checkChainedCompare(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let operandList = leftOf(node)
+    let packedOperators = rightOf(node)
+    let operatorCount = nodeExtra(node)
+    let operandCount = childListLength(checker.index.tree, operandList)
+    if operandCount == 0
+      return typeBool()
+    end
+    var operandNodes: List<Int> = listNew()
+    var operandTypes: List<Int> = listNew()
+    for index in 0..operandCount
+      listPush(edit operandNodes, childAt(checker.index.tree, operandList, index))
+      listPush(edit operandTypes, 0)
+    end
+    var anchorIndex = -1
+    var lowestPriority = 99
+    for index in 0..operandCount
+      let priority = hintPriority(edit checker, listGet(operandNodes, index))
+      if priority < lowestPriority
+        lowestPriority = priority
+        anchorIndex = index
+      end
+    end
+    var hint = 0
+    if anchorIndex >= 0
+      let anchorType = checkExpression(edit checker, listGet(operandNodes, anchorIndex), 0)
+      listSet(edit operandTypes, anchorIndex, anchorType)
+      hint = plainType(checker, anchorType)
+    end
+    for index in 0..operandCount
+      if index != anchorIndex
+        let checkedType = checkExpression(edit checker, listGet(operandNodes, index), hint)
+        listSet(edit operandTypes, index, checkedType)
+      end
+    end
+    for index in 0..operatorCount
+      if index + 1 >= operandCount
+        break
+      end
+      let leftType = listGet(operandTypes, index)
+      let rightType = listGet(operandTypes, index + 1)
+      let code = packedOperators >> (index * 3 & 63) & 7
+      let operatorKind = comparisonTokenOfCode(code)
+      if leftType != typeInteger() or rightType != typeInteger()
+        checkComparison(edit checker, OperatorUse(id, operatorKind), OperandTypes(leftType, rightType))
+      end
+    end
+    return typeBool()
+  end
+end

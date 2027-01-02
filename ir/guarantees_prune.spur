@@ -1,0 +1,279 @@
+namespace ir::guarantees_prune
+  use types::mir
+
+  use ir::guarantees
+
+  use ir::mir_util
+
+  use util::text_index
+
+  private record FunctionNameTable
+    positions: TextIndex
+    duplicates: TextIndex
+    firstDuplicate: String
+    totalCount: Int
+  end
+
+  private record PruneReachState
+    positions: TextIndex
+    states: List<Int>
+    pendingCount: Int
+  end
+
+  private function indexModuleFunctionNames(functions: MirSeq<MirFunction>) returns FunctionNameTable effects [alloc]
+  do
+    var positions = newTextIndex()
+    var duplicates = newTextIndex()
+    var firstDuplicate = ""
+    var totalCount = 0
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routineName = unbox(head).name
+          if indexFirstText(edit positions, routineName, totalCount) >= 0
+            let _ = indexFirstText(edit duplicates, routineName, totalCount)
+            if firstDuplicate == ""
+              firstDuplicate = routineName
+            end
+          end
+          totalCount = totalCount + 1
+          cursor = unbox(tail)
+      end
+    end
+    return FunctionNameTable(positions, duplicates, firstDuplicate, totalCount)
+  end
+
+  private function selectDuplicateFunctions(
+    functions: MirSeq<MirFunction>,
+    table: FunctionNameTable,
+    requirements: List<FunctionGuarantee>
+  ) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    var requested = newTextIndex()
+    for index in 0..listLength(requirements)
+      let _ = indexFirstText(edit requested, listGet(requirements, index).functionName, index)
+    end
+    var keptCounts = filledList(table.totalCount, 0)
+    var reverse: MirSeq<MirFunction> = MirNil
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routineName = unbox(head).name
+          let keepName = routineName == table.firstDuplicate or textPosition(table.duplicates, routineName) >= 0 and textPosition(requested, routineName) >= 0
+          if keepName
+            let slot = textPosition(table.positions, routineName)
+            if slot >= 0
+              let kept = listGet(keptCounts, slot)
+              if kept < 2
+                listSet(edit keptCounts, slot, kept + 1)
+                reverse = MirCons(head, own(reverse))
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  private function markReachableName(edit state: PruneReachState, name: String) effects [alloc]
+  do
+    let target = textPosition(state.positions, name)
+    if target >= 0 and listGet(state.states, target) == 0
+      listSet(edit state.states, target, 1)
+      state.pendingCount = state.pendingCount + 1
+    end
+  end
+
+  private function scanPruneExpression(edit state: PruneReachState, root: MirExpression) effects [alloc]
+  do
+    var work: MirSeq<MirExpression> = MirCons(own(root), own(MirNil))
+    while true
+      match work
+        case MirNil
+          break
+        case MirCons(head, tail)
+          work = unbox(tail)
+          match unbox(head).kind
+            case MirExpressionInteger(_)
+            case MirExpressionFloat(_)
+            case MirExpressionBool(_)
+            case MirExpressionString(_)
+            case MirExpressionDecimalLiteral(_)
+            case MirExpressionZero
+            case MirExpressionLocal(_)
+            case MirExpressionField(base, _)
+              work = MirCons(base, own(work))
+            case MirExpressionArrayLiteral(elements)
+              work = reverseOnto(elements, work)
+            case MirExpressionUnary(_, operand)
+              work = MirCons(operand, own(work))
+            case MirExpressionBinary(_, left, right)
+              work = MirCons(left, own(MirCons(right, own(work))))
+            case MirExpressionCast(operand)
+              work = MirCons(operand, own(work))
+            case MirExpressionRotate(_, value, count)
+              work = MirCons(value, own(MirCons(count, own(work))))
+            case MirExpressionBitCount(_, operand)
+              work = MirCons(operand, own(work))
+            case MirExpressionWrapping(_, left, right)
+              work = MirCons(left, own(MirCons(right, own(work))))
+            case MirExpressionFloatMath(_, arguments)
+              work = reverseOnto(arguments, work)
+            case MirExpressionRecord(_, fields)
+              work = mirPushFieldExpressions(fields, work)
+            case MirExpressionVariant(_, _, fields)
+              work = mirPushFieldExpressions(fields, work)
+            case MirExpressionArrayGet(array, index)
+              work = MirCons(array, own(MirCons(index, own(work))))
+            case MirExpressionView(_, arguments)
+              work = reverseOnto(arguments, work)
+            case MirExpressionCall(callee, arguments)
+              markReachableName(edit state, callee)
+              work = mirPushCallArgumentExpressions(arguments, work)
+            case MirExpressionRuntime(symbol, arguments, _)
+              markReachableName(edit state, symbol)
+              work = reverseOnto(arguments, work)
+            case MirExpressionOwnNew(value)
+              work = MirCons(value, own(work))
+            case MirExpressionUnbox(boxed, _)
+              work = MirCons(boxed, own(work))
+            case MirExpressionDeepClone(value)
+              work = MirCons(value, own(work))
+            case MirExpressionQuantifier(_, _, _, lower, upper, preamble, body)
+              scanPruneStatements(edit state, preamble)
+              work = MirCons(lower, own(MirCons(upper, own(MirCons(body, own(work))))))
+          end
+      end
+    end
+  end
+
+  private function scanPruneStatements(edit state: PruneReachState, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              scanPruneExpression(edit state, value)
+            case MirAssign(_, value)
+              scanPruneExpression(edit state, value)
+            case MirArraySet(_, index, value)
+              scanPruneExpression(edit state, index)
+              scanPruneExpression(edit state, value)
+            case MirIf(condition, thenBody, elseBody)
+              scanPruneExpression(edit state, condition)
+              scanPruneStatements(edit state, thenBody)
+              scanPruneStatements(edit state, elseBody)
+            case MirWhile(condition, body)
+              scanPruneExpression(edit state, condition)
+              scanPruneStatements(edit state, body)
+            case MirForRange(_, _, rangeStart, rangeEnd, body)
+              scanPruneExpression(edit state, rangeStart)
+              scanPruneExpression(edit state, rangeEnd)
+              scanPruneStatements(edit state, body)
+            case MirBreak
+            case MirContinue
+            case MirMatch(scrutinee, arms)
+              scanPruneExpression(edit state, scrutinee)
+              var armCursor = arms
+              while true
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    scanPruneStatements(edit state, unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(value)
+              match value
+                case Some(expression)
+                  scanPruneExpression(edit state, expression)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              scanPruneExpression(edit state, expression)
+            case MirTrapIf(condition, _, _)
+              scanPruneExpression(edit state, condition)
+            case MirDrop(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function collectReachableFunctions(functions: MirSeq<MirFunction>, states: List<Int>) returns MirSeq<MirFunction>
+    effects [alloc]
+  do
+    var reverse: MirSeq<MirFunction> = MirNil
+    var index = 0
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if listGet(states, index) == 2
+            reverse = MirCons(head, own(reverse))
+          end
+          index = index + 1
+          cursor = unbox(tail)
+      end
+    end
+    return orderedMir(reverse)
+  end
+
+  -- Prunes a MIR module down to the transitive call closure of `requirements` (or the minimal
+  -- duplicate witness when duplicate function names exist) so ownership/secret lowering and
+  -- guarantee verification never clone unrelated routines.
+  function pruneModuleForGuarantees(module: MirModule, requirements: List<FunctionGuarantee>) returns MirModule
+    effects [alloc]
+  do
+    if listLength(requirements) == 0
+      return MirModule(module.records, module.choices, module.externs, MirNil, module.trapSites)
+    end
+    let table = indexModuleFunctionNames(module.functions)
+    if table.firstDuplicate != ""
+      let duplicates = selectDuplicateFunctions(module.functions, table, requirements)
+      return MirModule(module.records, module.choices, module.externs, duplicates, module.trapSites)
+    end
+    var state = PruneReachState(table.positions, filledList(table.totalCount, 0), 0)
+    for index in 0..listLength(requirements)
+      markReachableName(edit state, listGet(requirements, index).functionName)
+    end
+    if state.pendingCount == 0
+      return MirModule(module.records, module.choices, module.externs, MirNil, module.trapSites)
+    end
+    while state.pendingCount > 0
+      var index = 0
+      var cursor = module.functions
+      while true
+        match cursor
+          case MirNil
+            break
+          case MirCons(head, tail)
+            if listGet(state.states, index) == 1
+              listSet(edit state.states, index, 2)
+              state.pendingCount = state.pendingCount - 1
+              scanPruneStatements(edit state, unbox(head).body)
+            end
+            index = index + 1
+            cursor = unbox(tail)
+        end
+      end
+    end
+    let reachable = collectReachableFunctions(module.functions, state.states)
+    return MirModule(module.records, module.choices, module.externs, reachable, module.trapSites)
+  end
+end

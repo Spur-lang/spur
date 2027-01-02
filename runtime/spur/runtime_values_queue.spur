@@ -232,6 +232,113 @@ namespace runtime::spur::runtime_values_queue
     return highWord >> 56 as UInt32 & 127 as UInt64
   end
 
+  private record WideDivisionStep
+    quotient: UInt128
+    remainder: UInt128
+    divisor: UInt128
+  end
+
+  private function roundStreamingQuotient(step: WideDivisionStep, roundMode: UInt64) returns UInt128
+  do
+    if roundMode == 0 as UInt64 or step.remainder == 0 as UInt128
+      return step.quotient
+    end
+    let complement = step.divisor - step.remainder
+    if step.remainder > complement
+      return step.quotient + 1 as UInt128
+    end
+    if step.remainder == complement
+      if roundMode == 2 as UInt64 or step.quotient & 1 as UInt128 != 0 as UInt128
+        return step.quotient + 1 as UInt128
+      end
+    end
+    return step.quotient
+  end
+
+  export "spur_runtime_dec_div_round" function runtimeDecimalDivRound(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    scaleValue: UInt64,
+    roundMode: UInt64,
+    outAddress: UInt64
+  ) returns UInt64
+    effects [hw]
+  do
+    if outAddress == 0 as UInt64 or scaleValue > 28 as UInt64 or roundMode > 2 as UInt64
+      return 0 as UInt64
+    end
+    let leftMagHigh = leftHigh & 562949953421311 as UInt64
+    let rightMagHigh = rightHigh & 562949953421311 as UInt64
+    let dividend = leftMagHigh as UInt128 << 64 as UInt32 | leftLow as UInt128
+    let divisor = rightMagHigh as UInt128 << 64 as UInt32 | rightLow as UInt128
+    if divisor == 0 as UInt128
+      return 0 as UInt64
+    end
+    if dividend == 0 as UInt128
+      unsafe do
+        -- Safety: Caller guarantees `outAddress` is 16-byte writable decimal output slot.
+        atomicStore<UInt64>(outAddress, 0 as UInt64, Relaxed)
+        atomicStore<UInt64>(wrappingAdd(outAddress, 8 as UInt64), scaleValue << 56 as UInt32, Relaxed)
+      end
+      return 1 as UInt64
+    end
+    let leftScale = (leftHigh >> 56 as UInt32 & 127 as UInt64) as Int64
+    let rightScale = (rightHigh >> 56 as UInt32 & 127 as UInt64) as Int64
+    let shift = scaleValue as Int64 + rightScale - leftScale
+    var quotient = dividend / divisor
+    var remainder = dividend % divisor
+    if shift >= 0 as Int64
+      var remaining = shift
+      while remaining > 0 as Int64
+        if quotient >= 1000000000000000000000000000000000 as UInt128
+          return 0 as UInt64
+        end
+        remainder = remainder * 10 as UInt128
+        let digit = remainder / divisor
+        remainder = remainder % divisor
+        quotient = quotient * 10 as UInt128 + digit
+        remaining = remaining - 1 as Int64
+      end
+      quotient = roundStreamingQuotient(WideDivisionStep(quotient: quotient, remainder: remainder, divisor: divisor), roundMode)
+    else
+      var sticky = remainder != 0 as UInt128
+      var dropCount = 0 as Int64 - shift
+      while dropCount > 1 as Int64
+        if quotient % 10 as UInt128 != 0 as UInt128
+          sticky = true
+        end
+        quotient = quotient / 10 as UInt128
+        dropCount = dropCount - 1 as Int64
+      end
+      let droppedDigit = quotient % 10 as UInt128
+      quotient = quotient / 10 as UInt128
+      if roundMode != 0 as UInt64
+        if droppedDigit > 5 as UInt128 or droppedDigit == 5 as UInt128 and (sticky or roundMode == 2 as UInt64 or quotient & 1 as UInt128 != 0 as UInt128)
+          quotient = quotient + 1 as UInt128
+        end
+      end
+    end
+    if quotient >= 10000000000000000000000000000000000 as UInt128
+      return 0 as UInt64
+    end
+    let leftNegative = leftHigh >= 9223372036854775808 as UInt64
+    let rightNegative = rightHigh >= 9223372036854775808 as UInt64
+    let resultNegative = leftNegative != rightNegative and quotient != 0 as UInt128
+    let resultLow = (quotient & 18446744073709551615 as UInt128) as UInt64
+    var resultHigh = (quotient >> 64 as UInt32) as UInt64 | scaleValue << 56 as UInt32
+    if resultNegative
+      resultHigh = resultHigh | 9223372036854775808 as UInt64
+    end
+    unsafe do
+      -- Safety: Caller guarantees `outAddress` is 16-byte writable decimal output slot.
+      atomicStore<UInt64>(outAddress, resultLow, Relaxed)
+      atomicStore<UInt64>(wrappingAdd(outAddress, 8 as UInt64), resultHigh, Relaxed)
+    end
+    return 1 as UInt64
+  end
+
   export "spur_runtime_dec_hash" function runtimeDecimalHash(accumulator: UInt64, lowWord: UInt64, highWord: UInt64) returns UInt64
   do
     var magnitudeLow = lowWord

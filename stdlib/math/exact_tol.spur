@@ -1,0 +1,78 @@
+-- Exact overflow-free floating-point tolerance predicate matching `$math.near`.
+-- Deterministic, zero-allocation, subnormal and signed-zero safe.
+namespace stdlib::math
+  private function isFiniteFloat64(value: Float64) returns Bool
+  do
+    let bits = float64ToBits(value)
+    return bits & 9218868437227405312 as UInt64 != 9218868437227405312 as UInt64
+  end
+
+  -- Exact tolerance check: `|left - right| <= max(absTol, relTol * max(|left|, |right|))`.
+  -- Returns `false` if any argument is NaN/Inf or if a tolerance is negative.
+  -- Returns `true` for equal finite values (including `-0.0` and `+0.0`).
+  -- Halves operands when `max(|left|, |right|) > 1e300` so `left - right` never overflows.
+  function nearExact(left: Float64, right: Float64, absTol: Float64, relTol: Float64) returns Bool
+  do
+    if not isFiniteFloat64(left) or not isFiniteFloat64(right) or not isFiniteFloat64(absTol) or not isFiniteFloat64(relTol)
+      return false
+    end
+    if absTol < 0.0 or relTol < 0.0
+      return false
+    end
+    if left == right
+      return true
+    end
+    let absLeft = f64Abs(left)
+    let absRight = f64Abs(right)
+    let scale = if absLeft >= absRight
+      absLeft
+    else
+      absRight
+    end
+    if scale > 1.0e300
+      let halfDiff = f64Abs(left * 0.5 - right * 0.5)
+      let halfAbs = absTol * 0.5
+      let halfRel = relTol * (scale * 0.5)
+      let threshold = if halfAbs >= halfRel
+        halfAbs
+      else
+        halfRel
+      end
+      return halfDiff <= threshold
+    end
+    let diff = f64Abs(left - right)
+    let relBound = relTol * scale
+    let threshold = if absTol >= relBound
+      absTol
+    else
+      relBound
+    end
+    return diff <= threshold
+  end
+
+  test "nearExact handles signed zero, NaN, Inf, subnormals, and extreme magnitudes without overflow" effects none
+  do
+    let zero = 0.0
+    let negZero = -0.0
+    let posInf = 1.0 / zero
+    let negInf = -1.0 / zero
+    let nanValue = zero / zero
+    let large = 1.0e308
+    let subnormal = float64FromBits(1 as UInt64)
+
+    assert(nearExact(negZero, zero, 0.0, 0.0))
+    assert(nearExact(1.0, 1.0 + 1.0e-10, 1.0e-9, 0.0))
+    assert(not nearExact(1.0, 1.0 + 1.0e-8, 1.0e-9, 0.0))
+    assert(nearExact(1000.0, 1000.0005, 0.0, 1.0e-6))
+    assert(nearExact(large, -large, 0.0, 2.0))
+    assert(not nearExact(large, -large, 0.0, 1.5))
+    assert(not nearExact(large, -large, large, 0.0))
+    assert(nearExact(subnormal, 0.0, subnormal, 0.0))
+    assert(not nearExact(subnormal, 0.0, 0.0, 0.0))
+    assert(not nearExact(nanValue, nanValue, 1.0, 1.0))
+    assert(not nearExact(posInf, posInf, 1.0, 1.0))
+    assert(not nearExact(negInf, negInf, 1.0, 1.0))
+    assert(not nearExact(1.0, 1.0, posInf, 0.0))
+    assert(not nearExact(1.0, 1.0, -1.0, 0.0))
+  end
+end
