@@ -13,7 +13,17 @@ namespace frontend::flat_check::const_eval
 
   use frontend::flat::words
 
+  use frontend::flat_check::const_checks
+
+  use frontend::flat_check::const_decimal
+
+  use frontend::flat_check::const_eval_extended
+
+  use frontend::flat_check::const_float
+
   use frontend::flat_check::constant_arithmetic
+
+  use frontend::flat_check::declared_kinds
 
   use frontend::flat_check::expr_operators
 
@@ -23,18 +33,31 @@ namespace frontend::flat_check::const_eval
 
   use frontend::flat_check::table
 
+  use frontend::flat_check::types
+
   -- Folds constant expressions straight from the syntax tree, with the arithmetic of
-  -- `frontend::flat_check::constant_arithmetic`.
+  -- `frontend::flat_check::constant_arithmetic` and `const_eval_extended`.
   --   Integer    number
   --   Unsigned   number = the bits of the `UInt64`
   --   Boolean    number = 0 or 1
   --   Text       text
   --   Failure    number = error code, text = message, node = the failing operation
+  --   Float      number = wrapBits(float64ToBits(value))
+  --   Float32    number = wrapBits(float64ToBits(value as Float32 as Float64))
+  --   Decimal    text = exact canonical base-10 string
   record ConstantValue
     kind: Int
     number: Int
     text: String
     node: Int
+    unitDeclaration: Int
+  end
+
+  record EvalContext
+    expectedType: Int
+    file: Int
+    namespacePath: Int
+    depth: Int
   end
 
   function constantUnknown() returns Int
@@ -67,14 +90,34 @@ namespace frontend::flat_check::const_eval
     return 5
   end
 
+  function constantFloat() returns Int
+  do
+    return 6
+  end
+
+  function constantFloat32() returns Int
+  do
+    return 7
+  end
+
+  function constantDecimal() returns Int
+  do
+    return 8
+  end
+
   function isConstant(value: ConstantValue) returns Bool
   do
-    return value.kind >= constantInteger() and value.kind <= constantText()
+    return value.kind >= constantInteger() and value.kind <= constantText() or value.kind >= constantFloat() and value.kind <= constantDecimal()
+  end
+
+  function withUnit(value: ConstantValue, unitDeclaration: Int) returns ConstantValue
+  do
+    return ConstantValue(value.kind, value.number, value.text, value.node, unitDeclaration)
   end
 
   function unknownConstant() returns ConstantValue
   do
-    return ConstantValue(constantUnknown(), 0, "", 0)
+    return ConstantValue(constantUnknown(), 0, "", 0, 0)
   end
 
   function booleanConstant(flag: Bool) returns ConstantValue
@@ -84,13 +127,13 @@ namespace frontend::flat_check::const_eval
     else
       0
     end
-    return ConstantValue(constantBoolean(), number, "", 0)
+    return ConstantValue(constantBoolean(), number, "", 0, 0)
   end
 
   -- The same value as the result of another node.
   function constantAt(value: ConstantValue, node: Int) returns ConstantValue
   do
-    return ConstantValue(value.kind, value.number, value.text, node)
+    return ConstantValue(value.kind, value.number, value.text, node, value.unitDeclaration)
   end
 
   function wrapBits(number: UInt64) returns Int
@@ -151,18 +194,26 @@ namespace frontend::flat_check::const_eval
 
   function evaluateConstant(index: FlatIndex, id: Int) returns ConstantValue effects [alloc]
   do
-    return evaluateAt(index, id, 0)
+    return evaluateInContext(index, id, EvalContext(0, index.site.file, index.site.namespacePath, 0))
+  end
+
+  function evaluateConstantTyped(index: FlatIndex, id: Int, expectedType: Int) returns ConstantValue effects [alloc]
+  do
+    return evaluateInContext(index, id, EvalContext(expectedType, index.site.file, index.site.namespacePath, 0))
   end
 
   -- `depth` guards against overly nested syntax. Whatever is not constant is unknown, not an error.
-  function evaluateAt(index: FlatIndex, id: Int, depth: Int) returns ConstantValue effects [alloc]
+  function evaluateInContext(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
   do
-    if depth >= 128
+    if context.depth >= 128
       return unknownConstant()
     end
     let node = nodeAt(index.tree, id)
     match literalAt(index, node)
       case Some(literal)
+        if literal.castTo == 0 and refinedBase(index, context.expectedType) == typeDecimal()
+          return foldDecimalIntegerLiteral(literal, id)
+        end
         let value = constantAt(literalConstant(literal), id)
         if literal.castTo != 0 and value.kind != constantFailure()
           return unknownConstant()
@@ -171,44 +222,67 @@ namespace frontend::flat_check::const_eval
       case None
     end
     let tag = nodeTag(node)
+    if tag == tagFloat()
+      return evaluateFloatLiteral(index, id, context)
+    end
     if tag == tagBool()
       return booleanConstant(node.links == 1)
     end
     if tag == tagText()
-      let source = listGet(index.sources, index.site.file)
-      return ConstantValue(constantText(), 0, literalText(source, placedAt(nodeOffset(node), 0) | kindString()), id)
+      let source = listGet(index.sources, context.file)
+      return ConstantValue(constantText(), 0, literalText(source, placedAt(nodeOffset(node), 0) | kindString()), id, 0)
     end
     if tag == tagGroup()
-      return evaluateAt(index, leftOf(node), depth + 1)
+      return evaluateInContext(index, leftOf(node), EvalContext(context.expectedType, context.file, context.namespacePath, context.depth + 1))
+    end
+    if tag == tagUnitWrap()
+      return evaluateUnitWrap(index, id, context)
+    end
+    if tag == tagIf()
+      return evaluateIf(index, id, context)
     end
     if tag == tagName()
-      let declaration = findConstDeclaration(index, node)
+      let declaration = findConstDeclarationIn(index, node, context.namespacePath)
       if declaration != 0
-        let constNode = nodeAt(index.tree, listGet(index.declarations, declaration).node)
-        return evaluateAt(index, partOf(index.tree, rightOf(constNode), 1), depth + 1)
+        let row = listGet(index.declarations, declaration)
+        let constFile = if row.scope > 0 and row.scope < listLength(index.importScopes.rows)
+          listGet(index.importScopes.rows, row.scope).file
+        else
+          context.file
+        end
+        let constNode = nodeAt(index.tree, row.node)
+        let initializer = partOf(index.tree, rightOf(constNode), 1)
+        let constContext = EvalContext(row.valueType, constFile, declarationNamespace(index, row), context.depth + 1)
+        return evaluateInContext(index, initializer, constContext)
       end
       return unknownConstant()
     end
     if tag == tagBinary()
-      return evaluateBinary(index, id, depth)
+      return evaluateBinaryIn(index, id, context)
     end
     if tag == tagCall()
-      return evaluateCall(index, id, depth)
+      return evaluateCallIn(index, id, context)
     end
-    if tag != tagUnary() and tag != tagCast() and tag != tagIf()
+    if tag == tagCast()
+      return evaluateCastIn(index, id, context)
+    end
+    if tag != tagUnary()
       return unknownConstant()
     end
-    let operand = evaluateAt(index, leftOf(node), depth + 1)
+    let operator = nodeOperator(node)
+    let operandHint = if operator == kindMinus()
+      context.expectedType
+    else
+      0
+    end
+    let operand = evaluateInContext(index, leftOf(node), EvalContext(operandHint, context.file, context.namespacePath, context.depth + 1))
     if not isConstant(operand)
       return operand
     end
-    if tag == tagUnary()
-      return foldUnary(nodeOperator(node), operand, id)
+    if isFloatConstant(operand) or operand.kind == constantDecimal() or operand.unitDeclaration != 0
+      return constantAt(foldExtendedUnary(index, operator, operand), id)
     end
-    if tag == tagCast()
-      return foldCast(operand, scalarNode(index, rightOf(node)), id)
-    end
-    return unknownConstant()
+    return foldUnary(operator, operand, id)
   end
 
   -- The scalar that a type node names, or 0.
@@ -234,54 +308,71 @@ namespace frontend::flat_check::const_eval
       return unknownConstant()
     end
     if operator != kindMinus()
-      return ConstantValue(operand.kind, ~number, "", node)
+      return ConstantValue(operand.kind, ~number, "", node, 0)
     end
     if operand.kind == constantInteger()
       if negateFitsI64(number)
-        return ConstantValue(constantInteger(), checkedNegateI64(number), "", node)
+        return ConstantValue(constantInteger(), checkedNegateI64(number), "", node, 0)
       end
-      return ConstantValue(constantFailure(), 3001, "constant integer negation overflows `Int`", node)
+      return ConstantValue(constantFailure(), 3001, "constant integer negation overflows `Int`", node, 0)
     end
     if number == 0 or number == minimumSigned(ArithW64)
-      return ConstantValue(constantInteger(), number, "", node)
+      return ConstantValue(constantInteger(), number, "", node, 0)
     end
-    return ConstantValue(constantFailure(), 3001, "constant unsigned negation overflows `Int`", node)
+    return ConstantValue(constantFailure(), 3001, "constant unsigned negation overflows `Int`", node, 0)
   end
 
-  function foldCast(operand: ConstantValue, scalar: Int, node: Int) returns ConstantValue effects [alloc]
-  do
-    if operand.kind != constantInteger() and operand.kind != constantUnsigned()
-      return unknownConstant()
-    end
-    return constantAt(castConstant(operand, scalar), node)
-  end
-
-  function evaluateBinary(index: FlatIndex, id: Int, depth: Int) returns ConstantValue effects [alloc]
+  function evaluateBinaryIn(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
   do
     let node = nodeAt(index.tree, id)
     let operator = nodeOperator(node)
-    let left = evaluateAt(index, leftOf(node), depth + 1)
+    let level = operatorLevel(operator)
+    let expectedBase = refinedBase(index, context.expectedType)
+    let expectedIsUnit = declaredOf(index.types, expectedBase).kind == declaredUnit()
+    let leftHint = if level <= 3 or expectedIsUnit and (operator == kindStar() or operator == kindSlash())
+      0
+    else if expectedBase == typeDecimal() or expectedBase == typeFloat32()
+      expectedBase
+    else
+      0
+    end
+    var left = evaluateInContext(index, leftOf(node), EvalContext(leftHint, context.file, context.namespacePath, context.depth + 1))
     if not isConstant(left)
       return left
     end
-    let isLogical = operatorLevel(operator) <= 2
+    let isLogical = level <= 2
     if isLogical
-      if left.kind != constantBoolean()
+      if left.kind != constantBoolean() or left.unitDeclaration != 0
         return unknownConstant()
       end
       if operator == kindOr() == (left.number == 1)
         return booleanConstant(operator != kindAnd())
       end
     end
-    let right = evaluateAt(index, rightOf(node), depth + 1)
+    let rightHint = if leftHint != 0
+      leftHint
+    else
+      operandHintOf(index, left)
+    end
+    let right = evaluateInContext(index, rightOf(node), EvalContext(rightHint, context.file, context.namespacePath, context.depth + 1))
     if not isConstant(right)
       return right
     end
     if isLogical
-      if right.kind == constantBoolean()
+      if right.kind == constantBoolean() and right.unitDeclaration == 0
         return right
       end
       return unknownConstant()
+    end
+    let inferredLeftHint = operandHintOf(index, right)
+    if left.kind != right.kind and inferredLeftHint != 0 and isBareNumericNode(index, leftOf(node))
+      left = evaluateInContext(index, leftOf(node), EvalContext(inferredLeftHint, context.file, context.namespacePath, context.depth + 1))
+      if not isConstant(left)
+        return left
+      end
+    end
+    if left.unitDeclaration != 0 or right.unitDeclaration != 0 or isFloatConstant(left) or left.kind == constantDecimal()
+      return foldExtendedBinary(index, operator, ExtendedBinary(left, right, id))
     end
     return foldBinary(operator, ConstantPair(left, right), id)
   end
@@ -295,14 +386,14 @@ namespace frontend::flat_check::const_eval
   do
     let left = operands.left
     let right = operands.right
-    if left.kind != right.kind
+    if left.kind != right.kind or left.unitDeclaration != 0 or right.unitDeclaration != 0
       return unknownConstant()
     end
     if left.kind == constantInteger() or left.kind == constantUnsigned()
       return constantAt(foldIntegers(operator, operands), node)
     end
     if left.kind == constantText() and operator == kindPlus()
-      return ConstantValue(constantText(), 0, left.text + right.text, node)
+      return ConstantValue(constantText(), 0, left.text + right.text, node, 0)
     end
     if operator != kindEqualEqual() and operator != kindNotEqual()
       return unknownConstant()
@@ -311,89 +402,39 @@ namespace frontend::flat_check::const_eval
     return booleanConstant(isSame == (operator == kindEqualEqual()))
   end
 
-  -- `min`, `max`, the wrapping operations and the rotations of two constants.
-  function evaluateCall(index: FlatIndex, id: Int, depth: Int) returns ConstantValue effects [alloc]
-  do
-    let node = nodeAt(index.tree, id)
-    let callee = nodeAt(index.tree, leftOf(node))
-    let list = rightOf(node)
-    let first = nodeExtra(node)
-    if nodeTag(callee) != tagName() or hasFlag(callee, flagQualified()) or childListLength(index.tree, list) != first + 2
-      return unknownConstant()
-    end
-    let leftNode = readArgument(index, childAt(index.tree, list, first))
-    let rightNode = readArgument(index, childAt(index.tree, list, first + 1))
-    if leftNode == 0 or rightNode == 0
-      return unknownConstant()
-    end
-    let left = evaluateAt(index, leftNode, depth + 1)
-    if not isConstant(left)
-      return left
-    end
-    let right = evaluateAt(index, rightNode, depth + 1)
-    if not isConstant(right)
-      return right
-    end
-    let name = symbolName(index, rightOf(callee))
-    if left.kind != right.kind or left.kind != constantInteger() and left.kind != constantUnsigned()
-      return unknownConstant()
-    end
-    return constantAt(foldBuiltin(name, ConstantPair(left, right)), id)
-  end
-
-  -- The value node of a call argument, or 0 when it is passed with `edit` or `take`.
-  function readArgument(index: FlatIndex, id: Int) returns Int
-  do
-    let node = nodeAt(index.tree, id)
-    if nodeTag(node) != tagArgument()
-      return id
-    end
-    if hasFlag(node, flagEdit() | flagTake())
-      return 0
-    end
-    return leftOf(node)
-  end
-
   function findConstDeclaration(index: FlatIndex, node: AstNode) returns Int
+  do
+    return findConstDeclarationIn(index, node, index.site.namespacePath)
+  end
+
+  function findConstDeclarationIn(index: FlatIndex, node: AstNode, namespacePath: Int) returns Int
   do
     if nodeTag(node) != tagName()
       return 0
     end
-    let entry = if hasFlag(node, flagQualified())
+    var entry = if hasFlag(node, flagQualified())
       entryAt(index, rightOf(node))
     else
-      let localEntry = memberEntry(index, index.site.namespacePath, rightOf(node))
+      let localEntry = memberEntry(index, namespacePath, rightOf(node))
       if localEntry.functionRow != 0
         localEntry
       else
         memberEntry(index, 0, rightOf(node))
       end
     end
+    if entry.functionRow == 0 and not hasFlag(node, flagQualified()) and index.site.scope > 0 and index.site.scope < listLength(index.importScopes.rows)
+      let scope = listGet(index.importScopes.rows, index.site.scope)
+      for position in scope.firstOpen..scope.firstOpen + scope.openCount
+        let candidate = memberEntry(index, listGet(index.importScopes.opens, position), rightOf(node))
+        if candidate.functionRow != 0
+          entry = candidate
+          break
+        end
+      end
+    end
     if entry.functionRow != 0 and nodeTag(nodeAt(index.tree, listGet(index.declarations, entry.functionRow).node)) == tagConst()
       return entry.functionRow
     end
     return 0
-  end
-
-  function isConstantFloat(index: FlatIndex, id: Int, depth: Int) returns Bool
-  do
-    if id == 0 or depth >= 64
-      return false
-    end
-    let node = nodeAt(index.tree, id)
-    let tag = nodeTag(node)
-    if tag == tagFloat()
-      return true
-    end
-    if tag == tagGroup() or tag == tagUnary() and nodeOperator(node) == kindMinus()
-      return isConstantFloat(index, leftOf(node), depth + 1)
-    end
-    if tag == tagName()
-      let declaration = findConstDeclaration(index, node)
-      if declaration != 0
-        return isConstantFloat(index, partOf(index.tree, rightOf(nodeAt(index.tree, listGet(index.declarations, declaration).node)), 1), depth + 1)
-      end
-    end
-    return false
   end
 end

@@ -1,0 +1,276 @@
+namespace ir::fir_blocks
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use ir::arith_origin
+
+  use ir::fir_types
+
+  use ir::fir_operations
+
+  use ir::memory_operations
+
+  use ir::fir_memory
+
+  private record QuantifierBodyInput
+    preamble: MirSeq<MirStatement>
+    body: MirExpression
+    temps: MirSeq<TempOrigin>
+  end
+
+  private function firQuantifierBody(edit context: FirContext, input: QuantifierBodyInput) returns FirExpression effects [alloc]
+  do
+    var cursor = input.preamble
+    var steps: FirSeq<FirStep> = FirNil
+    var currentTemps = input.temps
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          match statement
+            case MirLet(name, _, expression)
+              let nextTemps = rememberTempOrigin(currentTemps, name, expression)
+              steps = FirCons(own(firStep(edit context, statement, currentTemps)), own(steps))
+              currentTemps = nextTemps
+            else
+              steps = FirCons(own(firStep(edit context, statement, currentTemps)), own(steps))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let result = firExpressionWithTemps(edit context, input.body, currentTemps)
+    return applySteps(steps, result)
+  end
+
+  function firQuantifierExpression(
+    edit context: FirContext,
+    expression: MirExpression,
+    temps: MirSeq<TempOrigin>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionQuantifier(isForall, bindingName, bindingType, lower, upper, preamble, body)
+        let loweredLower = firExpressionWithTemps(edit context, unbox(lower), temps)
+        let loweredUpper = firExpressionWithTemps(edit context, unbox(upper), temps)
+        let savedLocals = context.locals
+        let concreteType = firType(edit context, bindingType)
+        let boundVariable = newBinding(edit context, bindingName, concreteType)
+        let loweredBody = firQuantifierBody(edit context, QuantifierBodyInput(preamble, unbox(body), temps))
+        context.locals = savedLocals
+        if isForall
+          return FirExpressionForall(boundVariable, own(loweredLower), own(loweredUpper), own(loweredBody))
+        end
+        return FirExpressionExists(boundVariable, own(loweredLower), own(loweredUpper), own(loweredBody))
+      else
+        return FirExpressionDefault(FirTypeBool)
+    end
+  end
+
+  function firCastExpression(
+    edit context: FirContext,
+    expression: MirExpression,
+    temps: MirSeq<TempOrigin>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionCast(operand)
+        let source = match requireIntegerWidth(edit context, unbox(operand).valueType, "unsupported non-integer FIR cast")
+          case Some(found)
+            found
+          case None
+            return FirExpressionDefault(FirTypeUnit)
+        end
+        let target = match requireIntegerWidth(edit context, expression.valueType, "unsupported non-integer FIR cast")
+          case Some(found)
+            found
+          case None
+            return FirExpressionDefault(FirTypeUnit)
+        end
+        let loweredOperand = firExpressionWithTemps(edit context, unbox(operand), temps)
+        let origin = if context.part == PartBody
+          castOrigin(expression, temps)
+        else
+          ""
+        end
+        let needsBinding = match loweredOperand
+          case FirExpressionVariable(_)
+            false
+          case FirExpressionLiteral(_)
+            false
+          else
+            true
+        end
+        if needsBinding
+          let operandId = context.nextVariable
+          context.nextVariable = operandId + 1 as UInt32
+          let operandBinding = FirBinding(operandId, FirTypeInteger(source), "$cast_operand")
+          let operandReference = oneOperand(FirExpressionVariable(operandId))
+          let valid = FirExpressionPrimitive(FirPrimitiveCastValid(source, target), operandReference)
+          let value = FirExpressionPrimitive(FirPrimitiveCast(source, target), operandReference)
+          let checked = checkedValueWithOrigin(edit context, CheckedOrigin(CheckInput(SiteCastOverflow, Cast, valid), origin), value)
+          return FirExpressionLet(FirCons(own(operandBinding), own(FirNil)), own(loweredOperand), own(checked))
+        end
+        let arguments = oneOperand(loweredOperand)
+        let valid = FirExpressionPrimitive(FirPrimitiveCastValid(source, target), arguments)
+        let value = FirExpressionPrimitive(FirPrimitiveCast(source, target), arguments)
+        return checkedValueWithOrigin(edit context, CheckedOrigin(CheckInput(SiteCastOverflow, Cast, valid), origin), value)
+      else
+        return FirExpressionDefault(FirTypeUnit)
+    end
+  end
+
+  private function firRuntimeExpression(
+    edit context: FirContext,
+    expression: MirExpression,
+    temps: MirSeq<TempOrigin>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let allowMutation = context.allowEditCall
+        context.allowEditCall = false
+        let values = firArgumentsWithTemps(edit context, arguments, temps)
+        if isGhostSymbol(symbol)
+          return match values
+            case FirNil
+              FirExpressionLiteral(FirLiteralUnit)
+            case FirCons(_, _)
+              FirExpressionCall(symbol, values)
+          end
+        end
+        if isMemoryOperation(symbol)
+          if isMemoryMutationSymbol(symbol) and not allowMutation
+            listPush(edit context.errors, "memory mutation needs state threading")
+            return FirExpressionDefault(FirTypeUnit)
+          end
+          return firMemoryRuntime(edit context, FirMemoryRuntimeCall(symbol: symbol, mirArguments: arguments, values: values))
+        end
+        if symbol == "spur_runtime_list_len" or symbol == "spur_runtime_bytes_len" or symbol == "spur_runtime_str_len"
+          return FirExpressionPrimitive(FirPrimitiveSequenceLength, values)
+        end
+        if symbol == "spur_runtime_list_get" or symbol == "spur_runtime_bytes_get" or symbol == "spur_runtime_str_byte_at"
+          let valid = FirExpressionPrimitive(FirPrimitiveSequenceIndexValid, values)
+          return checkedValue(edit context, CheckInput(SiteArrayBounds, Bounds, valid), FirExpressionPrimitive(FirPrimitiveSequenceGet, values))
+        end
+        if ir::mir_operations::isFloatBitsOperation(symbol)
+          return FirExpressionCall(symbol, values)
+        end
+        listPush(edit context.errors, "unsupported runtime operation " + symbol)
+      else
+    end
+    return FirExpressionDefault(FirTypeUnit)
+  end
+
+  function firExtraWithTemps(
+    edit context: FirContext,
+    expression: MirExpression,
+    temps: MirSeq<TempOrigin>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRotate(left, operand, count)
+        let width = match requireIntegerWidth(edit context, expression.valueType, "unsupported non-integer FIR rotate")
+          case Some(found)
+            found
+          case None
+            return FirExpressionDefault(FirTypeUnit)
+        end
+        let value = firExpressionWithTemps(edit context, unbox(operand), temps)
+        let amount = firExpressionWithTemps(edit context, unbox(count), temps)
+        let valid = FirExpressionPrimitive(FirPrimitiveCountValid(width), oneOperand(amount))
+        let operation = if left
+          FirPrimitiveRotateLeft(width)
+        else
+          FirPrimitiveRotateRight(width)
+        end
+        let origin = if context.part == PartBody
+          arithmeticOrigin(expression, temps)
+        else
+          ""
+        end
+        return checkedValueWithOrigin(edit context, CheckedOrigin(CheckInput(SiteRotateCount, Overflow, valid), origin), FirExpressionPrimitive(operation, twoOperands(value, amount)))
+      case MirExpressionWrapping(operator, left, right)
+        let width = match requireIntegerWidth(edit context, expression.valueType, "unsupported non-integer FIR wrapping operation")
+          case Some(found)
+            found
+          case None
+            return FirExpressionDefault(FirTypeUnit)
+        end
+        let first = firExpressionWithTemps(edit context, unbox(left), temps)
+        let second = firExpressionWithTemps(edit context, unbox(right), temps)
+        let operation = match operator
+          case MirWrappingAdd
+            FirWrappingAdd
+          case MirWrappingSubtract
+            FirWrappingSubtract
+          case MirWrappingMultiply
+            FirWrappingMultiply
+        end
+        return FirExpressionPrimitive(FirPrimitiveWrapping(operation, width), twoOperands(first, second))
+      case MirExpressionBitCount(kind, operand)
+        let width = match requireIntegerWidth(edit context, unbox(operand).valueType, "unsupported non-integer FIR bit count")
+          case Some(found)
+            found
+          case None
+            return FirExpressionDefault(FirTypeUnit)
+        end
+        let operation = match kind
+          case MirBitsOnes
+            FirBitsOnes
+          case MirBitsLeading
+            FirBitsLeading
+          case MirBitsTrailing
+            FirBitsTrailing
+        end
+        let value = firExpressionWithTemps(edit context, unbox(operand), temps)
+        return FirExpressionPrimitive(FirPrimitiveBitCount(operation, width), oneOperand(value))
+      case MirExpressionView(operator, arguments)
+        let values = firArgumentsWithTemps(edit context, arguments, temps)
+        let operation = match operator
+          case MirViewAsSlice
+            FirPrimitiveAsSlice
+          case MirViewSliceGet
+            FirPrimitiveSliceGet
+          case MirViewSliceLength
+            FirPrimitiveSliceLength
+          case MirViewSubslice
+            FirPrimitiveSubslice
+          case MirViewStringByteAt
+            FirPrimitiveSequenceGet
+          case MirViewStringSubslice
+            FirPrimitiveSequenceSlice
+          case MirViewStringLength
+            FirPrimitiveSequenceLength
+          case MirViewStringEquals
+            FirPrimitiveSequenceEqual
+          case MirViewAsStringSlice
+            FirPrimitiveAsSlice
+        end
+        let value = FirExpressionPrimitive(operation, values)
+        if operator == MirViewSubslice or operator == MirViewSliceGet
+          let check = if operator == MirViewSubslice
+            FirPrimitiveSubsliceValid
+          else
+            FirPrimitiveSliceIndexValid
+          end
+          let valid = FirExpressionPrimitive(check, values)
+          return checkedValue(edit context, CheckInput(SiteSliceBounds, Bounds, valid), value)
+        end
+        return value
+      case MirExpressionRuntime(_, _, _)
+        return firRuntimeExpression(edit context, expression, temps)
+      else
+        listPush(edit context.errors, "unsupported FIR expression")
+    end
+    return FirExpressionDefault(FirTypeUnit)
+  end
+end

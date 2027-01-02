@@ -25,8 +25,88 @@ namespace prove::walk_quantifiers
     isUniversal: Bool
   end
 
-  -- `forall` holds when its body holds for an arbitrary value in range.
-  -- Otherwise the result is unknown, and so is every `exists`.
+  private record QuantifierInstance
+    quantified: Quantified
+    scope: Int
+    facts: PathFacts
+  end
+
+  private function constantIntegerValue(linear: Linear) returns Option<Int128>
+  do
+    if linear.isExact and listLength(linear.monomials) == 0
+      return Some(linear.offset)
+    end
+    return None
+  end
+
+  private function outcomesAllHold(edit walker: Walker, outcomes: List<Outcome>) returns Bool effects [alloc]
+  do
+    if isStopped(walker) or listLength(outcomes) == 0
+      return false
+    end
+    for slot in 0..listLength(outcomes)
+      let outcome = listGet(outcomes, slot)
+      let formula = asFormula(edit walker.table, outcome.value)
+      if decide(edit walker.table, outcome.facts, formula) != DecisionHolds
+        return false
+      end
+    end
+    return true
+  end
+
+  private function instanceHoldsAt(edit walker: Walker, instance: QuantifierInstance, value: Linear) returns Bool effects [alloc]
+  do
+    let boundScope = bindVariable(edit walker, instance.scope, BoundValue(instance.quantified.binding, SymbolicInteger(value)))
+    let outcomes = evaluate(edit walker, unbox(instance.quantified.body), Frame(boundScope, instance.facts))
+    return outcomesAllHold(edit walker, outcomes)
+  end
+
+  private record QuantifierBounds
+    lower: Linear
+    upper: Linear
+  end
+
+  private function evaluateBoundedQuantifier(
+    edit walker: Walker,
+    instance: QuantifierInstance,
+    bounds: QuantifierBounds
+  ) returns Option<Bool>
+    effects [alloc]
+  do
+    match constantIntegerValue(bounds.lower)
+      case Some(startValue)
+        match constantIntegerValue(bounds.upper)
+          case Some(endValue)
+            if endValue <= startValue
+              return Some(instance.quantified.isUniversal)
+            end
+            let span = endValue - startValue
+            if span <= 64
+              let count = span as Int
+              for offset in 0..count
+                let element = constantLinear(startValue + offset as Int128)
+                let holdsHere = instanceHoldsAt(edit walker, instance, element)
+                if instance.quantified.isUniversal and not holdsHere
+                  return None
+                end
+                if not instance.quantified.isUniversal and holdsHere
+                  return Some(true)
+                end
+              end
+              if instance.quantified.isUniversal
+                return Some(true)
+              end
+            end
+          case None
+        end
+      case None
+    end
+    return None
+  end
+
+  -- `forall` holds when its body holds for an arbitrary value in range (or every concrete
+  -- element of a small constant range); `exists` holds when a concrete witness in a small
+  -- constant range (or the lower bound of a proved non-empty range) satisfies the body.
   function quantifiedOutcomes(edit walker: Walker, quantified: Quantified, frame: Frame) returns List<Outcome>
     effects [alloc]
   do
@@ -34,25 +114,35 @@ namespace prove::walk_quantifiers
     let rows = evaluateMany(edit walker, FirCons(quantified.lower, own(FirCons(quantified.upper, own(FirNil)))), frame)
     for index in 0..listLength(rows)
       let row = listGet(rows, index)
-      let position = atomLinear(freshAtom(edit walker.table))
       let lower = asInteger(edit walker.table, listGet(row.values, 0), FirInt64)
       let upper = asInteger(edit walker.table, listGet(row.values, 1), FirInt64)
-      var facts = assume(edit walker.table, row.facts, atMost(lower, position))
-      facts = assume(edit walker.table, facts, lessThan(position, upper))
-      let scope = bindVariable(edit walker, frame.scope, BoundValue(quantified.binding, SymbolicInteger(position)))
-      let outcomes = evaluate(edit walker, unbox(quantified.body), Frame(scope, facts))
-      var holds = quantified.isUniversal and not isStopped(walker)
-      for slot in 0..listLength(outcomes)
-        let outcome = listGet(outcomes, slot)
-        let formula = asFormula(edit walker.table, outcome.value)
-        if decide(edit walker.table, outcome.facts, formula) != DecisionHolds
-          holds = false
+      var decided: Option<Bool> = None
+      if quantified.isUniversal
+        let position = atomLinear(freshAtom(edit walker.table))
+        var facts = assume(edit walker.table, row.facts, atMost(lower, position))
+        facts = assume(edit walker.table, facts, lessThan(position, upper))
+        let instance = QuantifierInstance(quantified, frame.scope, facts)
+        if instanceHoldsAt(edit walker, instance, position)
+          decided = Some(true)
         end
       end
-      let value = if holds
-        truthValue(true)
-      else
-        freshValue(edit walker.table)
+      if isNone(decided)
+        let instance = QuantifierInstance(quantified, frame.scope, row.facts)
+        decided = evaluateBoundedQuantifier(edit walker, instance, QuantifierBounds(lower, upper))
+      end
+      if isNone(decided) and not quantified.isUniversal
+        if decide(edit walker.table, row.facts, lessThan(lower, upper)) == DecisionHolds
+          let instance = QuantifierInstance(quantified, frame.scope, row.facts)
+          if instanceHoldsAt(edit walker, instance, lower)
+            decided = Some(true)
+          end
+        end
+      end
+      let value = match decided
+        case Some(flag)
+          truthValue(flag)
+        case None
+          freshValue(edit walker.table)
       end
       listPush(edit results, valueOutcome(value, row.facts))
     end

@@ -1,0 +1,182 @@
+namespace backends::vm::flat_const_extended_tests
+  use diag::render
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  private record CaseQuery
+    source: String
+    entry: String
+  end
+
+  private function singleFile(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("const_extended.spur", source))
+    return files
+  end
+
+  private function runVm(query: CaseQuery) returns String effects [alloc]
+  do
+    let request = PipelineRequest(words(query.entry), capabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(singleFile(query.source), true, take request)
+      case MirReady(module)
+        return match executeBytecode(compileMirToBytecode(module, query.entry), listNew())
+          case VmSuccess(resultValue)
+            integerText(vmSignedWord(resultValue))
+          case VmTrapped(trap)
+            trapShortName(trap.code)
+        end
+      case MirFailed(_, _)
+        return "rejected"
+    end
+  end
+
+  private function compilesForTarget(query: CaseQuery, target: TargetId) returns Bool effects [alloc]
+  do
+    let request = PipelineRequest(words(query.entry), emitterCapabilitiesFor(target), noProvedFacts())
+    return match compileFlatSources(singleFile(query.source), true, take request)
+      case MirReady(_)
+        true
+      case MirFailed(_, _)
+        false
+    end
+  end
+
+  private function literalTag(expression: MirExpression) returns String effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionInteger(number)
+        "int:" + integerText(number as Int)
+      case MirExpressionFloat(number)
+        if expression.valueType == MirTypeFloat32
+          "f32:" + integerText((number * 100.0) as Int)
+        else
+          "f64:" + integerText((number * 100.0) as Int)
+        end
+      case MirExpressionBool(flag)
+        if flag
+          "bool:true"
+        else
+          "bool:false"
+        end
+      case MirExpressionString(text)
+        "str:" + text
+      case MirExpressionDecimalLiteral(text)
+        "dec:" + text
+      else
+        "non-literal"
+    end
+  end
+
+  private function directFoldedLiteral(module: MirModule, targetName: String) returns String effects [alloc]
+  do
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          return "not-found"
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == targetName
+            var found = ""
+            var statements = item.body
+            while true
+              match statements
+                case MirNil
+                  return found
+                case MirCons(statementHead, rest)
+                  match unbox(statementHead)
+                    case MirLet(_, _, value)
+                      let tag = literalTag(value)
+                      if tag == "non-literal"
+                        return "non-literal-let"
+                      end
+                      found = tag
+                    case MirReturn(Some(returned))
+                      match returned.kind
+                        case MirExpressionLocal(_)
+                        else
+                          let tag = literalTag(returned)
+                          if tag == "non-literal"
+                            return "non-literal-return"
+                          end
+                          found = tag
+                      end
+                    else
+                      return "unexpected-statement"
+                  end
+                  statements = unbox(rest)
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return "not-found"
+  end
+
+  test "backends.vm.flat_const_extended executes folded float, Decimal, unit, and if constants across all backends" effects [alloc]
+  do
+    let source = "unit Meters: Int\nunit Distance: Float64\nunit Seconds: Float32\nunit Cents: Decimal\nconst DEBUG: Bool = true\nconst MODE: Int = 2\nconst CAP: Int = if DEBUG\n  64\nelse\n  1024\nend\nconst SAFE: Int = if DEBUG\n  10\nelse\n  1 / 0\nend\nconst TIER: Int = if MODE == 0\n  10\nelse if MODE == 1\n  20\nelse\n  30\nend\nconst HALF: Float64 = 1.0 / 2.0\nconst SINGLE: Float32 = 1.5 + 2.5\nconst TAX_RATE: Decimal = 0.0825\nconst PRICE: Decimal = 100\nconst TOTAL: Decimal = PRICE * (1 + TAX_RATE)\nconst SCALED_DEC = decimalFromScaled(175, 2)\nconst STEP: Meters = 5 Meters\nconst DOUBLE_STEP: Meters = STEP + STEP\nconst SCALED_STEP: Meters = STEP * 3\nconst HALF_STEP: Meters = 10 Meters / 2\nconst AUTO_STEP = 6 Meters\nconst SPAN: Distance = 2.0 * 4.5 Distance / 3.0\nconst ELAPSED: Seconds = 4.0 * 3.5 Seconds / 2.0\nconst ITEM_PRICE: Cents = 12.50 Cents\nconst BUNDLE: Cents = ITEM_PRICE * 3 + 2 * ITEM_PRICE + ITEM_PRICE * 0.2\nfunction runExtendedConsts() returns Int\ndo\n  let integerPart = CAP + SAFE + TIER\n  let floatPart = (HALF * 10.0) as Int + (SINGLE as Float64) as Int\n  let decimalPart = (TOTAL + SCALED_DEC) as Int\n  let unitPart = (DOUBLE_STEP + SCALED_STEP + HALF_STEP + AUTO_STEP) as Int + (SPAN as Float64) as Int + (ELAPSED as Float32) as Int + (BUNDLE as Decimal) as Int\n  return integerPart + floatPart + decimalPart + unitPart\nend\n"
+    -- integerPart = 64 + 10 + 30 = 104
+    -- floatPart = 5 + 4 = 9
+    -- decimalPart = (108.25 + 1.75) as Int = 110
+    -- unitPart = (10 + 15 + 5 + 6) + 3 + 7 + 65 = 36 + 75 = 111
+    -- total = 104 + 9 + 110 + 111 = 334
+    let actual = runVm(CaseQuery(source, "runExtendedConsts"))
+    if actual != "334"
+      assertEq(actual, "334")
+    end
+    assert(compilesForTarget(CaseQuery(source, "runExtendedConsts"), TargetLlvm))
+    assert(compilesForTarget(CaseQuery(source, "runExtendedConsts"), TargetWasm))
+    assert(compilesForTarget(CaseQuery(source, "runExtendedConsts"), TargetC11))
+  end
+
+  test "backends.vm.flat_const_extended lowers folded constants directly to MIR literals with zero runtime overhead" effects [alloc]
+  do
+    let source = "unit Meters: Int\nconst DEBUG: Bool = false\nconst FOLDED_FLOAT: Float64 = (1.5 + 2.5) * 3.0\nconst FOLDED_FLOAT32: Float32 = 1.5 + 0.5\nconst FOLDED_DEC: Decimal = 100 * 0.0825\nconst FOLDED_UNIT: Meters = 5 Meters * 3 + 10 Meters / 2\nconst FOLDED_IF: Int = if DEBUG\n  1 / 0\nelse\n  77\nend\nfunction getFloat() returns Float64\ndo\n  return FOLDED_FLOAT\nend\nfunction getFloat32() returns Float32\ndo\n  return FOLDED_FLOAT32\nend\nfunction getDecimal() returns Decimal\ndo\n  return FOLDED_DEC\nend\nfunction getUnit() returns Meters\ndo\n  return FOLDED_UNIT\nend\nfunction getIf() returns Int\ndo\n  return FOLDED_IF\nend\n"
+    let request = PipelineRequest(words("getFloat getFloat32 getDecimal getUnit getIf"), capabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(singleFile(source), true, take request)
+      case MirReady(module)
+        assertEq(directFoldedLiteral(module, "getFloat"), "f64:1200")
+        assertEq(directFoldedLiteral(module, "getFloat32"), "f32:200")
+        assertEq(directFoldedLiteral(module, "getDecimal"), "dec:8.25")
+        assertEq(directFoldedLiteral(module, "getUnit"), "int:20")
+        assertEq(directFoldedLiteral(module, "getIf"), "int:77")
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+
+  test "backends.vm.flat_const_extended rejects invalid float, Decimal, unit, and if constants at compile time" effects [alloc]
+  do
+    let floatDivZero = "const BAD: Float64 = 1.0 / 0.0\nfunction main() returns Int\ndo\n  return BAD as Int\nend\n"
+    let decimalDiv = "const A: Decimal = 1.0\nconst BAD: Decimal = A / 2.0\nfunction main() returns Int\ndo\n  return BAD as Int\nend\n"
+    let unitMix = "unit Meters: Int\nunit Seconds: Int\nconst BAD: Meters = 5 Meters + 2 Seconds\nfunction main() returns Int\ndo\n  return BAD as Int\nend\n"
+    let badIf = "const BAD: Int = if 1\n  2\nelse\n  3\nend\nfunction main() returns Int\ndo\n  return BAD\nend\n"
+    assertEq(runVm(CaseQuery(floatDivZero, "main")), "rejected")
+    assertEq(runVm(CaseQuery(decimalDiv, "main")), "rejected")
+    assertEq(runVm(CaseQuery(unitMix, "main")), "rejected")
+    assertEq(runVm(CaseQuery(badIf, "main")), "rejected")
+  end
+end

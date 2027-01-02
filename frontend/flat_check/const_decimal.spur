@@ -1,0 +1,388 @@
+namespace frontend::flat_check::const_decimal
+  use kernels::decimal
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::constant_arithmetic
+
+  use frontend::flat_check::expr_operators
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::wide_integers
+
+  -- Pure exact 34-digit / 28-scale `Decimal` arithmetic for compile-time constant folding.
+
+  record ParsedDecimal
+    magnitude: UInt128
+    scale: Int
+    negative: Bool
+    valid: Bool
+  end
+
+  function decimalConstant(text: String, unitDeclaration: Int) returns ConstantValue
+  do
+    return ConstantValue(constantDecimal(), 0, text, 0, unitDeclaration)
+  end
+
+  private function decimalLimit() returns UInt128
+  do
+    return 10000000000000000000000000000000000 as UInt128
+  end
+
+  private function invalidDecimal() returns ParsedDecimal
+  do
+    return ParsedDecimal(0 as UInt128, 0, false, false)
+  end
+
+  private function normalizeDecimal(magnitude: UInt128, scaleValue: Int, negative: Bool) returns ParsedDecimal
+  do
+    if magnitude == 0 as UInt128
+      return ParsedDecimal(0 as UInt128, 0, false, true)
+    end
+    var reduced = magnitude
+    var scale = scaleValue
+    while scale > 0 and reduced % 10 as UInt128 == 0 as UInt128
+      reduced = reduced / 10 as UInt128
+      scale = scale - 1
+    end
+    if not scaleValid(scale) or reduced >= decimalLimit()
+      return invalidDecimal()
+    end
+    return ParsedDecimal(reduced, scale, negative, true)
+  end
+
+  private function scaleUpDecimal(magnitude: UInt128, places: Int) returns Option<UInt128>
+  do
+    let alignLimit = 100000000000000000000000000000000000 as UInt128
+    var value = magnitude
+    var remaining = places
+    while remaining > 0
+      if value >= alignLimit / 10 as UInt128
+        return None
+      end
+      value = value * 10 as UInt128
+      remaining = remaining - 1
+    end
+    return Some(value)
+  end
+
+  function parseDecimalText(text: String) returns ParsedDecimal
+  do
+    let total = stringLength(text)
+    if total == 0 or hasByte(text, 101) or hasByte(text, 69)
+      return invalidDecimal()
+    end
+    var cursor = 0
+    var negative = false
+    if stringByteAt(text, 0) == 45
+      negative = true
+      cursor = 1
+    end
+    if cursor >= total
+      return invalidDecimal()
+    end
+    var seenPoint = false
+    var pointIndex = 0
+    var digitsEnd = cursor
+    while digitsEnd < total
+      let byte = stringByteAt(text, digitsEnd)
+      if byte == 46 and not seenPoint
+        seenPoint = true
+        pointIndex = digitsEnd
+      else if byte < 48 or byte > 57
+        return invalidDecimal()
+      end
+      digitsEnd = digitsEnd + 1
+    end
+    var trimEnd = digitsEnd
+    while seenPoint and trimEnd > pointIndex + 1 and stringByteAt(text, trimEnd - 1) == 48
+      trimEnd = trimEnd - 1
+    end
+    var magnitude = 0 as UInt128
+    var scale = 0
+    var sawDigit = false
+    while cursor < trimEnd
+      let byte = stringByteAt(text, cursor)
+      if byte != 46
+        sawDigit = true
+        if magnitude >= decimalLimit()
+          return invalidDecimal()
+        end
+        magnitude = magnitude * 10 as UInt128 + (byte - 48) as UInt128
+        if seenPoint and cursor > pointIndex
+          scale = scale + 1
+        end
+      end
+      cursor = cursor + 1
+    end
+    if not sawDigit
+      return invalidDecimal()
+    end
+    return normalizeDecimal(magnitude, scale, negative)
+  end
+
+  function formatDecimalText(value: ParsedDecimal) returns String effects [alloc]
+  do
+    if value.magnitude == 0 as UInt128
+      return "0"
+    end
+    let sign = if value.negative
+      "-"
+    else
+      ""
+    end
+    let digits = unsignedText(value.magnitude)
+    if value.scale == 0
+      return sign + digits
+    end
+    let count = stringLength(digits)
+    if count <= value.scale
+      return sign + "0." + repeatText("0", value.scale - count) + digits
+    end
+    let split = count - value.scale
+    return sign + stringSlice(digits, 0, split) + "." + stringSlice(digits, split, count)
+  end
+
+  private function compareWideUnsigned(left: UInt128, right: UInt128) returns Int
+  do
+    if left < right
+      return -1
+    end
+    if left > right
+      return 1
+    end
+    return 0
+  end
+
+  private function decimalOrder(left: ParsedDecimal, right: ParsedDecimal) returns Int
+  do
+    if left.negative != right.negative
+      if left.negative
+        return -1
+      end
+      return 1
+    end
+    var raw = 0
+    if left.scale == right.scale
+      raw = compareWideUnsigned(left.magnitude, right.magnitude)
+    else if left.scale < right.scale
+      raw = match scaleUpDecimal(left.magnitude, right.scale - left.scale)
+        case Some(scaled)
+          compareWideUnsigned(scaled, right.magnitude)
+        case None
+          1
+      end
+    else
+      raw = match scaleUpDecimal(right.magnitude, left.scale - right.scale)
+        case Some(scaled)
+          compareWideUnsigned(left.magnitude, scaled)
+        case None
+          -1
+      end
+    end
+    if left.negative
+      return -raw
+    end
+    return raw
+  end
+
+  private function addParsedDecimals(left: ParsedDecimal, right: ParsedDecimal, subtract: Bool) returns ParsedDecimal
+  do
+    let rightNegative = right.negative != subtract
+    if left.magnitude == 0 as UInt128
+      return normalizeDecimal(right.magnitude, right.scale, rightNegative)
+    end
+    if right.magnitude == 0 as UInt128
+      return left
+    end
+    let scale = maximumScale(left.scale, right.scale)
+    let leftScaled = scaleUpDecimal(left.magnitude, scale - left.scale)
+    let rightScaled = scaleUpDecimal(right.magnitude, scale - right.scale)
+    if isNone(leftScaled) or isNone(rightScaled)
+      return invalidDecimal()
+    end
+    let first = unwrapOr(leftScaled, 0 as UInt128)
+    let second = unwrapOr(rightScaled, 0 as UInt128)
+    if left.negative == rightNegative
+      return normalizeDecimal(first + second, scale, left.negative)
+    end
+    if first >= second
+      return normalizeDecimal(first - second, scale, left.negative)
+    end
+    return normalizeDecimal(second - first, scale, rightNegative)
+  end
+
+  private function multiplyParsedDecimals(left: ParsedDecimal, right: ParsedDecimal) returns ParsedDecimal
+  do
+    if left.magnitude == 0 as UInt128 or right.magnitude == 0 as UInt128
+      return ParsedDecimal(0 as UInt128, 0, false, true)
+    end
+    let base = 100000000000000000 as UInt128
+    let leftHigh = left.magnitude / base
+    let leftLow = left.magnitude % base
+    let rightHigh = right.magnitude / base
+    let rightLow = right.magnitude % base
+    let lowProduct = leftLow * rightLow
+    let midProduct = leftLow * rightHigh + leftHigh * rightLow + lowProduct / base
+    var limb2 = leftHigh * rightHigh + midProduct / base
+    var limb1 = midProduct % base
+    var limb0 = lowProduct % base
+    var scale = left.scale + right.scale
+    while scale > 0 and limb0 % 10 as UInt128 == 0 as UInt128
+      let carry2 = limb2 % 10 as UInt128
+      limb2 = limb2 / 10 as UInt128
+      let next1 = carry2 * base + limb1
+      let carry1 = next1 % 10 as UInt128
+      limb1 = next1 / 10 as UInt128
+      limb0 = (carry1 * base + limb0) / 10 as UInt128
+      scale = scale - 1
+    end
+    if limb2 != 0 as UInt128
+      return invalidDecimal()
+    end
+    return normalizeDecimal(limb1 * base + limb0, scale, left.negative != right.negative)
+  end
+
+  function decimalFromWide(magnitude: UInt128, isNegative: Bool, scale: Int) returns ConstantValue effects [alloc]
+  do
+    if not scaleValid(scale)
+      return failedConstant(3001, "constant `Decimal` scale must be in 0..=28")
+    end
+    let parsed = normalizeDecimal(magnitude, scale, isNegative)
+    if not parsed.valid
+      return failedConstant(3001, "constant `Decimal` overflows 34-digit precision")
+    end
+    return decimalConstant(formatDecimalText(parsed), 0)
+  end
+
+  function signedToDecimal(number: Int, scale: Int) returns ConstantValue effects [alloc]
+  do
+    let isNegative = number < 0
+    let magnitude = if isNegative
+      (-(number + 1)) as UInt128 + 1 as UInt128
+    else
+      number as UInt128
+    end
+    return decimalFromWide(magnitude, isNegative, scale)
+  end
+
+  function foldDecimalIntegerLiteral(literal: WideLiteral, node: Int) returns ConstantValue effects [alloc]
+  do
+    return constantAt(decimalFromWide(literal.magnitude, literal.isNegative, 0), node)
+  end
+
+  function foldDecimalBinary(operator: Int, operands: ConstantPair, node: Int) returns ConstantValue effects [alloc]
+  do
+    let left = parseDecimalText(operands.left.text)
+    let right = parseDecimalText(operands.right.text)
+    if not left.valid or not right.valid
+      return unknownConstant()
+    end
+    if operatorLevel(operator) == 3
+      return booleanConstant(orderSatisfies(operator, decimalOrder(left, right)))
+    end
+    if operator == kindSlash() or operator == kindPercent()
+      return ConstantValue(constantFailure(), 3001, "operator `" + operatorSymbol(operator) + "` is not supported on exact `Decimal` without explicit rounding", node, 0)
+    end
+    if operator != kindPlus() and operator != kindMinus() and operator != kindStar()
+      return unknownConstant()
+    end
+    let combined = if operator == kindPlus()
+      addParsedDecimals(left, right, false)
+    else if operator == kindMinus()
+      addParsedDecimals(left, right, true)
+    else
+      multiplyParsedDecimals(left, right)
+    end
+    if not combined.valid
+      return ConstantValue(constantFailure(), 3001, "constant `Decimal` expression overflows 34-digit precision or 28-digit scale", node, 0)
+    end
+    return ConstantValue(constantDecimal(), 0, formatDecimalText(combined), node, 0)
+  end
+
+  function castDecimalToInteger(text: String, scalar: Int, node: Int) returns ConstantValue effects [alloc]
+  do
+    let parsed = parseDecimalText(text)
+    if not parsed.valid
+      return unknownConstant()
+    end
+    var whole = parsed.magnitude
+    var scale = parsed.scale
+    while scale > 0
+      whole = whole / 10 as UInt128
+      scale = scale - 1
+    end
+    match signedLiteral(whole, parsed.negative)
+      case Some(wide)
+        if fitsInteger(scalar, wide)
+          if scalar == typeUInt64()
+            return ConstantValue(constantUnsigned(), wrapBits(wide as UInt64), "", node, 0)
+          end
+          let kind = if isUnsignedScalar(scalar)
+            constantUnsigned()
+          else
+            constantInteger()
+          end
+          return ConstantValue(kind, wide as Int, "", node, 0)
+        end
+      case None
+    end
+    return ConstantValue(constantFailure(), 3004, "constant `Decimal` cast is out of range for `" + scalarName(scalar) + "`", node, 0)
+  end
+
+  function evaluateDecimalCall(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let callee = nodeAt(index.tree, leftOf(node))
+    let list = rightOf(node)
+    let first = nodeExtra(node)
+    let count = childListLength(index.tree, list) - first
+    if nodeTag(callee) != tagName() or hasFlag(callee, flagQualified())
+      return unknownConstant()
+    end
+    let name = symbolName(index, rightOf(callee))
+    let nextContext = EvalContext(0, context.file, context.namespacePath, context.depth + 1)
+    if name == "decimalFromInt" and count == 1
+      let argumentNode = readArgument(index, childAt(index.tree, list, first))
+      if argumentNode != 0
+        let argument = evaluateInContext(index, argumentNode, nextContext)
+        if not isConstant(argument)
+          return argument
+        end
+        if argument.kind == constantInteger() and argument.unitDeclaration == 0
+          return constantAt(signedToDecimal(argument.number, 0), id)
+        end
+      end
+    else if name == "decimalFromScaled" and count == 2
+      let firstNode = readArgument(index, childAt(index.tree, list, first))
+      let secondNode = readArgument(index, childAt(index.tree, list, first + 1))
+      if firstNode != 0 and secondNode != 0
+        let mantissa = evaluateInContext(index, firstNode, nextContext)
+        if not isConstant(mantissa)
+          return mantissa
+        end
+        let scale = evaluateInContext(index, secondNode, nextContext)
+        if not isConstant(scale)
+          return scale
+        end
+        if mantissa.kind == constantInteger() and scale.kind == constantInteger() and mantissa.unitDeclaration == 0 and scale.unitDeclaration == 0
+          return constantAt(signedToDecimal(mantissa.number, scale.number), id)
+        end
+      end
+    end
+    return unknownConstant()
+  end
+end

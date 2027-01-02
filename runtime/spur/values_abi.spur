@@ -13,16 +13,16 @@ namespace runtime::spur::values_abi
 
   private function boolToWord(condition: Bool) returns UInt64
   do
-    if condition
-      return 1 as UInt64
+    return if condition
+      1 as UInt64
+    else
+      0 as UInt64
     end
-    return 0 as UInt64
   end
 
   private function loadByte(address: UInt64) returns UInt8 effects [hw]
   do
     return unsafe do
-      -- Safety: Caller guarantees `address` is readable.
       atomicLoad<UInt8>(address, Relaxed)
     end
   end
@@ -30,7 +30,6 @@ namespace runtime::spur::values_abi
   private function storeByte(address: UInt64, byteValue: UInt8) effects [hw]
   do
     unsafe do
-      -- Safety: Caller guarantees `address` is writable.
       atomicStore<UInt8>(address, byteValue, Relaxed)
     end
   end
@@ -38,7 +37,6 @@ namespace runtime::spur::values_abi
   private function loadWord(address: UInt64) returns UInt64 effects [hw]
   do
     return unsafe do
-      -- Safety: Caller guarantees `address` is 8-byte aligned and readable.
       atomicLoad<UInt64>(address, Relaxed)
     end
   end
@@ -46,7 +44,6 @@ namespace runtime::spur::values_abi
   private function storeWord(address: UInt64, wordValue: UInt64) effects [hw]
   do
     unsafe do
-      -- Safety: Caller guarantees `address` is 8-byte aligned and writable.
       atomicStore<UInt64>(address, wordValue, Relaxed)
     end
   end
@@ -108,16 +105,9 @@ namespace runtime::spur::values_abi
     return Wide256(partA: quotZero, partB: quotOne, partC: quotTwo, partD: quotThree)
   end
 
-  private function loadDecimalMagnitude(address: UInt64) returns Wide256 effects [hw]
-  do
-    var lowWord = loadWord(address)
-    var highWord = loadWord(wrappingAdd(address, 8 as UInt64))
-    if highWord >= 9223372036854775808 as UInt64
-      let originalLow = lowWord
-      lowWord = wrappingSub(0 as UInt64, originalLow)
-      highWord = wrappingSub(wrappingSub(0 as UInt64, highWord), boolToWord(originalLow != 0 as UInt64))
-    end
-    return Wide256(partA: lowWord, partB: highWord, partC: 0 as UInt64, partD: 0 as UInt64)
+  private record PackedPair
+    lowWord: UInt64
+    highWord: UInt64
   end
 
   private function wideFinishDecimal(magnitude: Wide256, scaleAndSign: UInt64, output: UInt64) returns UInt64 effects [hw]
@@ -127,45 +117,39 @@ namespace runtime::spur::values_abi
     end
     var current = magnitude
     var scaleValue = scaleAndSign & 255 as UInt64
-    var negFlag = scaleAndSign >= 256 as UInt64
+    let negFlag = scaleAndSign >= 256 as UInt64
     if current.partA | current.partB | current.partC | current.partD == 0 as UInt64
-      scaleValue = 0 as UInt64
-      negFlag = false
-    else
-      while scaleValue > 0 as UInt64
-        let next = wideDivideTen(current)
-        if wrappingSub(current.partA, wrappingMul(next.partA, 10 as UInt64)) != 0 as UInt64
-          break
-        end
-        current = next
-        scaleValue = wrappingSub(scaleValue, 1 as UInt64)
-      end
-      if scaleValue > 28 as UInt64 or current.partD | current.partC != 0 as UInt64 or current.partB > 542101086242752 as UInt64 or current.partB == 542101086242752 as UInt64 and current.partA >= 4003012203950112768 as UInt64
-        return 0 as UInt64
-      end
+      storeWord(output, 0 as UInt64)
+      storeWord(wrappingAdd(output, 8 as UInt64), 0 as UInt64)
+      return 1 as UInt64
     end
-    var lowWord = current.partA
-    var highWord = current.partB
-    if negFlag
-      let originalLow = lowWord
-      lowWord = wrappingSub(0 as UInt64, originalLow)
-      highWord = wrappingSub(wrappingSub(0 as UInt64, highWord), boolToWord(originalLow != 0 as UInt64))
+    while scaleValue > 0 as UInt64
+      let next = wideDivideTen(current)
+      if wrappingSub(current.partA, wrappingMul(next.partA, 10 as UInt64)) != 0 as UInt64
+        break
+      end
+      current = next
+      scaleValue = wrappingSub(scaleValue, 1 as UInt64)
     end
-    storeWord(output, lowWord)
-    storeWord(wrappingAdd(output, 8 as UInt64), highWord)
-    storeByte(wrappingAdd(output, 16 as UInt64), toByte(scaleValue))
+    if scaleValue > 28 as UInt64 or current.partD | current.partC != 0 as UInt64 or current.partB > 542101086242752 as UInt64 or current.partB == 542101086242752 as UInt64 and current.partA >= 4003012203950112768 as UInt64
+      return 0 as UInt64
+    end
+    var packedHigh = current.partB | wrappingMul(scaleValue, 72057594037927936 as UInt64) | wrappingMul(boolToWord(negFlag), 9223372036854775808 as UInt64)
+    storeWord(output, current.partA)
+    storeWord(wrappingAdd(output, 8 as UInt64), packedHigh)
     return 1 as UInt64
   end
 
-  export "spur_values_dec_combine" function valuesDecimalCombine(left: UInt64, right: UInt64, minus: UInt64, output: UInt64) returns UInt64 effects [hw]
+  private function combinePackedDecimals(left: PackedPair, right: PackedPair, minusAndOut: PackedPair) returns UInt64 effects [hw]
   do
-    if left == 0 as UInt64 or right == 0 as UInt64
-      return 0 as UInt64
-    end
-    var leftScale = byteToWord(loadByte(wrappingAdd(left, 16 as UInt64)))
-    var rightScale = byteToWord(loadByte(wrappingAdd(right, 16 as UInt64)))
-    var leftMag = loadDecimalMagnitude(left)
-    var rightMag = loadDecimalMagnitude(right)
+    let minus = minusAndOut.lowWord
+    let output = minusAndOut.highWord
+    let leftMagHigh = left.highWord & 562949953421311 as UInt64
+    let rightMagHigh = right.highWord & 562949953421311 as UInt64
+    var leftScale = multiplyHigh64(left.highWord, 256 as UInt64) & 127 as UInt64
+    var rightScale = multiplyHigh64(right.highWord, 256 as UInt64) & 127 as UInt64
+    var leftMag = Wide256(partA: left.lowWord, partB: leftMagHigh, partC: 0 as UInt64, partD: 0 as UInt64)
+    var rightMag = Wide256(partA: right.lowWord, partB: rightMagHigh, partC: 0 as UInt64, partD: 0 as UInt64)
     while leftScale < rightScale
       leftMag = wideMultiplyTenAdd(leftMag, 0 as UInt64)
       leftScale = wrappingAdd(leftScale, 1 as UInt64)
@@ -174,8 +158,8 @@ namespace runtime::spur::values_abi
       rightMag = wideMultiplyTenAdd(rightMag, 0 as UInt64)
       rightScale = wrappingAdd(rightScale, 1 as UInt64)
     end
-    let leftNeg = loadWord(wrappingAdd(left, 8 as UInt64)) >= 9223372036854775808 as UInt64
-    let rightNeg = loadWord(wrappingAdd(right, 8 as UInt64)) >= 9223372036854775808 as UInt64 != (minus != 0 as UInt64)
+    let leftNeg = left.highWord >= 9223372036854775808 as UInt64 and left.lowWord | leftMagHigh != 0 as UInt64
+    let rightNeg = (right.highWord >= 9223372036854775808 as UInt64 and right.lowWord | rightMagHigh != 0 as UInt64) != (minus != 0 as UInt64)
     if leftNeg == rightNeg
       let sumZero = wrappingAdd(leftMag.partA, rightMag.partA)
       let firstOne = wrappingAdd(leftMag.partB, rightMag.partB)
@@ -183,8 +167,7 @@ namespace runtime::spur::values_abi
       let firstTwo = wrappingAdd(leftMag.partC, rightMag.partC)
       let sumTwo = wrappingAdd(firstTwo, boolToWord(firstOne < leftMag.partB or sumOne < firstOne))
       let sumThree = wrappingAdd(wrappingAdd(leftMag.partD, rightMag.partD), boolToWord(firstTwo < leftMag.partC or sumTwo < firstTwo))
-      let combined = Wide256(partA: sumZero, partB: sumOne, partC: sumTwo, partD: sumThree)
-      return wideFinishDecimal(combined, leftScale | wrappingMul(boolToWord(leftNeg), 256 as UInt64), output)
+      return wideFinishDecimal(Wide256(partA: sumZero, partB: sumOne, partC: sumTwo, partD: sumThree), leftScale | wrappingMul(boolToWord(leftNeg), 256 as UInt64), output)
     end
     var big = leftMag
     var small = rightMag
@@ -201,8 +184,59 @@ namespace runtime::spur::values_abi
     let firstTwo = wrappingSub(big.partC, small.partC)
     let diffTwo = wrappingSub(firstTwo, borrowOne)
     let diffThree = wrappingSub(wrappingSub(big.partD, small.partD), boolToWord(big.partC < small.partC or firstTwo < borrowOne))
-    let reduced = Wide256(partA: diffZero, partB: diffOne, partC: diffTwo, partD: diffThree)
-    return wideFinishDecimal(reduced, leftScale | wrappingMul(boolToWord(resultNeg), 256 as UInt64), output)
+    return wideFinishDecimal(Wide256(partA: diffZero, partB: diffOne, partC: diffTwo, partD: diffThree), leftScale | wrappingMul(boolToWord(resultNeg), 256 as UInt64), output)
+  end
+
+  export "spur_values_dec_combine_packed" function valuesDecimalCombinePacked(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    minus: UInt64,
+    output: UInt64
+  ) returns UInt64
+    effects [hw]
+  do
+    return combinePackedDecimals(PackedPair(leftLow, leftHigh), PackedPair(rightLow, rightHigh), PackedPair(minus, output))
+  end
+
+  export "spur_values_dec_combine" function valuesDecimalCombine(left: UInt64, right: UInt64, minus: UInt64, output: UInt64) returns UInt64 effects [hw]
+  do
+    if left == 0 as UInt64 or right == 0 as UInt64
+      return 0 as UInt64
+    end
+    return combinePackedDecimals(PackedPair(loadWord(left), loadWord(wrappingAdd(left, 8 as UInt64))), PackedPair(loadWord(right), loadWord(wrappingAdd(right, 8 as UInt64))), PackedPair(minus, output))
+  end
+
+  private function multiplyPackedDecimals(left: PackedPair, right: PackedPair, output: UInt64) returns UInt64 effects [hw]
+  do
+    let leftMagHigh = left.highWord & 562949953421311 as UInt64
+    let rightMagHigh = right.highWord & 562949953421311 as UInt64
+    let wordZero = wrappingMul(left.lowWord, right.lowWord)
+    let highZero = multiplyHigh64(left.lowWord, right.lowWord)
+    let crossA = wrappingMul(left.lowWord, rightMagHigh)
+    let crossB = wrappingMul(leftMagHigh, right.lowWord)
+    let wordOne = wrappingAdd(wrappingAdd(highZero, crossA), crossB)
+    let highCross = wrappingAdd(multiplyHigh64(left.lowWord, rightMagHigh), multiplyHigh64(leftMagHigh, right.lowWord))
+    let midTwo = wrappingAdd(highCross, wrappingMul(leftMagHigh, rightMagHigh))
+    let wordTwo = wrappingAdd(midTwo, wrappingAdd(boolToWord(wrappingAdd(highZero, crossA) < highZero), boolToWord(wordOne < crossB)))
+    let wordThree = wrappingAdd(multiplyHigh64(leftMagHigh, rightMagHigh), wrappingAdd(boolToWord(highCross < multiplyHigh64(left.lowWord, rightMagHigh)), wrappingAdd(boolToWord(midTwo < highCross), boolToWord(wordTwo < midTwo))))
+    let leftNeg = left.highWord >= 9223372036854775808 as UInt64 and left.lowWord | leftMagHigh != 0 as UInt64
+    let rightNeg = right.highWord >= 9223372036854775808 as UInt64 and right.lowWord | rightMagHigh != 0 as UInt64
+    let scaleAndSign = wrappingAdd(multiplyHigh64(left.highWord, 256 as UInt64) & 127 as UInt64, multiplyHigh64(right.highWord, 256 as UInt64) & 127 as UInt64) | wrappingMul(boolToWord(leftNeg != rightNeg), 256 as UInt64)
+    return wideFinishDecimal(Wide256(partA: wordZero, partB: wordOne, partC: wordTwo, partD: wordThree), scaleAndSign, output)
+  end
+
+  export "spur_values_dec_mul_packed" function valuesDecimalMultiplyPacked(
+    leftLow: UInt64,
+    leftHigh: UInt64,
+    rightLow: UInt64,
+    rightHigh: UInt64,
+    output: UInt64
+  ) returns UInt64
+    effects [hw]
+  do
+    return multiplyPackedDecimals(PackedPair(leftLow, leftHigh), PackedPair(rightLow, rightHigh), output)
   end
 
   export "spur_values_dec_mul" function valuesDecimalMultiply(left: UInt64, right: UInt64, output: UInt64) returns UInt64 effects [hw]
@@ -210,20 +244,7 @@ namespace runtime::spur::values_abi
     if left == 0 as UInt64 or right == 0 as UInt64
       return 0 as UInt64
     end
-    let leftMag = loadDecimalMagnitude(left)
-    let rightMag = loadDecimalMagnitude(right)
-    let wordZero = wrappingMul(leftMag.partA, rightMag.partA)
-    let highZero = multiplyHigh64(leftMag.partA, rightMag.partA)
-    let crossA = wrappingMul(leftMag.partA, rightMag.partB)
-    let crossB = wrappingMul(leftMag.partB, rightMag.partA)
-    let wordOne = wrappingAdd(wrappingAdd(highZero, crossA), crossB)
-    let highCross = wrappingAdd(multiplyHigh64(leftMag.partA, rightMag.partB), multiplyHigh64(leftMag.partB, rightMag.partA))
-    let midTwo = wrappingAdd(highCross, wrappingMul(leftMag.partB, rightMag.partB))
-    let wordTwo = wrappingAdd(midTwo, wrappingAdd(boolToWord(wrappingAdd(highZero, crossA) < highZero), boolToWord(wordOne < crossB)))
-    let wordThree = wrappingAdd(multiplyHigh64(leftMag.partB, rightMag.partB), wrappingAdd(boolToWord(highCross < multiplyHigh64(leftMag.partA, rightMag.partB)), wrappingAdd(boolToWord(midTwo < highCross), boolToWord(wordTwo < midTwo))))
-    let scaleAndSign = wrappingAdd(byteToWord(loadByte(wrappingAdd(left, 16 as UInt64))), byteToWord(loadByte(wrappingAdd(right, 16 as UInt64)))) | wrappingMul(boolToWord(loadWord(wrappingAdd(left, 8 as UInt64)) >= 9223372036854775808 as UInt64 != (loadWord(wrappingAdd(right, 8 as UInt64)) >= 9223372036854775808 as UInt64)), 256 as UInt64)
-    let product = Wide256(partA: wordZero, partB: wordOne, partC: wordTwo, partD: wordThree)
-    return wideFinishDecimal(product, scaleAndSign, output)
+    return multiplyPackedDecimals(PackedPair(loadWord(left), loadWord(wrappingAdd(left, 8 as UInt64))), PackedPair(loadWord(right), loadWord(wrappingAdd(right, 8 as UInt64))), output)
   end
 
   export "spur_values_dec_parse_str" function valuesDecimalParseString(text: UInt64, textLength: UInt64, output: UInt64) returns UInt64 effects [hw]
@@ -314,7 +335,10 @@ namespace runtime::spur::values_abi
 
   export "spur_values_dec_format_sci" function valuesDecimalFormatScientific(source: UInt64, buffer: UInt64) returns UInt64 effects [hw]
   do
-    let scaleValue = byteToWord(loadByte(wrappingAdd(source, 16 as UInt64)))
+    let lowWord = loadWord(source)
+    let highWord = loadWord(wrappingAdd(source, 8 as UInt64))
+    let magHigh = highWord & 562949953421311 as UInt64
+    let scaleValue = multiplyHigh64(highWord, 256 as UInt64) & 127 as UInt64
     let tens = quotientWordTen(0 as UInt64, scaleValue)
     storeByte(wrappingAdd(buffer, 38 as UInt64), 101 as UInt8)
     storeByte(wrappingAdd(buffer, 39 as UInt64), 45 as UInt8)
@@ -325,7 +349,7 @@ namespace runtime::spur::values_abi
     end
     storeByte(wrappingAdd(buffer, exponentIndex), wrappingAdd(48 as UInt8, toByte(wrappingSub(scaleValue, wrappingMul(tens, 10 as UInt64)))))
     storeByte(wrappingAdd(buffer, wrappingAdd(exponentIndex, 1 as UInt64)), 0 as UInt8)
-    var magnitude = loadDecimalMagnitude(source)
+    var magnitude = Wide256(partA: lowWord, partB: magHigh, partC: 0 as UInt64, partD: 0 as UInt64)
     var cursor: UInt64 = 38 as UInt64
     while cursor == 38 as UInt64 or magnitude.partA | magnitude.partB != 0 as UInt64
       let next = wideDivideTen(magnitude)
@@ -333,7 +357,7 @@ namespace runtime::spur::values_abi
       storeByte(wrappingAdd(buffer, cursor), wrappingAdd(48 as UInt8, toByte(wrappingSub(magnitude.partA, wrappingMul(next.partA, 10 as UInt64)))))
       magnitude = next
     end
-    if loadWord(wrappingAdd(source, 8 as UInt64)) >= 9223372036854775808 as UInt64
+    if highWord >= 9223372036854775808 as UInt64 and lowWord | magHigh != 0 as UInt64
       cursor = wrappingSub(cursor, 1 as UInt64)
       storeByte(wrappingAdd(buffer, cursor), 45 as UInt8)
     end

@@ -1,0 +1,334 @@
+namespace prove::quantifiers_lowering_tests
+  use diag::render
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::check_lower
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use ir::verify
+
+  use ir::verify_state
+
+  use kernels::effect
+
+  use prove::driver
+
+  use prove::release_elision
+
+  use prove::report
+
+  use prove::source
+
+  use prove::stages
+
+  private function singleSourceFiles(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("quantifiers_lowering.spur", source))
+    return files
+  end
+
+  private function expressionHasQuantifier(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionQuantifier(_, _, _, _, _, _, _)
+        true
+      case MirExpressionBinary(_, left, right)
+        expressionHasQuantifier(unbox(left)) or expressionHasQuantifier(unbox(right))
+      case MirExpressionUnary(_, operand)
+        expressionHasQuantifier(unbox(operand))
+      case MirExpressionCast(operand)
+        expressionHasQuantifier(unbox(operand))
+      case MirExpressionField(base, _)
+        expressionHasQuantifier(unbox(base))
+      case MirExpressionArrayGet(array, index)
+        expressionHasQuantifier(unbox(array)) or expressionHasQuantifier(unbox(index))
+      case MirExpressionOwnNew(operand)
+        expressionHasQuantifier(unbox(operand))
+      case MirExpressionUnbox(operand, _)
+        expressionHasQuantifier(unbox(operand))
+      case MirExpressionDeepClone(operand)
+        expressionHasQuantifier(unbox(operand))
+      else
+        false
+    end
+  end
+
+  private function statementsHaveQuantifier(statements: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let found = match unbox(head)
+            case MirLet(_, _, value)
+              expressionHasQuantifier(value)
+            case MirAssign(_, value)
+              expressionHasQuantifier(value)
+            case MirTrapIf(condition, _, _)
+              expressionHasQuantifier(condition)
+            case MirIf(condition, thenBody, elseBody)
+              expressionHasQuantifier(condition) or statementsHaveQuantifier(thenBody) or statementsHaveQuantifier(elseBody)
+            case MirWhile(condition, body)
+              expressionHasQuantifier(condition) or statementsHaveQuantifier(body)
+            case MirForRange(_, _, start, finish, body)
+              expressionHasQuantifier(start) or expressionHasQuantifier(finish) or statementsHaveQuantifier(body)
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  expressionHasQuantifier(returned)
+                case None
+                  false
+              end
+            case MirExpressionStatement(expression)
+              expressionHasQuantifier(expression)
+            else
+              false
+          end
+          if found
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function moduleHasQuantifier(moduleValue: MirModule) returns Bool effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if statementsHaveQuantifier(unbox(head).body)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function countBlockTraps(body: MirSeq<MirStatement>, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, code, _)
+              if code == targetCode
+                total = total + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countBlockTraps(thenBody, targetCode) + countBlockTraps(elseBody, targetCode)
+            case MirWhile(_, inner)
+              total = total + countBlockTraps(inner, targetCode)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countBlockTraps(inner, targetCode)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countFunctionTraps(moduleValue: MirModule, functionName: String, targetCode: TrapCode) returns Int
+    effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == functionName
+            return countBlockTraps(routine.body, targetCode)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return 0
+  end
+
+  private function assertOverflowElision(source: String, targetName: String, expectElided: Bool) effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetWasm)
+    let entries = words(targetName)
+    let lowerRequest = LowerRequest(entries, target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let expanded = match lowerCheckedForElision(lowered.module, target)
+      case Ok(checked)
+        checked
+      case Err(_)
+        assert(false)
+        lowered.module
+    end
+    let beforeCount = countFunctionTraps(expanded, targetName, Overflow)
+    assert(beforeCount > 0)
+    match lowerFlatMirElided(edit program, entries, target)
+      case MirReady(elided)
+        let afterCount = countFunctionTraps(elided, targetName, Overflow)
+        if expectElided
+          assertEq(afterCount, 0)
+        else
+          assertEq(afterCount, beforeCount)
+        end
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+
+  private function assertTargetClean(files: List<SourceFile>, entry: String, targetId: TargetId) effects [alloc]
+  do
+    let request = PipelineRequest(words(entry), emitterCapabilitiesFor(targetId), noProvedFacts())
+    match compileFlatSources(files, true, take request)
+      case MirReady(moduleValue)
+        assert(not moduleHasQuantifier(moduleValue))
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+
+  test "C13: forall and exists prove true obligations and refute false obligations" effects [alloc]
+  do
+    let provedForall = "namespace demo\n  law allNonNegative()\n    ensures forall index in 0..4 => index >= 0\n  end\nend\n"
+    let loadedForall = loadProofModule(provedForall)
+    assertEq(joinText(loadedForall.errors, "; "), "")
+    assertEq(joinText(loadedForall.skipped, "; "), "")
+    let forallReport = proveLoaded(loadedForall, defaultProveOptions(""))
+    assert(isAccepted(forallReport))
+    assertEq(reportCounts(forallReport).tier0, 1)
+
+    let refutedForall = "namespace demo\n  law allSmall()\n    ensures forall index in 0..4 => index < 2\n  end\nend\n"
+    let loadedBadForall = loadProofModule(refutedForall)
+    assertEq(joinText(loadedBadForall.errors, "; "), "")
+    assertEq(joinText(loadedBadForall.skipped, "; "), "")
+    let badForallReport = proveLoaded(loadedBadForall, defaultProveOptions(""))
+    assert(not isAccepted(badForallReport))
+    assertEq(reportCounts(badForallReport).refuted, 1)
+
+    let provedExists = "namespace demo\n  law hasTwo()\n    ensures exists index in 0..4 => index == 2\n  end\nend\n"
+    let loadedExists = loadProofModule(provedExists)
+    assertEq(joinText(loadedExists.errors, "; "), "")
+    assertEq(joinText(loadedExists.skipped, "; "), "")
+    let existsReport = proveLoaded(loadedExists, defaultProveOptions(""))
+    assert(isAccepted(existsReport))
+    assertEq(reportCounts(existsReport).tier0, 1)
+
+    let refutedExists = "namespace demo\n  law hasNine()\n    ensures exists index in 0..4 => index == 9\n  end\nend\n"
+    let loadedBadExists = loadProofModule(refutedExists)
+    assertEq(joinText(loadedBadExists.errors, "; "), "")
+    assertEq(joinText(loadedBadExists.skipped, "; "), "")
+    let badExistsReport = proveLoaded(loadedBadExists, defaultProveOptions(""))
+    assert(not isAccepted(badExistsReport))
+    assertEq(reportCounts(badExistsReport).refuted, 1)
+
+    let emptyRanges = "namespace demo\n  law vacuousForall()\n    ensures forall index in 4..4 => index > 100\n  end\n  law emptyExists()\n    ensures not (exists index in 4..4 => index == 4)\n  end\nend\n"
+    let loadedEmpty = loadProofModule(emptyRanges)
+    assertEq(joinText(loadedEmpty.errors, "; "), "")
+    assertEq(joinText(loadedEmpty.skipped, "; "), "")
+    let emptyReport = proveLoaded(loadedEmpty, defaultProveOptions(""))
+    assert(isAccepted(emptyReport))
+    assertEq(reportCounts(emptyReport).tier0, 2)
+  end
+
+  test "C13: array indexing and logical connectives inside quantifiers lower cleanly in ProofMir and FIR" effects [alloc]
+  do
+    let source = "namespace demo\n  function readFirst(items: Array<Int, 4>) returns Int\n    requires forall index in 0..4 => items[index] > 0\n    requires forall index in 0..4 => index < 2 implies items[index] > 0\n    ensures forall index in 0..4 => index >= 0 and index < 4\n  do\n    return items[0]\n  end\nend\n"
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    assertEq(joinText(loaded.skipped, "; "), "")
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    assert(isAccepted(report))
+    assert(reportCounts(report).tier0 >= 1)
+  end
+
+  test "C13: MirExpressionQuantifier is rejected in ExecutableMir verification and accepted in ProofMir" effects [alloc]
+  do
+    let wordType = MirTypeInteger(MirInt64)
+    let zero = mirExpressionOf(MirExpressionInteger(0), wordType)
+    let four = mirExpressionOf(MirExpressionInteger(4), wordType)
+    let boundReference = mirExpressionOf(MirExpressionLocal("index$1"), wordType)
+    let bodyPredicate = mirExpressionOf(MirExpressionBinary(MirOperatorGreaterEqual, own(boundReference), own(zero)), MirTypeBool)
+    let quantifier = mirExpressionOf(MirExpressionQuantifier(true, "index$1", wordType, own(zero), own(four), MirNil, own(bodyPredicate)), MirTypeBool)
+    let routine = MirFunction(
+      name: "demo::check",
+      parameters: MirNil,
+      returnType: MirTypeBool,
+      effectMask: effectNone(),
+      body: MirCons(own(MirReturn(Some(quantifier))), own(MirNil)),
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    let target = capabilitiesFor(TargetLlvm)
+    let executableReport = verifyMirModule(moduleValue, StageLowered, target)
+    assert(listLength(executableReport.errors) > 0)
+    let proofReport = verifyProofMirModule(moduleValue, StageLowered, target)
+    assertEq(listLength(proofReport.errors), 0)
+  end
+
+  test "C13: requires with quantifier skips cleanly at runtime across targets and keeps live requires" effects [alloc]
+  do
+    let source = "function guardedFirst(items: Array<Int, 4>, bias: Int) returns Int\n  requires forall index in 0..4 => items[index] > 0\n  requires bias >= 0\ndo\n  return items[0] + bias\nend\nfunction runValid() returns Int\ndo\n  let data = [3, 4, 5, 6]\n  return guardedFirst(data, 7)\nend\nfunction runInvalid() returns Int\ndo\n  let data = [3, 4, 5, 6]\n  return guardedFirst(data, -1)\nend\n"
+    let files = singleSourceFiles(source)
+    assertTargetClean(files, "runValid", TargetLlvm)
+    assertTargetClean(files, "runValid", TargetWasm)
+    assertTargetClean(files, "runValid", TargetC11)
+    assertTargetClean(files, "runValid", TargetVm)
+    match runSourceOnVm(source, "runValid", listNew())
+      case RunSuccess(_)
+      else
+        assert(false)
+    end
+    match runSourceOnVm(source, "runInvalid", listNew())
+      case RunTrapped(trap)
+        assertEq(trapShortName(trap.code), "contract violated")
+      else
+        assert(false)
+    end
+  end
+
+  test "C13 soundness: skipped quantifier requires and ensures never elide live overflow traps in release" effects [alloc]
+  do
+    let quantifierRequires = "function bump(input: Int) returns Int\n  requires (forall index in 0..4 => index >= 0) and input < 10\ndo\n  return input + 1\nend\n"
+    assertOverflowElision(quantifierRequires, "bump", false)
+
+    let quantifierEnsures = "function lie(input: Int) returns Int\n  ensures (forall index in 0..4 => index >= 0) and input < 10\ndefault\n  return input\ntarget(wasm)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  let _ = lie(input)\n  return input + 1\nend\n"
+    assertOverflowElision(quantifierEnsures, "bump", false)
+
+    let liveRequires = "function bump(input: Int) returns Int\n  requires input >= 0 and input <= 10\ndo\n  return input + 1\nend\n"
+    assertOverflowElision(liveRequires, "bump", true)
+  end
+end

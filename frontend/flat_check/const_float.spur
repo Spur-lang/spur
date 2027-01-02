@@ -1,0 +1,341 @@
+namespace frontend::flat_check::const_float
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::literals
+
+  use frontend::flat::spans
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_checks
+
+  use frontend::flat_check::const_decimal
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::constant_arithmetic
+
+  use frontend::flat_check::expr_operators
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::wide_integers
+
+  -- Pure IEEE 754 binary64/binary32 parsing, finiteness checks, constant arithmetic,
+  -- and float/integer casts for compile-time constant folding (zero `ir/` dependencies).
+
+  private record ParsedFloatDigits
+    digits: List<Int>
+    power: Int
+  end
+
+  function isFloatConstant(value: ConstantValue) returns Bool
+  do
+    return value.kind == constantFloat() or value.kind == constantFloat32()
+  end
+
+  function floatConstantValue(value: ConstantValue) returns Float64
+  do
+    return float64FromBits(unsignedBits(value.number))
+  end
+
+  function floatConstant(kind: Int, number: Float64, unitDeclaration: Int) returns ConstantValue
+  do
+    return ConstantValue(kind, wrapBits(float64ToBits(number)), "", 0, unitDeclaration)
+  end
+
+  -- Whether an IEEE 754 binary64 value is finite (neither NaN nor +/-Inf).
+  function isFiniteFloat64(value: Float64) returns Bool
+  do
+    return float64ToBits(value) >> 52 as UInt32 & 2047 as UInt64 != 2047 as UInt64
+  end
+
+  -- Whether narrowing a Float64 to binary32 remains finite.
+  function isFiniteFloat32(value: Float64) returns Bool
+  do
+    return isFiniteFloat64(value) and float32ToBits(value as Float32) >> 23 as UInt32 & 255 as UInt32 != 255 as UInt32
+  end
+
+  private function parseFloatDigits(text: String) returns ParsedFloatDigits effects [alloc]
+  do
+    var digits: List<Int> = listNew()
+    var afterPoint = false
+    var scale = 0
+    var exponent = 0
+    var inExponent = false
+    var negativeExponent = false
+    for position in 0..stringLength(text)
+      let byte = byteAt(text, position)
+      if byte == 46
+        afterPoint = true
+      else if byte == 69 or byte == 101
+        inExponent = true
+      else if byte == 45 and inExponent
+        negativeExponent = true
+      else if byte >= 48 and byte <= 57
+        let digit = byte - 48
+        if inExponent
+          if exponent < stringLength(text) + 400
+            exponent = exponent * 10 + digit
+          end
+        else
+          if digit != 0 or listLength(digits) > 0
+            listPush(edit digits, digit)
+          end
+          if afterPoint
+            scale = scale + 1
+          end
+        end
+      end
+    end
+    if negativeExponent
+      exponent = -exponent
+    end
+    return ParsedFloatDigits(digits, exponent - scale)
+  end
+
+  private function floatWholePart(limbs: List<Int>) returns Int
+  do
+    for position in 0..33
+      if listGet(limbs, position) != 0
+        return 9007199254740992
+      end
+    end
+    return listGet(limbs, 33) * 1000000000 + listGet(limbs, 34)
+  end
+
+  private function roundDecimalToBinary64(input: ParsedFloatDigits) returns Float64 effects [alloc]
+  do
+    var sticky = false
+    var limbs: List<Int> = listNew()
+    let start = 315 - listLength(input.digits) - input.power
+    for limbIndex in 0..155
+      var limb = 0
+      for place in 0..9
+        let digitIndex = limbIndex * 9 + place - start
+        limb = limb * 10
+        if digitIndex >= 0 and digitIndex < listLength(input.digits)
+          limb = limb + listGet(input.digits, digitIndex)
+        end
+      end
+      listPush(edit limbs, limb)
+    end
+    for cursor in 1395 - start..listLength(input.digits)
+      if listGet(input.digits, cursor) != 0
+        sticky = true
+        break
+      end
+    end
+    var power = 0
+    while floatWholePart(limbs) >= 9007199254740992
+      var carry = 0
+      for position in 0..155
+        let value = carry * 1000000000 + listGet(limbs, position)
+        listSet(edit limbs, position, value / 2)
+        carry = value % 2
+      end
+      sticky = sticky or carry != 0
+      power = power + 1
+    end
+    while floatWholePart(limbs) < 4503599627370496 and power > -1074
+      var carry = 0
+      var position = 155
+      while position > 33
+        position = position - 1
+        let value = listGet(limbs, position) * 2 + carry
+        listSet(edit limbs, position, value % 1000000000)
+        carry = value / 1000000000
+      end
+      power = power - 1
+    end
+    for position in 36..155
+      sticky = sticky or listGet(limbs, position) != 0
+    end
+    var significand = floatWholePart(limbs)
+    let fraction = listGet(limbs, 35)
+    if fraction > 500000000 or fraction == 500000000 and (sticky or significand % 2 != 0)
+      significand = significand + 1
+    end
+    var result = significand as Float64
+    while power < 0
+      result = result / 2.0
+      power = power + 1
+    end
+    while power > 0
+      result = result * 2.0
+      power = power - 1
+    end
+    return result
+  end
+
+  -- Exact nearest IEEE 754 binary64 for a decimal string (optional leading `-`).
+  function nearestFloat64(text: String) returns Float64 effects [alloc]
+  do
+    let negative = stringLength(text) > 0 and byteAt(text, 0) == 45
+    let unsignedTextValue = if negative
+      stringSlice(text, 1, stringLength(text))
+    else
+      text
+    end
+    let input = parseFloatDigits(unsignedTextValue)
+    let count = listLength(input.digits)
+    if count == 0 or count + input.power < -323
+      if negative
+        return -0.0
+      end
+      return 0.0
+    end
+    var value = 0.0
+    if count <= 16 and input.power >= -22 and input.power <= 22
+      var magnitude = 0
+      for position in 0..count
+        magnitude = magnitude * 10 + listGet(input.digits, position)
+      end
+      if magnitude <= 9007199254740992
+        var factor = 1.0
+        var power = input.power
+        while power != 0
+          factor = factor * 10.0
+          if power < 0
+            power = power + 1
+          else
+            power = power - 1
+          end
+        end
+        if input.power < 0
+          value = magnitude as Float64 / factor
+        else
+          value = magnitude as Float64 * factor
+        end
+      else
+        value = roundDecimalToBinary64(input)
+      end
+    else
+      value = roundDecimalToBinary64(input)
+    end
+    if negative
+      return -value
+    end
+    return value
+  end
+
+  function evaluateFloatLiteral(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let source = listGet(index.sources, context.file)
+    let start = nodeOffset(node)
+    let digits = numberText(source, ByteRange(start, tokenEndAt(source, start)))
+    let base = refinedBase(index, context.expectedType)
+    if base == typeDecimal()
+      let parsed = parseDecimalText(digits)
+      if not parsed.valid
+        return ConstantValue(constantFailure(), 3001, "invalid `Decimal` constant `" + digits + "`", id, 0)
+      end
+      return ConstantValue(constantDecimal(), 0, formatDecimalText(parsed), id, 0)
+    end
+    let value = nearestFloat64(digits)
+    if base == typeFloat32()
+      if overflowsFloat32(digits) or not isFiniteFloat32(value)
+        return ConstantValue(constantFailure(), 3001, "constant float literal `" + digits + "` overflows `Float32`", id, 0)
+      end
+      return constantAt(floatConstant(constantFloat32(), value as Float32 as Float64, 0), id)
+    end
+    if overflowsFloat64(digits) or not isFiniteFloat64(value)
+      return ConstantValue(constantFailure(), 3001, "constant float literal `" + digits + "` overflows finite `Float` range", id, 0)
+    end
+    return constantAt(floatConstant(constantFloat(), value, 0), id)
+  end
+
+  function foldFloatBinary(operator: Int, operands: ConstantPair, node: Int) returns ConstantValue
+  do
+    let leftValue = floatConstantValue(operands.left)
+    let rightValue = floatConstantValue(operands.right)
+    if operatorLevel(operator) == 3
+      let order = if leftValue < rightValue
+        -1
+      else if leftValue == rightValue
+        0
+      else
+        1
+      end
+      return booleanConstant(orderSatisfies(operator, order))
+    end
+    if operator == kindPercent()
+      return ConstantValue(constantFailure(), 3001, "operator `%` is not supported on floating-point constants", node, 0)
+    end
+    if operator == kindSlash() and rightValue == 0.0
+      return ConstantValue(constantFailure(), 3002, "constant floating-point division by zero", node, 0)
+    end
+    if operator < kindPlus() or operator > kindSlash()
+      return unknownConstant()
+    end
+    let raw = if operator == kindPlus()
+      leftValue + rightValue
+    else if operator == kindMinus()
+      leftValue - rightValue
+    else if operator == kindStar()
+      leftValue * rightValue
+    else
+      leftValue / rightValue
+    end
+    if operands.left.kind == constantFloat32()
+      if not isFiniteFloat32(raw)
+        return ConstantValue(constantFailure(), 3001, "constant `Float32` expression produces non-finite result", node, 0)
+      end
+      return constantAt(floatConstant(constantFloat32(), raw as Float32 as Float64, 0), node)
+    end
+    if not isFiniteFloat64(raw)
+      return ConstantValue(constantFailure(), 3001, "constant floating-point expression produces non-finite result", node, 0)
+    end
+    return constantAt(floatConstant(constantFloat(), raw, 0), node)
+  end
+
+  function castFloatToInteger(value: Float64, scalar: Int, node: Int) returns ConstantValue effects [alloc]
+  do
+    let truncated = f64Trunc(value)
+    if scalar == typeUInt64()
+      if truncated >= 0.0 and truncated < 18446744073709551616.0
+        return ConstantValue(constantUnsigned(), wrapBits(truncated as UInt64), "", node, 0)
+      end
+      return ConstantValue(constantFailure(), 3004, "constant float cast is out of range for `UInt64`", node, 0)
+    end
+    if truncated >= -9223372036854775808.0 and truncated < 9223372036854775808.0 and fitsInteger(scalar, truncated as Int as Int128)
+      let kind = if isUnsignedScalar(scalar)
+        constantUnsigned()
+      else
+        constantInteger()
+      end
+      return ConstantValue(kind, truncated as Int, "", node, 0)
+    end
+    return ConstantValue(constantFailure(), 3004, "constant float cast is out of range for `" + scalarName(scalar) + "`", node, 0)
+  end
+
+  function castToFloatTarget(operand: ConstantValue, targetScalar: Int, node: Int) returns ConstantValue effects [alloc]
+  do
+    let raw = if operand.kind == constantInteger()
+      operand.number as Float64
+    else if operand.kind == constantUnsigned()
+      unsignedBits(operand.number) as Float64
+    else if isFloatConstant(operand)
+      floatConstantValue(operand)
+    else if operand.kind == constantDecimal()
+      nearestFloat64(operand.text)
+    else
+      return unknownConstant()
+    end
+    if targetScalar == typeFloat32()
+      if not isFiniteFloat32(raw)
+        return ConstantValue(constantFailure(), 3004, "constant cast to `Float32` overflows finite range", node, 0)
+      end
+      return constantAt(floatConstant(constantFloat32(), raw as Float32 as Float64, 0), node)
+    end
+    if not isFiniteFloat64(raw)
+      return ConstantValue(constantFailure(), 3004, "constant cast to `Float64` overflows finite range", node, 0)
+    end
+    return constantAt(floatConstant(constantFloat(), raw, 0), node)
+  end
+end

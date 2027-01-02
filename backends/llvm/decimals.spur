@@ -1,0 +1,318 @@
+namespace backends::llvm::decimals
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use ir::decimal_pack
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::storage
+
+  use backends::llvm::emit_expr
+
+  private record DecimalWords
+    lowWord: String
+    highWord: String
+  end
+
+  private function splitDecimalWords(edit builder: LlvmBuilder, operand: String) returns DecimalWords effects [alloc]
+  do
+    let lowWord = registerValue(edit builder, "trunc i128 " + operand + " to i64")
+    let shifted = registerValue(edit builder, "lshr i128 " + operand + ", 64")
+    let highWord = registerValue(edit builder, "trunc i128 " + shifted + " to i64")
+    return DecimalWords(lowWord, highWord)
+  end
+
+  private function callOutSlotDecimal(edit builder: LlvmBuilder, invocationPrefix: String, trapCode: Int) returns String
+    effects [alloc]
+  do
+    let slot = allocateAlignedSlot(edit builder, "i128", 16)
+    let slotAddress = registerValue(edit builder, "ptrtoint ptr " + slot + " to i64")
+    let status = emitInvocation(edit builder, "i64", invocationPrefix + "i64 " + slotAddress + ")")
+    let failed = registerValue(edit builder, "icmp eq i64 " + status + ", 0")
+    trapWhen(edit builder, failed, trapCode)
+    return registerValue(edit builder, "load i128, ptr " + slot + ", align 16")
+  end
+
+  private function callOutSlotWord(edit builder: LlvmBuilder, invocationPrefix: String, trapCode: Int) returns String
+    effects [alloc]
+  do
+    let slot = allocateAlignedSlot(edit builder, "i64", 8)
+    let slotAddress = registerValue(edit builder, "ptrtoint ptr " + slot + " to i64")
+    let status = emitInvocation(edit builder, "i64", invocationPrefix + "i64 " + slotAddress + ")")
+    let failed = registerValue(edit builder, "icmp eq i64 " + status + ", 0")
+    trapWhen(edit builder, failed, trapCode)
+    return registerValue(edit builder, "load i64, ptr " + slot + ", align 8")
+  end
+
+  function emitDecimalLiteral(edit builder: LlvmBuilder, text: String) returns String effects [alloc]
+  do
+    let packed = packDecimalLiteral(text)
+    if packed.valid
+      return unsignedText(packed.bits)
+    end
+    let symbol = literalGlobal(edit builder, text, false)
+    let length = integerText(stringLength(text))
+    return callOutSlotDecimal(edit builder, "spur_runtime_dec_from_str(ptr " + symbol + ", i64 " + length + ", ", 3)
+  end
+
+  function emitDecimalNegate(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let magnitude = registerValue(edit builder, "and i128 " + value.operand + ", 10384593717069655257060992658440191")
+    let isZero = registerValue(edit builder, "icmp eq i128 " + magnitude + ", 0")
+    let flipped = registerValue(edit builder, "xor i128 " + value.operand + ", 170141183460469231731687303715884105728")
+    return registerValue(edit builder, "select i1 " + isZero + ", i128 " + value.operand + ", i128 " + flipped)
+  end
+
+  function emitDecimalScale(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let shifted = registerValue(edit builder, "lshr i128 " + value.operand + ", 120")
+    let masked = registerValue(edit builder, "and i128 " + shifted + ", 127")
+    return registerValue(edit builder, "trunc i128 " + masked + " to i64")
+  end
+
+  function emitDecimalMantissa(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let magnitude = registerValue(edit builder, "and i128 " + value.operand + ", 10384593717069655257060992658440191")
+    let isNegative = registerValue(edit builder, "icmp slt i128 " + value.operand + ", 0")
+    let limit = registerValue(edit builder, "select i1 " + isNegative + ", i128 9223372036854775808, i128 9223372036854775807")
+    let overflow = registerValue(edit builder, "icmp ugt i128 " + magnitude + ", " + limit)
+    trapWhen(edit builder, overflow, 1)
+    let lowWord = registerValue(edit builder, "trunc i128 " + magnitude + " to i64")
+    let negated = registerValue(edit builder, "sub i64 0, " + lowWord)
+    return registerValue(edit builder, "select i1 " + isNegative + ", i64 " + negated + ", i64 " + lowWord)
+  end
+
+  function emitDecimalFromInteger(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let sourceType = unwrapSecret(value.valueType)
+    if llvmSigned(sourceType)
+      let wide = integerResize(edit builder, value, MirTypeInteger(MirInt128))
+      let isNegative = registerValue(edit builder, "icmp slt i128 " + wide + ", 0")
+      let negated = registerValue(edit builder, "sub i128 0, " + wide)
+      let magnitude = registerValue(edit builder, "select i1 " + isNegative + ", i128 " + negated + ", i128 " + wide)
+      if llvmBits(sourceType) == 128
+        let tooLarge = registerValue(edit builder, "icmp uge i128 " + magnitude + ", 10000000000000000000000000000000000")
+        trapWhen(edit builder, tooLarge, 3)
+      end
+      let signMask = registerValue(edit builder, "select i1 " + isNegative + ", i128 170141183460469231731687303715884105728, i128 0")
+      return registerValue(edit builder, "or i128 " + magnitude + ", " + signMask)
+    end
+    let wide = integerResize(edit builder, value, MirTypeInteger(MirUInt128))
+    if llvmBits(sourceType) == 128
+      let tooLarge = registerValue(edit builder, "icmp uge i128 " + wide + ", 10000000000000000000000000000000000")
+      trapWhen(edit builder, tooLarge, 3)
+    end
+    return wide
+  end
+
+  function emitDecimalFromScaled(
+    edit builder: LlvmBuilder,
+    mantissaValue: LlvmValue,
+    scaleValue: LlvmValue
+  ) returns String
+    effects [alloc]
+  do
+    let scaleWord = integerResize(edit builder, scaleValue, MirTypeInteger(MirInt64))
+    let invalidScale = registerValue(edit builder, "icmp ugt i64 " + scaleWord + ", 28")
+    trapWhen(edit builder, invalidScale, 3)
+    let mantissaWide = integerResize(edit builder, mantissaValue, MirTypeInteger(MirInt128))
+    let isNegative = registerValue(edit builder, "icmp slt i128 " + mantissaWide + ", 0")
+    let negated = registerValue(edit builder, "sub i128 0, " + mantissaWide)
+    let magnitude = registerValue(edit builder, "select i1 " + isNegative + ", i128 " + negated + ", i128 " + mantissaWide)
+    let scaleWide = registerValue(edit builder, "zext i64 " + scaleWord + " to i128")
+    let scaleBits = registerValue(edit builder, "shl i128 " + scaleWide + ", 120")
+    let signMask = registerValue(edit builder, "select i1 " + isNegative + ", i128 170141183460469231731687303715884105728, i128 0")
+    let withScale = registerValue(edit builder, "or i128 " + magnitude + ", " + scaleBits)
+    return registerValue(edit builder, "or i128 " + withScale + ", " + signMask)
+  end
+
+  function emitDecimalBinary(edit builder: LlvmBuilder, operation: String, pair: LlvmPair) returns String effects [alloc]
+  do
+    if operation == "div" or operation == "rem"
+      return llvmError(edit builder, "decimal division is not in the runtime ABI")
+    end
+    let leftWords = splitDecimalWords(edit builder, pair.left.operand)
+    let rightWords = splitDecimalWords(edit builder, pair.right.operand)
+    let forward = "i64 " + leftWords.lowWord + ", i64 " + leftWords.highWord + ", i64 " + rightWords.lowWord + ", i64 " + rightWords.highWord
+    if operation == "add" or operation == "sub" or operation == "mul"
+      return callOutSlotDecimal(edit builder, "spur_runtime_dec_" + operation + "(" + forward + ", ", 1)
+    end
+    var comparison = "spur_runtime_dec_lt"
+    var operands = "(" + forward + ")"
+    if operation == "eq" or operation == "ne"
+      comparison = "spur_runtime_dec_eq"
+    end
+    if operation == "gt" or operation == "le"
+      operands = "(i64 " + rightWords.lowWord + ", i64 " + rightWords.highWord + ", i64 " + leftWords.lowWord + ", i64 " + leftWords.highWord + ")"
+    end
+    let order = emitInvocation(edit builder, "i64", comparison + operands)
+    if operation == "ne" or operation == "ge" or operation == "le"
+      return registerValue(edit builder, "icmp eq i64 " + order + ", 0")
+    end
+    return registerValue(edit builder, "icmp ne i64 " + order + ", 0")
+  end
+
+  function emitDecimalCast(edit builder: LlvmBuilder, value: LlvmValue, targetType: MirType) returns String
+    effects [alloc]
+  do
+    let sourceType = unwrapSecret(value.valueType)
+    let goalType = unwrapSecret(targetType)
+    if goalType == MirTypeDecimal
+      if floating(sourceType)
+        let converted = numericCast(edit builder, value, MirTypeFloat64)
+        return callOutSlotDecimal(edit builder, "spur_runtime_dec_from_f64(double " + converted + ", ", 3)
+      end
+      return emitDecimalFromInteger(edit builder, value)
+    end
+    let words = splitDecimalWords(edit builder, value.operand)
+    if floating(goalType)
+      let doubleValue = emitInvocation(edit builder, "double", "spur_runtime_dec_to_f64(i64 " + words.lowWord + ", i64 " + words.highWord + ")")
+      return numericCast(edit builder, LlvmValue(MirTypeFloat64, doubleValue), goalType)
+    end
+    let isSigned = llvmSigned(goalType)
+    let symbol = if isSigned
+      "spur_runtime_dec_to_int"
+    else
+      "spur_runtime_dec_to_u64"
+    end
+    let carrier = if isSigned
+      MirTypeInteger(MirInt64)
+    else
+      MirTypeInteger(MirUInt64)
+    end
+    let word = callOutSlotWord(edit builder, symbol + "(i64 " + words.lowWord + ", i64 " + words.highWord + ", ", 3)
+    return numericCast(edit builder, LlvmValue(carrier, word), goalType)
+  end
+
+  record DecimalRuntimeCall
+    symbol: String
+    target: MirType
+  end
+
+  function emitDecimalHashWords(edit builder: LlvmBuilder, accumulator: LlvmValue, decimalValue: LlvmValue) returns String
+    effects [alloc]
+  do
+    let accumulatorWord = wordOperand(edit builder, accumulator)
+    let words = splitDecimalWords(edit builder, decimalValue.operand)
+    return emitInvocation(edit builder, "i64", "spur_runtime_dec_hash(i64 " + accumulatorWord + ", i64 " + words.lowWord + ", i64 " + words.highWord + ")")
+  end
+
+  function emitDecimalHashExternCall(edit builder: LlvmBuilder, arguments: MirSeq<MirArgument>) returns String
+    effects [alloc]
+  do
+    match arguments
+      case MirCons(first, tail)
+        match unbox(tail)
+          case MirCons(second, rest)
+            match unbox(rest)
+              case MirNil
+                match unbox(first)
+                  case MirArgumentValue(accumulatorExpression)
+                    match unbox(second)
+                      case MirArgumentValue(decimalExpression)
+                        let accumulatorValue = expressionValue(edit builder, accumulatorExpression)
+                        let decimalValue = expressionValue(edit builder, decimalExpression)
+                        return emitDecimalHashWords(edit builder, accumulatorValue, decimalValue)
+                      else
+                    end
+                  else
+                end
+              else
+            end
+          else
+        end
+      else
+    end
+    return llvmError(edit builder, "invalid arguments for spur_runtime_dec_hash")
+  end
+
+  private function decimalResultFromWord(edit builder: LlvmBuilder, word: String, target: MirType) returns String effects [alloc]
+  do
+    if target == MirTypeUnit
+      return ""
+    end
+    if target == MirTypeBool
+      return registerValue(edit builder, "icmp ne i64 " + word + ", 0")
+    end
+    return fromWord(edit builder, word, target)
+  end
+
+  function emitDecimalRuntime(
+    edit builder: LlvmBuilder,
+    request: DecimalRuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    let target = request.target
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        let value = expressionValue(edit builder, first)
+        if symbol == "spur_runtime_dec_from_int" or symbol == "spur_runtime_dec_from_i64" or symbol == "spur_runtime_dec_from_u64"
+          return emitDecimalFromInteger(edit builder, value)
+        else if symbol == "spur_runtime_dec_from_f64"
+          return emitDecimalCast(edit builder, value, MirTypeDecimal)
+        else if symbol == "spur_runtime_dec_neg"
+          return emitDecimalNegate(edit builder, value)
+        else if symbol == "spur_runtime_dec_scale"
+          let scaleWord = emitDecimalScale(edit builder, value)
+          return decimalResultFromWord(edit builder, scaleWord, target)
+        else if symbol == "spur_runtime_dec_mantissa"
+          let mantissaWord = emitDecimalMantissa(edit builder, value)
+          return decimalResultFromWord(edit builder, mantissaWord, target)
+        else if symbol == "spur_runtime_dec_to_f64" or symbol == "spur_runtime_dec_to_int" or symbol == "spur_runtime_dec_to_u64"
+          return emitDecimalCast(edit builder, value, target)
+        else if symbol == "spur_runtime_dec_drop"
+          return decimalResultFromWord(edit builder, "1", target)
+        end
+      case TwoOperands(first, second)
+        let pair = expressionPair(edit builder, first, second)
+        if symbol == "spur_runtime_dec_from_scaled"
+          return emitDecimalFromScaled(edit builder, pair.left, pair.right)
+        else if symbol == "spur_runtime_dec_add"
+          return emitDecimalBinary(edit builder, "add", pair)
+        else if symbol == "spur_runtime_dec_sub"
+          return emitDecimalBinary(edit builder, "sub", pair)
+        else if symbol == "spur_runtime_dec_mul"
+          return emitDecimalBinary(edit builder, "mul", pair)
+        else if symbol == "spur_runtime_dec_eq" or symbol == "spur_runtime_dec_equals"
+          let order = emitDecimalBinary(edit builder, "eq", pair)
+          if target == MirTypeBool
+            return order
+          end
+          let extended = registerValue(edit builder, "zext i1 " + order + " to i64")
+          return fromWord(edit builder, extended, target)
+        else if symbol == "spur_runtime_dec_lt" or symbol == "spur_runtime_dec_less_than"
+          let order = emitDecimalBinary(edit builder, "lt", pair)
+          if target == MirTypeBool
+            return order
+          end
+          let extended = registerValue(edit builder, "zext i1 " + order + " to i64")
+          return fromWord(edit builder, extended, target)
+        else if symbol == "spur_runtime_dec_cmp"
+          let leftWords = splitDecimalWords(edit builder, pair.left.operand)
+          let rightWords = splitDecimalWords(edit builder, pair.right.operand)
+          let order = emitInvocation(edit builder, "i64", "spur_runtime_dec_cmp(i64 " + leftWords.lowWord + ", i64 " + leftWords.highWord + ", i64 " + rightWords.lowWord + ", i64 " + rightWords.highWord + ")")
+          return decimalResultFromWord(edit builder, order, target)
+        else if symbol == "spur_runtime_dec_hash"
+          let digestWord = emitDecimalHashWords(edit builder, pair.left, pair.right)
+          return decimalResultFromWord(edit builder, digestWord, target)
+        else if symbol == "spur_runtime_dec_from_str"
+          let textPointer = runtimeOperand(edit builder, pair.left, true)
+          let lengthWord = wordOperand(edit builder, pair.right)
+          return callOutSlotDecimal(edit builder, "spur_runtime_dec_from_str(" + textPointer + ", i64 " + lengthWord + ", ", 3)
+        end
+      else
+    end
+    return llvmError(edit builder, "unsupported decimal runtime call: " + symbol)
+  end
+end

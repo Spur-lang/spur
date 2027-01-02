@@ -1,0 +1,362 @@
+namespace frontend::flat_check::const_eval_extended
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::kinds
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  use frontend::flat_check::const_checks
+
+  use frontend::flat_check::const_decimal
+
+  use frontend::flat_check::const_eval
+
+  use frontend::flat_check::const_float
+
+  use frontend::flat_check::constant_arithmetic
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::expr_operators
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::wide_integers
+
+  -- Extended constant folding for `unit` values (with C4 scalar scaling), numeric/unit casts,
+  -- `decimalFrom*` constructors, `if` conditionals, and extended unary/binary dispatch.
+
+  record ExtendedBinary
+    left: ConstantValue
+    right: ConstantValue
+    node: Int
+  end
+
+  function foldExtendedUnary(index: FlatIndex, operator: Int, operand: ConstantValue) returns ConstantValue
+    effects [alloc]
+  do
+    if operator != kindMinus()
+      return unknownConstant()
+    end
+    if isFloatConstant(operand)
+      return floatConstant(operand.kind, -floatConstantValue(operand), operand.unitDeclaration)
+    end
+    if operand.kind == constantDecimal()
+      if operand.text == "0"
+        return decimalConstant("0", operand.unitDeclaration)
+      end
+      let negatedText = if startsWith(operand.text, "-")
+        stringSlice(operand.text, 1, stringLength(operand.text))
+      else
+        "-" + operand.text
+      end
+      return decimalConstant(negatedText, operand.unitDeclaration)
+    end
+    if operand.unitDeclaration != 0
+      return checkUnitRange(index, foldUnary(operator, withUnit(operand, 0), operand.node), operand.unitDeclaration)
+    end
+    return unknownConstant()
+  end
+
+  function findUnitDeclaration(index: FlatIndex, node: AstNode, context: EvalContext) returns Int
+  do
+    let name = rightOf(node)
+    var entry = if hasFlag(node, flagQualified())
+      entryAt(index, name)
+    else
+      let localEntry = memberEntry(index, context.namespacePath, name)
+      if localEntry.typeRow != 0
+        localEntry
+      else
+        memberEntry(index, 0, name)
+      end
+    end
+    if entry.typeRow == 0 and not hasFlag(node, flagQualified()) and index.site.scope > 0 and index.site.scope < listLength(index.importScopes.rows)
+      let scope = listGet(index.importScopes.rows, index.site.scope)
+      for position in scope.firstOpen..scope.firstOpen + scope.openCount
+        let candidate = memberEntry(index, listGet(index.importScopes.opens, position), name)
+        if candidate.typeRow != 0
+          entry = candidate
+          break
+        end
+      end
+    end
+    if entry.typeRow != 0 and declarationKind(listGet(index.declarations, entry.typeRow)) == declaredUnit()
+      return entry.typeRow
+    end
+    return 0
+  end
+
+  function unitBaseScalar(index: FlatIndex, unitDeclaration: Int) returns Int
+  do
+    return refinedBase(index, listGet(index.declarations, unitDeclaration).valueType)
+  end
+
+  function operandHintOf(index: FlatIndex, value: ConstantValue) returns Int
+  do
+    if value.unitDeclaration != 0
+      let baseType = unitBaseScalar(index, value.unitDeclaration)
+      if baseType == typeDecimal() or baseType == typeFloat32()
+        return baseType
+      end
+      return 0
+    end
+    if value.kind == constantDecimal()
+      return typeDecimal()
+    end
+    if value.kind == constantFloat32()
+      return typeFloat32()
+    end
+    return 0
+  end
+
+  function checkUnitRange(index: FlatIndex, value: ConstantValue, unitDeclaration: Int) returns ConstantValue
+    effects [alloc]
+  do
+    if not isConstant(value)
+      return value
+    end
+    let baseType = unitBaseScalar(index, unitDeclaration)
+    if isIntegerScalar(baseType)
+      if value.kind != constantInteger() and value.kind != constantUnsigned()
+        return ConstantValue(constantFailure(), 3001, "constant unit expression requires `" + scalarName(baseType) + "` base value", value.node, 0)
+      end
+      let wide = if value.kind == constantUnsigned()
+        unsignedBits(value.number) as Int128
+      else
+        value.number as Int128
+      end
+      if not fitsInteger(baseType, wide)
+        return ConstantValue(constantFailure(), 3001, "constant unit expression overflows `" + scalarName(baseType) + "`", value.node, 0)
+      end
+      if baseType == typeUInt64() and value.kind == constantInteger()
+        return ConstantValue(constantUnsigned(), value.number, "", value.node, unitDeclaration)
+      end
+      return withUnit(value, unitDeclaration)
+    end
+    if baseType == typeFloat32() and value.kind == constantFloat32() or (baseType == typeFloat() or baseType == typeFloat64()) and value.kind == constantFloat() or baseType == typeDecimal() and value.kind == constantDecimal()
+      return withUnit(value, unitDeclaration)
+    end
+    return ConstantValue(constantFailure(), 3001, "constant unit expression requires `" + scalarName(baseType) + "` base value", value.node, 0)
+  end
+
+  function evaluateUnitWrap(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let unitDeclaration = findUnitDeclaration(index, node, context)
+    if unitDeclaration == 0
+      return unknownConstant()
+    end
+    let baseType = unitBaseScalar(index, unitDeclaration)
+    let inner = evaluateInContext(index, leftOf(node), EvalContext(baseType, context.file, context.namespacePath, context.depth + 1))
+    if not isConstant(inner)
+      return inner
+    end
+    if inner.unitDeclaration != 0
+      return ConstantValue(constantFailure(), 3001, "cannot wrap unit value inside another unit", id, 0)
+    end
+    return constantAt(checkUnitRange(index, inner, unitDeclaration), id)
+  end
+
+  private function foldRawScalarBinary(operator: Int, operands: ConstantPair, node: Int) returns ConstantValue effects [alloc]
+  do
+    var left = withUnit(operands.left, 0)
+    var right = withUnit(operands.right, 0)
+    if left.kind == constantUnsigned() and right.kind == constantInteger() and right.number >= 0
+      right = ConstantValue(constantUnsigned(), right.number, "", right.node, 0)
+    else if right.kind == constantUnsigned() and left.kind == constantInteger() and left.number >= 0
+      left = ConstantValue(constantUnsigned(), left.number, "", left.node, 0)
+    end
+    if left.kind != right.kind
+      return unknownConstant()
+    end
+    if left.kind == constantInteger() or left.kind == constantUnsigned()
+      return constantAt(foldIntegers(operator, ConstantPair(left, right)), node)
+    end
+    if isFloatConstant(left)
+      return foldFloatBinary(operator, ConstantPair(left, right), node)
+    end
+    if left.kind == constantDecimal()
+      return foldDecimalBinary(operator, ConstantPair(left, right), node)
+    end
+    return unknownConstant()
+  end
+
+  function foldExtendedBinary(index: FlatIndex, operator: Int, request: ExtendedBinary) returns ConstantValue
+    effects [alloc]
+  do
+    let left = request.left
+    let right = request.right
+    let leftUnit = left.unitDeclaration
+    let rightUnit = right.unitDeclaration
+    if leftUnit != 0 and rightUnit != 0
+      if leftUnit != rightUnit
+        return ConstantValue(constantFailure(), 3001, "cannot mix distinct unit types in constant expression", request.node, 0)
+      end
+      if operatorLevel(operator) == 3
+        return foldRawScalarBinary(operator, ConstantPair(left, right), request.node)
+      end
+      if operator == kindPlus() or operator == kindMinus()
+        return checkUnitRange(index, foldRawScalarBinary(operator, ConstantPair(left, right), request.node), leftUnit)
+      end
+      return ConstantValue(constantFailure(), 3001, "cannot apply `" + operatorSymbol(operator) + "` to two unit values", request.node, 0)
+    end
+    if leftUnit != 0
+      if operator == kindStar() or operator == kindSlash()
+        return checkUnitRange(index, foldRawScalarBinary(operator, ConstantPair(left, right), request.node), leftUnit)
+      end
+      return ConstantValue(constantFailure(), 3001, "cannot apply `" + operatorSymbol(operator) + "` to unit and scalar", request.node, 0)
+    end
+    if rightUnit != 0
+      if operator == kindStar()
+        return checkUnitRange(index, foldRawScalarBinary(operator, ConstantPair(left, right), request.node), rightUnit)
+      end
+      if operator == kindSlash()
+        return ConstantValue(constantFailure(), 3001, "cannot divide scalar by unit", request.node, 0)
+      end
+      return ConstantValue(constantFailure(), 3001, "cannot apply `" + operatorSymbol(operator) + "` to scalar and unit", request.node, 0)
+    end
+    if left.kind != right.kind
+      return unknownConstant()
+    end
+    if isFloatConstant(left)
+      return foldFloatBinary(operator, ConstantPair(left, right), request.node)
+    end
+    if left.kind == constantDecimal()
+      return foldDecimalBinary(operator, ConstantPair(left, right), request.node)
+    end
+    return unknownConstant()
+  end
+
+  function evaluateIf(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let condition = evaluateInContext(index, leftOf(node), EvalContext(0, context.file, context.namespacePath, context.depth + 1))
+    if not isConstant(condition)
+      return condition
+    end
+    if condition.kind != constantBoolean() or condition.unitDeclaration != 0
+      return ConstantValue(constantFailure(), 3005, "constant `if` condition must be `Bool`", leftOf(node), 0)
+    end
+    if not hasFlag(node, flagSecond())
+      return ConstantValue(constantFailure(), 3005, "constant `if` expression requires an `else` branch", id, 0)
+    end
+    let branchList = if condition.number != 0
+      partOf(index.tree, rightOf(node), 0)
+    else
+      partOf(index.tree, rightOf(node), 1)
+    end
+    if childListLength(index.tree, branchList) != 1
+      return unknownConstant()
+    end
+    return evaluateInContext(index, childAt(index.tree, branchList, 0), EvalContext(context.expectedType, context.file, context.namespacePath, context.depth + 1))
+  end
+
+  function evaluateCastIn(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
+  do
+    let node = nodeAt(index.tree, id)
+    let typeNode = rightOf(node)
+    let targetScalar = scalarNode(index, typeNode)
+    let targetUnit = if targetScalar == 0 and nodeTag(nodeAt(index.tree, typeNode)) == tagTypeName() and leftOf(nodeAt(index.tree, typeNode)) == 0
+      findUnitDeclaration(index, nodeAt(index.tree, typeNode), context)
+    else
+      0
+    end
+    if targetScalar == 0 and targetUnit == 0
+      return unknownConstant()
+    end
+    let leftId = leftOf(node)
+    let innerHint = if isBareNumericNode(index, leftId)
+      if targetScalar == typeDecimal() or targetScalar == typeFloat32()
+        targetScalar
+      else if targetUnit != 0
+        unitBaseScalar(index, targetUnit)
+      else
+        0
+      end
+    else
+      0
+    end
+    let operand = evaluateInContext(index, leftId, EvalContext(innerHint, context.file, context.namespacePath, context.depth + 1))
+    if not isConstant(operand)
+      return operand
+    end
+    if targetUnit != 0
+      if operand.unitDeclaration == targetUnit
+        return constantAt(operand, id)
+      end
+      if operand.unitDeclaration != 0
+        return ConstantValue(constantFailure(), 3004, "cannot cast between distinct unit types", id, 0)
+      end
+      return constantAt(checkUnitRange(index, operand, targetUnit), id)
+    end
+    if operand.unitDeclaration != 0
+      if canonicalScalar(targetScalar) == canonicalScalar(unitBaseScalar(index, operand.unitDeclaration))
+        return ConstantValue(operand.kind, operand.number, operand.text, id, 0)
+      end
+      return ConstantValue(constantFailure(), 3004, "cannot cast unit directly to `" + scalarName(targetScalar) + "`", id, 0)
+    end
+    if isIntegerScalar(targetScalar) and targetScalar < typeInt128()
+      if operand.kind == constantInteger() or operand.kind == constantUnsigned()
+        return constantAt(castConstant(operand, targetScalar), id)
+      end
+      if isFloatConstant(operand)
+        return castFloatToInteger(floatConstantValue(operand), targetScalar, id)
+      end
+      if operand.kind == constantDecimal()
+        return castDecimalToInteger(operand.text, targetScalar, id)
+      end
+      return unknownConstant()
+    end
+    if targetScalar >= typeFloat() and targetScalar <= typeFloat64()
+      return castToFloatTarget(operand, targetScalar, id)
+    end
+    if targetScalar == typeDecimal()
+      if operand.kind == constantDecimal()
+        return constantAt(operand, id)
+      end
+      if operand.kind == constantInteger()
+        return constantAt(signedToDecimal(operand.number, 0), id)
+      end
+      if operand.kind == constantUnsigned()
+        return constantAt(decimalFromWide(unsignedBits(operand.number) as UInt128, false, 0), id)
+      end
+    end
+    return unknownConstant()
+  end
+
+  function isBareNumericNode(index: FlatIndex, id: Int) returns Bool
+  do
+    var node = nodeAt(index.tree, id)
+    while nodeTag(node) == tagGroup()
+      node = nodeAt(index.tree, leftOf(node))
+    end
+    let tag = nodeTag(node)
+    if tag == tagInteger() or tag == tagFloat()
+      return true
+    end
+    return tag == tagUnary() and nodeOperator(node) == kindMinus() and (nodeTag(nodeAt(index.tree, leftOf(node))) == tagInteger() or nodeTag(nodeAt(index.tree, leftOf(node))) == tagFloat())
+  end
+
+  function constantKindText(index: FlatIndex, value: ConstantValue) returns String effects [alloc]
+  do
+    if value.unitDeclaration != 0
+      return "unit `" + pathName(index.types, listGet(index.declarations, value.unitDeclaration).path, "::") + "`"
+    end
+    let labels = ["constant", "integer constant", "integer constant", "`Bool`", "`String`", "constant", "`Float64`", "`Float32`", "`Decimal`"]
+    if value.kind >= 0 and value.kind <= 8
+      return arrayGet(labels, value.kind)
+    end
+    return "constant"
+  end
+end

@@ -1,0 +1,60 @@
+namespace ir::monomorphization_limit_tests
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use util::text
+
+  private function lowerEntryErrors(source: String, target: TargetId) returns List<String> effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    var entries: List<String> = listNew()
+    listPush(edit entries, "entry")
+    let request = LowerRequest(entries, capabilitiesFor(target), ExecutableMir)
+    return lowerFlatCheckedProgram(edit program, take request).errors
+  end
+
+  private function assertMonomorphizationLimitError(errors: List<String>)
+  do
+    assert(listLength(errors) > 0)
+    assert(containsText(listGet(errors, 0), "monomorphization limit exceeded (possible infinite generic recursion)"))
+  end
+
+  test "polymorphic-recursive generic record fails cleanly instead of exhausting memory" effects [alloc]
+  do
+    let source = "must record Poly<item>\n" + "  value: item\n" + "  next: Option<Own<Poly<Option<item>>>>\n" + "end\n" + "function entry() returns Poly<Int>\n" + "do\n" + "  return Poly(value: 7, next: None)\n" + "end\n"
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetLlvm))
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetC11))
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetWasm))
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetVm))
+  end
+
+  test "polymorphic-recursive generic function fails cleanly instead of exhausting memory" effects [alloc]
+  do
+    let source = "function grow<item>(value: item, steps: Int) returns Int\n" + "do\n" + "  if steps <= 0\n" + "    return 0\n" + "  end\n" + "  return grow(Some(value), steps - 1)\n" + "end\n" + "function entry() returns Int\n" + "do\n" + "  return grow(1, 5)\n" + "end\n"
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetLlvm))
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetC11))
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetWasm))
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetVm))
+  end
+
+  test "exponential polymorphic-recursive pair function fails cleanly before string blowup" effects [alloc]
+  do
+    let source = "record Pair<left, right>\n" + "  first: left\n" + "  second: right\n" + "end\n" + "function doubleWrap<item>(value: item, steps: Int) returns Int\n" + "do\n" + "  if steps <= 0\n" + "    return 0\n" + "  end\n" + "  return doubleWrap(Pair(first: value, second: value), steps - 1)\n" + "end\n" + "function entry() returns Int\n" + "do\n" + "  return doubleWrap(1, 5)\n" + "end\n"
+    assertMonomorphizationLimitError(lowerEntryErrors(source, TargetLlvm))
+  end
+
+  test "bounded nested generics and non-growing recursive generics lower cleanly" effects [alloc]
+  do
+    let nestedSource = "record Box<item>\n" + "  value: item\n" + "end\n" + "must record Chain<item>\n" + "  head: item\n" + "  tail: Option<Own<Chain<item>>>\n" + "end\n" + "function countdown<item>(value: item, steps: Int) returns Int\n" + "do\n" + "  if steps <= 0\n" + "    return 1\n" + "  end\n" + "  return countdown(value, steps - 1)\n" + "end\n" + "function makeChain() returns Chain<Box<Option<Result<Int, String>>>>\n" + "do\n" + "  return Chain(head: Box(value: Some(Ok(42))), tail: None)\n" + "end\n" + "function entry() returns Chain<Box<Option<Result<Int, String>>>>\n" + "do\n" + "  let count = countdown(Box(value: Some(1)), 4)\n" + "  let _ = count\n" + "  return makeChain()\n" + "end\n"
+    assertEq(joinText(lowerEntryErrors(nestedSource, TargetLlvm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(nestedSource, TargetC11), "; "), "")
+    assertEq(joinText(lowerEntryErrors(nestedSource, TargetWasm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(nestedSource, TargetVm), "; "), "")
+  end
+end

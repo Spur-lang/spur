@@ -1,0 +1,175 @@
+namespace ir::decimal_pack
+  -- Compile-time packing of 34-digit / 28-scale Decimal literals into the
+  -- canonical 128-bit stack representation `(lowWord, highWord)`:
+  --   lowWord  = bits 0..63 of unsigned |mantissa|
+  --   highWord = (bits 64..112 of |mantissa|) | (scale << 56) | (sign << 63)
+  -- Zero is always canonicalized to `lowWord = 0, highWord = 0, bits = 0`.
+
+  record PackedDecimalLiteral
+    lowWord: UInt64
+    highWord: UInt64
+    bits: UInt128
+    valid: Bool
+  end
+
+  private function invalidDecimalLiteral() returns PackedDecimalLiteral
+  do
+    return PackedDecimalLiteral(0 as UInt64, 0 as UInt64, 0 as UInt128, false)
+  end
+
+  private function decimalLimitMagnitude() returns UInt128
+  do
+    return 10000000000000000000000000000000000 as UInt128
+  end
+
+  private function finishPackedDecimal(magnitude: UInt128, scaleValue: Int, negative: Bool) returns PackedDecimalLiteral
+  do
+    var reduced = magnitude
+    var scale = scaleValue
+    if reduced == 0 as UInt128
+      return PackedDecimalLiteral(0 as UInt64, 0 as UInt64, 0 as UInt128, true)
+    end
+    while scale < 0
+      if reduced > decimalLimitMagnitude() / 10 as UInt128
+        return invalidDecimalLiteral()
+      end
+      reduced = reduced * 10 as UInt128
+      scale = scale + 1
+    end
+    while scale > 0 and reduced % 10 as UInt128 == 0 as UInt128
+      reduced = reduced / 10 as UInt128
+      scale = scale - 1
+    end
+    if scale > 28 or reduced >= decimalLimitMagnitude()
+      return invalidDecimalLiteral()
+    end
+    let lowWord = (reduced & 18446744073709551615 as UInt128) as UInt64
+    let magnitudeHigh = (reduced >> 64 as UInt32) as UInt64
+    let signBit = if negative
+      9223372036854775808 as UInt64
+    else
+      0 as UInt64
+    end
+    let highWord = magnitudeHigh | scale as UInt64 << 56 as UInt32 | signBit
+    let bits = highWord as UInt128 << 64 as UInt32 | lowWord as UInt128
+    return PackedDecimalLiteral(lowWord, highWord, bits, true)
+  end
+
+  function packDecimalLiteral(text: String) returns PackedDecimalLiteral
+  do
+    let total = stringLength(text)
+    if total == 0
+      return invalidDecimalLiteral()
+    end
+    var startIndex = 0
+    var negative = false
+    let leadByte = stringByteAt(text, 0)
+    if leadByte == 45
+      negative = true
+      startIndex = 1
+    else if leadByte == 43
+      startIndex = 1
+    end
+    var hasDot = false
+    var dotIndex = 0
+    var digitsEnd = startIndex
+    while digitsEnd < total
+      let byteValue = stringByteAt(text, digitsEnd)
+      if byteValue == 46 and not hasDot
+        hasDot = true
+        dotIndex = digitsEnd
+      else if byteValue < 48 or byteValue > 57
+        break
+      end
+      digitsEnd = digitsEnd + 1
+    end
+    let minimumSpan = if hasDot
+      2
+    else
+      1
+    end
+    if digitsEnd - startIndex < minimumSpan
+      return invalidDecimalLiteral()
+    end
+    var fractionEnd = digitsEnd
+    while hasDot and fractionEnd > dotIndex + 1 and stringByteAt(text, fractionEnd - 1) == 48
+      fractionEnd = fractionEnd - 1
+    end
+    var magnitude: UInt128 = 0 as UInt128
+    var scale = 0
+    var cursor = startIndex
+    while cursor < fractionEnd
+      let byteValue = stringByteAt(text, cursor)
+      if byteValue != 46
+        let digit = (byteValue - 48) as UInt128
+        if magnitude >= decimalLimitMagnitude()
+          return invalidDecimalLiteral()
+        end
+        magnitude = magnitude * 10 as UInt128 + digit
+        if hasDot and cursor > dotIndex
+          scale = scale + 1
+        end
+        if magnitude >= decimalLimitMagnitude() or scale > 2147483647
+          return invalidDecimalLiteral()
+        end
+      end
+      cursor = cursor + 1
+    end
+    var exponentIndex = digitsEnd
+    if exponentIndex < total and (stringByteAt(text, exponentIndex) == 101 or stringByteAt(text, exponentIndex) == 69)
+      exponentIndex = exponentIndex + 1
+      var exponentNegative = false
+      if exponentIndex < total
+        let signByte = stringByteAt(text, exponentIndex)
+        if signByte == 45
+          exponentNegative = true
+          exponentIndex = exponentIndex + 1
+        else if signByte == 43
+          exponentIndex = exponentIndex + 1
+        end
+      end
+      if exponentIndex == total
+        return invalidDecimalLiteral()
+      end
+      var exponentValue = 0
+      while exponentIndex < total
+        let digitByte = stringByteAt(text, exponentIndex)
+        if digitByte < 48 or digitByte > 57
+          return invalidDecimalLiteral()
+        end
+        exponentValue = exponentValue * 10 + (digitByte - 48)
+        if exponentValue > 2147483647
+          return invalidDecimalLiteral()
+        end
+        exponentIndex = exponentIndex + 1
+      end
+      if exponentNegative
+        scale = scale + exponentValue
+      else
+        scale = scale - exponentValue
+      end
+    end
+    if exponentIndex != total
+      return invalidDecimalLiteral()
+    end
+    if magnitude == 0 as UInt128
+      return PackedDecimalLiteral(0 as UInt64, 0 as UInt64, 0 as UInt128, true)
+    end
+    if scale < -38 or scale > 62
+      return invalidDecimalLiteral()
+    end
+    return finishPackedDecimal(magnitude, scale, negative)
+  end
+
+  function packSignedIntegerDecimal(value: Int128) returns PackedDecimalLiteral
+  do
+    if value == 0 as Int128
+      return PackedDecimalLiteral(0 as UInt64, 0 as UInt64, 0 as UInt128, true)
+    end
+    if value < 0 as Int128
+      let magnitude = (-(value + 1 as Int128)) as UInt128 + 1 as UInt128
+      return finishPackedDecimal(magnitude, 0, true)
+    end
+    return finishPackedDecimal(value as UInt128, 0, false)
+  end
+end

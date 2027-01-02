@@ -1,0 +1,241 @@
+namespace ir::fir_blocks
+  use types::mir
+
+  use ir::mir_util
+
+  use types::fir
+
+  use types::span
+
+  use ir::arith_origin
+
+  use ir::fir_types
+
+  use util::text
+
+  use ir::fir_operations
+
+  use ir::memory_operations
+
+  function isFloatingType(valueType: MirType) returns Bool
+  do
+    return valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+  end
+
+  function requireIntegerWidth(
+    edit context: FirContext,
+    valueType: MirType,
+    detail: String
+  ) returns Option<FirIntegerWidth>
+    effects [alloc]
+  do
+    match tryIntegerWidth(valueType)
+      case Some(width)
+        return Some(width)
+      case None
+        listPush(edit context.errors, detail)
+        return None
+    end
+  end
+
+  function firArgumentsWithTemps(
+    edit context: FirContext,
+    values: MirSeq<MirExpression>,
+    temps: MirSeq<TempOrigin>
+  ) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    var cursor = values
+    var reverse: FirSeq<FirExpression> = FirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let value = firExpressionWithTemps(edit context, unbox(head), temps)
+          reverse = FirCons(own(value), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function firPlaceExpression(edit context: FirContext, place: MirPlace) returns FirExpression effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, _)
+        readVariable(edit context, name)
+      case PlaceField(base, field, _)
+        FirExpressionField(own(firPlaceExpression(edit context, unbox(base))), field)
+    end
+  end
+
+  function isMemoryMutationSymbol(symbol: String) returns Bool effects [alloc]
+  do
+    let base = ir::memory_slice_operations::baseMemorySymbol(symbol)
+    return base == memoryWriteSymbol() or base == memoryTakeSymbol() or base == memoryMoveSymbol() or base == memoryCopySymbol() or base == memorySwapSymbol() or base == ir::memory_slice_operations::memoryReallocateSymbol() or base == memoryAtSymbol() or base == memoryAtWritebackSymbol() or base == slotLendSymbol() or base == slotReturnSymbol() or base == ir::memory_slice_operations::sliceLendSymbol() or base == ir::memory_slice_operations::sliceReturnSymbol() or base == ir::hw_operations::memoryShiftSymbol() or base == ir::hw_operations::memoryZeroSymbol()
+  end
+
+  function firCallArgumentsWithTemps(
+    edit context: FirContext,
+    values: MirSeq<MirArgument>,
+    temps: MirSeq<TempOrigin>
+  ) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    let allowEdit = context.allowEditCall
+    context.allowEditCall = false
+    var cursor = values
+    var reverse: FirSeq<FirExpression> = FirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(expression)
+              let value = firExpressionWithTemps(edit context, expression, temps)
+              reverse = FirCons(own(value), own(reverse))
+            case MirArgumentPlace(place)
+              if allowEdit
+                let value = firPlaceExpression(edit context, place)
+                reverse = FirCons(own(value), own(reverse))
+              else
+                listPush(edit context.errors, "edit call needs state threading")
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function firInitializersWithTemps(
+    edit context: FirContext,
+    fields: MirSeq<MirFieldInitializer>,
+    temps: MirSeq<TempOrigin>
+  ) returns FirSeq<FirFieldInitializer>
+    effects [alloc]
+  do
+    var cursor = fields
+    var reverse: FirSeq<FirFieldInitializer> = FirNil
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let field = unbox(head)
+          let value = FirFieldInitializer(field.name, firExpressionWithTemps(edit context, field.value, temps))
+          reverse = FirCons(own(value), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  function variantReference(
+    choices: MirNameIndex<MirChoiceDeclaration>,
+    name: String,
+    tag: Int64
+  ) returns Option<FirVariantReference>
+    effects [alloc]
+  do
+    match indexedName(choices, name)
+      case Some(declaration)
+        match findVariantDeclaration(declaration.variants, tag)
+          case Some(variant)
+            return Some(FirVariantReference(variant.name, tag))
+          case None
+            return None
+        end
+      case None
+        return None
+    end
+  end
+
+  function firExpressionWithTemps(
+    edit context: FirContext,
+    expression: MirExpression,
+    temps: MirSeq<TempOrigin>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionInteger(number)
+        let width = match requireIntegerWidth(edit context, expression.valueType, "unsupported non-integer FIR literal")
+          case Some(found)
+            found
+          case None
+            return FirExpressionDefault(FirTypeUnit)
+        end
+        return FirExpressionLiteral(FirLiteralInteger(number, width))
+      case MirExpressionBool(flag)
+        return FirExpressionLiteral(FirLiteralBool(flag))
+      case MirExpressionLocal(name)
+        return readVariable(edit context, name)
+      case MirExpressionZero
+        return FirExpressionDefault(firType(edit context, expression.valueType))
+      case MirExpressionField(base, field)
+        return FirExpressionField(own(firExpressionWithTemps(edit context, unbox(base), temps)), field)
+      case MirExpressionArrayLiteral(elements)
+        return FirExpressionArray(firArgumentsWithTemps(edit context, elements, temps))
+      case MirExpressionArrayGet(array, index)
+        let base = firExpressionWithTemps(edit context, unbox(array), temps)
+        let offset = firExpressionWithTemps(edit context, unbox(index), temps)
+        match unbox(array).valueType
+          case MirTypeArray(_, count)
+            let valid = FirExpressionPrimitive(FirPrimitiveIndexValid(count), oneOperand(offset))
+            let value = FirExpressionPrimitive(FirPrimitiveArrayGet, twoOperands(base, offset))
+            return checkedValue(edit context, CheckInput(SiteArrayBounds, Bounds, valid), value)
+          else
+            listPush(edit context.errors, "array access on non-array")
+            return FirExpressionDefault(FirTypeUnit)
+        end
+      case MirExpressionUnary(operator, operand)
+        if isFloatingType(unbox(operand).valueType) or isFloatingType(expression.valueType)
+          listPush(edit context.errors, "unsupported floating-point FIR unary operation")
+          return FirExpressionDefault(FirTypeUnit)
+        end
+        let value = firExpressionWithTemps(edit context, unbox(operand), temps)
+        let origin = arithmeticOrigin(expression, temps)
+        return firUnary(edit context, operator, FirUnaryInput(unbox(operand).valueType, value, origin))
+      case MirExpressionBinary(operator, left, right)
+        if isFloatingType(unbox(left).valueType) or isFloatingType(unbox(right).valueType) or isFloatingType(expression.valueType)
+          listPush(edit context.errors, "unsupported floating-point FIR binary operation")
+          return FirExpressionDefault(FirTypeUnit)
+        end
+        let first = firExpressionWithTemps(edit context, unbox(left), temps)
+        let second = firExpressionWithTemps(edit context, unbox(right), temps)
+        let origin = arithmeticOrigin(expression, temps)
+        return firBinary(edit context, FirBinaryInput(operator, unbox(left).valueType, first, second, origin))
+      case MirExpressionCast(_)
+        return firCastExpression(edit context, expression, temps)
+      case MirExpressionCall(callee, arguments)
+        let values = firCallArgumentsWithTemps(edit context, arguments, temps)
+        return checkedFirCall(edit context, callee, values)
+      case MirExpressionRecord(name, fields)
+        return FirExpressionConstructor(FirTypeRecord(name), None, firInitializersWithTemps(edit context, fields, temps))
+      case MirExpressionVariant(name, tag, fields)
+        let reference = variantReference(context.choices, name, tag)
+        if isNone(reference)
+          listPush(edit context.errors, "unknown variant of " + name)
+        end
+        return FirExpressionConstructor(FirTypeChoice(name), reference, firInitializersWithTemps(edit context, fields, temps))
+      case MirExpressionDeepClone(value)
+        return firExpressionWithTemps(edit context, unbox(value), temps)
+      case MirExpressionOwnNew(value)
+        return firExpressionWithTemps(edit context, unbox(value), temps)
+      case MirExpressionUnbox(value, _)
+        return firExpressionWithTemps(edit context, unbox(value), temps)
+      case MirExpressionQuantifier(_, _, _, _, _, _, _)
+        return firQuantifierExpression(edit context, expression, temps)
+      else
+        return firExtraWithTemps(edit context, expression, temps)
+    end
+  end
+
+  function firExpression(edit context: FirContext, expression: MirExpression) returns FirExpression effects [alloc]
+  do
+    return firExpressionWithTemps(edit context, expression, MirNil)
+  end
+end

@@ -24,7 +24,7 @@ Ids `1..35` in `frontend/flat/words.spur` (`interface` is not a keyword):
 
 ### Contextual Words & Modifiers (parsed as identifiers outside their grammar position)
 - **Declarations, modules & specs:** `namespace`, `use`, `private`, `type`, `where`, `const`, `flags`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `invariant`, `decreases`, `guarantees`, `default`, `target`, `forall`, `exists` *(Note: `public` is rejected at parse time—public is the default.)*
-- **Systems, layout, GPU & verification modifiers (`frontend/flat/parse_modifiers.spur`):** `unsafe`, `ghost`, `export`, `compact`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`
+- **Systems, layout, GPU & verification modifiers (`frontend/flat/parse_modifiers.spur`):** `unsafe`, `ghost`, `export`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`
 - **Bindings, control & fibers:** `var`, `in`, `defer`, `implies`, `scope`, `spawn`, `select`; in `select` arms also `recv`, `send`, `after`, `cancelled`, `closed`
 
 ### Punctuation & Operator Tokens
@@ -86,7 +86,7 @@ flags Perms: UInt8                -- type-safe bitmask (`UInt8|UInt16|UInt32|UIn
   readWrite = canRead | canWrite  -- auto-provides `empty` (0) and `all` (OR of declared members)
 end
 
-[must] [compact | c_layout | gpu_layout] [align(N)] record Name[<t, u>]   -- type params MUST be lowercase
+[must] [c_layout | gpu_layout] [align(N)] record Name[<t, u>]   -- type params MUST be lowercase
   [private] [ghost] fieldName: Type
   [invariant <BoolExpr>]*         -- record invariants (binds `self` and bare field names; `invariant: Type` remains a valid field name)
 end
@@ -138,9 +138,9 @@ end
 ```
 
 ### Record, Export, Constant & GPU Modifier Rules (`frontend/flat/parse_modifiers.spur`)
-- **Record modifiers** (`must`, `compact`, `c_layout`, `gpu_layout`, `align(N)`) may appear in any order before `record`.
+- **Record modifiers** (`must`, `c_layout`, `gpu_layout`, `align(N)`) may appear in any order before `record`.
 - `align(N)` requires a power-of-two integer literal `N` in `1..4096`; duplicate `align(...)` on the same record is a parse error.
-- `compact`, `c_layout`, and `gpu_layout` select mutually exclusive layout regimes (`gpu_layout` may pair with `align(N)`).
+- `c_layout` and `gpu_layout` select mutually exclusive layout regimes (`gpu_layout` may pair with `align(N)`); normal `record`s pack fields by descending alignment by default (the old `compact` modifier is rejected).
 - `export "c_sym"` requires a non-empty valid ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`), cannot be combined with `extern` or generic `<t>`, and places optional `unsafe` directly before `function` (`export "c_sym" unsafe function ...`). `extern ["link_sym"]` (also non-generic, with optional valid C symbol `"link_sym"` and mandatory `effects [ffi]`) likewise places optional `unsafe` directly before `function` (`extern ["link_sym"] unsafe function ...`; old `unsafe extern` is rejected). `gpu ... unsafe` is rejected.
 - **`const` declarations:** `[private] const Name [: Type] = <ConstExpr>` fold at compile time (`frontend/flat_check/const_eval.spur`).
 - **`flags` declarations (`frontend/flat/parse_flags.spur`, `frontend/flat_check/flags_rules.spur`, `flags_calls.spur`):** `[private] flags Name [: UInt8|UInt16|UInt32|UInt64] ... end` (defaults to `UInt32`; `do` is rejected). Members evaluate non-negative constant bitmask expressions (`|`, `&`, `^`, `<<`, `>>`, and earlier members). Reserved auto-generated members `empty` and `all` are accessed via `Flags::empty` / `Flags::all` (only `Flags::member` is valid; `Flags.member` is rejected). Supports `|`, `&`, `^`, `~` (masked to `all`), `==`/`!=` (no `<`/`>` ordering), and builtins `flagsContains`, `flagsRaw`, `flagsFromRaw<T>`, and `flagsFromRawTruncate<T>` (`flagsNot` is removed).

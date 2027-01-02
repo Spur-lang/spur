@@ -282,7 +282,7 @@ end
 > [!NOTE]
 > **Queued consistency cleanups not yet shipped in today's compiler:** All working snippets in this chapter compile as-is today. The following cleanups are queued for upcoming compiler cleanup batches:
 > - **Scalar scaling on `unit` (`5 Meters * 3`):** Unsound `unit * unit` / `unit / unit` / `unit % unit` between identical units is now rejected at compile time (only `+` and `-` apply to matching units). Direct scalar scaling (`5 Meters * 3`, `15 Meters / 3`) is queued; today, write `(5 Meters as Int * 3) Meters`.
-> - **Automatic default record field reordering (replacing `compact`):** Today, normal records keep source field order and `compact` reorders fields by descending alignment (not unaligned byte-packing). Making descending-alignment reordering the default on normal records and dropping the redundant `compact` keyword is queued; `c_layout`, `gpu_layout`, and `align(N)` stay permanently.
+> - **Default record field layout:** Normal `record`s pack fields by descending alignment by default (minimizing padding without unaligned byte-packing; the redundant `compact` modifier has been removed). Use `c_layout` or `gpu_layout` whenever exact source field order is required; `align(N)` stays supported on all records.
 > - **Broader `const` folding and plain `type` aliases:** Today `const` folds integer/boolean/string expressions and float literals (expanding to float arithmetic, `Decimal`, `unit`, and `if` is queued), and `type Name = Base` currently requires an integer base type even without `where` (expanding plain `type Name = AnyType` to any type is queued).
 
 - **Tight `flags` syntax & no mixed constructor calls:** `flags Name` never takes `do`, members must use `Flags::member` (`Flags.member` is rejected), bitwise complement uses `~` (`flagsNot` is removed), and record/choice constructors must be either all-positional (`Point(1, 2)`) or all-named/punned (`Point(x: 1, y: 2)`)—mixed calls like `Point(1, y: 2)` are rejected. In `record` `invariant`s, both `self.field` and bare `field` work.
@@ -329,8 +329,8 @@ end
 
 | Modifier | Purpose | Notes |
 |---|---|---|
-| *(default)* | Pure Spur value record | Source field order today; automatic descending-alignment reordering queued (replacing `compact`) |
-| `c_layout` | C ABI field order & alignment | Mutually exclusive with `compact` / `gpu_layout`; pairable with `align(N)` |
+| *(default)* | Pure Spur value record | Packs fields by descending alignment (preserving ties in source order) |
+| `c_layout` | C ABI field order & alignment | Preserves exact source field order; mutually exclusive with `gpu_layout`; pairable with `align(N)` |
 | `gpu_layout` | Portable `std140`/`std430`/Metal GPU buffer ABI | Rejects non-GPU-safe fields and cross-ABI offset mismatches; pairable with `align(N)` |
 | `align(N)` | Minimum alignment in bytes | Power of two in `1..4096`; must be `>=` natural alignment of all fields |
 

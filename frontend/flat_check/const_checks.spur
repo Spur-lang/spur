@@ -11,6 +11,8 @@ namespace frontend::flat_check::const_checks
 
   use frontend::flat_check::const_eval
 
+  use frontend::flat_check::const_eval_extended
+
   use frontend::flat_check::constant_predicates
 
   use frontend::flat_check::declared_kinds
@@ -24,6 +26,8 @@ namespace frontend::flat_check::const_checks
   use frontend::flat_check::scalar_types
 
   use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
 
   use frontend::flat_check::type_text
 
@@ -58,10 +62,11 @@ namespace frontend::flat_check::const_checks
     return current
   end
 
-  -- Like `evaluateConstant`, but literals next to a `UInt64` count as unsigned.
+  -- Like `evaluateConstant`, but propagates the target type (`Decimal`, `Float32`, `unit`) and
+  -- treats literals next to a `UInt64` as unsigned when needed.
   function evaluateForType(index: FlatIndex, use: ConstantUse) returns ConstantValue effects [alloc]
   do
-    let value = evaluateConstant(index, use.node)
+    let value = evaluateConstantTyped(index, use.node, use.valueType)
     let node = nodeAt(index.tree, use.node)
     if isConstant(value) or nodeTag(node) != tagBinary()
       return value
@@ -70,7 +75,7 @@ namespace frontend::flat_check::const_checks
     let right = evaluateConstant(index, rightOf(node))
     let isWide = use.valueType == typeInt128() or use.valueType == typeUInt128()
     if isWide and (operator == kindSlash() or operator == kindPercent()) and isInteger(right) and right.number == 0
-      return ConstantValue(constantFailure(), 3002, "", use.node)
+      return ConstantValue(constantFailure(), 3002, "", use.node, 0)
     end
     let left = evaluateConstant(index, leftOf(node))
     if use.valueType != typeUInt64() or value.kind == constantFailure() or not isNatural(left) or not isNatural(right)
@@ -82,17 +87,17 @@ namespace frontend::flat_check::const_checks
 
   function isInteger(value: ConstantValue) returns Bool
   do
-    return value.kind == constantInteger() or value.kind == constantUnsigned()
+    return value.unitDeclaration == 0 and (value.kind == constantInteger() or value.kind == constantUnsigned())
   end
 
   function isNatural(value: ConstantValue) returns Bool
   do
-    return value.kind == constantUnsigned() or value.kind == constantInteger() and value.number >= 0
+    return value.unitDeclaration == 0 and (value.kind == constantUnsigned() or value.kind == constantInteger() and value.number >= 0)
   end
 
   function asUnsigned(value: ConstantValue) returns ConstantValue
   do
-    return ConstantValue(constantUnsigned(), value.number, "", value.node)
+    return ConstantValue(constantUnsigned(), value.number, "", value.node, 0)
   end
 
   -- Reports a constant operation that cannot fit the type of its result.
@@ -179,6 +184,20 @@ namespace frontend::flat_check::const_checks
         case None
           None
       end
+    end
+    if nodeTag(node) == tagIf() and hasFlag(node, flagSecond())
+      let condition = evaluateConstant(index, leftOf(node))
+      if condition.kind == constantBoolean() and condition.unitDeclaration == 0
+        let branchList = if condition.number != 0
+          partOf(index.tree, rightOf(node), 0)
+        else
+          partOf(index.tree, rightOf(node), 1)
+        end
+        if childListLength(index.tree, branchList) == 1
+          return foldCount(index, childAt(index.tree, branchList, 0), depth + 1)
+        end
+      end
+      return None
     end
     if nodeTag(node) != tagBinary()
       return None
@@ -301,9 +320,15 @@ namespace frontend::flat_check::const_checks
     return writtenName(index, node)
   end
 
-  record CyclicTarget
-    targetNode: Int
-    depth: Int
+  private function findInternedUnitType(table: TypeTable, declared: Int) returns Int
+  do
+    for typeId in scalarTypeCount()..listLength(table.rows)
+      let row = listGet(table.rows, typeId)
+      if rowKind(row) == kindNamedType() and row.first == declared and row.second == 0
+        return typeId
+      end
+    end
+    return typeUnknown()
   end
 
   function inferConstType(index: FlatIndex, id: Int) returns Int effects [alloc]
@@ -321,6 +346,9 @@ namespace frontend::flat_check::const_checks
       end
     end
     let evaluated = evaluateConstant(index, id)
+    if evaluated.unitDeclaration != 0
+      return findInternedUnitType(index.types, listGet(index.declarations, evaluated.unitDeclaration).declared)
+    end
     if evaluated.kind == constantInteger()
       return typeInteger()
     else if evaluated.kind == constantUnsigned()
@@ -329,33 +357,14 @@ namespace frontend::flat_check::const_checks
       return typeBool()
     else if evaluated.kind == constantText()
       return typeString()
-    else if isConstantFloat(index, id, 0)
+    else if evaluated.kind == constantFloat()
       return typeFloat64()
+    else if evaluated.kind == constantFloat32()
+      return typeFloat32()
+    else if evaluated.kind == constantDecimal()
+      return typeDecimal()
     end
     return typeUnknown()
-  end
-
-  private function isCyclicConstAt(index: FlatIndex, id: Int, target: CyclicTarget) returns Bool
-  do
-    if id == 0 or target.depth >= 64
-      return false
-    end
-    let node = nodeAt(index.tree, id)
-    let tag = nodeTag(node)
-    let nextTarget = CyclicTarget(target.targetNode, target.depth + 1)
-    if tag == tagName()
-      let declaration = findConstDeclaration(index, node)
-      if declaration == 0
-        return false
-      end
-      let constNodeId = listGet(index.declarations, declaration).node
-      return constNodeId == target.targetNode or isCyclicConstAt(index, partOf(index.tree, rightOf(nodeAt(index.tree, constNodeId)), 1), nextTarget)
-    else if tag == tagGroup() or tag == tagUnary() or tag == tagCast()
-      return isCyclicConstAt(index, leftOf(node), nextTarget)
-    else if tag == tagBinary()
-      return isCyclicConstAt(index, leftOf(node), nextTarget) or isCyclicConstAt(index, rightOf(node), nextTarget)
-    end
-    return false
   end
 
   function checkConstDeclaration(edit index: FlatIndex, row: DeclarationRow) effects [alloc]
@@ -378,32 +387,45 @@ namespace frontend::flat_check::const_checks
       evaluateConstant(index, initializer)
     end
     if evaluated.kind == constantFailure()
-      if evaluated.number == 3002
+      if evaluated.number == 3002 and evaluated.text == ""
         reportConstant(edit index, initializer, "constant integer division or remainder by zero")
       else
         reportConstant(edit index, initializer, evaluated.text)
       end
       return
     end
-    if not isConstant(evaluated) and not isConstantFloat(index, initializer, 0)
+    if not isConstant(evaluated)
       reportConstant(edit index, initializer, "constant `" + name + "` requires a pure compile-time constant initializer")
+      return
+    end
+    if typeNode == 0 and row.valueType == typeUnknown() and evaluated.unitDeclaration != 0
+      let unitType = namedType(edit index.types, listGet(index.declarations, evaluated.unitDeclaration).declared, 0)
+      var updated = row
+      updated.valueType = unitType
+      listSet(edit index.declarations, index.site.declaration, updated)
       return
     end
     if typeNode == 0 or row.valueType == typeUnknown()
       return
     end
     let expectedText = "`" + formatType(index.types, row.valueType) + "`"
-    if isInteger(evaluated) and not isIntegerScalar(base)
+    let actualText = constantKindText(index, evaluated)
+    let declared = declaredOf(index.types, base)
+    if evaluated.unitDeclaration != 0
+      if declared.kind != declaredUnit() or declared.declaration != evaluated.unitDeclaration
+        reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got " + actualText)
+      end
+      return
+    end
+    if declared.kind == declaredUnit()
+      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got " + actualText)
+    else if isInteger(evaluated) and not isIntegerScalar(base)
       reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got integer constant")
     else if isInteger(evaluated)
       checkConstantRange(edit index, ConstantUse(initializer, row.valueType))
       checkRefinedConstant(edit index, ConstantUse(initializer, row.valueType))
-    else if evaluated.kind == constantBoolean() and base != typeBool()
-      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got `Bool`")
-    else if evaluated.kind == constantText() and base != typeString()
-      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got `String`")
-    else if not isConstant(evaluated) and (base < typeFloat() or base > typeFloat64())
-      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got floating-point constant")
+    else if evaluated.kind == constantBoolean() and base != typeBool() or evaluated.kind == constantText() and base != typeString() or evaluated.kind == constantFloat() and base != typeFloat() and base != typeFloat64() or evaluated.kind == constantFloat32() and base != typeFloat32() or evaluated.kind == constantDecimal() and base != typeDecimal()
+      reportConstant(edit index, initializer, "constant `" + name + "` expects " + expectedText + ", got " + actualText)
     end
   end
 end
