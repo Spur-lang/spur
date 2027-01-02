@@ -61,16 +61,23 @@ namespace frontend.flat_check.calls_builtins
       if plan.typeParameters != 0
         bindExplicit(checker, edit plan)
       end
-    else if isLegacyCall(edit checker, edit plan, use)
-      plan.marks = planLegacy()
-      plan.typeParameters = 0
+    else
+      bindBuiltinContext(checker, edit plan, use)
     end
     if builtin == builtinUnwrapOr()
       return checkUnwrapOr(edit checker, edit plan, use.expected)
     end
-    if builtinHas(checker.index.builtins, builtin, traitKeepsTemporary()) and plan.next < childListLength(checker.index.tree, plan.list)
-      if argumentMode(checker, childAt(checker.index.tree, plan.list, plan.next)) == 2
-        plan.marks = plan.marks | planTakesFirst()
+    if plan.next < childListLength(checker.index.tree, plan.list)
+      let firstArgument = childAt(checker.index.tree, plan.list, plan.next)
+      if argumentMode(checker, firstArgument) == 2
+        if builtinHas(checker.index.builtins, builtin, traitKeepsTemporary())
+          plan.marks = plan.marks | planTakesFirst()
+        else if builtin == builtinOwn()
+          let slot = localOf(checker, argumentValue(checker, firstArgument))
+          if slot >= 0 and hasFact(checker.index.types, localAt(checker.locals, slot).valueType, factMust())
+            plan.marks = plan.marks | planTakesFirst()
+          end
+        end
       end
     end
     checkArguments(edit checker, edit plan)
@@ -92,45 +99,28 @@ namespace frontend.flat_check.calls_builtins
     return checker.index.builtins.firstDeclaration + builtin - 1
   end
 
-  -- Binds what the context says about the result. A container call that learns nothing from it may
-  -- be one on plain `Int` handles, which this tells.
-  function isLegacyCall(edit checker: BodyChecker, edit plan: CallPlan, use: CallUse) returns Bool effects [alloc]
+  -- Binds what the surrounding expected type says about the result of a generic builtin call.
+  function bindBuiltinContext(checker: BodyChecker, edit plan: CallPlan, use: CallUse) effects [alloc]
   do
     if plan.typeParameters == 0
-      return false
+      return
     end
     plan.bindings = emptyBindings()
     if bindContainer(checker, edit plan, use)
-      return false
+      return
     end
-    let family = builtinContainerKind(checker.index.builtins, use.row)
-    if family != 0
-      let first = plan.parameterEnd - plan.parameter
-      if first == 0 or use.row == builtinPoolNewBounded() or handleFamily(checker, firstArgument(checker, plan)) == family
-        return true
-      end
-    end
-    if use.expected == 0 or use.row == builtinOwn()
-      return false
+    if use.expected == 0 or use.row == builtinOwn() or use.row == builtinSecret()
+      return
     end
     let returned = listGet(checker.index.declarations, plan.declaration).valueType
     let expected = plainType(checker, use.expected)
     if (use.row == builtinRotateLeft() or use.row == builtinRotateRight()) and isIntegerScalar(expected)
       let _ = unifyOrRestore(checker, TypePair(returned, expected), edit plan.bindings)
-      return false
+      return
     end
     if hasFact(checker.index.types, returned, factHoldsParameter())
       let _ = unifyOrRestore(checker, TypePair(returned, use.expected), edit plan.bindings)
     end
-    return false
-  end
-
-  function firstArgument(checker: BodyChecker, plan: CallPlan) returns Int
-  do
-    if plan.next >= childListLength(checker.index.tree, plan.list)
-      return 0
-    end
-    return argumentValue(checker, childAt(checker.index.tree, plan.list, plan.next))
   end
 
   -- `own` and the functions that make a container take their types from the place they stand in.
@@ -154,33 +144,6 @@ namespace frontend.flat_check.calls_builtins
       bindType(edit plan.bindings, childAt(tree, plan.typeParameters, 1), expected.second)
     end
     return true
-  end
-
-  -- The kind of container behind a local that holds an untyped `Int` handle, or 0.
-  function handleFamily(checker: BodyChecker, value: Int) returns Int
-  do
-    let position = localOf(checker, value)
-    if position < 0
-      return 0
-    end
-    return localAt(checker.locals, position).marks >> 8
-  end
-
-  -- The same for a value that a `let` is about to name.
-  function valueFamily(checker: BodyChecker, value: Int) returns Int
-  do
-    let node = bodyNode(checker, value)
-    if nodeTag(node) != tagCall()
-      return handleFamily(checker, value)
-    end
-    let builtin = nodeTargetOf(checker, value) - checker.index.builtins.firstDeclaration + 1
-    if builtin <= 0 or nodeExtra(node) != 0 or nodeTag(bodyNode(checker, leftOf(node))) != tagName()
-      return 0
-    end
-    if not builtinHas(checker.index.builtins, builtin, traitLegacyConstructor())
-      return 0
-    end
-    return builtinContainerKind(checker.index.builtins, builtin)
   end
 
   -- `unwrapOr(option, fallback)`, which works on results as well.
