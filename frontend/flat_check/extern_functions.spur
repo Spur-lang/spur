@@ -5,6 +5,8 @@ namespace frontend::flat_check::extern_functions
 
   use frontend::flat::ast
 
+  use frontend::flat::tags
+
   use frontend::flat_check::declared_kinds
 
   use frontend::flat_check::extern_standard
@@ -133,6 +135,9 @@ namespace frontend::flat_check::extern_functions
     if not declarationHas(declaration, declarationCLayout())
       return "add `c_layout` to the record declaration if it holds only C-ABI-safe fields"
     end
+    if recordHasQuantifiedInvariant(index, declaration)
+      return "records with quantified invariants cannot cross an `extern` boundary"
+    end
     return ""
   end
 
@@ -233,6 +238,98 @@ namespace frontend::flat_check::extern_functions
     return isIntegerScalar(id) and scalarWidth(id) <= 64
   end
 
+  private function listHasQuantifier(tree: SyntaxTree, list: Int) returns Bool
+  do
+    if list == 0
+      return false
+    end
+    for position in 0..childListLength(tree, list)
+      if nodeHasQuantifier(tree, childAt(tree, list, position))
+        return true
+      end
+    end
+    return false
+  end
+
+  private function nodeHasQuantifier(tree: SyntaxTree, nodeId: Int) returns Bool
+  do
+    if nodeId <= 0
+      return false
+    end
+    let node = nodeAt(tree, nodeId)
+    let tag = nodeTag(node)
+    if tag == tagQuantifier()
+      return true
+    end
+    if tag == tagRequires() or tag == tagEnsures() or tag == tagUnary() or tag == tagCast() or tag == tagGroup() or tag == tagUnitWrap() or tag == tagOld() or tag == tagTry() or tag == tagAnnotated() or tag == tagReturn() or tag == tagArgument() or tag == tagFieldAccess()
+      return nodeHasQuantifier(tree, leftOf(node))
+    end
+    if tag == tagBinary() or tag == tagIndex() or tag == tagAssign() or tag == tagArrayRepeat()
+      return nodeHasQuantifier(tree, leftOf(node)) or nodeHasQuantifier(tree, rightOf(node))
+    end
+    if tag == tagLet() or tag == tagVariable() or tag == tagLetPattern()
+      return nodeHasQuantifier(tree, rightOf(node))
+    end
+    if tag == tagArray() or tag == tagInterpolated()
+      return listHasQuantifier(tree, leftOf(node))
+    end
+    if tag == tagCall()
+      if nodeHasQuantifier(tree, leftOf(node))
+        return true
+      end
+      let arguments = rightOf(node)
+      for position in nodeExtra(node)..childListLength(tree, arguments)
+        if nodeHasQuantifier(tree, childAt(tree, arguments, position))
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagIf()
+      return nodeHasQuantifier(tree, leftOf(node)) or listHasQuantifier(tree, partOf(tree, rightOf(node), 0)) or listHasQuantifier(tree, partOf(tree, rightOf(node), 1))
+    end
+    if tag == tagIfLet()
+      let parts = rightOf(node)
+      return nodeHasQuantifier(tree, partOf(tree, parts, 0)) or listHasQuantifier(tree, partOf(tree, parts, 1)) or listHasQuantifier(tree, partOf(tree, parts, 2))
+    end
+    if tag == tagMatch()
+      if nodeHasQuantifier(tree, leftOf(node))
+        return true
+      end
+      for position in 0..childListLength(tree, rightOf(node))
+        let arm = nodeAt(tree, childAt(tree, rightOf(node), position))
+        if listHasQuantifier(tree, rightOf(arm))
+          return true
+        end
+      end
+      return false
+    end
+    if tag == tagLambda()
+      return listHasQuantifier(tree, partOf(tree, leftOf(node), 2))
+    end
+    if tag == tagWhile()
+      let parts = rightOf(node)
+      return nodeHasQuantifier(tree, leftOf(node)) or listHasQuantifier(tree, partOf(tree, parts, 0)) or nodeHasQuantifier(tree, partOf(tree, parts, 1)) or listHasQuantifier(tree, partOf(tree, parts, 2))
+    end
+    if tag == tagFor()
+      let parts = rightOf(node)
+      return nodeHasQuantifier(tree, partOf(tree, parts, 0)) or nodeHasQuantifier(tree, partOf(tree, parts, 1)) or listHasQuantifier(tree, partOf(tree, parts, 2)) or listHasQuantifier(tree, partOf(tree, parts, 3))
+    end
+    if tag == tagUnsafeBlock()
+      return listHasQuantifier(tree, rightOf(node))
+    end
+    return false
+  end
+
+  private function recordHasQuantifiedInvariant(index: FlatIndex, declaration: DeclarationRow) returns Bool
+  do
+    if declaration.node == 0
+      return false
+    end
+    let invariants = partOf(index.tree, rightOf(nodeAt(index.tree, declaration.node)), 2)
+    return listHasQuantifier(index.tree, invariants)
+  end
+
   -- Numbers, `Bool`, and arrays, records and plain choices of those. `depth` stops recursive types.
   function isForeignPlain(index: FlatIndex, id: Int, depth: Int) returns Bool
   do
@@ -266,6 +363,9 @@ namespace frontend::flat_check::extern_functions
       return false
     end
     if not declarationHas(declaration, declarationCLayout())
+      return false
+    end
+    if recordHasQuantifiedInvariant(index, declaration)
       return false
     end
     for position in run.first..run.first + run.count

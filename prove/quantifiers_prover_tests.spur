@@ -255,4 +255,73 @@ namespace prove::quantifiers_prover_tests
     let nonEmptyDiv = "namespace demo\n  law nonEmpty()\n    ensures not (exists index in 0..2 => 1 / index == 0)\n  end\nend\n"
     assertNotAcceptedAndRefuted(nonEmptyDiv)
   end
+
+  test "P1-1 regression: field and element mutations preserve quantified record invariants inductively" effects [alloc]
+  do
+    let cellHeader = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\n"
+    let bumpHelper = "function bump(cell: Cell) returns Int\ndo\n  return cell.count + 1\nend\n"
+
+    let mutateBeforeCall = cellHeader + bumpHelper + "function main() returns Int\ndo\n  var cell = Cell(count: 5)\n  cell.count = 9223372036854775807\n  return bump(cell)\nend\n"
+    assertNotAcceptedAndRefuted(mutateBeforeCall)
+
+    let mutateBeforeEditCall = cellHeader + "function bumpEdit(edit cell: Cell) returns Int\ndo\n  return cell.count + 1\nend\nfunction main() returns Int\ndo\n  var cell = Cell(count: 5)\n  cell.count = 9223372036854775807\n  return bumpEdit(edit cell)\nend\n"
+    assertNotAcceptedAndRefuted(mutateBeforeEditCall)
+
+    let mutateViaEditField = cellHeader + bumpHelper + "function put(edit value: Int)\ndo\n  value = 9223372036854775807\nend\nfunction main() returns Int\ndo\n  var cell = Cell(count: 5)\n  put(edit cell.count)\n  return bump(cell)\nend\n"
+    assertNotAcceptedAndRefuted(mutateViaEditField)
+
+    let mutateViaNamedEditField = cellHeader + bumpHelper + "function put(edit target: Int)\ndo\n  target = 9223372036854775807\nend\nfunction main() returns Int\ndo\n  var cell = Cell(count: 5)\n  put(target: edit cell.count)\n  return bump(cell)\nend\n"
+    assertNotAcceptedAndRefuted(mutateViaNamedEditField)
+
+    let mutateBeforeSome = cellHeader + "function main() returns Option<Cell>\ndo\n  var cell = Cell(count: 5)\n  cell.count = 20\n  return Some(cell)\nend\n"
+    assertNotAcceptedAndRefuted(mutateBeforeSome)
+
+    let mutateBeforeOuter = cellHeader + "record Outer\n  cell: Cell\nend\nfunction main() returns Outer\ndo\n  var cell = Cell(count: 5)\n  cell.count = 20\n  return Outer(cell: cell)\nend\n"
+    assertNotAcceptedAndRefuted(mutateBeforeOuter)
+
+    let mutateNestedField = cellHeader + "record Outer\n  cell: Cell\nend\nfunction main() returns Int\ndo\n  var outer = Outer(cell: Cell(count: 5))\n  outer.cell.count = 20\n  return outer.cell.count\nend\n"
+    assertNotAcceptedAndRefuted(mutateNestedField)
+
+    let mutateBeforeArrayIndex = cellHeader + "function main(items: Array<Int, 10>) returns Int\ndo\n  var cell = Cell(count: 5)\n  cell.count = 99\n  return items[cell.count]\nend\n"
+    assertNotAcceptedAndRefuted(mutateBeforeArrayIndex)
+
+    let mutateArrayElement = "record PositivePair\n  items: Array<Int, 2>\n  invariant forall index in 0..2 => items[index] > 0\nend\nfunction main() returns Int\ndo\n  var pair = PositivePair(items: [1, 2])\n  arraySet(edit pair.items, 0, -1)\n  return pair.items[0]\nend\n"
+    assertNotAcceptedAndRefuted(mutateArrayElement)
+
+    let validMutation = cellHeader + bumpHelper + "function main() returns Int\ndo\n  var cell = Cell(count: 5)\n  cell.count = 3\n  return bump(cell)\nend\n"
+    assertProvedAtTier0(validMutation)
+
+    let externQuantified = "c_layout record ForeignCell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\nextern unsafe function forgeCell() returns ForeignCell effects [ffi]\n"
+    assert(listLength(checkFlatSource(externQuantified).diagnostics) > 0)
+  end
+
+  test "P1-2 and P3 regression: monomorphized generic return invariants and proof-only requires labels" effects [alloc]
+  do
+    let cellHeader = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\n"
+    let badGenericConcrete = cellHeader + "function make<item>(value: item) returns Cell\ndo\n  let _ = value\n  var cell = Cell(count: 5)\n  cell.count = 20\n  return cell\nend\nfunction main() returns Cell\ndo\n  return make(1)\nend\n"
+    assertNotAcceptedAndRefuted(badGenericConcrete)
+
+    let goodGenericConcrete = cellHeader + "function make<item>(value: item) returns Cell\ndo\n  let _ = value\n  var cell = Cell(count: 5)\n  cell.count = 3\n  return cell\nend\nfunction main() returns Cell\ndo\n  return make(1)\nend\n"
+    assertProvedAtTier0(goodGenericConcrete)
+
+    let boxHeader = "record Box<item>\n  value: item\n  tag: Int\n  invariant (forall index in 0..4 => index >= 0) and tag < 10\nend\n"
+    let badGenericBox = boxHeader + "function make<item>(value: item) returns Box<item>\ndo\n  var boxed = Box<item>(value: value, tag: 5)\n  boxed.tag = 20\n  return boxed\nend\nfunction main() returns Box<Int>\ndo\n  return make(1)\nend\n"
+    assertNotAcceptedAndRefuted(badGenericBox)
+
+    let goodGenericBox = boxHeader + "function make<item>(value: item) returns Box<item>\ndo\n  var boxed = Box<item>(value: value, tag: 5)\n  boxed.tag = 3\n  return boxed\nend\nfunction main() returns Box<Int>\ndo\n  return make(1)\nend\n"
+    assertProvedAtTier0(goodGenericBox)
+
+    let proofOnlyRequiresOverflow = "function checkRequires(value: Int) returns Int\n  requires (forall index in 0..4 => index >= 0) and value * value >= 0\ndo\n  return value\nend\n"
+    let loadedRequires = loadProofModule(proofOnlyRequiresOverflow)
+    assertEq(joinText(loadedRequires.errors, "; "), "")
+    assertEq(joinText(loadedRequires.skipped, "; "), "")
+    let tier0Requires = proveTier0Module(loadedRequires.module)
+    assert(reportCounts(tier0Requires).unknown >= 1)
+    assert(not containsText(renderReport(tier0Requires), "runtime check retained"))
+    let diagnostics = proveReportDiagnostics(tier0Requires)
+    for position in 0..listLength(diagnostics)
+      let hint = unwrapOr(listGet(diagnostics, position).hint, "")
+      assert(not containsText(hint, "runtime check is retained"))
+    end
+  end
 end
