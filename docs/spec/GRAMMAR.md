@@ -23,7 +23,7 @@ Ids `1..35` in `frontend/flat/words.spur` (`interface` is not a keyword):
 | Modes & Operators | `read`, `edit`, `take`, `true`, `false`, `and`, `or`, `not`, `as` |
 
 ### Contextual Words & Modifiers (parsed as identifiers outside their grammar position)
-- **Declarations, modules & specs:** `namespace`, `use`, `public`, `private`, `type`, `where`, `const`, `flags`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `invariant`, `decreases`, `guarantees`, `default`, `target`, `forall`, `exists`
+- **Declarations, modules & specs:** `namespace`, `use`, `private`, `type`, `where`, `const`, `flags`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `invariant`, `decreases`, `guarantees`, `default`, `target`, `forall`, `exists` *(Note: `public` is rejected at parse time—public is the default.)*
 - **Systems, layout, GPU & verification modifiers (`frontend/flat/parse_modifiers.spur`):** `unsafe`, `ghost`, `export`, `compact`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`
 - **Bindings, control & fibers:** `var`, `in`, `defer`, `implies`, `scope`, `spawn`, `select`; in `select` arms also `recv`, `send`, `after`, `cancelled`, `closed`
 
@@ -68,11 +68,11 @@ Exact binding powers from `frontend/flat/parser.spur` (`powerTable`) and `fronte
 
 ## 3. Top-Level Declarations
 
-Every declaration accepts optional `public` (default) or `private` visibility (except `use` and `namespace`). Items can be grouped in nested `namespace a.b ... end` blocks (`frontend/flat/parse_declarations.spur`).
+Declarations are public by default (`public` is rejected at parse time); write `private` only to hide an item (`use`, `namespace`, `test`, and `law` cannot be `private`). Items can be grouped in nested `namespace a::b ... end` blocks (`::` is canonical and emitted by `spur fmt`; dotted `namespace a.b` is temporarily dual-accepted during the `seed-v2` / ecosystem transition) (`frontend/flat/parse_declarations.spur`).
 
 ```text
-use ns::path                      -- open namespace path (`.` or `::` accepted)
-use ns::path as short             -- namespace alias (cannot be public/private)
+use ns::path                      -- open namespace path (strictly `::`; `.` is rejected)
+use ns::path as short             -- namespace alias (cannot be private)
 
 const LIMIT: Int = 64             -- typed top-level compile-time constant
 private const SCALE = 2 * 3       -- inferred-type top-level constant
@@ -80,7 +80,7 @@ private const SCALE = 2 * 3       -- inferred-type top-level constant
 unit Cents: Int                   -- nominal unit wrapper over a numeric base type
 type Port = Int where self >= 1 and self <= 65535    -- refined integer type (no generic `<t>` params; integer base today; binds `self`)
 
-flags Perms: UInt8                -- type-safe bitmask (`UInt8|UInt16|UInt32|UInt64`; defaults to `UInt32`; optional `do` accepted today)
+flags Perms: UInt8                -- type-safe bitmask (`UInt8|UInt16|UInt32|UInt64`; defaults to `UInt32`; no `do`)
   canRead = 1 << 0
   canWrite = 1 << 1
   readWrite = canRead | canWrite  -- auto-provides `empty` (0) and `all` (OR of declared members)
@@ -88,15 +88,15 @@ end
 
 [must] [compact | c_layout | gpu_layout] [align(N)] record Name[<t, u>]   -- type params MUST be lowercase
   [private] [ghost] fieldName: Type
-  [invariant <BoolExpr>]*         -- record invariants (`invariant: Type` remains a valid field name)
+  [invariant <BoolExpr>]*         -- record invariants (binds `self` and bare field names; `invariant: Type` remains a valid field name)
 end
 
-[ghost] choice Name[<t, e>]
+[must] [ghost] choice Name[<t, e>]
   UnitVariant
   PayloadVariant(field: Type, ...)
 end
 
-[unsafe] extern ["link_sym"] function name(params...) [returns Type] [effects ...]   -- non-generic; optional `"link_sym"` is a valid C symbol identifier
+extern ["link_sym"] [unsafe] function name(params...) [returns Type] [effects ...]   -- non-generic; `unsafe` before `function` (`unsafe extern` rejected); optional `"link_sym"` is a valid C symbol identifier
 
 export "c_sym" [unsafe] function name(params...) [returns Type] [effects ...]
   [requires <BoolExpr>]*
@@ -107,9 +107,9 @@ do
   <stmt>*
 end
 
-gpu compute(workgroup = (X, Y, Z)) [unsafe] function name(params...) [returns Type] [effects none]
-gpu vertex [unsafe] function name(params...) [returns Type] [effects none]
-gpu fragment [unsafe] function name(params...) [returns Type] [effects none]
+gpu compute(workgroup = (X, Y, Z)) function name(params...) [returns Type] [effects none]
+gpu vertex function name(params...) [returns Type] [effects none]
+gpu fragment function name(params...) [returns Type] [effects none]
 
 [unsafe | ghost] function name[<t>](mode p: Type [= <Expr>], ...) [returns Type] [effects none | [e1, e2]]
   [requires <BoolExpr>]*
@@ -123,7 +123,8 @@ end
 global var name: Type = <ConstExpr>
 thread_local var name: Type = <ConstExpr>
 
-test "human readable name" [effects none | [e1, ...]] [do]
+test "human readable name" [effects none | [e1, ...]]
+do
   <stmt>*
 end
 
@@ -140,10 +141,10 @@ end
 - **Record modifiers** (`must`, `compact`, `c_layout`, `gpu_layout`, `align(N)`) may appear in any order before `record`.
 - `align(N)` requires a power-of-two integer literal `N` in `1..4096`; duplicate `align(...)` on the same record is a parse error.
 - `compact`, `c_layout`, and `gpu_layout` select mutually exclusive layout regimes (`gpu_layout` may pair with `align(N)`).
-- `export "c_sym"` requires a non-empty valid ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`), cannot be combined with `extern` or generic `<t>`, and places optional `unsafe` *after* `"c_sym"` (`export "c_sym" unsafe function ...`). By contrast, `extern ["link_sym"]` (also non-generic, with optional valid C symbol `"link_sym"` and mandatory `effects [ffi]`) currently places optional `unsafe` *before* `extern` (`unsafe extern ["link_sym"] function ...`; normalizing `unsafe` directly before `function` everywhere is queued in Batch B).
-- **`const` declarations:** `[public|private] const Name [: Type] = <ConstExpr>` fold at compile time (`frontend/flat_check/const_eval.spur`).
-- **`flags` declarations (`frontend/flat/parse_flags.spur`, `frontend/flat_check/flags_rules.spur`, `flags_calls.spur`):** `[private] flags Name [: UInt8|UInt16|UInt32|UInt64] ... end` (defaults to `UInt32`). Members evaluate non-negative constant bitmask expressions (`|`, `&`, `^`, `<<`, `>>`, and earlier members). Reserved auto-generated members `empty` and `all` are accessed via `Flags::empty` / `Flags::all` (use `Flags::member`; `Flags.member` is deprecated). Supports `|`, `&`, `^`, `~` (masked to `all`), `==`/`!=` (no `<`/`>` ordering), and builtins `flagsContains`, `flagsNot` *(deprecated; prefer `~`)*, `flagsRaw`, `flagsFromRaw<T>`, and `flagsFromRawTruncate<T>`.
-- **Default parameters, named/punned calls & generic calls:** parameters may specify trailing `read`-only `= <Expr>` defaults (e.g. `function makePoint(left: Int = 1, right: Int = 2 + 3) returns Point`); callers may omit trailing defaulted arguments, pass positional arguments before named arguments (`connect("example.com", timeout: 30)`), pass named arguments in any order (`makePoint(right: 5)`), or use trailing-colon punning (`foo(x:, y:)`). For named `edit`/`take` arguments, `save(user: edit alice)` is canonical (both `user: edit alice` and `edit user: alice` are accepted by `parseArgument` today). Explicit generic calls use `callee<T, U>(args...)` with `<` adjacent to `callee` and `>` adjacent to `(`.
+- `export "c_sym"` requires a non-empty valid ASCII C identifier (`[A-Za-z_][A-Za-z0-9_]*`), cannot be combined with `extern` or generic `<t>`, and places optional `unsafe` directly before `function` (`export "c_sym" unsafe function ...`). `extern ["link_sym"]` (also non-generic, with optional valid C symbol `"link_sym"` and mandatory `effects [ffi]`) likewise places optional `unsafe` directly before `function` (`extern ["link_sym"] unsafe function ...`; old `unsafe extern` is rejected). `gpu ... unsafe` is rejected.
+- **`const` declarations:** `[private] const Name [: Type] = <ConstExpr>` fold at compile time (`frontend/flat_check/const_eval.spur`).
+- **`flags` declarations (`frontend/flat/parse_flags.spur`, `frontend/flat_check/flags_rules.spur`, `flags_calls.spur`):** `[private] flags Name [: UInt8|UInt16|UInt32|UInt64] ... end` (defaults to `UInt32`; `do` is rejected). Members evaluate non-negative constant bitmask expressions (`|`, `&`, `^`, `<<`, `>>`, and earlier members). Reserved auto-generated members `empty` and `all` are accessed via `Flags::empty` / `Flags::all` (only `Flags::member` is valid; `Flags.member` is rejected). Supports `|`, `&`, `^`, `~` (masked to `all`), `==`/`!=` (no `<`/`>` ordering), and builtins `flagsContains`, `flagsRaw`, `flagsFromRaw<T>`, and `flagsFromRawTruncate<T>` (`flagsNot` is removed).
+- **Default parameters, named/punned calls & generic calls:** parameters on regular `function` declarations may specify trailing `read`-only `= <Expr>` defaults (e.g. `function makePoint(left: Int = 1, right: Int = 2 + 3) returns Point`); callers may omit trailing defaulted arguments, pass positional arguments before named arguments (`connect("example.com", timeout: 30)`), pass named arguments in any order (`makePoint(right: 5)`), or use trailing-colon punning (`foo(x:, y:)`). For named `edit`/`take` arguments, `save(user: edit alice)` is the only valid form (`save(edit user: alice)` is rejected). Record and choice-variant constructors must be all-positional or all-named/punned (mixed calls are rejected). Explicit generic calls use `callee<T, U>(args...)` with `<` adjacent to `callee` and `>` adjacent to `(` (including contracted `Fn` type arguments), and indexed callables support direct `callbacks[0](arg)` calls.
 - **GPU shader declarations:** `gpu compute(workgroup = (X, Y, Z))` requires three positive integer literal dimensions `X, Y, Z >= 1`; `gpu vertex` and `gpu fragment` take no workgroup clause.
 - When `<t>` is omitted on a `function` signature, bare lowercase type names in parameter/return types are inferred as type parameters in order of appearance (`frontend/flat/parse_functions.spur`).
 
@@ -165,20 +166,20 @@ Valid target names (`types/targets.spur`, `frontend/flat/parse_contracts.spur::i
 
 ## 4. Parameter Modes & Types
 
-- **Parameter Modes:** `read` (default when omitted), `edit` (exclusive mutable borrow; call site must also write `edit arg`, including today's direct call-argument form `edit memory.at(index)` for linear `Memory` element borrows), `take` (move/consume ownership; call site must always write `take arg` on every `take` parameter, while the 5 `traitKeepsTemporary` builtins—`own`, `unbox`, `secret`, `okOr`, `withContext`—declare a `read` first parameter that also accepts an optional `take` and preserves temporary linear/`Result` values).
+- **Parameter Modes:** `read` (default when omitted), `edit` (exclusive mutable borrow; call site must also write `edit arg`; in-place `Memory` element borrow uses free function `memoryAt(edit mem, index)`—`edit memory.at(index)` is rejected), `take` (move/consume ownership; call site must always write `take arg` on every `take` parameter, and `take` function parameters are read-only inside the callee until rebound with `var local = take param`; the 5 `traitKeepsTemporary` builtins—`own`, `unbox`, `secret`, `okOr`, `withContext`—declare a `read` first parameter that also accepts an optional `take` and preserves temporary linear/`Result` values).
 - **Builtin Types (`frontend/flat/words.spur`, `frontend/flat_check/gpu_types.spur`, `ir/*_operations.spur`):**
   - **Scalars & text:** `Int`, `Int8`, `Int16`, `Int32`, `Int64`, `Int128`, `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128`, `Float`, `Float32`, `Float64`, `Decimal`, `Bool`, `String`, `Bytes`, `Unit`, `StrSlice`, `Char` *(opaque Unicode scalar built via `charFromCodePoint` / `charToCodePoint`)*
-  - **CoW containers, ownership & arenas:** `Option<T>`, `Result<T, E>`, CoW containers (`List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Pool<T>`, `Bytes`), `Id<T>`, `Own<T>`, `Secret<T>` *(one-way information-flow wrapper with zero unwrap builtin; pure for scalars/value records, `effects [alloc]` for `String`/`Bytes`/generic `t`; banned on `export`, non-crypto `extern`, globals, `gpu_layout`, and `Set`/`Map` keys)*, `Slice<T>`
-  - **Linear memory & shared CoW:** `Memory<item>`, `EmptySlot<item>`, `Shared<T>`
+  - **CoW containers, ownership & arenas:** `Option<T>`, `Result<T, E>`, CoW containers (`List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Pool<T>`, `Bytes`), `Id<T>`, `Own<T>`, `Secret<T>` *(one-way information-flow wrapper with zero unwrap builtin; `Secret<Secret<T>>` auto-flattens to `Secret<T>`; pure for scalars/value records, `effects [alloc]` for `String`/`Bytes`/generic `t`; banned on `export`, non-crypto `extern`, globals, `gpu_layout`, and `Set`/`Map` keys)*, `Slice<T>`
+  - **Linear memory & boxed CoW:** `Memory<item>`, `EmptySlot<item>`, `Cow<T>`
   - **Unified SIMD & G0 GPU math:** `Float16` *(opaque 2-byte GPU-only layout record; not a CPU scalar primitive)*, `Vec2f`, `Vec3f`, `Vec4f`, `Vec2h`, `Vec4h`, `Vec2i`, `Vec3i`, `Vec4i`, `Vec8i`, `Vec16u8`, `Vec2u`, `Vec3u`, `Vec4u`, `Mat2f`, `Mat3f`, `Mat4f`
   - **GPU address spaces & textures:** `Uniform<T>`, `StorageRead<T>`, `StorageReadWrite<T>`, `Workgroup<T>`, `Texture2d`, `Sampler`
   - **Concurrency:** `Scope` *(compiler built-in)*; `ChannelSender<item>`, `ChannelReceiver<item>`, `ChannelPair<item>` *(linear `must record`s in `stdlib::concurrent`, imported via `--stdlib=stdlib`)*
-  - **Device registers:** `InputRegister<T>`, `OutputRegister<T>`
+  - **Device registers:** `InputRegister<T>`, `must OutputRegister<T>` *(legacy `Mmio<T>` removed)*
   - **Fixed array:** `Array<ElemType, N>` (`N > 0` positive integer literal)
-  - **Function types with optional named parameters & contracts (`parseFunctionType`; explicit `returns R` required today):**
+  - **Function types with optional named parameters, default `returns Unit` & contracts (`parseFunctionType`):**
     ```text
-    Fn([mode] [name:] T1, ...) returns R [effects ...] [requires <BoolExpr>]* [ensures <BoolExpr>]*
-    FnOnce([mode] [name:] T1, ...) returns R [effects ...] [requires <BoolExpr>]* [ensures <BoolExpr>]*
+    Fn([mode] [name:] T1, ...) [returns R] [effects ...] [requires <BoolExpr>]* [ensures <BoolExpr>]*
+    FnOnce([mode] [name:] T1, ...) [returns R] [effects ...] [requires <BoolExpr>]* [ensures <BoolExpr>]*
     ```
     Example: `Fn(input: Int, edit state: Int) returns Int effects [alloc] requires input > 0 ensures result >= input`.
   - **Named / qualified:** `Point`, `money::Cents`
@@ -209,7 +210,7 @@ Valid target names (`types/targets.spur`, `frontend/flat/parse_contracts.spur::i
       ...
   end
   ```
-  Supported `match`/`if let` patterns: `_` (canonical inside subpatterns like `Some(_)`; use `else` as the catch-all `match` arm), nested bindings, nested choice variants (`Some(Ok(v))`, `ns::Variant(p1, p2)`), or-patterns (`P1 | P2`, all alternatives binding the same names/types), string literals (`"text"`), booleans (`true`, `false`), signed integer literals (`-N`), exclusive/inclusive integer ranges (`lo..hi`, `lo..=hi`), and optional match guards (`case <Pattern> if <BoolExpr>`; guarded arms do not count toward exhaustiveness). Exhaustiveness covers choices, `Bool`, `Option`, `Result`, and full finite integer domains (`Int8`..`Int128`, `UInt8`..`UInt128`).
+  Supported `match`/`if let` patterns: `_` (valid inside subpatterns like `Some(_)`; bare top-level `case _` is rejected—use `else` as the catch-all `match` arm), nested bindings, nested choice variants (`Some(Ok(v))`, `ns::Variant(p1, p2)`), or-patterns (`P1 | P2`, all alternatives binding the same names/types), string literals (`"text"`), booleans (`true`, `false`), signed integer literals (`-N`), exclusive/inclusive integer ranges (`lo..hi`, `lo..=hi`), and optional match guards (`case <Pattern> if <BoolExpr>`; guarded arms do not count toward exhaustiveness). Exhaustiveness covers choices, `Bool`, `Option`, `Result`, and full finite integer domains (`Int8`..`Int128`, `UInt8`..`UInt128`).
 - **Loops:**
   - `while cond` followed by optional `invariant <BoolExpr>*` (all invariants must precede `decreases`), optional single `decreases <IntExpr>`, then body and `end`.
   - `for i in start..end` (exclusive range today) followed by optional `invariant <BoolExpr>*` *(parsed/typechecked today; `ProofMir` lowering queued)*, body, `end` (`decreases` is rejected on `for` loops).
@@ -244,9 +245,9 @@ Valid target names (`types/targets.spur`, `frontend/flat/parse_contracts.spur::i
 - **Block expressions:** `if ... else ... end`, `if let ... else ... end`, `match ... end`, and `unsafe do ... end` in expression position yield their tail expression.
 - **Early propagation (`try`):** prefix `try <Expr>` unwraps `Result<T, E>` (returning `Err(e)` early when the enclosing function returns `Result<_, E>`) or `Option<T>` (returning `None` early when the enclosing function returns `Option<_>`); forbidden inside `defer`.
 - **Closures (`parseClosure`):** `function(mode p: T, ...) [returns R] [effects ...] do <stmt>* end` (`returns R` defaults to `Unit`; `effects` defaults to `effects none`).
-- **Named Arguments & Trailing-Colon Punning (`parseArgument`):** both record/variant constructors (`Point(1, 2)`, `Point(x: 1, y:)`, `Rectangle(width: 4, height: 6)`) and function calls (`foo(x:, y:)`, `connect("example.com", timeout: 30)`) support named arguments and trailing-colon punning (`x:` binds `x: x`). For named `edit`/`take` arguments on function calls, `save(user: edit alice)` is canonical (both `user: edit alice` and `edit user: alice` are accepted today).
+- **Named Arguments & Trailing-Colon Punning (`parseArgument`):** both record/variant constructors (`Point(1, 2)`, `Point(x: 1, y:)`, `Rectangle(width: 4, height: 6)` — all-positional or all-named/punned, no mixing) and function calls (`foo(x:, y:)`, `connect("example.com", timeout: 30)`) support named arguments and trailing-colon punning (`x:` binds `x: x`). For named `edit`/`take` arguments on function calls, `save(user: edit alice)` is the only valid form (`save(edit user: alice)` is rejected).
 - **Effects & `guarantees` clauses (`frontend/flat/parse_types.spur`, `frontend/flat/parse_guarantees.spur`):**
-  - `effects none` (default when omitted) or `effects [e1, e2, ...]` over the 9 canonical effects: `alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc` (formatted alphabetically by `spur fmt`: `alloc, concurrent, ffi, fs, hw, io, log, net, proc`).
+  - `effects none` (default when omitted) or `effects [e1, e2, ...]` over the 9 canonical effects: `alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc` (formatted alphabetically by `spur fmt`: `alloc, concurrent, ffi, fs, hw, io, log, net, proc`; empty `effects []` and duplicate effects are rejected).
   - `guarantees <Clause> { "," <Clause> }` may be written on one line, split across lines after commas, or repeated across multiple `guarantees` lines, freely interleaved with `requires`, `ensures`, and `decreases`. The 6 valid clauses are `alloc = 0`, `rc = 0`, `locks = 0`, `no_recursion`, `static_scratch <= <non-negative Int>` (up to `4611686018427387903`), and `deterministic`.
 - **Contract & specification clauses:**
   - `requires <BoolExpr>` — precondition checked at entry (or proved at call sites); also valid on `Fn`/`FnOnce` types.

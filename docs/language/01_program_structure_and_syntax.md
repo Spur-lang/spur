@@ -33,7 +33,7 @@ Keep four rules in mind and you already know how every `.spur` file fits togethe
 Put related code inside a `namespace` block, mark internal helpers `private`, and pull public names into another namespace with `use` or `use ... as`:
 
 ```spur
-namespace pricing.core
+namespace pricing::core
   private function applyDiscount(amount: Int, percent: Int) returns Int
   do
     return amount - amount * percent / 100
@@ -45,7 +45,7 @@ namespace pricing.core
   end
 end
 
-namespace app.checkout
+namespace app::checkout
   use pricing::core
   use pricing::core as rates
 
@@ -161,17 +161,17 @@ private use pricing::core
 **4. Calling a `private` helper outside its namespace subtree** — resolution error:
 
 ```spur
-namespace vault.internal
+namespace vault::internal
   private function secretStep() returns Int
   do
     return 42
   end
 end
 
-namespace outside.caller
+namespace outside::caller
   use vault::internal as secretVault
 
-  -- Won't compile: `secretStep` is private to `vault.internal` (and its children).
+  -- Won't compile: `secretStep` is private to `vault::internal` (and its children).
   function leak() returns Int
   do
     return secretVault::secretStep()
@@ -184,10 +184,10 @@ end
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Queued separator unification (`namespace a.b` → `namespace a::b`):** Today's compiler declares namespaces with dots (`namespace pricing.core`) and references them with `::` (`use pricing::core`, `pricing::core::finalTotal`). Unifying declarations on `::` (`namespace pricing::core`) and banning `.` in `use` is queued for a single repo-wide `spur fmt` migration so `.` stays strictly for field/method access. Every working snippet in this chapter compiles as-is with today's compiler.
+> **Canonical `::` path separator (`namespace a::b`, `use a::b`):** `namespace a::b` is canonical and emitted by `spur fmt`, and `use` paths strictly require `::` (`.` inside `use` is rejected). Legacy dotted `namespace a.b` declarations remain temporarily dual-accepted during the `seed-v2` / ecosystem transition; always write `namespace a::b` in new code.
 
-- **Public is the default.** Do not write a `public` modifier on declarations; omit it for public items and write `private` only when hiding an implementation detail. (`test` and `law` declarations never take `private`.)
-- **Canonical block layout.** Put `do` on its own line, one statement per line inside the block, and `end` on its own line. Normal `function` and `test` bodies always use `do ... end`. The only functions that omit `do` are multi-target dispatch functions with `default` / `target(...)` sections (covered in Chapter 10).
+- **Public is the default (`public` is rejected).** Never write a `public` modifier on declarations—it is rejected at parse time. Omit any modifier for public items and write `private` only when hiding an implementation detail. (`test` and `law` declarations never take `private`.)
+- **Canonical block layout (`do` required).** Put `do` on its own line, one statement per line inside the block, and `end` on its own line. Normal `function` and `test` bodies strictly require `do ... end`. The only functions that omit `do` are multi-target dispatch functions with `default` / `target(...)` sections (covered in Chapter 10).
 - **Identifier casing rules.** Type declarations (`record`, `choice`, `unit`, `type`) start with an uppercase ASCII letter (`A`–`Z`). Values, functions, record fields, and generic type parameters start lowercase (`a`–`z`). A leading `_` is reserved for unused value/parameter names—never type names.
 - **No grouped `use` lists.** Spur does not have `use a::b::(Foo, Bar)`. Use `use a::b` to open a namespace's public names, or `use a::b as short` to qualify them cleanly with `short::Foo`.
 - **Single-line strings & five escapes.** Both `"..."` and `$"..."` must close on the same line and recognize exactly `\n`, `\t`, `\r`, `\"`, and `\\` (plus `{{` / `}}` in `$"..."`). Any other escape or an unclosed line break is a lex error.
@@ -204,8 +204,8 @@ end
 
 | Construct | Canonical Syntax | Rule / Constraint |
 |---|---|---|
-| Namespace block | `namespace a.b` ... `end` *(queued: `a::b`)* | Logical grouping; may nest; cannot be marked `private` |
-| Open namespace | `use a::b` | Lexical shorthand for public names in `a::b`; cannot be `private` |
+| Namespace block | `namespace a::b` ... `end` | Logical grouping (`::` canonical & emitted by `spur fmt`; dotted `a.b` temporarily dual-accepted); may nest; cannot be marked `private` |
+| Open namespace | `use a::b` | Lexical shorthand for public names in `a::b`; strictly `::` only (`.` rejected); cannot be `private` |
 | Namespace alias | `use a::b as short` | Qualify items as `short::Name`; cannot alias a single segment to itself |
 | Visibility | *(omitted)* or `private` | Public by default; `private` is package-sealed to the namespace subtree (file-local at top level) |
 | Line comment | `-- text` | Runs to next line break; no `//`, `/* */`, or `#` |

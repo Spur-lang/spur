@@ -20,7 +20,7 @@ Spur is **not** Rust (no `#[test]` / `#[should_panic]` macro attributes, no `pro
 Picture Spur's ambient builtins and test runner as **a well-labeled workshop bench right next to an automated quality-control bay**:
 
 1. **The pegboard (ambient builtins — always within arm's reach, zero imports).**
-   There are **147** numbered core builtins (`frontend/flat_check/builtin_names.spur:57-59` — 146 named + 1 internal `unwrapOrResult`) plus the Phase-1 ambient signatures (`builtin_signatures.spur`) covering `Memory`, hardware/atomics, `Shared`, SIMD vectors, `Char`, `flags*`, float-bit casts, `listPop`/`listTruncate`, `intToString`, `ignoreResult`, `unreachable`, and `targetOs`. Builtin names can never be shadowed by `use` imports (`builtin_names.spur:89-92`).
+   There are **147** numbered core builtins (`frontend/flat_check/builtin_names.spur` — 146 named + 1 internal `unwrapOrResult`) plus the Phase-1 ambient signatures (`builtin_signatures.spur`) covering `Memory` (including `memoryAt`), hardware/atomics, `Cow`, SIMD vectors, `Char`, `flags*`, float-bit casts, `listPop`/`listTruncate`, `intToString`, `ignoreResult`, `unreachable`, and `targetOs`. Builtin names can never be shadowed by `use` imports (`builtin_names.spur`).
 2. **Reading glass vs. wrench (read-only `.method()` vs. `edit`/`take` free functions).**
    Calling `xs.length()` or `ages.contains("ada")` is picking up a magnifying glass—guaranteed read-only. If you try `xs.push(1)` or `xs.drop()`, the compiler stops you with a direct hint (`method 'push' mutates its receiver; write 'listPush(edit ...)' explicitly`). Every wrench leaves `edit` or `take` visible right at the call site.
 3. **Unit checks (`test`) vs. universal laws (`law`).**
@@ -116,7 +116,7 @@ When a test allocates strings, bytes, or CoW collections, declare `effects [allo
     assertEq(ages.get("ada"), 36)
 
     var arena: Pool<Int> = poolNew()
-    let slot = poolAlloc(edit arena, 55)
+    let slot = poolAllocate(edit arena, 55)
     assert(arena.isLive(slot))
     assertEq(arena.get(slot), 55)
     let freed = poolFree(edit arena, slot)
@@ -203,7 +203,7 @@ let right = secret(1)
 assertEq(left, right)
 ```
 
-**4. Querying physical reference counts in user code** — `*RefCount` and `sharedIsUnique` are internal runtime/test diagnostics (`body_names.spur:251-256, 345-373`; see [`bad_diagnostic_refcount.spur`](./examples/12_builtins_testing/bad_diagnostic_refcount.spur)):
+**4. Querying physical reference counts in user code** — `*RefCount` and `cowIsUnique` are internal runtime/test diagnostics (`body_names.spur`; see [`bad_diagnostic_refcount.spur`](./examples/12_builtins_testing/bad_diagnostic_refcount.spur)):
 
 ```spur
 -- Won't compile: physical reference-count diagnostic `listRefCount` is restricted to `runtime`, `backends`, and `tests`.
@@ -215,13 +215,13 @@ assertEq(listRefCount(items), 1)
 
 ## 4. Good to Know & Edge Cases
 
-- **Diagnostic-only `*RefCount` and `sharedIsUnique` namespace gating (`body_names.spur:251-256, 345-373`):** `listRefCount`, `mapRefCount`, `setRefCount`, `queueRefCount`, and `sharedIsUnique` expose optimization-dependent sharing details. They are rejected in ordinary user namespaces (allowed only inside root namespaces `runtime`, `backends`, and `tests`) and are always forbidden inside contracts and `ghost` code.
-- **`printInt` and `printText` on VM today (`backends/vm/containers.spur:251-254`, `builtin_table.spur:55-56`):** Today `printInt(value: Int)` and `printText(text: String)` require `effects [io]`, return an unused `Int` (queued in Batch B to return `Unit`), and trap `Contract` (`4`) on the bytecode VM (`the VM cannot print: use spur build -o PROGRAM and run the program`). Supporting them in the non-simulated VM while keeping `--simulate` rejecting raw I/O is queued in Batch A.
-- **`unreachable()` trap code today (`ir/flat_declarations.spur:75-81`):** `unreachable()` unifies polymorphically with any expected return type. Today it emits `TrapCode::Contract` (`4`) instead of `TrapCode::Assert` (`6`)—unlike `assert` and `assertEq`, which emit `Assert` (`6`) (`ir/flat_builtins.spur:123-146`). Aligning `unreachable()` to `Assert` (`6`) is queued in Batch A.
-- **What `law` property testing supports vs. skips (`prove/prop.spur:324-368`, `prove/property_regression.spur:48-79`):**
+- **Diagnostic-only `*RefCount` and `cowIsUnique` namespace gating (`body_names.spur`):** `listRefCount`, `mapRefCount`, `setRefCount`, `queueRefCount`, and `cowIsUnique` expose optimization-dependent sharing details. They are rejected in ordinary user namespaces (allowed only inside root namespaces `runtime`, `backends`, and `tests`) and are always forbidden inside contracts and `ghost` code.
+- **`printInt` and `printText` return `Unit` and work on native and non-simulated VM:** `printInt(value: Int)` and `printText(text: String)` require `effects [io]` and return `Unit`—call them as bare statements (`printText("hello")`, no `let _ =` needed). Both work on LLVM Native and the non-simulated bytecode VM (`spur test --vm`), while `--simulate` continues rejecting raw host I/O to preserve determinism.
+- **`unreachable()` traps `Assert` (`6`):** `unreachable()` unifies polymorphically with any expected return type and emits `TrapCode::Assert` (`6`) uniformly with `assert` and `assertEq`.
+- **What `law` property testing supports vs. skips (`prove/prop.spur`, `prove/property_regression.spur`):**
   - **Automatic exhaustive enumeration** (when Cartesian product `<= --exhaustive-limit`, default `1024`): `Unit`, `Bool`, `UInt8`, `Int8`.
   - **Randomized + boundary + contract-literal-hinted generation + shrinking (up to 400 probes, max 60 repair steps per discarded `requires` input):** `Unit`, `Bool`, all integer widths (`Int`, `Int8..Int128`, `UInt8..UInt128`), `String` (ASCII, escapes, 2/3/4-byte UTF-8), `Bytes`, `record`, `choice` (depth-bounded so recursive ADTs terminate), `Slice<T>`, `List<T>`, and `Array<T, N>` (length `<= 64`, nesting depth `<= 12`).
-  - **Skipped today (`SKIP law ...: no generator for a parameter type` or `non-FIR law`):** `Float32`/`Float64`, `Decimal`, `Map`/`Set`/`Queue`/`Pool`, `Fn`/`FnOnce`, `Own`/`Shared`/`Memory`, `Secret<T>`, and laws outside the FIR fragment.
+  - **Skipped today (`SKIP law ...: no generator for a parameter type` or `non-FIR law`):** `Float32`/`Float64`, `Decimal`, `Map`/`Set`/`Queue`/`Pool`, `Fn`/`FnOnce`, `Own`/`Cow`/`Memory`, `Secret<T>`, and laws outside the FIR fragment.
 - **Regression cache (`.spur-cache/regressions/`):** Whenever a `law` fails under `spur test` or `spur test --vm`, its minimal failing seed/case or exhaustive tuple is written atomically under `.spur-cache/regressions/` and replayed *first* on future runs so fixed bugs never regress silently. Pass `--no-prop-cache` to bypass reading and writing the regression cache.
 - **Deterministic `--simulate [--seed N]` vs. internal `sim_faults.spur`:** `spur test --simulate [--seed N]` runs tests on the VM with deterministic seeded fiber scheduling, seeded `select` choice, and virtual clock (`backends/vm/sim_run.spur:74-80` configures `simFaultConfigZero()`). Full VOPR network/disk chaos fault injection (`backends/vm/sim_faults.spur`: packet drops, partitions, torn writes, `fsync` loss, node crash/restart) is currently an internal VM library API (`vmExecuteSimulatedWithFaults` / `simFaultConfigChaos`), not yet exposed as a CLI flag.
 - **No `should_panic` syntax and no `bench` keyword today:**
@@ -235,13 +235,12 @@ assertEq(listRefCount(items), 1)
 - **No `asStrSlice("literal")` on a temporary:** `asStrSlice` and `asSlice` borrow a place (variable or field) so the view never outlives a temporary (`let s = "hello"`, then `s.asStrSlice()`).
 
 > [!NOTE]
-> **Queued Domain 12 Cleanups & Fixes:** Every example in this chapter passes with today's compiler. The following fixes and unifications are queued for upcoming compiler cleanup batches:
-> - **[BUG FIX] Frontend type constraints on `wrapping*`, bit-counts, and `min`/`max` (Batch A):** Today `wrappingAdd`/`wrappingSub`/`wrappingMul`/`popCount`/`leadingZeros`/`trailingZeros` and `min`/`max` accept unconstrained generic type variables in `frontend/flat_check/calls_builtins.spur` and only fail later in MIR verification or LLVM codegen; Batch A constrains `wrapping*` and bit-count builtins to integer scalars and `min`/`max` to numeric scalars (integers + floats).
-> - **[BUG FIX] Align `unreachable()` trap code `Contract` (`4`) → `Assert` (`6`) (Batch A):** Change `ir/flat_declarations.spur:75-81` so `assert`, `assertEq`, and `unreachable()` all emit `Assert` (`6`) uniformly.
-> - **[CONSOLIDATE] `List` method-hint parity (Batch A) & container builtin naming (Batch B):** Add `pop`/`truncate` mutating-method hint entries for `List` in `frontend/flat_check/builtins.spur:73` (and prune dead `mode == 1` code in `calls_methods.spur:268-285`) in Batch A; unify `mapHas`→`mapContains`, `mapValAt`→`mapValueAt`, and `poolAlloc`→`poolAllocate` in Batch B to match sibling containers and read-only dot methods.
-> - **[PARITY / SIMPLIFY] `printInt` / `printText` VM support (Batch A) & `Unit` return (Batch B):** Support `printInt`/`printText` on the non-simulated VM (`backends/vm/containers.spur:251-254`, keeping `--simulate` rejecting raw I/O) in Batch A, and change their return type from unused `Int` to `Unit` (`builtin_table.spur:55-56`) in Batch B.
-> - **[BUG FIX / SIMPLIFY] Unify `spur test` law execution & remove wasted `planNativeLawsInFiles` (Batch A):** Route `--native`, `--vm`, and `--impacted`/`--changed`/`--symbols` (`shell/native_impacted.spur:69`) uniformly through `runSelectedLawsWithDiskCache` with full `PropertyTestOptions`, remove the discarded `planNativeLawsInFiles` pass in `shell/native_test.spur:350-353`, retire unused `shell/native_laws*.spur` codegen, and update `shell/main.spur:246` `--help` usage text.
-> - **[ERGONOMICS] Rich native `assertEq` failure diagnostics (Batch C):** Emit source `file:line` and failing `left`/`right` values in the native test runner (`runtime/spur/runtime_test_runner.spur:139-173`, `ir/flat_builtins.spur:123-146`).
+> **Recently landed & queued Domain 12 cleanups:** Every example in this chapter passes with today's compiler.
+> - **Now live:**
+>   - `printInt`/`printText` return `Unit` (bare statements) and work on both native and non-simulated VM (`--simulate` still rejects raw I/O).
+>   - `unreachable()` traps `Assert` (`6`) uniformly with `assert`/`assertEq`.
+>   - `mapContains`, `mapValueAt`, and `poolAllocate` are canonical (with temporary aliases `mapHas`, `mapValAt`, `poolAlloc`), `mapClone`/`setClone`/`queueClone`/`sharedClone` are removed (`listClone` remains temporarily as an ecosystem compatibility alias), `memoryAt(edit mem, i)` replaces `edit mem.at(i)` (zero mutating dot methods anywhere!), `flagsNot` is removed, `wrapping*`/bit-count/`min`/`max` type constraints are enforced in the frontend, `List` `.pop()`/`.truncate()` emit explicit-`edit` hints, and `spur test` law execution is unified across `--native`/`--vm`/`--impacted`.
+> - **Still queued (Batch C):** Rich native `assertEq` failure diagnostics (source `file:line` and failing `left`/`right` values in `runtime/spur/runtime_test_runner.spur`).
 
 ---
 
@@ -249,35 +248,35 @@ assertEq(listRefCount(items), 1)
 
 ### Ambient Builtins by Category
 
-*(Grounded in `frontend/flat_check/builtin_table.spur`, `builtin_table_math.spur`, and `builtin_signatures.spur`. For `Memory<T>`, `Shared<T>`, `InputRegister`/`OutputRegister`, atomics, SIMD, GPU, and `unsafe` builtins, see Chapters [04](./04_ownership_value_semantics_and_linearity.md), [10](./10_multitarget_and_gpu.md), and [11](./11_ffi_and_unsafe_boundary.md).)*
+*(Grounded in `frontend/flat_check/builtin_table.spur`, `builtin_table_math.spur`, and `builtin_signatures.spur`. For `Memory<T>`, `Cow<T>`, `InputRegister`/`OutputRegister`, atomics, SIMD, GPU, and `unsafe` builtins, see Chapters [04](./04_ownership_value_semantics_and_linearity.md), [10](./10_multitarget_and_gpu.md), and [11](./11_ffi_and_unsafe_boundary.md).)*
 
 | Category | Builtins | Effects / Notes |
 |---|---|---|
 | **Constructors & `Option`/`Result` combinators** | `Some(v)`, `None`, `Ok(v)`, `Err(e)`, `isSome`, `isNone`, `isOk`, `isErr`, `unwrapOr(opt_or_res, fallback)`, `okOr(opt, err)`, `withContext(res, err)`, `ignoreResult(res)` | Pure (`effects none`); `unwrapOr` works on both `Option<T>` and `Result<T, E>`; `ignoreResult` forbids linear `must` payloads |
 | **`String` & `StrSlice`** | `stringLength`, `stringByteAt`, `stringEquals`, `stringSlice` `[alloc]`, `stringConcat` `[alloc]`, `intToString` `[alloc]`, `asStrSlice`, `strSubSlice`, `strSliceByteAt`, `strSliceLength`, `strSliceEquals` | Views (`asStrSlice`/`strSubSlice`) are zero-allocation borrows of a binding/field |
 | **`Bytes`** | `bytesNew` `[alloc]`, `bytesDrop(take b)` `[alloc]`, `bytesLength`, `bytesGet`, `bytesPush(edit b, v)` `[alloc]`, `bytesSet(edit b, i, v)` `[alloc]`, `bytesFromString` `[alloc]`, `bytesToString` `[alloc]`, `bytesSlice` `[alloc]`, `bytesAppend(edit b, more)` `[alloc]`, `bytesUtf8CodepointCount` | O(1) CoW mutable byte buffer; `bytesToString` validates UTF-8 |
-| **`List<T>`** | `listNew` `[alloc]`, `listClone` `[alloc]`, `listDrop(take xs)` `[alloc]`, `listPush(edit xs, v)` `[alloc]`, `listSet(edit xs, i, v)` `[alloc]`, `listPop(edit xs)` `[alloc]` (`Option<T>`), `listTruncate(edit xs, len)` `[alloc]`, `listLength`, `listGet` | `listRefCount` is diagnostic-only (`runtime`/`backends`/`tests`) |
-| **`Map<K, V>`** | `mapNew` `[alloc]`, `mapClone` `[alloc]`, `mapDrop(take m)` `[alloc]`, `mapSet(edit m, k, v)` `[alloc]`, `mapRemove(edit m, k)` `[alloc]`, `mapGet`, `mapHas`, `mapLength`, `mapKeyAt`, `mapValAt` | `mapRefCount` is diagnostic-only; `mapHas`→`mapContains` & `mapValAt`→`mapValueAt` queued (Batch B) |
-| **`Set<T>`** | `setNew` `[alloc]`, `setClone` `[alloc]`, `setDrop(take s)` `[alloc]`, `setInsert(edit s, v)` `[alloc]`, `setRemove(edit s, v)` `[alloc]`, `setContains`, `setLength`, `setGetAt` | `setRefCount` is diagnostic-only |
-| **`Queue<T>`** | `queueNew` `[alloc]`, `queueClone` `[alloc]`, `queueDrop(take q)` `[alloc]`, `queuePush(edit q, v)` `[alloc]`, `queuePop(edit q)` `[alloc]`, `queuePeek`, `queueLength` | `queueRefCount` is diagnostic-only |
-| **`Pool<T>` & `Id<T>`** | `poolNew` `[alloc]`, `poolNewBounded(cap)` `[alloc]`, `poolAlloc(edit p, v)` `[alloc]`, `poolSet(edit p, id, v)` `[alloc]`, `poolFree(edit p, id)` `[alloc]`, `poolDrop(take p)` `[alloc]`, `poolGet`, `poolIsLive`, `poolLength`, `poolCapacity` | Generational arena; `poolAlloc`→`poolAllocate` queued (Batch B) |
+| **`List<T>`** | `listNew` `[alloc]`, `listDrop(take xs)` `[alloc]`, `listPush(edit xs, v)` `[alloc]`, `listSet(edit xs, i, v)` `[alloc]`, `listPop(edit xs)` `[alloc]` (`Option<T>`), `listTruncate(edit xs, len)` `[alloc]`, `listLength`, `listGet` | `listRefCount` is diagnostic-only (`runtime`/`backends`/`tests`); `listClone` remains temporarily as an ecosystem compatibility alias (prefer O(1) CoW `let copy = xs`) |
+| **`Map<K, V>`** | `mapNew` `[alloc]`, `mapDrop(take m)` `[alloc]`, `mapSet(edit m, k, v)` `[alloc]`, `mapRemove(edit m, k)` `[alloc]`, `mapGet`, `mapContains`, `mapLength`, `mapKeyAt`, `mapValueAt` | `mapRefCount` is diagnostic-only; `mapHas`/`mapValAt` remain temporarily as aliases; `mapClone` removed (prefer `let copy = m`) |
+| **`Set<T>`** | `setNew` `[alloc]`, `setDrop(take s)` `[alloc]`, `setInsert(edit s, v)` `[alloc]`, `setRemove(edit s, v)` `[alloc]`, `setContains`, `setLength`, `setGetAt` | `setRefCount` is diagnostic-only; `setClone` removed (prefer `let copy = s`) |
+| **`Queue<T>`** | `queueNew` `[alloc]`, `queueDrop(take q)` `[alloc]`, `queuePush(edit q, v)` `[alloc]`, `queuePop(edit q)` `[alloc]`, `queuePeek`, `queueLength` | `queueRefCount` is diagnostic-only; `queueClone` removed (prefer `let copy = q`) |
+| **`Pool<T>` & `Id<T>`** | `poolNew` `[alloc]`, `poolNewBounded(cap)` `[alloc]`, `poolAllocate(edit p, v)` `[alloc]`, `poolSet(edit p, id, v)` `[alloc]`, `poolFree(edit p, id)` `[alloc]`, `poolDrop(take p)` `[alloc]`, `poolGet`, `poolIsLive`, `poolLength`, `poolCapacity` | Generational arena; `poolAlloc` remains temporarily as an alias |
 | **`Array<T, N>` & `Slice<T>`** | `arrayGet`, `arraySet(edit a, i, v)`, `arrayLength`, `asSlice`, `asEditSlice(edit a)`, `subSlice`, `subSliceEdit(edit s, start, end)`, `sliceGet`, `sliceSet(edit s, i, v)`, `sliceLength` | `asEditSlice`/`subSliceEdit` are call-only exclusive borrows passed directly to `edit` parameters |
 | **Wrapping, bits, `min`/`max`, `hash`** | `wrappingAdd`, `wrappingSub`, `wrappingMul`, `rotateLeft`, `rotateRight`, `min`, `max`, `popCount`, `leadingZeros`, `trailingZeros`, `hash` | Pure (`effects none`); `rotateLeft`/`rotateRight` check shift count in `0..width` |
 | **Float math & IEEE-754 bit casts** | `f32{Sqrt,Abs,Floor,Ceil,Trunc,Sin,Cos,Tan,Exp,Ln,Min,Max,Atan2,Pow}`, `f64{Sqrt,Abs,Floor,Ceil,Trunc,Sin,Cos,Tan,Exp,Ln,Min,Max,Atan2,Pow}`, `float32ToBits`, `float32FromBits`, `float64ToBits`, `float64FromBits` | Pure (`effects none`); bit casts are trap-free |
-| **`Decimal`, `Char`, `flags`** | `decimalFromScaled`, `decimalFromInt`, `decimalAdd`, `decimalSub`, `decimalMul`, `decimalEquals`, `decimalLessThan`, `decimalMantissa`, `decimalScale`; `charFromCodePoint`, `charToCodePoint`; `flagsContains`, `flagsNot`, `flagsRaw`, `flagsFromRaw<T>`, `flagsFromRawTruncate<T>` | Exact base-10 arithmetic, opaque Unicode scalar conversion, and bitmask helpers |
-| **Ownership, secrets, control & I/O** | `own(v)` `[alloc]`, `unbox(b)`, `secret(v)` *(pure for scalars/plain records; `[alloc]` for `String`/`Bytes`/generic)*, `unreachable()`, `targetOs()`, `printInt(n)` `[io]`, `printText(s)` `[io]` | `targetOs()` folds at compile time; `printInt`/`printText` return `Int` and trap on VM today (fixes queued) |
+| **`Decimal`, `Char`, `flags`** | `decimalFromScaled`, `decimalFromInt`, `decimalAdd`, `decimalSub`, `decimalMul`, `decimalEquals`, `decimalLessThan`, `decimalMantissa`, `decimalScale`; `charFromCodePoint`, `charToCodePoint`; `flagsContains`, `flagsRaw`, `flagsFromRaw<T>`, `flagsFromRawTruncate<T>` | Exact base-10 arithmetic, opaque Unicode scalar conversion, and bitmask helpers (use `~` for complement; `flagsNot` removed) |
+| **Ownership, secrets, control & I/O** | `own(v)` `[alloc]`, `unbox(b)`, `secret(v)` *(pure for scalars/plain records; `[alloc]` for `String`/`Bytes`/generic)*, `unreachable()`, `targetOs()`, `printInt(n)` `[io]`, `printText(s)` `[io]` | `targetOs()` folds at compile time; `unreachable()` traps `Assert` (`6`); `printInt`/`printText` return `Unit` and work on native and non-simulated VM |
 | **Assertions** | `assert(cond: Bool)`, `assertEq(left: item, right: item)` | Pure (`effects none`); trap `Assert` (`6`); `assertEq` rejects `Secret<T>`, linear `must` types, and non-comparable types |
 
-### Read-Only Dot Methods (`frontend/flat_check/builtins.spur:70-85`)
+### Read-Only Dot Methods (`frontend/flat_check/builtins.spur`)
 
-*(Any mutating/consuming method—such as `.push()`, `.set()`, `.remove()`, `.insert()`, `.free()`, `.append()`, `.drop()`—is statically rejected with a hint to call the explicit `edit`/`take` free function instead. The sole temporary mutating exception is `edit mem.at(i)` on `Memory<T>`, queued for removal in Batch B.)*
+*(Dot methods are **100% read-only everywhere** in Spur—any mutating/consuming method such as `.push()`, `.set()`, `.pop()`, `.truncate()`, `.remove()`, `.insert()`, `.free()`, `.append()`, `.drop()`, or `edit mem.at(i)` is statically rejected with a hint to call the explicit `edit`/`take` free function such as `memoryAt(edit mem, i)` or `listPush(edit xs, v)`.)*
 
 | Receiver | Read-Only Dot Methods |
 |---|---|
-| **`List<T>`** | `.length()`, `.get(i)`, `.slice()` / `.asSlice()`, `.clone()` |
-| **`Map<K, V>`** | `.length()`, `.get(k)`, `.contains(k)`, `.keyAt(i)`, `.valueAt(i)`, `.clone()` |
-| **`Set<T>`** | `.length()`, `.contains(v)`, `.getAt(i)`, `.clone()` |
-| **`Queue<T>`** | `.length()`, `.peek()`, `.clone()` |
+| **`List<T>`** | `.length()`, `.get(i)`, `.slice()` / `.asSlice()`, `.clone()` *(temporary alias for `listClone`)* |
+| **`Map<K, V>`** | `.length()`, `.get(k)`, `.contains(k)`, `.keyAt(i)`, `.valueAt(i)` |
+| **`Set<T>`** | `.length()`, `.contains(v)`, `.getAt(i)` |
+| **`Queue<T>`** | `.length()`, `.peek()` |
 | **`Pool<T>`** | `.length()`, `.capacity()`, `.get(id)`, `.isLive(id)` |
 | **`Slice<T>`** | `.length()`, `.get(i)`, `.slice(start, finish)` / `.subSlice(start, finish)` |
 | **`Array<T, N>`** | `.length()`, `.get(i)`, `.slice()` / `.asSlice()` |

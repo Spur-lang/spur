@@ -89,7 +89,7 @@ do
 end
 ";
 
-const KEY_TO_FS: &str = "function saveKey(key: Secret<Bytes>) returns Int effects [alloc, io]
+const KEY_TO_FS: &str = "function saveKey(key: Secret<Bytes>) returns Int effects [alloc, fs]
 do
   ignoreResult(stdlib::fs::writeFileAtomic(\"/tmp/spur_w3a_key.bin\", key))
   return 0

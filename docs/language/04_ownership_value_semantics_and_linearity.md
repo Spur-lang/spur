@@ -8,9 +8,9 @@ Most languages make you choose between two painful worlds: a garbage collector t
 
 Spur is **not** "Rust without lifetimes" and **not** "Go without a GC." It is its own paradigm built around **Mutable Value Semantics (MVS)** and **structural linearity**, backed by a formally proved MVS decision kernel (`kernels/mvs.spur`) and a Lean-4-proved linear memory model (`proofs/MemoryModel/`: 44 theorems, 0 `sorry`, 0 custom axioms):
 
-- **Zero garbage-collection pauses.** Values are freed deterministically when their scope ends (or eagerly via `*Drop` / `sharedRelease` / `memoryFree`). Nothing stops the world to trace a heap.
+- **Zero garbage-collection pauses.** Values are freed deterministically when their scope ends (or eagerly via `*Drop` / `cowRelease` / `memoryFree`). Nothing stops the world to trace a heap.
 - **Zero lifetime annotations.** Borrowed access (`read`, `edit`) and non-escaping views (`Slice<T>`, `StrSlice`) are lexically scoped to a call or block. You never thread `'a` lifetime parameters through records or function signatures.
-- **Zero hidden aliasing or spooky action at a distance.** Copying a `List`, `Map`, `Set`, `Queue`, `Pool`, `Bytes`, or `Shared` value always gives you an independent logical value. Changing one variable never silently mutates another variable across your codebase.
+- **Zero hidden aliasing or spooky action at a distance.** Copying a `List`, `Map`, `Set`, `Queue`, `Pool`, `Bytes`, or `Cow` value always gives you an independent logical value. Changing one variable never silently mutates another variable across your codebase.
 - **Visible mutation at every call site.** Reading a Spur function call tells you immediately what can change and what is moved: plain arguments are read-only, `edit x` mutates `x` in place, and `take x` moves ownership of `x` into the callee.
 - **Unforgettable cleanup and error handling.** Linear `must` types make it a compile error to lose a file handle, lock, or raw buffer on *any* code path (including early returns and failed `try`). And every `Result<T, E>` carries a mandatory handling obligation so errors can never be silently ignored.
 
@@ -48,7 +48,7 @@ Keep these six everyday analogies in mind and Spur's entire ownership model beco
    - **`List` / `Map` / `Set` / `Queue` / `Bytes`** — everyday O(1) CoW collections.
    - **`Pool<T>` + `Id<T>`** — safe generational arena for graphs, scenes, and entity tables without pointer cycles or dangling references (also O(1) CoW!).
    - **`Own<T>`** — unique heap box for recursive types like trees and linked lists (deep-copies on copy, so creating or copying `Own<T>` requires `effects [alloc]`).
-   - **`Shared<T>`** — explicit O(1) CoW box for large records you snapshot frequently (**note:** despite its current name, `Shared<T>` is isolated Copy-on-Write—*not* shared mutable state—and is queued to be renamed `Cow<T>`).
+   - **`Cow<T>`** — explicit O(1) Copy-on-Write box for large records you snapshot frequently (never shared mutable state).
    - **`Memory<item>` + `EmptySlot<item>`** — linear, zero-GC raw buffers for systems code, allocators, and FFI bridges.
 
 ---
@@ -104,7 +104,7 @@ Because plain assignment is already O(1) CoW (and needs no `[alloc]` effect), yo
 
 ### Moving Ownership with `take`
 
-Use `take` to move a whole variable into a callee without leaving a live copy behind. When you want to mutate a value moved in through a `take` parameter, move it into a local `var` in zero copies (`var local = take items`):
+Use `take` to move a whole variable into a callee without leaving a live copy behind. Inside the callee, **`take` parameters are strictly read-only** (matching `let` and `kernels/mvs.spur`); when you want to mutate a value moved in through a `take` parameter, rebind it into a local `var` in zero copies (`var local = take items`):
 
 ```spur
 function appendTagged(take items: List<Int>, extra: Int) returns List<Int> effects [alloc]
@@ -131,8 +131,8 @@ For graphs, ASTs, or entity tables where nodes reference each other by handle, s
 function arenaDemo() returns Bool effects [alloc]
 do
   var arena: Pool<Int> = poolNew()
-  let first = poolAlloc(edit arena, 100)
-  let second = poolAlloc(edit arena, 200)
+  let first = poolAllocate(edit arena, 100)
+  let second = poolAllocate(edit arena, 200)
   let snapshot = arena
   let _ = poolSet(edit arena, first, 150)
   let freed = poolFree(edit arena, second)
@@ -166,9 +166,9 @@ do
 end
 ```
 
-### Explicit O(1) CoW Boxing for Large Records (`Shared<T>`)
+### Explicit O(1) CoW Boxing for Large Records (`Cow<T>`)
 
-Ordinary records copy inline field-by-field. When you have a large record that you pass around or snapshot frequently, wrap it in `Shared<T>` *(queued to be renamed `Cow<T>`)* so copies share one refcounted allocation in O(1) and `sharedSwap` detaches automatically on write:
+Ordinary records copy inline field-by-field. When you have a large record that you pass around or snapshot frequently, wrap it in `Cow<T>` so copies share one refcounted allocation in O(1) and `cowSwap` detaches automatically on write:
 
 ```spur
 record Config
@@ -179,13 +179,13 @@ end
 function configSnapshotDemo() returns Bool effects [alloc]
 do
   let initial = Config(retries: 3, timeoutMs: 500)
-  var live = sharedNew<Config>(take initial)
+  var live = cowNew<Config>(take initial)
   let saved = live
   let next = Config(retries: 5, timeoutMs: 1_000)
-  let previous = sharedSwap(edit live, take next)
-  let ok = previous.retries == 3 and sharedRead(saved).retries == 3 and sharedRead(live).retries == 5
-  sharedRelease(take live)
-  sharedRelease(take saved)
+  let previous = cowSwap(edit live, take next)
+  let ok = previous.retries == 3 and cowRead(saved).retries == 3 and cowRead(live).retries == 5
+  cowRelease(take live)
+  cowRelease(take saved)
   return ok
 end
 ```
@@ -264,7 +264,7 @@ do
 end
 ```
 
-*(Complete runnable example exercising `var`/`edit`, disjoint fields, CoW `List` & `Pool`, `Own<T>`, `Shared<T>`, `must record` + `defer`, and `Result<T, E>`: [`examples/04_ownership/good_ownership.spur`](./examples/04_ownership/good_ownership.spur).)*
+*(Complete runnable example exercising `var`/`edit`, disjoint fields, CoW `List` & `Pool`, `Own<T>`, `Cow<T>`, `must record` + `defer`, and `Result<T, E>`: [`examples/04_ownership/good_ownership.spur`](./examples/04_ownership/good_ownership.spur).)*
 
 ---
 
@@ -346,23 +346,26 @@ If a function needs a private scratch copy to mutate, bind `var local = items` (
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Queued consistency cleanups not yet shipped in today's compiler:** All working snippets in this chapter compile as-is today. The following cleanups are queued for upcoming compiler cleanup batches:
-> - **`Shared<T>` → `Cow<T>` (and cleaner boxing builtins):** Renaming `Shared<T>` to `Cow<T>` (so nobody mistakes it for shared mutable state), dropping the redundant `sharedDetach` builtin (`sharedSwap` already detaches automatically), relaxing `sharedNew` generic/`take` quirks, and aligning `own`/`unbox` with normal strict call-site mode rules are queued.
-> - **Explicit `must choice`:** Today, a plain `choice` becomes implicitly linear if any variant holds a `must` type. Requiring an explicit `must choice` keyword on any choice with a linear payload (matching `must record`) is queued.
-> - **Read-only `take` parameters (Option 5A):** Today's checker treats a `take` parameter as directly mutable inside the callee; aligning it with the already-proved `kernels/mvs.spur` (`OwnershipTake`) so `take` parameters are read-only like `let` is queued. Write `var local = take param` today whenever you mutate a moved-in parameter—it is zero-copy, compiles cleanly today, and stays 100% future-proof.
-> - **`memoryAt(edit mem, i)` replacing `edit mem.at(i)`:** Today, `edit mem.at(i)` is the single temporary exception where `.` syntax participates in a mutable `edit` call argument. Replacing it with free function `memoryAt(edit mem, i)` (matching `asEditSlice`/`subSliceEdit`) so `.` stays 100% read-only everywhere is queued.
-> - **Compile-time `EmptySlot<item>` origin tracking:** Today `slotReturn(take slot, edit mem)` checks element types but not that `mem` is the exact `Memory` variable that lent `slot`. Static origin tracking (matching `Slice` origin tracking) is queued.
-> - **Lifting the `List<Pool<T>>` ban & `poolGet` trap code:** Today containers reject storing `Pool<T>` handles (`container_slots.spur`), and looking up a stale `Id<T>` with `poolGet` traps `Overflow` (`1`). Verifying `Pool<T>` container CoW hooks to lift that ban and aligning stale-`Id<T>` `poolGet` to trap `Bounds` (`5`) are queued.
-> - **Dropping `*Clone` builtins & legacy untyped handles:** Prefer plain `var copy = xs` (already O(1) CoW without `[alloc]`) over `listClone`/`mapClone`/`setClone`/`queueClone`/`sharedClone`, which are queued for removal (while `*Drop` and `sharedRelease` stay for eager memory release). Always annotate empty container constructors (`var xs: List<Int> = listNew()`); cutting the legacy untyped-`Int` handle fallback (`planLegacy`) is queued.
+> **Queued consistency cleanups & migration notes:** All working snippets in this chapter compile as-is today.
+> - **Recently landed in Batch A / Batch B:**
+>   - `Cow<T>` (`cowNew`, `cowRead`, `cowSwap`, `cowRelease`, diagnostic `cowIsUnique`) replaces `Shared<T>` completely.
+>   - `must choice` is now required explicitly on any `choice` containing a linear `must` payload.
+>   - `take` function parameters are now strictly read-only until rebound with zero-copy `var local = take param`.
+>   - `memoryAt(edit mem, i)` is now the only in-place element borrow on `Memory<T>` (`edit mem.at(i)` is rejected with a hint — zero mutating dot methods exist anywhere in Spur!).
+>   - `mapClone`, `setClone`, `queueClone`, and `sharedClone` are removed; `listClone` remains temporarily as an ecosystem compatibility alias for `spur-ai`/`spur-ui` (always prefer plain CoW assignment `let copy = xs` / `var copy = xs`, which is O(1) without `[alloc]`, while `*Drop` and `cowRelease` stay for eager memory release).
+> - **Still queued:**
+>   - **Compile-time `EmptySlot<item>` origin tracking:** Today `slotReturn(take slot, edit mem)` checks element types but not that `mem` is the exact `Memory` variable that lent `slot`. Static origin tracking (matching `Slice` origin tracking) is queued.
+>   - **Lifting the `List<Pool<T>>` ban & `poolGet` trap code:** Today containers reject storing `Pool<T>` handles (`container_slots.spur`), and looking up a stale `Id<T>` with `poolGet` traps `Overflow` (`1`). Verifying `Pool<T>` container CoW hooks to lift that ban and aligning stale-`Id<T>` `poolGet` to trap `Bounds` (`5`) are queued.
+>   - **Legacy untyped handle fallback:** Always annotate empty container constructors (`var xs: List<Int> = listNew()`); cutting the legacy untyped-`Int` handle fallback (`planLegacy`) is queued.
 
-- **`Own<T>` deep-copies on copy and requires `effects [alloc]`.** Unlike `List`/`Map`/`Shared` (which copy in O(1) via refcounted CoW), `Own<T>` is a uniquely owned heap box. Reading through `unbox(box)` is pure, but copying a variable holding `Own<T>` allocates a deep clone and requires `effects [alloc]`.
-- **Call-site `take` rule and the 5 temporary-keeping builtins.** Every `take` parameter unconditionally requires `take` at the call site—including `listDrop(take xs)`, `sharedNew(take val)`, `memoryFree(take mem)`, and `let Lease(id) = take lease`. Separately, five builtins (`own`, `unbox`, `secret`, `okOr`, `withContext`) declare a `read` first parameter with `traitKeepsTemporary` so they accept either a plain/temporary expression or an optional `take` (`own`/`unbox` are queued to align with normal strict mode rules).
+- **`Own<T>` deep-copies on copy and requires `effects [alloc]`.** Unlike `List`/`Map`/`Cow` (which copy in O(1) via refcounted CoW), `Own<T>` is a uniquely owned heap box. Reading through `unbox(box)` is pure, but copying a variable holding `Own<T>` allocates a deep clone and requires `effects [alloc]`.
+- **Call-site `take` rule and the 5 temporary-keeping builtins.** Every `take` parameter unconditionally requires `take` at the call site—including `listDrop(take xs)`, `cowSwap(edit box, take next)`, `cowRelease(take box)`, `memoryFree(take mem)`, and `let Lease(id) = take lease`. Separately, five builtins (`own`, `unbox`, `secret`, `okOr`, `withContext`) declare a `read` first parameter with `traitKeepsTemporary` so they accept either a plain/temporary expression or an optional `take`.
 - **Heap vs. Foreign `Memory<item>` origins.** `memoryAllocate` creates heap-owned memory that must be released with `memoryFree(take mem)` (for copyable non-`must` elements) and supports `memoryReallocate`. Foreign views created via `unsafe do memoryFromAddress<T>(addr, cap) end` carry a statically tracked foreign origin (preserved across `memorySwap`): calling `memoryFree` or `memoryReallocate` on foreign memory is a compile-time error—discharge foreign memory with `unsafe do memoryForget(take mem) end` instead.
 - **Borrowed views (`Slice<T>`, `StrSlice`) never escape.** Views created with `asSlice`, `asEditSlice`, `subSlice`, `subSliceEdit`, or `asStrSlice` cannot be returned from a function or stored in records, choices, or containers; `asEditSlice` and `subSliceEdit` must be passed directly to an `edit` parameter.
 - **Closures use Option A value captures.** Closures capture outer variables as immutable value snapshots (or move ownership with `take`, yielding a linear `FnOnce` when linear). Hidden mutable environment captures are forbidden—mutate outer state via loops or explicit `edit` closure parameters.
 - **Linearity and containers / channels / loops.** Heap containers (`List`, `Map`, `Set`, `Queue`, `Pool`) and v1 buffered channels (`ChannelSender<T>`, `ChannelReceiver<T>`) reject `must` payloads so dropping a container or closing a channel can never silently lose a linear resource (transfer `must` values between fibers via `spawn(edit s, take x)`). Outer linear bindings also cannot be consumed inside a loop body.
 - **Trap boundary for `must` types.** Spur guarantees linear `must` consumption across every *normal* completion path. Terminal runtime traps (`Overflow`, `DivZero`, `Cast`, `Contract`, `Bounds`, `Assert`) abort user-level protocol obligations while the runtime still performs defined memory cleanup, secret zeroization, and structured fiber-scope cancellation.
-- **Refcounts are an implementation detail.** Diagnostic refcount helpers (`listRefCount`, `mapRefCount`, `sharedIsUnique`, etc.) are gated out of ordinary user namespaces so code depends only on logical value semantics, never physical refcount values.
+- **Refcounts are an implementation detail.** Diagnostic refcount helpers (`listRefCount`, `mapRefCount`, `cowIsUnique`, etc.) are gated out of ordinary user namespaces so code depends only on logical value semantics, never physical refcount values.
 
 ---
 
@@ -376,19 +379,19 @@ If a function needs a private scratch copy to mutate, bind `var local = items` (
 | `var x = expr` | Mutable local binding | Can be reassigned (`x = ...`) or passed as `edit x` |
 | `read p: T` *(default)* | Immutable parameter view | Callee can read or make an independent O(1) CoW copy (`var c = p`), never mutate caller state |
 | `edit p: T` | Exclusive mutable borrow | Must appear at both signature and call site (`edit place`); disjoint sibling fields allowed; overlapping paths rejected |
-| `take p: T` | Move ownership | Must appear at both signature and call site (`take <var>` for a whole local variable or `take <temp_expr>` for a temporary call expression; partial field moves like `take rec.field` are forbidden); invalidates caller binding; use `var local = take p` to mutate inside callee |
+| `take p: T` | Move ownership | Must appear at both signature and call site (`take <var>` for a whole local variable or `take <temp_expr>` for a temporary call expression; partial field moves like `take rec.field` are forbidden); invalidates caller binding; strictly read-only inside callee—use zero-copy `var local = take p` to mutate |
 
 ### Value, Container, Arena & Linear Types
 
 | Type | Semantics | Copy Cost | Key Operations & Notes |
 |---|---|---|---|
 | `List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Bytes` | O(1) CoW value containers | O(1) snapshot; O(n) detach only on shared write | `*New`, `*Push`/`*Set`/`*Insert`, `*Get`, `*Drop` (eager release); `effects [alloc]` on creation/mutation |
-| `Pool<T>` & `Id<T>` | Generational arena + typed handle (O(1) CoW) | O(1) snapshot | `poolNew`, `poolNewBounded`, `poolAlloc`, `poolGet`, `poolSet`, `poolFree`, `poolIsLive`, `poolLength`, `poolCapacity`, `poolDrop` |
+| `Pool<T>` & `Id<T>` | Generational arena + typed handle (O(1) CoW) | O(1) snapshot | `poolNew`, `poolNewBounded`, `poolAllocate` *(alias `poolAlloc`)*, `poolGet`, `poolSet`, `poolFree`, `poolIsLive`, `poolLength`, `poolCapacity`, `poolDrop` |
 | `Own<T>` | Unique heap box for recursive types | Deep clone (`effects [alloc]`) | `own(v)` (`effects [alloc]`), `unbox(b)` (pure peek); automatic drop on scope exit |
-| `Shared<T>` *(→ `Cow<T>`)* | Explicit O(1) CoW box for large records | O(1) refcount retain | `sharedNew<T>(take v)`, `sharedRead(s)`, `sharedSwap(edit s, take next)`, `sharedRelease(take s)`; rejects `must` payloads |
+| `Cow<T>` | Explicit O(1) CoW box for large records | O(1) refcount retain | `cowNew<T>(v)`, `cowRead(c)`, `cowSwap(edit c, take next)`, `cowRelease(take c)`; `cowIsUnique` diagnostic-only; rejects `must` payloads |
 | `Slice<T>`, `StrSlice` | Non-escaping borrowed view | Borrowed (lexical scope) | `asSlice`, `asEditSlice`, `subSlice`, `subSliceEdit`, `sliceGet`, `sliceSet`, `asStrSlice`; cannot be returned or stored |
-| `must record Name` | User-defined linear resource | Non-copyable (move-only) | Must be consumed on every normal path (`take`, `return`, `let Name(...) = take x`, or unconditional `defer`) |
-| `Memory<item>` & `EmptySlot<item>` | Linear zero-GC raw buffer & lent slot | Non-copyable (move-only) | `memoryAllocate`, `memoryRead`, `memoryWrite`, `memoryTake`, `memorySwap`, `memoryFree`, `slotLend`, `slotReturn`; foreign memory from `memoryFromAddress` uses `memoryForget` |
+| `must record` / `must choice` | User-defined linear resource | Non-copyable (move-only) | Must be consumed on every normal path (`take`, `return`, `let Name(...) = take x`, exhaustive `match`, or unconditional `defer`) |
+| `Memory<item>` & `EmptySlot<item>` | Linear zero-GC raw buffer & lent slot | Non-copyable (move-only) | `memoryAllocate`, `memoryRead`, `memoryAt(edit mem, i)` (`edit mem.at(i)` rejected), `memoryWrite`, `memoryTake`, `memorySwap`, `memoryFree`, `slotLend`, `slotReturn`; foreign memory from `memoryFromAddress` uses `memoryForget` |
 | `Result<T, E>` | Must-handle outcome (copyable unless payload is `must`) | Copyable (unless `must` inside) | Discharge via `match`, `if let`, `try`, `unwrapOr`, `return`, storing, or `ignoreResult(r)` (banned if `Ok` or `Err` is `must`) |
 
 ### Runnable Fixtures

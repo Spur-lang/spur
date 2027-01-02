@@ -171,7 +171,7 @@ stdlib.bytes::Octets4 | record Octets4 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UI
 stdlib.bytes::Octets6 | record Octets6 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8, b5: UInt8 }
 stdlib.bytes::Octets8 | record Octets8 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8, b5: UInt8, b6: UInt8, b7: UInt8 }
 
-### stdlib.concurrent (1/2)
+### stdlib.concurrent
 stdlib.concurrent::ChannelError | choice ChannelError = ChannelClosed | ChannelCancelled | ChannelInvalid
 stdlib.concurrent::ParallelBudget | choice ParallelBudget = Unlimited | ItemLimit(maximumItems: Int)
 stdlib.concurrent::ParallelError | choice ParallelError<error> = ItemFailed(index: Int, error: error) | BudgetExceeded(itemCount: Int, limit: Int) | Cancelled | InvalidConfig(reason: String)
@@ -180,8 +180,8 @@ stdlib.concurrent::boundedAdvance | function boundedAdvance(read bounds: stdlib:
 stdlib.concurrent::channelErrorOf | function channelErrorOf(read status: Int) returns stdlib::concurrent::ChannelError effects none
 stdlib.concurrent::channelNew | function channelNew<item>(read capacity: Int) returns stdlib::concurrent::ChannelPair<item> effects [alloc, concurrent] | requires capacity >= 0
 stdlib.concurrent::channelNewBytes | function channelNewBytes(read capacity: Int) returns stdlib::concurrent::ChannelPair<Bytes> effects [alloc, concurrent] | requires capacity >= 0
-stdlib.concurrent::channelNewInt | function channelNewInt(read capacity: Int) returns stdlib::concurrent::ChannelPair<Int> effects [alloc, concurrent] | requires capacity >= 0
-stdlib.concurrent::channelNewText | function channelNewText(read capacity: Int) returns stdlib::concurrent::ChannelPair<String> effects [alloc, concurrent] | requires capacity >= 0
+stdlib.concurrent::channelRecv | function channelRecv<item>(edit receiver: stdlib::concurrent::ChannelReceiver<item>) returns Result<item, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::channelSend | function channelSend<item>(edit sender: stdlib::concurrent::ChannelSender<item>, read value: item) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::closeChannel | function closeChannel<item>(take pair: stdlib::concurrent::ChannelPair<item>) returns Unit effects [concurrent]
 stdlib.concurrent::closeReceiver | function closeReceiver<item>(take receiver: stdlib::concurrent::ChannelReceiver<item>) returns Unit effects [concurrent]
 stdlib.concurrent::closeSender | function closeSender<item>(take sender: stdlib::concurrent::ChannelSender<item>) returns Unit effects [concurrent]
@@ -196,11 +196,9 @@ stdlib.concurrent::epochWakeNotify | function epochWakeNotify(read wake: stdlib:
 stdlib.concurrent::epochWakeWaitSince | function epochWakeWaitSince(read wake: stdlib::concurrent::EpochWake, read seenEpoch: UInt64) returns UInt64 effects [concurrent, ffi]
 stdlib.concurrent::fiberIsCancelled | function fiberIsCancelled() returns Bool effects [concurrent]
 stdlib.concurrent::fiberYield | function fiberYield() returns Unit effects [concurrent]
-stdlib.concurrent::manualScopeCancel | function manualScopeCancel(edit handle: stdlib::concurrent::ManualScope) returns Unit effects [concurrent]
 stdlib.concurrent::memcpy | extern function memcpy(read target: Int, edit word: Int, read size: Int) returns Int effects [ffi]
 stdlib.concurrent::memmove | extern function memmove(edit word: Int, read source: Int, read size: Int) returns Int effects [ffi]
 stdlib.concurrent::memset | extern function memset(edit word: Int, read byte: Int32, read size: Int) returns Int effects [ffi]
-stdlib.concurrent::moved | function moved<item>(take value: item) returns item effects none
 stdlib.concurrent::parFold | function parFold<item>(read items: List<item>, read identity: item, take combine: Fn(item, item) returns item effects [alloc]) returns item effects [alloc, concurrent]
 stdlib.concurrent::parFoldAssociative | function parFoldAssociative<item>(read items: List<item>, read request: stdlib::concurrent::AssociativeFoldRequest<item>, take combine: Fn(item, item) returns item effects [alloc]) returns Result<item, stdlib::concurrent::ParallelError<String>> effects [alloc, concurrent]
 stdlib.concurrent::parFoldCanonical | function parFoldCanonical<item>(read items: List<item>, read request: stdlib::concurrent::ParallelFoldRequest<item>, take combine: Fn(item, item) returns item effects [alloc]) returns Result<item, stdlib::concurrent::ParallelError<String>> effects [alloc, concurrent]
@@ -217,20 +215,11 @@ stdlib.concurrent::parallelLeastErrorIndex | function parallelLeastErrorIndex(re
 stdlib.concurrent::parallelResolveWaveError | function parallelResolveWaveError(read slotStatuses: List<Int>, read bestErrorSlot: Int) returns Bool effects none
 stdlib.concurrent::parallelSubtreeWorkerLease | function parallelSubtreeWorkerLease(read workerLease: Int) returns Int effects none | requires workerLease >= 1; ensures result >= 1 and result <= workerLease
 stdlib.concurrent::receiveBytes | function receiveBytes(edit receiver: stdlib::concurrent::ChannelReceiver<Bytes>) returns Result<Bytes, stdlib::concurrent::ChannelError> effects [concurrent]
-stdlib.concurrent::receiveInt | function receiveInt(edit receiver: stdlib::concurrent::ChannelReceiver<Int>) returns Result<Int, stdlib::concurrent::ChannelError> effects [concurrent]
-stdlib.concurrent::receiveText | function receiveText(edit receiver: stdlib::concurrent::ChannelReceiver<String>) returns Result<String, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::schedulerStart | function schedulerStart(read workers: Int) returns Unit effects [concurrent] | requires workers >= 0
 stdlib.concurrent::schedulerStop | function schedulerStop() returns Unit effects [concurrent]
 stdlib.concurrent::scopeCancel | function scopeCancel(edit scope: Scope) returns Unit effects [concurrent]
-stdlib.concurrent::scopeEnter | function scopeEnter() returns stdlib::concurrent::ManualScope effects [alloc, concurrent]
-stdlib.concurrent::scopeExit | function scopeExit(take handle: stdlib::concurrent::ManualScope) returns Int effects [concurrent]
 stdlib.concurrent::sendBytes | function sendBytes(edit sender: stdlib::concurrent::ChannelSender<Bytes>, read data: Bytes) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
-stdlib.concurrent::sendInt | function sendInt(edit sender: stdlib::concurrent::ChannelSender<Int>, read value: Int) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
-stdlib.concurrent::sendText | function sendText(edit sender: stdlib::concurrent::ChannelSender<String>, read text: String) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::senderClone | function senderClone<item>(edit sender: stdlib::concurrent::ChannelSender<item>) returns stdlib::concurrent::ChannelSender<item> effects [concurrent]
-stdlib.concurrent::sharePromoteBytes | function sharePromoteBytes(read data: Bytes) returns Bytes effects [concurrent, ffi]
-stdlib.concurrent::sharePromoteList | function sharePromoteList<item>(read items: List<item>) returns List<item> effects [concurrent, ffi]
-stdlib.concurrent::sharePromoteText | function sharePromoteText(read text: String) returns String effects [concurrent, ffi]
 stdlib.concurrent::spur_epoch_wake_current | extern function spur_epoch_wake_current(read handle: UInt64) returns UInt64 effects [ffi]
 stdlib.concurrent::spur_epoch_wake_drop | extern function spur_epoch_wake_drop(read handle: UInt64) returns UInt64 effects [ffi]
 stdlib.concurrent::spur_epoch_wake_new | extern function spur_epoch_wake_new() returns UInt64 effects [ffi]
@@ -258,15 +247,113 @@ stdlib.concurrent::ChannelPair | must record ChannelPair<item> { sender: stdlib:
 stdlib.concurrent::ChannelReceiver | must record ChannelReceiver<item> { handle: Int }
 stdlib.concurrent::ChannelSender | must record ChannelSender<item> { handle: Int }
 stdlib.concurrent::EpochWake | record EpochWake { handle: UInt64 }
-stdlib.concurrent::ManualScope | must record ManualScope { handle: Int }
 stdlib.concurrent::ParallelCancelToken | record ParallelCancelToken { cancelled: Bool }
 stdlib.concurrent::ParallelConfig | record ParallelConfig { workerCount: Int, chunkSize: Int }
 stdlib.concurrent::ParallelFoldRequest | record ParallelFoldRequest<item> { config: stdlib::concurrent::ParallelConfig, identity: item, cancel: stdlib::concurrent::ParallelCancelToken }
-
-### stdlib.concurrent (2/2)
 stdlib.concurrent::ParallelMapRequest | record ParallelMapRequest { config: stdlib::concurrent::ParallelConfig, budget: stdlib::concurrent::ParallelBudget, cancel: stdlib::concurrent::ParallelCancelToken }
 stdlib.concurrent::ReadyMapRequest | must record ReadyMapRequest { request: stdlib::concurrent::ParallelMapRequest, readySender: stdlib::concurrent::ChannelSender<Int>, holdReceiver: stdlib::concurrent::ChannelReceiver<Int> }
 stdlib.concurrent::WaveOutcomeSummary | record WaveOutcomeSummary<error> { slotStatuses: List<Int>, bestErrorSlot: Int, bestErrorIndex: Int, bestError: Option<error>, waveChunkCount: Int }
 
 ### stdlib.concurrent.language
 stdlib.concurrent.language::spur_runtime_scope_cancel | extern function spur_runtime_scope_cancel(edit scope: Scope) returns Unit effects [concurrent]
+
+### stdlib.crypto (1/2)
+stdlib.crypto::AeadAlg | choice AeadAlg = ChaCha20Poly1305 | Aes256Gcm
+stdlib.crypto::CryptoError | choice CryptoError = PolicyRejected | AuthFailed | InvalidKey | InvalidParam | RevokedKey | NoActiveKey | Internal
+stdlib.crypto::CryptoPolicy | choice CryptoPolicy = PostQuantumStrict | HybridPreferred
+stdlib.crypto::KemAlg | choice KemAlg = MlKem768 | MlKem1024 | X25519MlKem768
+stdlib.crypto::KeyStatus | choice KeyStatus = Active | Retired | Revoked
+stdlib.crypto::SigAlg | choice SigAlg = MlDsa65 | MlDsa87 | SlhDsa128s
+stdlib.crypto::aeadAlgId | function aeadAlgId(read alg: stdlib::crypto::AeadAlg) returns Int effects none
+stdlib.crypto::aeadKeygen | function aeadKeygen(read alg: stdlib::crypto::AeadAlg) returns Result<Secret<Bytes>, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::aeadOpen | function aeadOpen(read key: Secret<Bytes>, read input: stdlib::crypto::AeadOpenInput) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::aeadSeal | function aeadSeal(read key: Secret<Bytes>, take nonce: stdlib::crypto::EphemeralNonce, read input: stdlib::crypto::AeadSealInput) returns Result<stdlib::crypto::SealedBox, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::blake3 | function blake3(read data: Bytes) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::blake3Keyed | function blake3Keyed(read key: Secret<Bytes>, read data: Bytes) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::bytesResult | function bytesResult(read r: Result<Bytes, Int32>) returns Result<Bytes, stdlib::crypto::CryptoError> effects none
+stdlib.crypto::constantTimeEq | function constantTimeEq(read a: Bytes, read b: Bytes) returns Bool effects [alloc]
+stdlib.crypto::cryptoError | function cryptoError(read code: Int32) returns stdlib::crypto::CryptoError effects none
+stdlib.crypto::cryptoOpenCount | function cryptoOpenCount() returns Int effects [alloc]
+stdlib.crypto::envelopeDecode | function envelopeDecode(read wire: Bytes) returns Result<stdlib::crypto::SealedEnvelope, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::envelopeEncode | function envelopeEncode(read envelope: stdlib::crypto::SealedEnvelope) returns Bytes effects [alloc]
+stdlib.crypto::envelopeVersion | function envelopeVersion() returns UInt32 effects none
+stdlib.crypto::kemAlgId | function kemAlgId(read alg: stdlib::crypto::KemAlg) returns Int effects none
+stdlib.crypto::kemDecapsulate | function kemDecapsulate(read alg: stdlib::crypto::KemAlg, read secretKey: Secret<Bytes>, read ciphertext: Bytes) returns Result<Secret<Bytes>, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::kemEncapsulate | function kemEncapsulate(read alg: stdlib::crypto::KemAlg, read publicKey: Bytes) returns Result<stdlib::crypto::KemEncap, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::kemKeygen | function kemKeygen(read alg: stdlib::crypto::KemAlg) returns Result<stdlib::crypto::KemKeypair, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::kemPublicKey | function kemPublicKey(read alg: stdlib::crypto::KemAlg, read secretKey: Secret<Bytes>) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringActiveId | function keyringActiveId(edit ring: stdlib::crypto::KeyRing) returns Result<UInt64, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringClose | function keyringClose(take ring: stdlib::crypto::KeyRing) returns Result<Unit, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringKeyStatus | function keyringKeyStatus(edit ring: stdlib::crypto::KeyRing, read keyId: UInt64) returns Option<stdlib::crypto::KeyStatus> effects [alloc]
+stdlib.crypto::keyringNew | function keyringNew(read policy: stdlib::crypto::CryptoPolicy, read alg: stdlib::crypto::AeadAlg) returns Result<stdlib::crypto::KeyRing, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringOpen | function keyringOpen(edit ring: stdlib::crypto::KeyRing, read envelope: stdlib::crypto::SealedEnvelope, read context: Bytes) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringRetire | function keyringRetire(edit ring: stdlib::crypto::KeyRing, read keyId: UInt64) returns Result<Unit, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringRevoke | function keyringRevoke(edit ring: stdlib::crypto::KeyRing, read keyId: UInt64) returns Result<Unit, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringRotate | function keyringRotate(edit ring: stdlib::crypto::KeyRing) returns Result<UInt64, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::keyringSeal | function keyringSeal(edit ring: stdlib::crypto::KeyRing, take nonce: stdlib::crypto::EphemeralNonce, read input: stdlib::crypto::SealInput) returns Result<stdlib::crypto::SealedEnvelope, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::nonceDiscard | function nonceDiscard(take nonce: stdlib::crypto::EphemeralNonce) returns Result<Unit, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::nonceNew | function nonceNew() returns Result<stdlib::crypto::EphemeralNonce, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::policyCode | function policyCode(read policy: stdlib::crypto::CryptoPolicy) returns Int effects none
+stdlib.crypto::randomBytes | function randomBytes(read n: Int) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::secretEq | function secretEq(read a: Secret<Bytes>, read b: Secret<Bytes>) returns Bool effects [alloc]
+stdlib.crypto::secretResult | function secretResult(read r: Result<Secret<Bytes>, Int32>) returns Result<Secret<Bytes>, stdlib::crypto::CryptoError> effects none
+stdlib.crypto::sha3_256 | function sha3_256(read data: Bytes) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::sha3_512 | function sha3_512(read data: Bytes) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::shake256 | function shake256(read data: Bytes, read outLen: Int) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::sigAlgId | function sigAlgId(read alg: stdlib::crypto::SigAlg) returns Int effects none
+stdlib.crypto::sigKeygen | function sigKeygen(read alg: stdlib::crypto::SigAlg) returns Result<stdlib::crypto::SigKeypair, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::sigPublicKey | function sigPublicKey(read alg: stdlib::crypto::SigAlg, read secretKey: Secret<Bytes>) returns Result<Bytes, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::signEnvelope | function signEnvelope(read secretKey: Secret<Bytes>, read request: stdlib::crypto::SignRequest) returns Result<stdlib::crypto::SignedEnvelope, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::spur_std_crypto_aead_keygen | extern function spur_std_crypto_aead_keygen(read alg: Int) returns Result<Secret<Bytes>, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_aead_open | extern function spur_std_crypto_aead_open(read alg: Int, read key: Secret<Bytes>, read nonce: Bytes, read sealed: Bytes, read aad: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_aead_seal | extern function spur_std_crypto_aead_seal(read alg: Int, read key: Secret<Bytes>, read nonce: Int64, read plaintext: Bytes, read aad: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_blake3 | extern function spur_std_crypto_blake3(read data: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_blake3_keyed | extern function spur_std_crypto_blake3_keyed(read key: Secret<Bytes>, read data: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_ct_eq | extern function spur_std_crypto_ct_eq(read a: Bytes, read b: Bytes) returns Int effects [alloc]
+stdlib.crypto::spur_std_crypto_kem_coins | extern function spur_std_crypto_kem_coins(read alg: Int) returns Result<Secret<Bytes>, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_kem_decapsulate | extern function spur_std_crypto_kem_decapsulate(read alg: Int, read secretKey: Secret<Bytes>, read ciphertext: Bytes) returns Result<Secret<Bytes>, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_kem_encap_ciphertext | extern function spur_std_crypto_kem_encap_ciphertext(read alg: Int, read publicKey: Bytes, read coins: Secret<Bytes>) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_kem_encap_secret | extern function spur_std_crypto_kem_encap_secret(read alg: Int, read publicKey: Bytes, read coins: Secret<Bytes>) returns Result<Secret<Bytes>, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_kem_keygen | extern function spur_std_crypto_kem_keygen(read alg: Int) returns Result<Secret<Bytes>, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_kem_public_key | extern function spur_std_crypto_kem_public_key(read alg: Int, read secretKey: Secret<Bytes>) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_active_id | extern function spur_std_crypto_keyring_active_id(read ring: Int64) returns Result<Int, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_close | extern function spur_std_crypto_keyring_close(read ring: Int64) returns Int32 effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_key_status | extern function spur_std_crypto_keyring_key_status(read ring: Int64, read keyId: UInt64) returns Int effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_new | extern function spur_std_crypto_keyring_new(read policy: Int, read alg: Int) returns Result<Int, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_open | extern function spur_std_crypto_keyring_open(read ring: Int64, read version: UInt32, read algId: UInt32, read keyId: UInt64, read nonce: Bytes, read ciphertext: Bytes, read context: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_open_count | extern function spur_std_crypto_keyring_open_count() returns Int effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_retire | extern function spur_std_crypto_keyring_retire(read ring: Int64, read keyId: UInt64) returns Int32 effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_revoke | extern function spur_std_crypto_keyring_revoke(read ring: Int64, read keyId: UInt64) returns Int32 effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_rotate | extern function spur_std_crypto_keyring_rotate(read ring: Int64) returns Result<Int, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_keyring_seal | extern function spur_std_crypto_keyring_seal(read ring: Int64, read nonce: Int64, read plaintext: Bytes, read context: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_nonce_discard | extern function spur_std_crypto_nonce_discard(read h: Int64) returns Int32 effects [alloc]
+stdlib.crypto::spur_std_crypto_nonce_new | extern function spur_std_crypto_nonce_new() returns Result<Int, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_nonce_open_count | extern function spur_std_crypto_nonce_open_count() returns Int effects [alloc]
+stdlib.crypto::spur_std_crypto_open_count | extern function spur_std_crypto_open_count() returns Int effects [alloc]
+stdlib.crypto::spur_std_crypto_random_bytes | extern function spur_std_crypto_random_bytes(read n: Int) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_secret_eq | extern function spur_std_crypto_secret_eq(read a: Secret<Bytes>, read b: Secret<Bytes>) returns Int effects [alloc]
+stdlib.crypto::spur_std_crypto_sha3_256 | extern function spur_std_crypto_sha3_256(read data: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_sha3_512 | extern function spur_std_crypto_sha3_512(read data: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_shake256 | extern function spur_std_crypto_shake256(read data: Bytes, read n: Int) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_sig_keygen | extern function spur_std_crypto_sig_keygen(read alg: Int) returns Result<Secret<Bytes>, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_sig_public_key | extern function spur_std_crypto_sig_public_key(read alg: Int, read secretKey: Secret<Bytes>) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_sign_envelope | extern function spur_std_crypto_sign_envelope(read alg: Int, read secretKey: Secret<Bytes>, read keyId: UInt64, read payload: Bytes, read context: Bytes) returns Result<Bytes, Int32> effects [alloc]
+stdlib.crypto::spur_std_crypto_verify_envelope | extern function spur_std_crypto_verify_envelope(read alg: Int, read publicKey: Bytes, read version: UInt32, read algId: UInt32, read keyId: UInt64, read payload: Bytes, read context: Bytes, read signature: Bytes) returns Int32 effects [alloc]
+stdlib.crypto::unitResult | function unitResult(read code: Int32) returns Result<Unit, stdlib::crypto::CryptoError> effects none
+stdlib.crypto::verdict | function verdict(read code: Int32) returns Result<Bool, stdlib::crypto::CryptoError> effects none
+stdlib.crypto::verifyEnvelope | function verifyEnvelope(read request: stdlib::crypto::VerifyEnvelopeRequest) returns Result<Bool, stdlib::crypto::CryptoError> effects [alloc]
+stdlib.crypto::AeadOpenInput | record AeadOpenInput { algorithm: stdlib::crypto::AeadAlg, sealed: stdlib::crypto::SealedBox, associatedData: Bytes }
+stdlib.crypto::AeadSealInput | record AeadSealInput { algorithm: stdlib::crypto::AeadAlg, plaintext: Bytes, associatedData: Bytes }
+stdlib.crypto::EphemeralNonce | must record EphemeralNonce { handle: Int64 }
+stdlib.crypto::KemEncap | record KemEncap { ciphertext: Bytes, sharedSecret: Secret<Bytes> }
+stdlib.crypto::KemKeypair | record KemKeypair { publicKey: Bytes, secretKey: Secret<Bytes> }
+stdlib.crypto::KeyRing | must record KeyRing { handle: Int64 }
+
+### stdlib.crypto (2/2)
+stdlib.crypto::SealInput | record SealInput { plaintext: Bytes, context: Bytes }
+stdlib.crypto::SealedBox | record SealedBox { nonce: Bytes, ciphertext: Bytes }
+stdlib.crypto::SealedEnvelope | record SealedEnvelope { version: UInt32, algId: UInt32, keyId: UInt64, nonce: Bytes, ciphertext: Bytes }
+stdlib.crypto::SigKeypair | record SigKeypair { publicKey: Bytes, secretKey: Secret<Bytes> }
+stdlib.crypto::SignRequest | record SignRequest { algorithm: stdlib::crypto::SigAlg, keyId: UInt64, payload: Bytes, context: Bytes }
+stdlib.crypto::SignedEnvelope | record SignedEnvelope { version: UInt32, algId: UInt32, keyId: UInt64, payload: Bytes, signature: Bytes }
+stdlib.crypto::VerifyEnvelopeRequest | record VerifyEnvelopeRequest { algorithm: stdlib::crypto::SigAlg, publicKey: Bytes, envelope: stdlib::crypto::SignedEnvelope, context: Bytes }

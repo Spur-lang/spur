@@ -1,18 +1,18 @@
-const UNSYNCED_COMMIT: &str = "function commitUnsynced(take s: stdlib::fs::StagedWrite, edit d: stdlib::fs::Dir) returns Int effects [io]
+const UNSYNCED_COMMIT: &str = "function commitUnsynced(take s: stdlib::fs::StagedWrite, edit d: stdlib::fs::Dir) returns Int effects [fs]
 do
   ignoreResult(stdlib::fs::commitRename(take s, edit d))
   return 0
 end
 ";
 
-const RAW_HOOK: &str = "function poisonDirSync() returns Int effects [io]
+const RAW_HOOK: &str = "function poisonDirSync() returns Int effects [fs]
 do
   let _ = stdlib::fs::spur_std_fs_fail_next_dir_sync_for_test()
   return 0
 end
 ";
 
-const RAW_OPEN: &str = "function rawOpen(p: String) returns Int effects [io]
+const RAW_OPEN: &str = "function rawOpen(p: String) returns Int effects [fs]
 do
   return match stdlib::fs::spur_std_fs_file_open(p, 1)
     case Ok(h)

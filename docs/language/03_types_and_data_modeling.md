@@ -281,11 +281,11 @@ end
 
 > [!NOTE]
 > **Queued consistency cleanups not yet shipped in today's compiler:** All working snippets in this chapter compile as-is today. The following cleanups are queued for upcoming compiler cleanup batches:
-> - **Sound `unit` arithmetic + scalar scaling:** Today's compiler still allows `unit * unit` / `unit / unit` / `unit % unit` between identical units and does not yet allow `5 Meters * 3`. Rejecting unsound `unit * / % unit` and adding scalar scaling (`5 Meters * 3`, `15 Meters / 3`) are queued; today, write `(5 Meters as Int * 3) Meters`.
+> - **Scalar scaling on `unit` (`5 Meters * 3`):** Unsound `unit * unit` / `unit / unit` / `unit % unit` between identical units is now rejected at compile time (only `+` and `-` apply to matching units). Direct scalar scaling (`5 Meters * 3`, `15 Meters / 3`) is queued; today, write `(5 Meters as Int * 3) Meters`.
 > - **Automatic default record field reordering (replacing `compact`):** Today, normal records keep source field order and `compact` reorders fields by descending alignment (not unaligned byte-packing). Making descending-alignment reordering the default on normal records and dropping the redundant `compact` keyword is queued; `c_layout`, `gpu_layout`, and `align(N)` stay permanently.
-> - **Tighter `flags` syntax:** Always write `flags Name` without `do`, use `Flags::member` (not `Flags.member`), and use `~` (not `flagsNot`). Removing optional `do`, `Flags.member`, and `flagsNot` is queued.
-> - **No mixed positional + named constructor calls:** Always use either all-positional (`Point(1, 2)`) or all-named/punned (`Point(x: 1, y: 2)`) arguments. Rejecting mixed calls like `Point(1, y: 2)` is queued.
 > - **Broader `const` folding and plain `type` aliases:** Today `const` folds integer/boolean/string expressions and float literals (expanding to float arithmetic, `Decimal`, `unit`, and `if` is queued), and `type Name = Base` currently requires an integer base type even without `where` (expanding plain `type Name = AnyType` to any type is queued).
+
+- **Tight `flags` syntax & no mixed constructor calls:** `flags Name` never takes `do`, members must use `Flags::member` (`Flags.member` is rejected), bitwise complement uses `~` (`flagsNot` is removed), and record/choice constructors must be either all-positional (`Point(1, 2)`) or all-named/punned (`Point(x: 1, y: 2)`)—mixed calls like `Point(1, y: 2)` are rejected. In `record` `invariant`s, both `self.field` and bare `field` work.
 
 - **`Float16` is a GPU-only opaque layout type, not a CPU scalar primitive.** You can place `Float16` fields inside `gpu_layout` records and GPU buffers (2-byte aligned), but there is no CPU `Float16` arithmetic or literal syntax. Use `Float32` or `Float` (`Float64`) for CPU floating-point math.
 - **Zero-cost, non-implicit numeric conversions.** Spur never silently widens or narrows numbers (`Int32` does not auto-convert to `Int`). Use explicit `as` casts; out-of-range integer conversions and `NaN`/`+-Inf` float-to-integer casts trap with `Cast` (`3`). Note that 128-bit integers (`Int128`, `UInt128`) only cast to/from other integer types (not floats or `Decimal`).
@@ -322,7 +322,7 @@ end
 | Nominal unit | `[private] unit Name: NumericBase` | Zero-cost wrapper; suffix `100 Name` on same line; explicit `as` to unwrap/wrap; distinct units never mix |
 | Refined integer type | `[private] type Name = IntBase where <BoolExpr>` | Binds `self`; constants checked at compile time; dynamic values checked at boundaries/casts (`Contract` trap) |
 | Record | `[private] [must] [c_layout \| gpu_layout] [align(N)] record Name[<t>] ... end` | Fields (`[private] [ghost] f: T`), trailing `invariant <BoolExpr>` clauses; positional, named, or punned construction |
-| Choice | `[private] [ghost] choice Name[<t>] ... end` | Unit and payload variants; exhaustive `match`; positional or named payload construction |
+| Choice | `[private] [must] [ghost] choice Name[<t>] ... end` | Unit and payload variants; `must choice` required for linear payloads; exhaustive `match`; positional or named construction |
 | Bitmask flags | `[private] flags Name [: UInt8..64] ... end` | Defaults to `UInt32`; auto `empty` & `all`; `Flags::member`; `\| & ^ ~ == !=`; `flagsContains`, `flagsRaw`, `flagsFromRaw<T>`, `flagsFromRawTruncate<T>` |
 
 ### Record Layout Modifiers

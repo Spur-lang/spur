@@ -42,7 +42,7 @@ Every multi-target function omits `do`, begins with a mandatory `default` block,
 For inline OS checks, `targetOs()` folds at compile time (`ir/flat_branches.spur::staticTargetOsCondition`), pruning unreachable branches before MIR lowering:
 
 ```spur
-namespace examples.multitarget
+namespace examples::multitarget
   -- Backend overrides: `default` is mandatory; `c11` normalizes to `c`.
   function platformPointerBytes() returns Int
   default
@@ -85,7 +85,7 @@ end
 Write host-shared layouts (`gpu_layout record`), shaders (`gpu compute(workgroup = (X, Y, Z))`, `gpu vertex`, `gpu fragment`), and compile-time embedded shader strings (`gpuShaderWgsl`, `gpuShaderMsl`, `gpuShaderSpirvHex`, and `*Pair`) in one file:
 
 ```spur
-namespace examples.gpu_demo
+namespace examples::gpu_demo
   -- Portable host<->device layout: verified identically across std140, std430, and Metal.
   gpu_layout record FrameParams
     tint: Vec4f
@@ -177,12 +177,12 @@ spur emit llvm --target cortex-m4 docs/language/examples/10_multitarget_gpu/good
 spur build --target cortex-m4 -o firmware.ll docs/language/examples/10_multitarget_gpu/good_multitarget.spur
 ```
 
-Notice that passing `--target cortex-m4`, `--target riscv32`, or `--target riscv64` automatically enables `--freestanding` and `--no-runtime`, swaps hosted trap hooks for `@llvm.trap()`, rejects heap types/effects, and enforces the 8 KiB static stack budget (`backends/llvm/embedded_targets.spur`). (`spur build --target cortex-m4 -o firmware.o` compiles directly to a bare-metal `.o` object on files without `guarantees`/`flags`; see the queued `symbol_syntax.spur` Batch A fix below for `.o` builds on files that include `guarantees` or `flags`.)
+Notice that passing `--target cortex-m4`, `--target riscv32`, or `--target riscv64` automatically enables `--freestanding` and `--no-runtime`, swaps hosted trap hooks for `@llvm.trap()`, rejects heap types/effects, and enforces the 8 KiB static stack budget (`backends/llvm/embedded_targets.spur`), including direct `.o` object builds (`spur build --target cortex-m4 -o firmware.o`).
 
 ### Hardware Registers & Atomics Overview (`effects [hw]`)
 
-Bare-metal and firmware modules talk to memory-mapped hardware through `effects [hw]` (`frontend/flat_check/builtin_signatures.spur:31-65`):
-- **Typed registers (canonical direction):** Acquire handles inside `unsafe` via `deviceFromAddress<T>(addr) returns InputRegister<T>` or `deviceOutputFromAddress<T>(addr) returns OutputRegister<T>` (`OutputRegister<T>` is a linear `must record`). Read with `readRegister(reg)` (`effects [hw]`), write with `writeRegister(edit reg, val)` (`effects [hw]`), and linearly release outputs with `releaseOutputRegister(take reg)`.
+Bare-metal and firmware modules talk to memory-mapped hardware through `effects [hw]` (`frontend/flat_check/builtin_signatures.spur`):
+- **Typed registers (single hardware register API):** Acquire handles inside `unsafe` via `deviceFromAddress<T>(addr) returns InputRegister<T> effects [hw]` or `deviceOutputFromAddress<T>(addr) returns OutputRegister<T> effects [hw]` (`OutputRegister<T>` is a linear `must record`; the old `Mmio<T>` API has been removed). Read with `readRegister(reg)` (`effects [hw]`), write with `writeRegister(edit reg, val)` (`effects [hw]`), and linearly release outputs with `releaseOutputRegister(take reg)`.
 - **Hardware atomics & fences (`unsafe`, `effects [hw]`):** `atomicLoad`, `atomicStore`, `atomicCompareSwap`, `atomicFetchAdd`/`Sub`/`And`/`Or`/`Xor`/`Xchg`, and `memoryFence` parameterized by `choice MemoryOrder` (`Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`).
 
 > [!NOTE]
@@ -260,9 +260,9 @@ Every backend target is governed by one typed capability preset in `backends/cap
 |---|---|---|---|---|---|---|---|---|
 | `TargetLlvm` | `native` | Yes | Yes | Yes | 8 MiB | `TrapHardware` | `ScrubFull` | All 9 |
 | `TargetVm` | `native` | Yes | Yes | Yes | 8 MiB | `TrapReturnFault` | `ScrubBestEffort` | All 9 |
-| `TargetWasm` | `wasm` | Yes | Yes | Yes | 1 MiB | `TrapHardware` | `ScrubFull` | All 9 *(fibers via JSPI; no Set/Queue/Pool/Shared)* |
-| `TargetWasi` | `wasi` | Yes | Yes | Yes | 1 MiB | `TrapHardware` | `ScrubFull` | All except fibers *(no Set/Queue/Pool/Shared)* |
-| `TargetC11` | `c` *(alias `c11`)* | Hosted: Yes / Freestanding: No | Yes | Yes | 1 MiB | `TrapOutFlag` | `ScrubStackOnly` | Hosted: All except fibers *(no Set/Queue/Pool/Shared)*; Freestanding: `none`, `hw` |
+| `TargetWasm` | `wasm` | Yes | Yes | Yes | 1 MiB | `TrapHardware` | `ScrubFull` | All 9 *(fibers via JSPI; no Set/Queue/Pool/Cow)* |
+| `TargetWasi` | `wasi` | Yes | Yes | Yes | 1 MiB | `TrapHardware` | `ScrubFull` | All except fibers *(no Set/Queue/Pool/Cow)* |
+| `TargetC11` | `c` *(alias `c11`)* | Hosted: Yes / Freestanding: No | Yes | Yes | 1 MiB | `TrapOutFlag` | `ScrubStackOnly` | Hosted: All except fibers *(no Set/Queue/Pool/Cow)*; Freestanding: `none`, `hw` |
 | `TargetEmbedded` | `embedded` | No | No | Yes | **8 KiB** | `TrapOutFlag` | `ScrubStackOnly` | `none`, `hw` |
 | `TargetTypeScriptDts` | `ts-dts` *(CLI only)* | Yes | Yes | Yes | 1 MiB | `TrapHostCallback` | `ScrubFull` | Declarations only |
 | `TargetWgsl` | `wgsl` | No | No | No | 16 KiB | `TrapOutFlag` | `ScrubNone` | `none` only |
@@ -276,7 +276,7 @@ Every backend target is governed by one typed capability preset in `backends/cap
 - **Barrier-safe GPU fault protocol (`backends/devices/gpu_trap_emit.spur`):** On WGSL, MSL, and SPIR-V, checked arithmetic and buffer bounds faults record the first `TrapCode` (`1..6`) via atomic compare-and-exchange (`0u -> code`) into `spur_fault` and predicate subsequent writes/loads with a per-lane `spur_lane_faulted` boolean—so faulted threads still reach `workgroupBarrier()` without deadlocking the GPU. Pass `--elide-proved` (or `--proofs <bundle>`) to erase statically proved checks, or `--no-fault` to emit unchecked shaders without `spur_fault`.
 - **WebGL2 ESSL 3.00 limits (`backends/devices/glsl_webgl.spur`, `glsl_webgl_validate.spur`):** `spur emit glsl` targets WebGL2 ESSL 3.00 exclusively:
   - Supports `gpu vertex` and `gpu fragment` only (no `gpu compute`, no `StorageRead`/`StorageReadWrite` SSBOs, no `Workgroup` shared memory, no `Float16`/`Vec2h`/`Vec4h`, no bit-count builtins).
-  - Emits one shader entry per output file—keep each WebGL2 vertex or fragment shader in its own file today (passing `--entry NAME` on a multi-shader file currently hits a queued Batch A filter bug in `shell/emit_dispatch.spur:206` where unselected descriptors remain in `shaders` passed to `validateGlslEssl300`).
+  - Emits one shader entry per output file—use `--entry NAME` to select a single vertex or fragment shader from a multi-shader file cleanly.
   - Because WebGL2 ESSL 3.00 uses combined `sampler2D` rather than separate `Texture2d` + `Sampler` bindings, typed `textureSample`/`textureSampleLevel` is rejected on `emit glsl` today while WGSL, MSL, and SPIR-V support it natively. Legacy channel-by-channel `gpuSampleR`/`gpuSampleG`/`gpuSampleB`/`gpuSampleA` remain as the temporary ESSL 3.00 fallback until Batch C lowers `textureSample` to combined `sampler2D`.
 - **WGSL single-file vs. host-helper note:** `spur emit wgsl` without `--entry` inspects all non-test functions in the file, so host helper functions returning `String` (like wrappers calling `gpuShaderWgsl(...)`) should either live in a separate host file, inside `test` blocks, or be excluded via `--entry <shaderName>`.
 - **Stage-specific GPU intrinsic rules:**
@@ -290,14 +290,13 @@ Every backend target is governed by one typed capability preset in `backends/cap
   - Higher-level GPU drivers, graphics kits, and tensor libraries (`stdlib/gpu/` and `stdlib/tensor/`) live in the separate **`spur-gfx`** repository rather than inside this core `spur` repo.
 
 > [!NOTE]
-> **Queued Domain 10 Cleanups:** All working examples in this chapter pass with today's compiler. The following fixes and consolidations are queued for upcoming compiler cleanup batches:
-> - **[SAFETY FIX] `mmioAt` `unsafe` gate (Batch A) & `Mmio<T>` consolidation (Batch B):** `frontend/flat_check/builtin_signatures.spur:37` currently declares `mmioAt` without `unsafe`, allowing arbitrary physical-address volatile writes in safe code. Batch A immediately marks `mmioAt` `unsafe`; Batch B removes duplicate `Mmio<T>` (`mmioAt`/`mmioRead`/`mmioWrite`) and consolidates onto the stricter `unsafe` `InputRegister<T>` / linear `must record OutputRegister<T>` API.
-> - **[BUG FIX] `spur emit spirv --no-fault` (Batch A):** `shell/emit_dispatch.spur:172` currently routes `TargetSpirv --no-fault` through `wgsl_unchecked::stripWgslModuleFaults` + `emitMirNamedTarget`, which re-injects arithmetic traps during SPIR-V lowering. Batch A wires `TargetSpirv --no-fault` directly to `backends::devices::spirv_emit::emitSpirvUnchecked` and deletes duplicate `backends/devices/wgsl_unchecked.spur` in favor of `ir/gpu_fault_strip.spur`.
-> - **[BUG FIX] Reject compute-only GPU intrinsics in `gpu vertex` / `gpu fragment` (Batch A):** `frontend/flat_check/gpu_recursion.spur:101-135` does not yet reject `isComputeOnly` intrinsics (`workgroupBarrier`, `storageBarrier`, `localInvocationId`, `globalInvocationId`, `workgroupId`, `numWorkgroups`, `localInvocationIndex`, `workgroupReadAt`, `workgroupWriteAt`) inside `gpu vertex` / `gpu fragment`. Batch A adds that stage check (while keeping pure helpers called from `gpu compute` working).
-> - **[BUG FIX] `shell/symbol_syntax.spur::linkForms()` missing AST tags `76..79` (Batch A):** `linkForms()` only covers AST tags `0..75`, omitting `tagGuarantees` (`76`), `tagGuaranteeItem` (`77`), `tagFlags` (`78`), and `tagFlagMember` (`79`), causing incremental `.o`/binary `spur build` invocations (including `spur build --target cortex-m4 -o firmware.o`) to hit bounds trap 5 on files using `guarantees` or `flags` (`spur emit llvm` and `spur build -o *.ll` are unaffected).
-> - **[BUG FIX] Filter unselected shaders before `validateGlslEssl300` on `spur emit glsl --entry` (Batch A):** `shell/emit_dispatch.spur:206` passes all descriptors from `extractGpuShaders` (including `mirFunctionFound == false`) to `emitGlslEssl300Shaders`, causing `--entry NAME` on multi-shader files to fail on unselected shaders.
-> - **Drop dead `--es300` flag & stale comments (Batch A):** Removes the no-op `--es300` CLI flag (`shell/cli_validate.spur:111-116, 315`), deleted `|component` in `shell/main.spur:246`, and stale "6 GPU targets / HLSL, CUDA" and "18 execution/emitter targets" comments.
-> - **WebGL2 ESSL 3.00 combined `sampler2D` lowering (Batch C):** Lowers canonical `Texture2d`/`Sampler`/`textureSample`/`textureSampleLevel` to combined `sampler2D` on WebGL2 ESSL 3.00 (plus optional `gpuShaderGlsl*` embedding parity) so legacy `gpuSampleR/G/B/A` can be retired cleanly.
+> **Recently landed & queued Domain 10 cleanups:** All working examples in this chapter pass with today's compiler.
+> - **Now live:**
+>   - `Mmio<T>` (`mmioAt`/`mmioRead`/`mmioWrite`) is completely removed; `InputRegister<T>` + linear `must OutputRegister<T>` (`deviceFromAddress`/`deviceOutputFromAddress` with `unsafe` + `effects [hw]`) is the single hardware register API.
+>   - `spur emit spirv --no-fault` emits truly unchecked SPIR-V directly via `emitSpirvUnchecked`.
+>   - Compute-only GPU intrinsics (`workgroupBarrier`, `storageBarrier`, `localInvocationId`, `globalInvocationId`, `workgroupId`, `numWorkgroups`, `localInvocationIndex`, `workgroupReadAt`, `workgroupWriteAt`) are rejected inside `gpu vertex` and `gpu fragment`.
+>   - `gpu ... unsafe` is rejected; `shell/symbol_syntax.spur` handles `guarantees` and `flags` AST tags (`76..79`) cleanly on `.o` / binary builds; `spur emit glsl --entry` filters unselected shaders cleanly; and the dead `--es300` flag has been removed.
+> - **Still queued (Batch C):** WebGL2 ESSL 3.00 combined `sampler2D` lowering for canonical `Texture2d`/`Sampler`/`textureSample`/`textureSampleLevel` (plus optional `gpuShaderGlsl*` embedding parity) so legacy `gpuSampleR/G/B/A` can be retired cleanly.
 
 ---
 

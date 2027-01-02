@@ -72,10 +72,11 @@ do
 end
 
 -- Multiple effects are listed in alphabetical order (`alloc`, then `io`).
-function announceScore(prefix: String, amount: Int) returns Int effects [alloc, io]
+-- `printText` returns `Unit`, so it stands as a bare statement.
+function announceScore(prefix: String, amount: Int) effects [alloc, io]
 do
   let line = formatLabel(prefix, amount)
-  return printText(line)
+  printText(line)
 end
 ```
 
@@ -222,7 +223,8 @@ end
 ```spur
 function emitLine(score: Int) returns Int effects [alloc, io]
 do
-  return printText(intToString(score))
+  printText(intToString(score))
+  return score
 end
 
 -- Won't compile: even though `runStrict` holds `[alloc, io]`, `applyScoreRule`
@@ -250,12 +252,9 @@ end
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Honest current caveats & queued Domain 06 cleanups:** All working snippets in this chapter compile cleanly today. The following gaps are queued for upcoming compiler cleanup batches:
-> - **`fs` and `proc` stdlib migration & `deterministic` mask bug:** The 9-effect lattice (`kernels/effects.spur`), parser, checker, and `package.spur` sandbox already distinguish `fs` and `proc`. However, two follow-ups remain queued: (1) `ir/ownership_resource_table.spur::mirEffectResourceMask` does not yet set the nondeterminism bit for `fs`/`proc` (queued in **Batch A**), and (2) `stdlib.fs` and `stdlib.proc` currently still declare `effects [io]` rather than `[fs]`/`[proc]` (queued in **Batch B**).
-> - **`Decimal` currently heap-allocates in MIR:** Today `Decimal` is represented as a runtime handle, so `Decimal` literals and arithmetic (`+`, `-`, `*`, unary `-`) compile in `effects none` functions yet trip `guarantees alloc = 0, rc = 0` during post-lowering MIR verification. Upgrading `Decimal` to a stack-inline 128-bit value (like `Int128`) so exact base-10 math genuinely allocates 0 bytes is queued in **Batch C**.
-> - **Scalar `Secret<Int>` and `guarantees alloc = 0, rc = 0` (Batch A):** Even though `secret(42)` is pure (`effects none`), scalar `Secret<Int>` currently lowers through `MirExpressionDeepClone`/managed return in MIR and falsely trips `guarantees alloc = 0, rc = 0` (while `locks = 0, no_recursion, deterministic` pass cleanly); fixing scalar `Secret<T>` MIR lowering is queued in **Batch A**.
-> - **Redundant `effects []` and duplicates (`effects [alloc, alloc]`):** Today's parser accepts empty `effects []` and duplicate effect names. Rejecting both (write `effects none` or omit `effects` instead) is queued in **Batch A**.
-> - **Stale 7-effect diagnostics:** Three compiler messages/comments still mention the older 7-effect list (`gpu_stages.spur:213`, `extern_standard.spur:182`, `parse_messages.spur:91`) and are queued for cleanup in **Batch A** alongside the stale comment on `calls_matching.spur::clampEffects`.
+> **Current status & queued Domain 06 cleanups:** All working snippets in this chapter compile cleanly today.
+> - **Now live:** `stdlib::fs` enforces `effects [fs]` and `stdlib::proc` enforces `effects [proc]`; `mirEffectResourceMask` marks both `fs` and `proc` as nondeterministic under `guarantees deterministic`; scalar `Secret<T>` (such as `Secret<Int>`) passes `guarantees alloc = 0, rc = 0`; empty `effects []` and duplicate effect names (`effects [alloc, alloc]`) are rejected; and post-lowering `guarantees` failures emit JSONL under `spur check --json`.
+> - **Still queued (Batch C):** `Decimal` is currently represented as a runtime handle in MIR, so `Decimal` literals and arithmetic (`+`, `-`, `*`, unary `-`) compile in `effects none` functions yet trip `guarantees alloc = 0, rc = 0` during post-lowering MIR verification. Upgrading `Decimal` to a stack-inline 128-bit value (like `Int128`) so exact base-10 math genuinely allocates 0 bytes is queued in **Batch C**.
 
 - **What `static_scratch <= N` measures (and what it does not):** `static_scratch <= N` computes a portable, overflow-checked upper bound on MIR stack frame bytes across the heaviest branch and acyclic call path (parameters, `edit` pointer slots = 8 bytes, local slots, `match` scrutinee/bindings, and aggregate materialization temporaries). As a practical rule of thumb, estimated MIR scratch also includes contract and record-invariant check temporaries, so it can be noticeably larger than raw struct field bytes. It is a portable IR budget—it does **not** include backend-specific CPU register spills, callee-saved register pushes, or return-address linkage overhead, so leave reasonable headroom on tight embedded stacks.
 - **Uninstantiated generic `guarantees` fail closed:** `guarantees` is verified on monomorphized lowered MIR. If a generic function declares `guarantees ...` and is never called with concrete types anywhere in the checked program, `spur check` rejects it (`"declares guarantees but has no concrete instantiation to verify"`) rather than silently skipping the proof.
@@ -282,8 +281,8 @@ Canonical `spur fmt` alphabetical order: `alloc`, `concurrent`, `ffi`, `fs`, `hw
 | `hw` | **Yes** | No | No | No | Hardware / PLC / MMIO device registers, atomics, and ambient globals |
 | `ffi` | **Yes** | No | Yes | No | Foreign C-ABI `extern function` calls |
 | `concurrent` | No | **Yes** | Yes | Yes | Structured fibers (`scope`, `spawn`, `select`) and channels |
-| `fs` | **Yes** | **Yes** | Yes | Yes | Filesystem access *(today `stdlib.fs` still uses `[io]`; migration to `[fs]` queued in Batch B)* |
-| `proc` | **Yes** | **Yes** | Yes | Yes | Subprocess / process control *(today `stdlib.proc` still uses `[io]`; migration to `[proc]` queued in Batch B)* |
+| `fs` | **Yes** | **Yes** | Yes | Yes | Filesystem access (`stdlib::fs`) |
+| `proc` | **Yes** | **Yes** | Yes | Yes | Subprocess / process control (`stdlib::proc`) |
 
 ### The 6 Static `guarantees` Clauses (`ir/guarantees*.spur`)
 
