@@ -38,9 +38,11 @@ The SPUR frontend compiles source files into a typed, effect-checked, MVS-verifi
 
 ## 3. Effects, `Secret<T>` Flow & GPU Uniformity
 
-- **7 canonical effects (`frontend/flat_check/effect_sets.spur`, `effects_calls.spur`):**
+- **9 canonical effects (`frontend/flat_check/effect_sets.spur`, `effects_calls.spur`):**
   - Exact 9-bit capability mask: `alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc`.
-  - Pure functions omit `effects` (`effects none`); callers must declare a superset of every callee's effect mask (including callback effect subtyping via `calls_matching.spur::clampEffects`).
+  - Pure functions omit `effects` (`effects none`); callers must declare a superset of every callee's effect mask (including strict callback effect subtyping via `effects_calls.spur::checkCallbackParameter`, with `calls_matching.spur::clampEffects` deferring excess-effect errors to the safety pass).
+- **Post-lowering static guarantees (`ir/flat_guarantees.spur`, `ir/guarantees*.spur`):**
+  - Functions declaring `guarantees` (`alloc = 0`, `rc = 0`, `locks = 0`, `no_recursion`, `static_scratch <= N`, `deterministic`) are verified fail-closed over the whole lowered MIR call graph (after `lowerSecrets` and `lowerCow`).
 - **`Secret<T>` information-flow isolation (`frontend/flat_check/secret_flow.spur`, `secret_closures.spur`):**
   - Enforces compile-time flow isolation across expressions, branches, closures, and containers.
   - Plain internal SPUR `function` signatures may pass and return `Secret<T>`; untrusted foreign ABI seams (`export "..."`, `extern`, `.d.ts`, WIT) reject `Secret<T>` at check time.

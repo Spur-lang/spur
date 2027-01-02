@@ -1,6 +1,8 @@
 namespace docgen.extract
   use util::text
 
+  use types::span
+
   use types::diag
 
   use diag::render
@@ -121,17 +123,21 @@ namespace docgen.extract
     return -1
   end
 
+  private function declarationModuleName(index: FlatIndex, row: DeclarationRow) returns String effects [alloc]
+  do
+    let namespacePath = declarationNamespace(index, row)
+    if namespacePath != 0
+      return pathName(index.types, namespacePath, ".")
+    end
+    return "root"
+  end
+
   private function resolveIdentity(index: FlatIndex, row: DeclarationRow, sourceText: String) returns ItemIdentity effects [alloc]
   do
     let qualifiedName = pathName(index.types, row.path, "::")
     let nameParts = splitText(qualifiedName, "::")
     let shortName = listGet(nameParts, listLength(nameParts) - 1)
-    let namespacePath = declarationNamespace(index, row)
-    let moduleName = if namespacePath != 0
-      pathName(index.types, namespacePath, ".")
-    else
-      "root"
-    end
+    let moduleName = declarationModuleName(index, row)
     let docComment = docgen::contracts::extractLeadingDocComment(sourceText, nodeOffset(nodeAt(index.tree, row.node)))
     return ItemIdentity(moduleName, shortName, qualifiedName, docComment, declarationHas(row, declarationPrivate()))
   end
@@ -161,11 +167,9 @@ namespace docgen.extract
     let stageKind = nodeExtra(nodeAt(index.tree, stageNodeId))
     if stageKind == gpuStageCompute()
       return "compute"
-    end
-    if stageKind == gpuStageVertex()
+    else if stageKind == gpuStageVertex()
       return "vertex"
-    end
-    if stageKind == gpuStageFragment()
+    else if stageKind == gpuStageFragment()
       return "fragment"
     end
     return "gpu"
@@ -241,18 +245,14 @@ namespace docgen.extract
       end
     end
     let effectBits = nodeExtra(node) & allEffectBits()
-    let effectsLabel = if effectBits != 0
-      effectsText(effectBits)
-    else
-      "none"
-    end
+    var effectsLabel = "none"
     if effectBits != 0
+      effectsLabel = effectsText(effectBits)
       signature = signature + " effects " + effectsLabel
     end
-    let itemKind = if stageLabel != ""
-      DocGpuStage
-    else
-      DocFunction
+    var itemKind = DocFunction
+    if stageLabel != ""
+      itemKind = DocGpuStage
     end
     return DocItem(itemKind, identity.moduleName, identity.shortName, identity.qualifiedName, signature, identity.docComment, effectsLabel, stageLabel, extractContracts(index, node, sourceFile.text), members, sourceFile.name, identity.isPrivate)
   end
@@ -290,19 +290,17 @@ namespace docgen.extract
         end
         let fieldName = symbolText(index.types.names, field.symbol)
         let typeLabel = formatType(index.types, field.valueType)
-        let prefix = if isPrivateField
-          "  private "
-        else
-          "  "
+        var prefix = "  "
+        if isPrivateField
+          prefix = "  private "
         end
         listPush(edit lines, prefix + fieldName + ": " + typeLabel)
         listPush(edit members, DocMember(fieldName, typeLabel, "field"))
       end
       listPush(edit lines, "end")
-      let stageLabel = if isGpuLayout
-        "gpu_layout"
-      else
-        ""
+      var stageLabel = ""
+      if isGpuLayout
+        stageLabel = "gpu_layout"
       end
       return DocItem(DocRecord, identity.moduleName, identity.shortName, identity.qualifiedName, joinText(lines, "\n"), identity.docComment, "", stageLabel, listNew(), members, sourceFile.name, identity.isPrivate)
     end
@@ -382,9 +380,35 @@ namespace docgen.extract
     return diagnostic.message
   end
 
+  -- Only paths strictly rooted at relative `stdlib/` (never arbitrary `/stdlib/` substrings or
+  -- traversal paths) default to `OriginStdlib`; absolute installed roots must pass explicit origins.
+  function defaultDocSourceOrigins(files: List<SourceFile>) returns List<SourceOrigin> effects [alloc]
+  do
+    var origins: List<SourceOrigin> = listNew()
+    for fileIndex in 0..listLength(files)
+      let clean = normalizedRelativePath(joinText(splitText(listGet(files, fileIndex).name, "\\"), "/"))
+      var origin = OriginUser
+      if startsWith(clean, "stdlib/") and not endsWith(clean, "/..") and not containsText(clean, "/../") and not containsText(clean, ":")
+        origin = OriginStdlib
+      end
+      listPush(edit origins, origin)
+    end
+    return origins
+  end
+
   function extractDocumentation(files: List<SourceFile>, options: DocExtractOptions) returns DocSite effects [alloc]
   do
-    let checked = checkFlatSources(files, false)
+    return extractDocumentationWithOrigins(files, defaultDocSourceOrigins(files), options)
+  end
+
+  function extractDocumentationWithOrigins(
+    files: List<SourceFile>,
+    origins: List<SourceOrigin>,
+    options: DocExtractOptions
+  ) returns DocSite
+    effects [alloc]
+  do
+    let checked = checkFlatSourcesWithOrigins(files, origins, false)
     var diagnostics: List<String> = listNew()
     for diagnosticIndex in 0..listLength(checked.diagnostics)
       listPush(edit diagnostics, formatDocDiagnostic(files, listGet(checked.diagnostics, diagnosticIndex)))
@@ -403,12 +427,7 @@ namespace docgen.extract
         let fileNumber = fileIndexForNode(index, row.node)
         if fileNumber >= 0 and fileNumber < index.programFiles and fileNumber < listLength(files)
           let sourceFile = listGet(files, fileNumber)
-          let namespacePath = declarationNamespace(index, row)
-          let moduleName = if namespacePath != 0
-            pathName(index.types, namespacePath, ".")
-          else
-            "root"
-          end
+          let moduleName = declarationModuleName(index, row)
           if fileNumber != lastFileNumber or moduleName != lastModuleName
             recordModuleSummary(edit summaries, moduleName, sourceFile.text)
             lastFileNumber = fileNumber
@@ -419,13 +438,8 @@ namespace docgen.extract
             listPush(edit items, buildFunctionItem(index, row, sourceFile))
           else if kind == declaredRecord() or kind == declaredChoice()
             listPush(edit items, buildAggregateItem(index, row, AggregateSource(sourceFile, options.includePrivate)))
-          else
-            match buildScalarItem(index, row, sourceFile)
-              case Some(item)
-                listPush(edit items, item)
-              case None
-                let _ = 0
-            end
+          else if let Some(item) = buildScalarItem(index, row, sourceFile)
+            listPush(edit items, item)
           end
         end
       end

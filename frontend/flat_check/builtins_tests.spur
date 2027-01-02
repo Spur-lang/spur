@@ -173,19 +173,26 @@ namespace frontend.flat_check.builtins_tests
     assertEq(symbolName(index, builtinBase() + builtinCount()), "unwrapOrResult")
   end
 
+  private function traitNames(index: FlatIndex, traitBit: Int) returns String effects [alloc]
+  do
+    var names: List<String> = listNew()
+    for builtin in 1..builtinCount() + 1
+      if builtinHas(index.builtins, builtin, traitBit)
+        listPush(edit names, symbolName(index, builtinBase() + builtin))
+      end
+    end
+    return joinText(names, " ")
+  end
+
   test "frontend.flat_check.builtins traits are as recorded" effects [alloc]
   do
     let index = emptyProgram()
-    let traits = [traitDropsLinear(), traitKeepsTemporary(), traitEditsReceiver(), traitMutatesHandle(), traitStoresArguments(), traitFreshHandle(), traitWideIndex(), traitLegacyConstructor()]
-    var lines: List<String> = listNew()
-    for position in 0..8
-      for builtin in 1..builtinCount() + 1
-        if builtinHas(index.builtins, builtin, arrayGet(traits, position))
-          listPush(edit lines, integerText(position) + " " + symbolName(index, builtinBase() + builtin))
-        end
-      end
-    end
-    assertRecorded(recordedReports(), Recording("builtin traits", joinText(lines, "\n")))
+    assertEq(traitNames(index, traitDropsLinear()), "unwrapOr okOr withContext unwrapOrResult")
+    assertEq(traitNames(index, traitKeepsTemporary()), "secret okOr withContext")
+    assertEq(traitNames(index, traitEditsReceiver()), "asEditSlice subSliceEdit sliceSet arraySet")
+    assertEq(traitNames(index, traitStoresArguments()), "Some Ok Err bytesPush bytesSet listPush listSet poolAlloc poolSet mapSet setInsert queuePush own sliceSet arraySet")
+    assertEq(traitNames(index, traitFreshHandle()), "bytesNew bytesFromString bytesSlice listNew listClone listGet poolNew poolNewBounded poolGet mapNew mapClone mapGet mapKeyAt mapValAt setNew setClone setGetAt queueNew queueClone queuePeek")
+    assertEq(traitNames(index, traitWideIndex()), "sliceGet sliceSet strSliceByteAt arrayGet arraySet")
     assert(builtinHas(index.builtins, builtinListPush(), traitMutatesHandle()))
     assert(not builtinHas(index.builtins, builtinMapGet(), traitMutatesHandle()))
     for builtin in 1..builtinCount() + 1
@@ -304,5 +311,36 @@ namespace frontend.flat_check.builtins_tests
       end
     end
     assertEq(runtimeCount, 73)
+  end
+
+  test "frontend.flat_check.builtins list pop and truncate methods emit explicit edit hints" effects [alloc]
+  do
+    let popSource = "function dropLast(edit items: List<Int>) returns Option<Int> effects [alloc]\ndo\n  return items.pop()\nend\n"
+    let popChecked = frontend::flat_check::driver::checkFlatSource(popSource)
+    assertEq(listLength(popChecked.diagnostics), 1)
+    assertEq(listGet(popChecked.diagnostics, 0).message, "method `pop` mutates its receiver; write `listPop(edit ...)` explicitly")
+
+    let truncateSource = "function shrink(edit items: List<Int>, limit: Int) effects [alloc]\ndo\n  items.truncate(limit)\nend\n"
+    let truncateChecked = frontend::flat_check::driver::checkFlatSource(truncateSource)
+    assertEq(listLength(truncateChecked.diagnostics), 1)
+    assertEq(listGet(truncateChecked.diagnostics, 0).message, "method `truncate` mutates its receiver; write `listTruncate(edit ...)` explicitly")
+  end
+
+  test "frontend.flat_check.builtins own and unbox enforce strict read mode and cut legacy untyped handles" effects [alloc]
+  do
+    let ownTakeSource = "function badOwn(value: Int) returns Own<Int> effects [alloc]\ndo\n  var local = value\n  return own(take local)\nend\n"
+    let ownTakeChecked = frontend::flat_check::driver::checkFlatSource(ownTakeSource)
+    assert(listLength(ownTakeChecked.diagnostics) >= 1)
+    assert(containsText(listGet(ownTakeChecked.diagnostics, 0).message, "expects mode `read`, got `take`"))
+
+    let unboxTakeSource = "function badUnbox(take boxed: Own<Int>) returns Int\ndo\n  return unbox(take boxed)\nend\n"
+    let unboxTakeChecked = frontend::flat_check::driver::checkFlatSource(unboxTakeSource)
+    assert(listLength(unboxTakeChecked.diagnostics) >= 1)
+    assert(containsText(listGet(unboxTakeChecked.diagnostics, 0).message, "expects mode `read`, got `take`"))
+
+    let untypedListSource = "function badUntyped() returns Int effects [alloc]\ndo\n  var items = listNew()\n  listPush(edit items, 4)\n  return listGet(items, 0)\nend\n"
+    let untypedListChecked = frontend::flat_check::driver::checkFlatSource(untypedListSource)
+    assert(listLength(untypedListChecked.diagnostics) >= 1)
+    assert(containsText(listGet(untypedListChecked.diagnostics, 0).message, "cannot infer type parameter(s) `item` of `listNew`"))
   end
 end

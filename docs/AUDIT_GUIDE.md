@@ -28,7 +28,7 @@ SPUR is an independent compiled systems language with its own memory, concurrenc
 
 | Rust Rule / Habit (Do NOT Apply) | SPUR Ground Truth |
 | --- | --- |
-| `unsafe_op_in_unsafe_fn` / `unsafe` blocks | SPUR enforces safety via explicit `effects [...]`, `Memory<item>`, and FFI seams — not Rust's `unsafe` lints. |
+| `unsafe_op_in_unsafe_fn` / Rust `unsafe` lints | SPUR pairs explicit `unsafe do ... end` blocks and `unsafe function` declarations (which cannot be passed as bare `Fn` values and whose `inUnsafeBlock` clearance resets inside closures) with orthogonal `effects [ffi]`/`[hw]`, `Memory<item>`, `UnsafeForbid` in `package.spur`, and SHA-256-pinned `[unsafe_hashes]` in `spur.lock` (`spur check --audit --write-lock`) — not Rust's lint model. |
 | Borrow-checker lifetimes (`'a`, `&mut`) | MVS (`read` / `edit` / `take`) + CoW eliminate reference lifetimes by design. |
 | `Drop` / RAII implicit destructors | Linear `must` records, linear `Memory<item>`, and explicit lifecycle rules replace implicit RAII. |
 | `RefCell` interior mutability | Mutation is explicit on `var` locals, `edit` parameters, and uniquely owned `take` parameters; no native runtime borrow cells. |

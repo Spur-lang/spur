@@ -11,9 +11,19 @@
 ![Status: 0.x Stage 1](https://img.shields.io/badge/status-0.x%20Stage%201-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
-**Spur** ([`Spur-lang/spur`](https://github.com/Spur-lang/spur) · [docs](./docs/ARCHITECTURE.md) · [spur-lang.org](https://spur-lang.org)) is a self-hosted systems language compiling one verified codebase to **native LLVM**, **tiny WebAssembly (1 KB+)**, **freestanding C11**, and **GPU shaders (SPIR-V, WGSL, Metal 3 MSL, WebGL2)** — with built-in **Tier 0 + Z3 + Lean 4 + Quint** proofs, **value / Copy-on-Write semantics** (`read` / `edit` / `take`), declared `effects [...]`, linear `must` types, `Secret<T>` isolation, **no garbage collector**, and **no lifetime annotations**.
+**Spur** ([`Spur-lang/spur`](https://github.com/Spur-lang/spur) · [Language Book](./docs/language/README.md) · [spur-lang.org](https://spur-lang.org)) is a self-hosted systems language compiling one verified codebase to **native LLVM**, **tiny WebAssembly (~1 KB+)**, **freestanding C11**, **bare-metal ARM/RISC-V**, and **GPU shaders (SPIR-V, WGSL, Metal 3 MSL, WebGL2 GLSL)** — with built-in **Tier 0 + Z3/Bitwuzla + Lean 4** proofs, **value / O(1) Copy-on-Write semantics** (`read` / `edit` / `take`), a **9-effect static lattice + MIR `guarantees`**, linear `must` types, `Secret<T>` isolation, **no garbage collector**, and **no lifetime annotations**.
 
-> **Honest `0.x` status:** `spur` (`spur3`) compiles itself to a byte-identical fixed point on Linux `x86_64` and macOS `arm64` on a **pure-Spur core runtime** (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor, `time`, `log`, `os`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` read/stat/mkdir/remove/flock/walk) paired with **audited Rust crypto, minimal `rustls` PQ TLS, and 26 durable `fs` power-loss-sync primitives** (`runtime/stdlib_ffi/`). Formal proofs cover 17+ pure kernels (1,815+ Lean 4 obligations, 0 `sorry`) and `Memory<item>` soundness theorems; the compiler end-to-end is tested, not verified.
+> **Honest `0.x` status:** `spur` compiles itself to a byte-identical fixed point on Linux `x86_64` and macOS `arm64` on a **pure-Spur core runtime** (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor, `time`, `log`, `os`, `proc`, `ipc`, plain HTTP/1.1, and core `fs` read/stat/mkdir/remove/flock/walk) paired with **audited Rust crypto, minimal `rustls` PQ TLS, and 26 durable `fs` power-loss-sync primitives** (`runtime/stdlib_ffi/`). Formal Lean 4 proofs cover **20 pure microkernels** (`kernels/`) and **100 `MemoryModel` theorems (`0 sorry`; 194 total across `proofs/`)**; the compiler end-to-end is tested, not verified.
+
+## Why Spur (Its Own Paradigm) & Applicability Map
+
+Spur is **not** Rust, **not** Go, **not** C, and **not** Zig. Instead of forcing a tradeoff between a garbage collector and manual lifetime annotations—or splitting CPU, embedded, GPU, and formal proof code across four languages—Spur unites value-first O(1) CoW memory, explicit `edit`/`take` + `must` linearity, compiler-tracked effects & `guarantees`, `Secret<T>` flow isolation, structured race-free fibers, and built-in Tier-0/SMT/Lean 4 proofs in one language.
+
+- **Shines today:** Verified systems kernels & parsers (`--elide-proved`, `guarantees alloc = 0`), security-critical logic (`Secret<T>`, SHA-256 `[unsafe_hashes]`, dependency effect sandboxes), bare-metal/freestanding C11 & Cortex-M4/RISC-V firmware (`8 KiB` stack cap, zero runtime), portable compute/graphics shaders (WGSL, MSL, SPIR-V, WebGL2 GLSL with static barrier uniformity & `gpu_layout`), and deterministically tested concurrent services (`scope`/`spawn`/`select` + `spur test --simulate --seed N`).
+- **Works today with caveats:** WASM/WASI (subset of containers; JSPI fibers on WASM only), C interop (`export` scalar-only today), `Decimal` (heap-allocated today; stack-inline queued), `law` property testing (floats & maps skipped today), and `forall`/`exists` / `for` invariants / external `proof lean` (parsed/checked today; lowering queued).
+- **Still growing / external today:** Rich GUI/3D & tensor stacks live in sibling repos (`spur-gfx`, `spur-ui`, `spur-ai`), not core `stdlib/`; use `spur bindgen` for third-party C libraries; IDE/debugger polish is ongoing.
+
+Read the full 12-chapter verified guide in **[`docs/language/README.md`](./docs/language/README.md)**, plus the **[Math-Native Systems Paradigm](./docs/language/MATH_POWERHOUSE.md)** and **[Whole-System Certification Blueprint](./docs/language/CERTIFICATION_VISION.md)**.
 
 ## Quickstart
 
@@ -83,7 +93,7 @@ See **[`docs/PACKAGES.md`](./docs/PACKAGES.md)** for the full `package.spur`, `s
 
 ## 60-Second Proof-to-Native Example
 
-Save as `ledger.spur` (or run [`examples/sixty_second_demo/run_demo.sh`](./examples/sixty_second_demo/run_demo.sh)):
+Save as `ledger.spur` (or run the full multi-file demo via [`examples/sixty_second_demo/run_demo.sh`](./examples/sixty_second_demo/run_demo.sh)):
 
 ```spur
 unit Cents: Int
@@ -96,15 +106,20 @@ do
   return balance + amount
 end
 
+law addDepositStrictlyIncreases(balance: Cents, amount: Cents)
+  requires balance >= 0 Cents and balance <= 100000000 Cents
+  requires amount > 0 Cents and amount <= 100000000 Cents
+  ensures addDeposit(balance, amount) > balance
+end
+
 test "addDeposit preserves invariant" effects none
 do
   assertEq(addDeposit(1000 Cents, 250 Cents), 1250 Cents)
 end
 
-function main() returns Int effects [io]
+function main() returns Int
 do
   let total = addDeposit(1000 Cents, 250 Cents)
-  printText("balance OK")
   if total == 1250 Cents
     return 0
   end
@@ -112,15 +127,16 @@ do
 end
 ```
 
-Prove, test, and compile to native, WebAssembly, C11, or GPU shaders:
+Check, prove, test, and compile to native LLVM, WebAssembly, freestanding C11, or GPU shaders:
 
 ```bash
-spur prove ledger.spur                              # discharges contracts + overflow freedom
-spur test ledger.spur                               # runs executable tests & laws
+spur check ledger.spur                                          # type, effect, linearity, and contract check
+spur prove ledger.spur                                          # discharges contracts, law & overflow freedom
+spur test ledger.spur                                           # runs executable tests & laws natively (`--vm` or `SPUR_RUNTIME=/path/to/spur/runtime` outside a checkout)
 spur build --release ledger.spur -o ledger && ./ledger
-spur build --target wasm ledger.spur -o ledger.wasm # 1 KB+ WASM (zero heap runtime if unused)
-spur emit c11 --freestanding --header -o ledger.c ledger.spur
-spur emit wgsl shader.spur -o shader.wgsl           # also: spirv, msl, glsl --es300
+spur build --target wasm ledger.spur -o ledger.wasm             # ~1 KB standalone WASM (zero heap runtime)
+spur emit c11 --freestanding --header -o ledger.c ledger.spur   # freestanding C11 + ledger.h
+spur emit wgsl examples/sixty_second_demo/shader.spur -o shader.wgsl  # also: spirv, msl, glsl
 ```
 
 ## 6-Repo Spur Ecosystem
@@ -144,7 +160,7 @@ spur doc --ai-index --exclude-tests -o docs stdlib
 
 ## What Is Proved vs. What Is Tested
 
-- **Formally proved in Lean 4:** Pure compiler and runtime decision kernels (1,815+ obligations, 0 `sorry`) in `kernels/` and `Memory<item>` soundness/erasure theorems in `proofs/MemoryModel/`. Six Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) validate state transitions via trace replay.
+- **Formally proved in Lean 4:** **20 pure compiler/runtime decision microkernels** in `kernels/` (plus `mvs_tests.spur`) and **100 `MemoryModel` theorems (`0 sorry`; 194 total theorems across `proofs/`, `0 sorry`)** covering CoW refinement, linearity safety, effect isolation, and ghost erasure. Six Quint models (`cow`, `pool`, `mvs`, `fiber_mem`, `conc`, `sched`) validate state transitions via trace replay.
 - **Tested, not end-to-end proved:** Frontend, MIR lowering, native/WASM/C11/GPU backends, pure-Spur core runtime (`runtime/spur/`, ASan/UBSan/LSan/TSan), audited Rust crypto, PQ TLS, and 26 durable `fs` sync primitives (`runtime/stdlib_ffi/`), and byte-identical fixed-point self-hosting are covered by differential parity, oracle, and sanitizer suites.
 
 ## Running the Tests
@@ -152,13 +168,14 @@ spur doc --ai-index --exclude-tests -o docs stdlib
 ```bash
 bash tests/ci/run_runtime_sanitizers.sh                       # pure-Spur core runtime under ASan/UBSan/LSan/TSan
 bash tests/oracle/run_oracle.sh --mode run --compiler ./build/spur3
-spur test --native --stdlib=stdlib                            # core stdlib tests & laws
+spur test --stdlib=stdlib                                     # core stdlib tests & laws (native default)
 ```
 
 ## Further Reading & Field Guides
 
+- **Language Book & Vision:** **[`docs/language/README.md`](./docs/language/README.md)** (12 compiler-verified chapters + runnable examples) · [`docs/language/MATH_POWERHOUSE.md`](./docs/language/MATH_POWERHOUSE.md) · [`docs/language/CERTIFICATION_VISION.md`](./docs/language/CERTIFICATION_VISION.md)
 - **Packages, Zones & Lockfiles:** [`docs/PACKAGES.md`](./docs/PACKAGES.md) · [`docs/ZONES.md`](./docs/ZONES.md) · [`docs/INSTALL.md`](./docs/INSTALL.md) · [`docs/STDLIB.md`](./docs/STDLIB.md)
-- **Brand & Design System:** [`docs/BRAND.md`](./docs/BRAND.md) · [`docs/DESIGN_SYSTEM.md`](./docs/DESIGN_SYSTEM.md)
+- **Architecture, Brand & Design System:** [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) · [`docs/BRAND.md`](./docs/BRAND.md) · [`docs/DESIGN_SYSTEM.md`](./docs/DESIGN_SYSTEM.md)
 - **Coming from Another Language:** [`RUST_BRAIN.md`](./docs/RUST_BRAIN.md) · [`C_BRAIN.md`](./docs/C_BRAIN.md) · [`GO_BRAIN.md`](./docs/GO_BRAIN.md) · [`PYTHON_BRAIN.md`](./docs/PYTHON_BRAIN.md) · [`TS_BRAIN.md`](./docs/TS_BRAIN.md) · [`THINKING_IN_SPUR.md`](./docs/THINKING_IN_SPUR.md)
 - **AI Agents & Spec:** [`llms.txt`](./llms.txt) · [`docs/SPUR_AI_SPEC.md`](./docs/SPUR_AI_SPEC.md) · [`docs/SPUR_STDLIB_INDEX.md`](./docs/SPUR_STDLIB_INDEX.md)
 - **Benchmarks, Backends & Verification:** [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md) · [`docs/BACKEND_MATRIX.md`](./docs/BACKEND_MATRIX.md) · [`docs/AUDIT_GUIDE.md`](./docs/AUDIT_GUIDE.md) · [`docs/ROADMAP.md`](./docs/ROADMAP.md)

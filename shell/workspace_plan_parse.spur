@@ -1,4 +1,6 @@
 namespace shell.workspace_plan
+  use pkg::package_spur
+
   use shell::cli_args
 
   use shell::standard_library
@@ -23,6 +25,7 @@ namespace shell.workspace_plan
     nativeLibraries: List<PackageNativeLibrary>
     overrideNames: List<String>
     overridePaths: List<String>
+    manifestDetails: Option<SpurManifestDetails>
   end
 
   record LockedPackageEntry
@@ -139,102 +142,54 @@ namespace shell.workspace_plan
     return ""
   end
 
-  private function appendNativeLibraryEntries(
-    document: TomlDocument,
-    tableSlot: Int,
-    context: NativeLibraryContext
-  ) returns List<PackageNativeLibrary>
-    effects [alloc]
-  do
-    var libraries: List<PackageNativeLibrary> = listNew()
-    match tomlGetArray(document, tableSlot, "native_libs")
-      case None
-        return libraries
-      case Some(nodes)
-        let prefixKeys = words("namespace namespace_prefix")
-        let archiveKeys = words("archive archive_path")
-        for index in 0..listLength(nodes)
-          let nodeSlot = listGet(nodes, index)
-          let prefix = normalizeNamespacePrefix(readFirstStringField(document, nodeSlot, prefixKeys))
-          let rawArchive = readFirstStringField(document, nodeSlot, archiveKeys)
-          let archive = resolveArchiveTemplatePath(ArchiveResolveRequest(context.packageRoot, rawArchive, context.targetTriple))
-          var flags = readStringArrayField(document, nodeSlot, "extra_link_flags")
-          if listLength(flags) == 0
-            flags = readStringArrayField(document, nodeSlot, "link_flags")
-          end
-          if prefix != "" and archive != ""
-            listPush(edit libraries, PackageNativeLibrary(prefix, archive, flags))
-          end
-        end
-        return libraries
-    end
-  end
-
-  private function appendPathOverrides(document: TomlDocument, sectionSlot: Int, edit manifest: ParsedWorkspaceManifest)
-    effects [alloc]
-  do
-    let keys = tomlNodeKeys(document, sectionSlot)
-    for index in 0..listLength(keys)
-      let name = listGet(keys, index)
-      match tomlGet(document, sectionSlot, name)
-        case None
-        case Some(valueSlot)
-          let rawPath = match tomlNodeKind(document, valueSlot)
-            case Some(TomlString)
-              trimHorizontal(unwrapOr(tomlNodeString(document, valueSlot), ""))
-            case Some(TomlTable)
-              trimHorizontal(unwrapOr(tomlGetString(document, valueSlot, "path"), ""))
-            else
-              ""
-          end
-          if rawPath != ""
-            listPush(edit manifest.overrideNames, name)
-            listPush(edit manifest.overridePaths, rawPath)
-          end
-      end
-    end
-  end
-
-  function parseWorkspaceManifestToml(
+  function parseWorkspaceManifest(
     manifestText: String,
     context: NativeLibraryContext
   ) returns Result<ParsedWorkspaceManifest, String>
     effects [alloc]
   do
-    let document = match tomlParse(manifestText)
-      case Err(problem)
-        return Err("package.spur parse error at line " + integerText(problem.line) + ": " + problem.message)
-      case Ok(parsed)
-        parsed
+    let details = try pkg::package_spur::parsePackageSpurDetails(manifestText)
+    var sources: List<String> = listNew()
+    for index in 0..listLength(details.manifest.sources)
+      let cleaned = trimHorizontal(listGet(details.manifest.sources, index))
+      if cleaned != ""
+        listPush(edit sources, cleaned)
+      end
     end
-    let rootSlot = tomlRoot(document)
-    var parsed = ParsedWorkspaceManifest(trimHorizontal(unwrapOr(tomlGetString(document, rootSlot, "entry"), "")), readStringArrayField(document, rootSlot, "sources"), appendNativeLibraryEntries(document, rootSlot, context), listNew(), listNew())
-    match tomlGetTable(document, rootSlot, "package")
-      case None
-      case Some(packageSlot)
-        if parsed.entryName == ""
-          parsed.entryName = trimHorizontal(unwrapOr(tomlGetString(document, packageSlot, "entry"), ""))
+    var nativeLibraries: List<PackageNativeLibrary> = listNew()
+    for index in 0..listLength(details.manifest.nativeLibs)
+      let item = listGet(details.manifest.nativeLibs, index)
+      let prefix = normalizeNamespacePrefix(item.namespacePrefix)
+      let archive = resolveArchiveTemplatePath(ArchiveResolveRequest(context.packageRoot, item.archivePath, context.targetTriple))
+      var flags: List<String> = listNew()
+      for flagIndex in 0..listLength(item.linkFlags)
+        let cleanedFlag = trimHorizontal(listGet(item.linkFlags, flagIndex))
+        if cleanedFlag != ""
+          listPush(edit flags, cleanedFlag)
         end
-        let nestedSources = readStringArrayField(document, packageSlot, "sources")
-        for index in 0..listLength(nestedSources)
-          listPush(edit parsed.sources, listGet(nestedSources, index))
+      end
+      if prefix != "" and archive != ""
+        listPush(edit nativeLibraries, PackageNativeLibrary(prefix, archive, flags))
+      end
+    end
+    var overrideNames: List<String> = listNew()
+    var overridePaths: List<String> = listNew()
+    for index in 0..listLength(details.manifest.dependencies)
+      let dependency = listGet(details.manifest.dependencies, index)
+      let localPath = trimHorizontal(dependency.localPath)
+      if localPath != ""
+        let overrideKey = if trimHorizontal(dependency.name) != ""
+          trimHorizontal(dependency.name)
+        else
+          trimHorizontal(dependency.namespacePrefix)
         end
-        let nestedLibraries = appendNativeLibraryEntries(document, packageSlot, context)
-        for index in 0..listLength(nestedLibraries)
-          listPush(edit parsed.nativeLibraries, listGet(nestedLibraries, index))
+        if overrideKey != ""
+          listPush(edit overrideNames, overrideKey)
+          listPush(edit overridePaths, localPath)
         end
+      end
     end
-    match tomlGetTable(document, rootSlot, "overrides")
-      case None
-      case Some(overrideSlot)
-        appendPathOverrides(document, overrideSlot, edit parsed)
-    end
-    match tomlGetTable(document, rootSlot, "dependencies")
-      case None
-      case Some(dependencySlot)
-        appendPathOverrides(document, dependencySlot, edit parsed)
-    end
-    return Ok(parsed)
+    return Ok(ParsedWorkspaceManifest(trimHorizontal(details.entryPoint), sources, nativeLibraries, overrideNames, overridePaths, Some(details)))
   end
 
   function parseWorkspaceLockToml(lockText: String) returns Result<List<LockedPackageEntry>, String> effects [alloc]
@@ -330,12 +285,26 @@ namespace shell.workspace_plan
     return items
   end
 
-  function lookupOverridePath(manifest: ParsedWorkspaceManifest, packageName: String) returns String
+  function lookupOverridePath(manifest: ParsedWorkspaceManifest, packageName: String) returns String effects [alloc]
   do
     for index in 0..listLength(manifest.overrideNames)
       if listGet(manifest.overrideNames, index) == packageName
         return listGet(manifest.overridePaths, index)
       end
+    end
+    match manifest.manifestDetails
+      case None
+      case Some(details)
+        let wantedNamespace = pkg::package_spur::canonicalNamespacePrefix(packageName)
+        if wantedNamespace != ""
+          for index in 0..listLength(details.manifest.dependencies)
+            let dependency = listGet(details.manifest.dependencies, index)
+            let localPath = trimHorizontal(dependency.localPath)
+            if localPath != "" and dependency.namespacePrefix == wantedNamespace
+              return localPath
+            end
+          end
+        end
     end
     return ""
   end

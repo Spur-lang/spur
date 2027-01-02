@@ -33,7 +33,7 @@ Grounded directly in Stage 1 `spur` (`types/{mir,fir,span}.spur`, `ir/`, `backen
 | `ir/memory_operations.spur` | `Memory<item>`, `EmptySlot<item>`, `CopyRange`, ghost erasure | Linear allocation, typed load/store, bulk copy, free |
 | `ir/memory_slice_operations.spur` | `SliceRange { start, length }` | `$memory.reallocate`, `$memory.slice_lend`, `$memory.slice_return` |
 | `ir/shared_operations.spur` | `Shared<T>` (`model:shared` audit tag) | `$memory.shared_{new,clone,is_unique,detach,read,swap,release}` |
-| `ir/hw_operations.spur` | `MemoryOrder` (`Relaxed=0..SeqCst=4`) | `$memory.shift`, `$memory.zero`, `$hw.atomic_load`, `$hw.atomic_store` |
+| `ir/hw_operations.spur` | `MemoryOrder` (`Relaxed=0..SeqCst=4`), raw pointers, atomics, inline asm & fn pointers | `$memory.{shift,zero}`, `$hw.atomic_{load,store,cas,fetch_add,fetch_sub,fetch_and,fetch_or,fetch_xor,fetch_xchg}`, `$hw.memory_fence`, `$hw.inline_asm`, `$hw.switch_stack`, `$hw.init_fiber_stack`, `$hw.ptr_{read,write}`, `$hw.function_address`, `$hw.call_fn_ptr0..9`, `$hw.mmio_{read,write}` |
 | `ir/device_operations.spur` | `InputRegister<T>`, `OutputRegister<T>`, `BoardManifest` (`board:manifest`) | `$device.{read,write,from_address,output_from_address}` |
 | `ir/global_operations.spur` | `global var`, `thread_local var`, `export "c_sym"` | `$global.{load,store}`, `__spur_global_init$`, `__spur_tls_init$`, `__spur_export$` |
 

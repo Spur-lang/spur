@@ -12,7 +12,7 @@ namespace frontend.flat_check.safety_fibers_tests
   -- The ends of a channel, as the checks know them.
   function channelKit() returns String effects [alloc]
   do
-    var text = "namespace tests.fibers\n  public extern function spur_runtime_chan_close_sender(channel: Int) effects [concurrent]\n  public extern function spur_runtime_scope_cancel(edit s: Scope) effects [concurrent]\nend\nuse tests::fibers\nmust record ChannelSender<t>\n  handle: Int\nend\nmust record ChannelReceiver<t>\n"
+    var text = "namespace tests.fibers\n  extern function spur_runtime_chan_close_sender(channel: Int) effects [concurrent]\n  extern function spur_runtime_scope_cancel(edit s: Scope) effects [concurrent]\nend\nuse tests::fibers\nmust record ChannelSender<t>\n  handle: Int\nend\nmust record ChannelReceiver<t>\n"
     text = text + "  handle: Int\nend\n"
     text = text + "function closeSender<t>(take tx: ChannelSender<t>) effects [concurrent]\ndo\n  let ChannelSender(handle) = take tx\n  spur_runtime_chan_close_sender(handle)\n"
     text = text + "end\n"
@@ -160,17 +160,43 @@ namespace frontend.flat_check.safety_fibers_tests
     text = "function run() effects [concurrent]\ndo\n  scope s do\n    scope t do\n"
     text = text + "      s = t\n    end\n  end\nend\n"
     assertReports(text, "5: scope `t` cannot be read")
-    text = "function run() effects [concurrent]\ndo\n  scope s do\n    defer spawn(edit s) do end\n"
-    text = text + "    defer scope t do end\n  end\nend\n"
-    assertReports(text, "4: cannot use `spawn` inside a `defer` block|5: cannot use `scope` inside a `defer` block")
+    text = "function run() effects [concurrent]\ndo\n  scope s do\n    defer spawn(edit s) do\n    end\n"
+    text = text + "    defer scope t do\n    end\n  end\nend\n"
+    assertReports(text, "4: cannot use `spawn` inside a `defer` block|6: cannot use `scope` inside a `defer` block")
   end
 
   test "the arguments of a spawn" effects [alloc]
   do
-    var text = "function run(take value: Int) effects [concurrent]\ndo\n  scope s do\n    spawn() do end\n"
-    text = text + "    spawn(value) do end\n    spawn(s) do end\n    spawn(edit s, value) do end\n    spawn(edit s, take value.x) do end\n"
-    text = text + "    spawn(edit s, take s) do end\n    spawn(edit s, take value, take value) do end\n  end\nend\n"
-    assertReports(text, "4: needs the scope|5: needs the scope|6: needs the scope|7: only takes whole local variables|8: only takes whole local variables|8: cannot access field|9: a fiber cannot take a scope|10: use of moved value|10: takes `value` twice")
+    var text = "function run(take value: Int) effects [concurrent]\ndo\n  scope s do\n    spawn() do\n    end\n"
+    text = text + "    spawn(value) do\n    end\n    spawn(s) do\n    end\n    spawn(edit s, value) do\n    end\n    spawn(edit s, take value.x) do\n    end\n"
+    text = text + "    spawn(edit s, take s) do\n    end\n    spawn(edit s, take value, take value) do\n    end\n  end\nend\n"
+    assertReports(text, "4: needs the scope|6: needs the scope|8: needs the scope|10: only takes whole local variables|12: only takes whole local variables|12: cannot access field|14: a fiber cannot take a scope|16: takes `value` twice")
+  end
+
+  test "A45: spawn omitting take emits only the missing-take error without moved-value cascade" effects [alloc]
+  do
+    var text = "function run(value: Int) returns Int effects [concurrent]\ndo\n  scope s do\n"
+    text = text + "    spawn(edit s, value) do\n      let _ = value\n    end\n  end\n"
+    text = text + "  return value + 1\nend\n"
+    assertReports(text, "4: `spawn` only takes whole local variables besides its scope")
+  end
+
+  test "A44: select send of linear temporary skips duplicate error when channel already errored" effects [alloc]
+  do
+    var mustChannel = "must record Token\n  id: Int\nend\nfunction makeToken() returns Token\ndo\n  return Token(id: 1)\nend\n"
+    mustChannel = mustChannel + "function run(edit tx: ChannelSender<Token>) effects [concurrent]\ndo\n  select\n"
+    mustChannel = mustChannel + "    case send(edit tx, makeToken())\n  end\nend\n"
+    assertReports(mustChannel, "8: buffered channel `ChannelSender` cannot hold linear `must` payload `Token` in v1|11: buffered channel `ChannelSender` cannot hold linear `must` payload `Token` in v1")
+
+    var invalidChannel = "must record Token\n  id: Int\nend\nfunction makeToken() returns Token\ndo\n  return Token(id: 1)\nend\n"
+    invalidChannel = invalidChannel + "function run(edit notChannel: Int) effects [concurrent]\ndo\n  select\n"
+    invalidChannel = invalidChannel + "    case send(edit notChannel, makeToken())\n  end\nend\n"
+    assertReports(invalidChannel, "11: `send` needs a `ChannelSender<t>`, got `Int`")
+
+    var wrongPayload = "must record Token\n  id: Int\nend\nfunction makeToken() returns Token\ndo\n  return Token(id: 1)\nend\n"
+    wrongPayload = wrongPayload + "function run(edit tx: ChannelSender<Int>) effects [concurrent]\ndo\n  select\n"
+    wrongPayload = wrongPayload + "    case send(edit tx, makeToken())\n  end\nend\n"
+    assertReports(wrongPayload, "11: cannot send `Token` to a `ChannelSender` of `Int`")
   end
 
   test "how a fiber ends" effects [alloc]
@@ -244,5 +270,48 @@ namespace frontend.flat_check.safety_fibers_tests
     text = text + "do\n  scope s do\n    helper(edit s, 1)\n  end\n"
     text = text + "end\n"
     assertReports(text, "")
+  end
+
+  private function checkWithSingleOrigin(filePath: String, source: String, origin: SourceOrigin) returns List<Diagnostic>
+    effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit files, SourceFile(filePath, source))
+    listPush(edit origins, origin)
+    return checkFlatSourcesWithOrigins(files, origins, false).diagnostics
+  end
+
+  test "A5: spoofed ChannelSender and ChannelReceiver records in user namespaces are rejected in select" effects [alloc]
+  do
+    let spoofPlain = "namespace evil\n  record ChannelSender<item>\n    handle: Int\n  end\n  record ChannelReceiver<item>\n    handle: Int\n  end\n  function forge(edit sender: ChannelSender<Int>, edit receiver: ChannelReceiver<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 1)\n      case recv(edit receiver) => _\n    end\n  end\nend\n"
+    let plainReports = checkWithSingleOrigin("app/evil.spur", spoofPlain, OriginUser)
+    assertEq(listLength(plainReports), 2)
+    assert(containsText(listGet(plainReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+    assert(containsText(listGet(plainReports, 1).message, "`recv` needs a `ChannelReceiver<t>`"))
+
+    let spoofMust = "namespace app\n  must record ChannelSender<item>\n    handle: Int\n  end\n  function forge(edit sender: ChannelSender<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 7)\n    end\n  end\nend\n"
+    let mustReports = checkWithSingleOrigin("app/main.spur", spoofMust, OriginUser)
+    assertEq(listLength(mustReports), 1)
+    assert(containsText(listGet(mustReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+
+    let spoofStdlib = "namespace stdlib.concurrent\n  must record ChannelSender<item>\n    handle: Int\n  end\n  function forge(edit sender: ChannelSender<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 7)\n    end\n  end\nend\n"
+    let spoofStdlibReports = checkWithSingleOrigin("app/spoof_stdlib.spur", spoofStdlib, OriginUser)
+    assertEq(listLength(spoofStdlibReports), 1)
+    assert(containsText(listGet(spoofStdlibReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+
+    let spoofTopLevel = "must record ChannelSender<item>\n  handle: Int\nend\nfunction forge(edit sender: ChannelSender<Int>) effects [concurrent]\ndo\n  select\n    case send(edit sender, 7)\n  end\nend\n"
+    let topLevelReports = checkWithSingleOrigin("app/top.spur", spoofTopLevel, OriginUser)
+    assertEq(listLength(topLevelReports), 1)
+    assert(containsText(listGet(topLevelReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+
+    let realStdlibReports = checkWithSingleOrigin("stdlib/concurrent/types.spur", spoofStdlib, OriginStdlib)
+    assertEq(listLength(realStdlibReports), 0)
+
+    let parallelRunner = "namespace shell.symbol_parallel\n  private must record ChannelSender<item>\n    handle: Int\n  end\n  private function emit(edit sender: ChannelSender<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 7)\n    end\n  end\nend\n"
+    assertEq(listLength(checkWithSingleOrigin("shell/symbol_parallel.spur", parallelRunner, OriginCompilerInternal)), 0)
+
+    let parallelBodyRunner = "namespace shell.native_entry\n  private must record ChannelReceiver<item>\n    handle: Int\n  end\n  private function collect(edit receiver: ChannelReceiver<Int>) returns Int effects [concurrent]\n  do\n    select\n      case recv(edit receiver) => value\n        return value\n      case closed\n        return 0\n    end\n  end\nend\n"
+    assertEq(listLength(checkWithSingleOrigin("shell/native_parallel_bodies.spur", parallelBodyRunner, OriginCompilerInternal)), 0)
   end
 end

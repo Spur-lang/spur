@@ -90,4 +90,53 @@ namespace frontend.flat_check.stmt_tests
     let source = "function size(count: Int) returns Int\ndefault\n  return count\ntarget(c)\n  return count + 1\ntarget(native)\n  return 2\nend\nfunction wrongText(count: Int) returns Int\ndefault\n  return count\ntarget(c)\n  return \"two\"\nend\nfunction other(count: Int) returns Int\ndefault\n  return count\ntarget(c)\n  let _ = count\nend\n"
     assertEq(firstBodyReport(source, 2), "return type mismatch: expected `Int`, got `String`")
   end
+
+  test "frontend.flat_check.contracts and ghost reject unsafe do blocks" effects [alloc]
+  do
+    let inRequires = frontend::flat_check::driver::checkFlatSource("function guarded(value: Int) returns Int\n  requires unsafe do\n    value > 0\n  end\ndo\n  return value\nend\n")
+    assertEq(listLength(inRequires.diagnostics), 1)
+    assert(util::text::containsText(listGet(inRequires.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+
+    let inEnsures = frontend::flat_check::driver::checkFlatSource("function postGuarded(value: Int) returns Int\n  ensures unsafe do\n    result == value\n  end\ndo\n  return value\nend\n")
+    assertEq(listLength(inEnsures.diagnostics), 1)
+    assert(util::text::containsText(listGet(inEnsures.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+
+    let inRecordInvariant = frontend::flat_check::driver::checkFlatSource("record Positive\n  amount: Int\n  invariant unsafe do\n    amount >= 0\n  end\nend\n")
+    assertEq(listLength(inRecordInvariant.diagnostics), 1)
+    assert(util::text::containsText(listGet(inRecordInvariant.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+
+    let inLoopInvariant = frontend::flat_check::driver::checkFlatSource("function loopChecked(limit: Int) returns Int\ndo\n  var cursor = limit\n  while cursor > 0\n    invariant unsafe do\n      cursor >= 0\n    end\n    cursor = cursor - 1\n  end\n  return cursor\nend\n")
+    assertEq(listLength(inLoopInvariant.diagnostics), 1)
+    assert(util::text::containsText(listGet(inLoopInvariant.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+
+    let inLaw = frontend::flat_check::driver::checkFlatSource("law noUnsafe(value: Int)\n  requires unsafe do\n    value >= 0\n  end\n  ensures unsafe do\n    value == value\n  end\nend\n")
+    assertEq(listLength(inLaw.diagnostics), 2)
+    assert(util::text::containsText(listGet(inLaw.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+    assert(util::text::containsText(listGet(inLaw.diagnostics, 1).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+
+    let inGhostStatement = frontend::flat_check::driver::checkFlatSource("ghost function ghostStmt(value: Int) returns Int\ndo\n  unsafe do\n    let _ = value\n  end\n  return value\nend\n")
+    assertEq(listLength(inGhostStatement.diagnostics), 1)
+    assert(util::text::containsText(listGet(inGhostStatement.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+
+    let inGhostExpression = frontend::flat_check::driver::checkFlatSource("ghost function ghostExpr(value: Int) returns Int\ndo\n  return unsafe do\n    value\n  end\nend\n")
+    assertEq(listLength(inGhostExpression.diagnostics), 1)
+    assert(util::text::containsText(listGet(inGhostExpression.diagnostics, 0).message, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+  end
+
+  test "frontend.flat_check.stmt let and var take bindings track types, linearity, and FnOnce captures" effects [alloc]
+  do
+    let takeBindings = frontend::flat_check::driver::checkFlatSource("must record Ticket\n  number: Int\nend\nfunction closeTicket(take ticket: Ticket) returns Int\ndo\n  let Ticket(number) = take ticket\n  return number\nend\nfunction moveTickets(take first: Ticket, seed: Int) returns Int\ndo\n  var mutableTicket = take first\n  let finalTicket: Ticket = take mutableTicket\n  var seedCopy = seed\n  let movedSeed: Int = take seedCopy\n  return closeTicket(take finalTicket) + movedSeed\nend\n")
+    assertEq(listLength(takeBindings.diagnostics), 0)
+
+    let movedTwice = frontend::flat_check::driver::checkFlatSource("must record Ticket\n  number: Int\nend\nfunction closeTicket(take ticket: Ticket) returns Int\ndo\n  let Ticket(number) = take ticket\n  return number\nend\nfunction badReuse(take first: Ticket) returns Int\ndo\n  var second = take first\n  let _ = first.number\n  return closeTicket(take second)\nend\n")
+    assert(listLength(movedTwice.diagnostics) >= 1)
+    assert(util::text::containsText(listGet(movedTwice.diagnostics, 0).message, "moved"))
+
+    let wrongAnnotatedTake = frontend::flat_check::driver::checkFlatSource("function mismatch() returns Bool\ndo\n  let count = 7\n  var wrong: Bool = take count\n  return wrong\nend\n")
+    assert(listLength(wrongAnnotatedTake.diagnostics) >= 1)
+    assert(util::text::containsText(listGet(wrongAnnotatedTake.diagnostics, 0).message, "type mismatch in `var wrong`: declared `Bool`, got `Int`"))
+
+    let closureMoveBinding = frontend::flat_check::driver::checkFlatSource("function makeOnce() returns FnOnce() returns Int\ndo\n  let count = 41\n  return function() returns Int do\n    var taken = take count\n    taken = taken + 1\n    return taken\n  end\nend\n")
+    assertEq(listLength(closureMoveBinding.diagnostics), 0)
+  end
 end

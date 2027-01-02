@@ -1,0 +1,176 @@
+-- Chapter 04 runnable example: `var` vs `edit` and disjoint sibling fields,
+-- O(1) CoW isolation on `List<Int>` and `Pool<Int>`, `take` ownership transfer,
+-- `Own<T>` recursive data, `Shared<T>` CoW isolation, `must record` linear
+-- consumption (direct and via `defer`), and mandatory `Result<T, E>` handling.
+namespace examples.ownership
+  record Account
+    balance: Int
+  end
+
+  record Wallet
+    checking: Account
+    savings: Account
+  end
+
+  record Config
+    retries: Int
+    timeoutMs: Int
+  end
+
+  choice IntChain
+    EmptyChain
+    Link(head: Int, tail: Own<IntChain>)
+  end
+
+  must record FileLease
+    handle: Int
+  end
+
+  function transfer(edit source: Account, edit target: Account, amount: Int)
+  do
+    source.balance = source.balance - amount
+    target.balance = target.balance + amount
+  end
+
+  -- Canonical Option 5A style: move a `take` parameter into a local `var` before mutating.
+  function appendTagged(take items: List<Int>, extra: Int) returns List<Int> effects [alloc]
+  do
+    var local = take items
+    listPush(edit local, extra)
+    return local
+  end
+
+  -- Pure traversal through `unbox`: no `[alloc]` needed to read `Own<T>`.
+  function sumChain(chain: IntChain) returns Int
+  do
+    return match chain
+      case EmptyChain
+        0
+      case Link(head, tail)
+        head + sumChain(unbox(tail))
+    end
+  end
+
+  function buildChain() returns IntChain effects [alloc]
+  do
+    return Link(head: 10, tail: own(Link(head: 20, tail: own(Link(head: 30, tail: own(EmptyChain))))))
+  end
+
+  function closeLeaseDirect(take lease: FileLease) returns Int
+  do
+    let FileLease(handle) = take lease
+    return handle
+  end
+
+  function closeLeaseIntoLog(take lease: FileLease, edit closedLog: List<Int>) effects [alloc]
+  do
+    let FileLease(handle) = take lease
+    listPush(edit closedLog, handle)
+  end
+
+  function useLeaseWithDefer(handle: Int, edit closedLog: List<Int>) returns Int effects [alloc]
+  do
+    let lease = FileLease(handle:)
+    defer closeLeaseIntoLog(take lease, edit closedLog)
+    return lease.handle * 2
+  end
+
+  function parsePositive(raw: Int) returns Result<Int, String>
+  do
+    if raw <= 0
+      return Err("must be positive")
+    end
+    return Ok(raw)
+  end
+
+  function doublePositive(raw: Int) returns Result<Int, String>
+  do
+    let value = try parsePositive(raw)
+    return Ok(value * 2)
+  end
+
+  test "var vs edit, disjoint fields, CoW List and Pool, Own, Shared, must record, and Result" effects [alloc]
+  do
+    -- 1. `var` vs `edit` and disjoint sibling record fields.
+    var wallet = Wallet(checking: Account(balance: 100), savings: Account(balance: 50))
+    transfer(edit wallet.checking, edit wallet.savings, 25)
+    assertEq(wallet.checking.balance, 75)
+    assertEq(wallet.savings.balance, 75)
+
+    -- 2. O(1) CoW isolation on `List<Int>` and `take` transfer.
+    var items: List<Int> = [10, 20]
+    let listSnapshot = items
+    var listCopy = items
+    listPush(edit items, 30)
+    listSet(edit listCopy, 0, 99)
+    assertEq(listLength(listSnapshot), 2)
+    assertEq(listGet(listSnapshot, 0), 10)
+    assertEq(listLength(items), 3)
+    assertEq(listGet(listCopy, 0), 99)
+
+    let extended = appendTagged(take listCopy, 40)
+    assertEq(listLength(extended), 3)
+    assertEq(listGet(extended, 2), 40)
+
+    -- 3. O(1) CoW isolation and generational handles on `Pool<Int>`.
+    var arena: Pool<Int> = poolNew()
+    let firstId = poolAlloc(edit arena, 100)
+    let secondId = poolAlloc(edit arena, 200)
+    let arenaSnapshot = arena
+    assert(poolSet(edit arena, firstId, 150))
+    assert(poolFree(edit arena, secondId))
+    assert(poolIsLive(arena, firstId))
+    assert(not poolIsLive(arena, secondId))
+    assertEq(poolGet(arena, firstId), 150)
+    assertEq(poolGet(arenaSnapshot, firstId), 100)
+    assert(poolIsLive(arenaSnapshot, secondId))
+    assertEq(poolGet(arenaSnapshot, secondId), 200)
+
+    -- 4. Recursive `Own<T>` data structure (pure read via `unbox`, alloc on build).
+    let chain = buildChain()
+    assertEq(sumChain(chain), 60)
+
+    -- 5. Explicit O(1) CoW boxing via `Shared<T>` (`sharedNew`, `sharedRead`, `sharedSwap`).
+    let initialConfig = Config(retries: 3, timeoutMs: 500)
+    var liveConfig = sharedNew<Config>(take initialConfig)
+    let savedConfig = liveConfig
+    let nextConfig = Config(retries: 5, timeoutMs: 1_000)
+    let previousConfig = sharedSwap(edit liveConfig, take nextConfig)
+    assertEq(previousConfig.retries, 3)
+    assertEq(sharedRead(savedConfig).retries, 3)
+    assertEq(sharedRead(savedConfig).timeoutMs, 500)
+    assertEq(sharedRead(liveConfig).retries, 5)
+    assertEq(sharedRead(liveConfig).timeoutMs, 1_000)
+    sharedRelease(take liveConfig)
+    sharedRelease(take savedConfig)
+
+    -- 6. Linear `must record` consumption (direct destructuring and `defer`).
+    let directLease = FileLease(handle: 7)
+    assertEq(closeLeaseDirect(take directLease), 7)
+
+    var closedLog: List<Int> = listNew()
+    let doubledHandle = useLeaseWithDefer(11, edit closedLog)
+    assertEq(doubledHandle, 22)
+    assertEq(listLength(closedLog), 1)
+    assertEq(listGet(closedLog, 0), 11)
+
+    -- 7. Mandatory `Result<T, E>` handling (`try`, `match`, `if let`, `unwrapOr`, `ignoreResult`).
+    let okOutcome = doublePositive(21)
+    let matched = match okOutcome
+      case Ok(value)
+        value
+      case Err(_)
+        0
+    end
+    assertEq(matched, 42)
+
+    var seenErr = false
+    if let Err(_) = doublePositive(-5)
+      seenErr = true
+    end
+    assert(seenErr)
+
+    assertEq(unwrapOr(parsePositive(-3), 99), 99)
+    ignoreResult(parsePositive(12))
+  end
+end

@@ -25,6 +25,8 @@ namespace prove.invariant_assume_tests
 
   use prove::tier0_tests
 
+  use prove::types
+
   private function boundsTrapsInStatements(body: MirSeq<MirStatement>) returns Int effects [alloc]
   do
     var hits = 0
@@ -153,5 +155,78 @@ namespace prove.invariant_assume_tests
     let open = openObligations(source)
     assert(containsText(open, "t::uncheckedGrow#"))
     assertBoundsElision(source, 1, 1)
+  end
+
+  test "record parameter invariants are assumed before proving arithmetic overflow inside requires clauses" effects [alloc]
+  do
+    var source = "namespace vault\n"
+    source = source + "  record VaultAccount\n"
+    source = source + "    balance: Int\n"
+    source = source + "    ceiling: Int\n"
+    source = source + "    invariant balance >= 0\n"
+    source = source + "    invariant ceiling >= 0\n"
+    source = source + "    invariant balance <= ceiling\n"
+    source = source + "  end\n"
+    source = source + "  function applyDeposit(account: VaultAccount, amount: Int) returns Int\n"
+    source = source + "    requires amount > 0\n"
+    source = source + "    requires account.balance <= account.ceiling - amount\n"
+    source = source + "  do\n"
+    source = source + "    return account.balance + amount\n"
+    source = source + "  end\n"
+    source = source + "end\n"
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    assertEq(joinText(loaded.skipped, "; "), "")
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    let counts = reportCounts(report)
+    assertEq(counts.refuted, 0)
+    assertEq(counts.unknown, 0)
+    assert(counts.tier0 >= 2)
+    assert(isAccepted(report))
+  end
+
+  test "promoting record invariants preserves call-site requires checking and refutes genuinely overflowing requires" effects [alloc]
+  do
+    var source = "namespace vault\n"
+    source = source + "  record VaultAccount\n"
+    source = source + "    balance: Int\n"
+    source = source + "    ceiling: Int\n"
+    source = source + "    invariant balance >= 0\n"
+    source = source + "    invariant ceiling >= 0\n"
+    source = source + "    invariant balance <= ceiling\n"
+    source = source + "  end\n"
+    source = source + "  function applyDeposit(account: VaultAccount, amount: Int) returns Int\n"
+    source = source + "    requires amount > 0\n"
+    source = source + "    requires account.balance <= account.ceiling - amount\n"
+    source = source + "  do\n"
+    source = source + "    return account.balance + amount\n"
+    source = source + "  end\n"
+    source = source + "  function badCaller(account: VaultAccount) returns Int\n"
+    source = source + "  do\n"
+    source = source + "    return applyDeposit(account, -1)\n"
+    source = source + "  end\n"
+    source = source + "  function overflowRequires(account: VaultAccount, amount: Int) returns Int\n"
+    source = source + "    requires amount > 0\n"
+    source = source + "    requires account.balance <= account.ceiling + amount\n"
+    source = source + "  do\n"
+    source = source + "    return account.balance\n"
+    source = source + "  end\n"
+    source = source + "end\n"
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    var refutedBadCaller = false
+    var refutedOverflowRequires = false
+    for index in 0..listLength(report.results)
+      let item = listGet(report.results, index)
+      if isRefuted(item.verdict) and item.owner.name == "vault::badCaller"
+        refutedBadCaller = true
+      end
+      if isRefuted(item.verdict) and item.owner.name == "vault::overflowRequires"
+        refutedOverflowRequires = true
+      end
+    end
+    assert(refutedBadCaller)
+    assert(refutedOverflowRequires)
   end
 end

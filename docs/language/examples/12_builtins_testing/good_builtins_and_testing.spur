@@ -1,0 +1,143 @@
+namespace examples.builtins_testing
+  function wrapByte(value: UInt8, delta: UInt8) returns UInt8
+  do
+    return wrappingAdd(value, delta)
+  end
+
+  function safeDivide(numerator: Int, denominator: Int) returns Option<Int>
+  do
+    if denominator == 0
+      return None
+    end
+    return Some(numerator / denominator)
+  end
+
+  function bumpScore(edit scores: List<Int>, bonus: Int) returns Int effects [alloc]
+  do
+    let count = listPush(edit scores, bonus)
+    return count
+  end
+
+  test "pure math, bits, float bits, and Option/Result combinators" effects none
+  do
+    -- Checked arithmetic vs fault-free wrapping, rotates, min/max, and bit counts.
+    assertEq(wrappingAdd(255 as UInt8, 1), 0)
+    assertEq(wrappingSub(0 as UInt8, 1), 255)
+    assertEq(wrappingMul(16 as UInt8, 16), 0)
+    assertEq(rotateLeft(1 as UInt8, 3), 8)
+    assertEq(rotateRight(8 as UInt8, 3), 1)
+    assertEq(min(12, 5), 5)
+    assertEq(max(12, 5), 12)
+    assertEq(popCount(22 as UInt64), 3)
+    assertEq(leadingZeros(1 as UInt8), 7)
+    assertEq(trailingZeros(8 as UInt8), 3)
+
+    -- Float math and IEEE-754 bit reinterpretation.
+    assertEq(f64Sqrt(9.0), 3.0)
+    assertEq(f64Abs(-4.5), 4.5)
+    let bits = float64ToBits(1.5)
+    assertEq(float64FromBits(bits), 1.5)
+    assert(hash(42) == hash(42))
+
+    -- Option and Result ambient combinators (free functions and read-only dot methods).
+    let hit = safeDivide(20, 4)
+    let miss = safeDivide(20, 0)
+    assert(hit.isSome())
+    assert(miss.isNone())
+    assertEq(hit.unwrapOr(0), 5)
+    assertEq(unwrapOr(miss, -1), -1)
+
+    let okResult = hit.okOr("divide by zero")
+    let errResult = miss.okOr("divide by zero")
+    assert(okResult.isOk())
+    assert(errResult.isErr())
+    let wrapped = errResult.withContext("math stage failed")
+    assertEq(unwrapOr(wrapped, 99), 99)
+    ignoreResult(okResult)
+  end
+
+  test "strings, bytes, slices, arrays, and CoW collections" effects [alloc]
+  do
+    -- Strings and zero-copy StrSlice views.
+    let greeting = stringConcat("hello ", intToString(42))
+    assertEq(greeting.length(), 8)
+    assert(greeting.equals("hello 42"))
+    let view = greeting.asStrSlice()
+    let word = strSubSlice(view, 0, 5)
+    let expectedWord = "hello"
+    assertEq(word.length(), 5)
+    assert(word.equals(expectedWord.asStrSlice()))
+
+    -- Mutable Bytes with explicit `edit` free functions and UTF-8 helpers.
+    var raw = bytesFromString("hi")
+    let _ = bytesPush(edit raw, 33)
+    assertEq(raw.length(), 3)
+    assertEq(bytesGet(raw, 2), 33)
+    assertEq(bytesUtf8CodepointCount(raw), 3)
+    assertEq(raw.toString(), "hi!")
+
+    -- Fixed Array and read-only Slice views.
+    var fixed: Array<Int, 3> = [10, 20, 30]
+    arraySet(edit fixed, 1, 25)
+    assertEq(fixed.length(), 3)
+    let fixedView = fixed.asSlice()
+    assertEq(sliceLength(fixedView), 3)
+    assertEq(sliceGet(fixedView, 1), 25)
+
+    -- CoW List: read-only dot methods vs explicit `edit` free functions.
+    var scores: List<Int> = listNew()
+    let _ = bumpScore(edit scores, 10)
+    let _ = listPush(edit scores, 20)
+    let _ = listPush(edit scores, 30)
+    assertEq(scores.length(), 3)
+    assertEq(scores.get(2), 30)
+    let popped = listPop(edit scores)
+    assertEq(popped, Some(30))
+    listTruncate(edit scores, 1)
+    assertEq(scores.length(), 1)
+
+    -- CoW Map, Set, Queue, and generational Pool.
+    var ages: Map<String, Int> = mapNew()
+    let _ = mapSet(edit ages, "ada", 36)
+    assert(ages.contains("ada"))
+    assertEq(ages.get("ada"), 36)
+
+    var tags: Set<Int> = setNew()
+    let _ = setInsert(edit tags, 7)
+    assert(tags.contains(7))
+
+    var work: Queue<Int> = queueNew()
+    let _ = queuePush(edit work, 100)
+    assertEq(work.peek(), 100)
+    let front = queuePop(edit work)
+    assertEq(front, 100)
+
+    var arena: Pool<Int> = poolNew()
+    let slot = poolAlloc(edit arena, 55)
+    assert(arena.isLive(slot))
+    assertEq(arena.get(slot), 55)
+    let freed = poolFree(edit arena, slot)
+    assert(freed)
+    assert(not arena.isLive(slot))
+  end
+
+  -- Small finite domain (`UInt8` x `Bool` = 512 <= default `--exhaustive-limit 1024`):
+  -- `spur test` exhaustively checks every single input combination automatically.
+  law wrappingByteInverse(value: UInt8, addOne: Bool)
+    let delta: UInt8 = if addOne
+      1
+    else
+      7
+    end
+    let shifted = wrapByte(value, delta)
+    ensures wrappingSub(shifted, delta) == value
+  end
+
+  -- Wide domain (`Int` x `Int`): `spur test` runs boundary, contract-hinted, and
+  -- seeded randomized cases, shrinking any failure to a minimal counterexample.
+  law maxIsCommutativeAndBound(left: Int, right: Int)
+    ensures max(left, right) == max(right, left)
+    ensures max(left, right) >= left
+    ensures max(left, right) >= right
+  end
+end

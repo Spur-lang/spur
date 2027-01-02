@@ -166,14 +166,120 @@ namespace prove.source
     return updatedLowered
   end
 
+  private record RequiresIndexBuckets
+    invariantIndices: List<Int>
+    userRequiresIndices: List<Int>
+  end
+
+  private function hasInteger(items: List<Int>, target: Int) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function appendClausesReversed(clauses: FirSeq<FirClause>, edit target: FirSeq<FirClause>) effects [alloc]
+  do
+    var cursor = clauses
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          target = FirCons(head, own(target))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function requiresBucketsFor(contracts: MirSeq<ProofInput>, functionName: String) returns RequiresIndexBuckets
+    effects [alloc]
+  do
+    let input = contractsFor(contracts, functionName)
+    var invariantIndices: List<Int> = listNew()
+    var userRequiresIndices: List<Int> = listNew()
+    var cursor = input.predicates
+    var preIndex = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let predicate = unbox(head)
+          if not predicate.isPromise
+            if predicate.origin == "invariant"
+              listPush(edit invariantIndices, preIndex)
+            else if predicate.origin == "requires"
+              listPush(edit userRequiresIndices, preIndex)
+            end
+            preIndex = preIndex + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return RequiresIndexBuckets(invariantIndices, userRequiresIndices)
+  end
+
+  -- Places record parameter `invariant` clauses before user `requires` clauses while keeping every
+  -- `clause.index` intact so call-site `FirExpressionRequires(callee, index, ...)` lookups stay aligned.
+  private function promoteInvariantRequires(moduleValue: FirModule, contracts: MirSeq<ProofInput>) returns FirModule
+    effects [alloc]
+  do
+    var functions: FirSeq<FirFunction> = FirNil
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var concrete = unbox(head)
+          let buckets = requiresBucketsFor(contracts, concrete.name)
+          if listLength(buckets.invariantIndices) > 0 and listLength(buckets.userRequiresIndices) > 0
+            var leading: FirSeq<FirClause> = FirNil
+            var invariants: FirSeq<FirClause> = FirNil
+            var userRequires: FirSeq<FirClause> = FirNil
+            var clauseCursor = concrete.requiresClauses
+            while true
+              match clauseCursor
+                case FirNil
+                  break
+                case FirCons(clauseHead, clauseTail)
+                  let clauseIndex = unbox(clauseHead).index as Int
+                  if hasInteger(buckets.invariantIndices, clauseIndex)
+                    invariants = FirCons(clauseHead, own(invariants))
+                  else if hasInteger(buckets.userRequiresIndices, clauseIndex)
+                    userRequires = FirCons(clauseHead, own(userRequires))
+                  else
+                    leading = FirCons(clauseHead, own(leading))
+                  end
+                  clauseCursor = unbox(clauseTail)
+              end
+            end
+            var combined: FirSeq<FirClause> = FirNil
+            appendClausesReversed(ir::fir_types::orderedFir(leading), edit combined)
+            appendClausesReversed(ir::fir_types::orderedFir(invariants), edit combined)
+            appendClausesReversed(ir::fir_types::orderedFir(userRequires), edit combined)
+            concrete.requiresClauses = ir::fir_types::orderedFir(combined)
+          end
+          functions = FirCons(own(concrete), own(functions))
+          cursor = unbox(tail)
+      end
+    end
+    return FirModule(moduleValue.records, moduleValue.choices, ir::fir_types::orderedFir(functions), moduleValue.laws)
+  end
+
   private function finishPrunedProofSources(sources: List<String>, lowered: LoweredProgram) returns ProofSource effects [alloc]
   do
     let loaded = proofSourceOf(lowered, listNew())
     if listLength(loaded.errors) > 0
       return loaded
     end
+    let orderedModule = promoteInvariantRequires(loaded.module, lowered.contracts)
     var skipped = listClone(loaded.skipped)
-    let refined = applySourceRefinementsChecked(loaded.module, sources)
+    let refined = applySourceRefinementsChecked(orderedModule, sources)
     for index in 0..listLength(refined.skipped)
       listPush(edit skipped, listGet(refined.skipped, index))
     end
@@ -181,7 +287,8 @@ namespace prove.source
     for index in 0..listLength(withContracts.skipped)
       listPush(edit skipped, listGet(withContracts.skipped, index))
     end
-    return ProofSource(withContracts.moduleValue, loaded.errors, skipped)
+    let isolated = prove::ghost_regions::isolateGhostRegionsFromSources(withContracts.moduleValue, sources)
+    return ProofSource(isolated, loaded.errors, skipped)
   end
 
   private function stripContractFreeGpuFromSources(sources: List<String>, lowered: LoweredProgram) returns LoweredProgram
@@ -222,7 +329,8 @@ namespace prove.source
     if request.failClosedOnErrors and listLength(fatalErrors) > 0
       return PreparedFir(emptyPreparedModule(), fatalErrors, listNew())
     end
-    let refined = applyCheckedRefinements(fir.module, program)
+    let orderedModule = promoteInvariantRequires(fir.module, normalized.contracts)
+    let refined = applyCheckedRefinements(orderedModule, program)
     if request.failClosedOnErrors and listLength(refined.skipped) > 0
       return PreparedFir(emptyPreparedModule(), refined.skipped, refined.skipped)
     end
@@ -244,9 +352,10 @@ namespace prove.source
     if listLength(loaded.errors) > 0
       return loaded
     end
+    let orderedModule = promoteInvariantRequires(loaded.module, lowered.contracts)
     var skipped = listClone(loaded.skipped)
-    appendSourceSkips(sources, loaded.module, edit skipped)
-    let refined = applySourceRefinementsChecked(loaded.module, sources)
+    appendSourceSkips(sources, orderedModule, edit skipped)
+    let refined = applySourceRefinementsChecked(orderedModule, sources)
     for index in 0..listLength(refined.skipped)
       listPush(edit skipped, listGet(refined.skipped, index))
     end
@@ -254,7 +363,8 @@ namespace prove.source
     for index in 0..listLength(withContracts.skipped)
       listPush(edit skipped, listGet(withContracts.skipped, index))
     end
-    return ProofSource(withContracts.moduleValue, loaded.errors, skipped)
+    let isolated = prove::ghost_regions::isolateGhostRegionsFromSources(withContracts.moduleValue, sources)
+    return ProofSource(isolated, loaded.errors, skipped)
   end
 
   -- Entry-pruned proof FIR builder: preserves whole-program proof behavior when `entries` is empty,

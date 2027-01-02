@@ -34,6 +34,11 @@ namespace ir.flat_contracts
     arguments: MirSeq<MirArgument>
   end
 
+  record ContractParameterBindings
+    preBindings: MirSeq<MirStatement>
+    postRefreshes: MirSeq<MirStatement>
+  end
+
   -- `requires` runs before the body and `ensures` at every way out, where `result` is what the
   -- function gives. A proof gets each clause as a predicate of its own instead.
   function lowerContracts(edit state: FlatState, row: DeclarationRow) effects [alloc]
@@ -169,17 +174,27 @@ namespace ir.flat_contracts
     return descriptor.ensuresNode
   end
 
-  -- Whether the `Fn`-type contract descriptor has any universally guaranteed `ensures` clause.
-  function hasFunctionTypeEnsures(state: FlatState, contractTypeNode: Int) returns Bool effects [alloc]
+  private function resolveFunctionTypeEnsuresNode(state: FlatState, contractTypeNode: Int) returns Int effects [alloc]
   do
     if contractTypeNode == 0 or state.request.mode != ExecutableMir
-      return false
+      return 0
     end
     let ensuresNode = if contractTypeNode > 0
       contractTypeNode
     else
       resolveClosureContract(state, 0 - contractTypeNode).ensuresNode
     end
+    return if ensuresNode > 0
+      ensuresNode
+    else
+      0
+    end
+  end
+
+  -- Whether the `Fn`-type contract descriptor has any universally guaranteed `ensures` clause.
+  function hasFunctionTypeEnsures(state: FlatState, contractTypeNode: Int) returns Bool effects [alloc]
+  do
+    let ensuresNode = resolveFunctionTypeEnsuresNode(state, contractTypeNode)
     if ensuresNode <= 0
       return false
     end
@@ -191,6 +206,32 @@ namespace ir.flat_contracts
       end
     end
     return false
+  end
+
+  private function emitFunctionTypeClauses(edit state: FlatState, clauses: Int, isEnsures: Bool) effects [alloc]
+  do
+    let targetTag = if isEnsures
+      tagEnsures()
+    else
+      tagRequires()
+    end
+    let label = if isEnsures
+      "ensures"
+    else
+      "requires"
+    end
+    for position in 0..childListLength(state.index.tree, clauses)
+      let clause = childAt(state.index.tree, clauses, position)
+      let node = flatNode(state, clause)
+      if nodeTag(node) == targetTag
+        beginContractClause(edit state)
+        let condition = lowerValue(edit state, leftOf(node))
+        let span = flatSpan(edit state, clause)
+        let site = TrapSite(state.instance.name, span, Contract, label)
+        emitCheckWithOrigin(edit state, CheckedTrap(condition, site, label))
+        endContractClause(edit state)
+      end
+    end
   end
 
   -- Enforces runtime `requires` clauses on a `Fn`-typed binding before calling it.
@@ -212,26 +253,19 @@ namespace ir.flat_contracts
       let activeNode = listGet(typeNodes, nodeIndex)
       let clauses = functionTypeContracts(state.index.tree, activeNode)
       let original = state.scope
-      let boundCall = FunctionContractCall(activeNode, call.signature, call.arguments)
-      bindFunctionContractParameters(edit state, boundCall)
-      for position in 0..childListLength(state.index.tree, clauses)
-        let clause = childAt(state.index.tree, clauses, position)
-        let node = flatNode(state, clause)
-        if nodeTag(node) == tagRequires()
-          beginContractClause(edit state)
-          let condition = lowerValue(edit state, leftOf(node))
-          let span = flatSpan(edit state, clause)
-          let site = TrapSite(state.instance.name, span, Contract, "requires")
-          emitCheckWithOrigin(edit state, CheckedTrap(condition, site, "requires"))
-          endContractClause(edit state)
-        end
-      end
+      let bindings = bindFunctionContractParameters(edit state, FunctionContractCall(activeNode, call.signature, call.arguments))
+      appendFlat(edit state, bindings.preBindings)
+      emitFunctionTypeClauses(edit state, clauses, false)
       state.scope = original
+    end
+    if hasFunctionTypeEnsures(state, call.contractTypeNode)
+      let anchor = freshName(edit state, "$fn_old_anchor")
+      emitFlat(edit state, MirLet(anchor, MirTypeBool, MirExpression(MirExpressionBool(true), MirTypeBool)))
     end
   end
 
   -- Enforces runtime `ensures` clauses on a `Fn`-typed binding right after calling it, returning the saved value.
-  -- For merged descriptors (`contractTypeNode < 0`), enforces `ensures` only when every branch agreed.
+  -- Any `old(...)` snapshots in `ensures` are spliced at the pre-call anchor emitted before invocation.
   function emitFunctionTypeEnsures(
     edit state: FlatState,
     call: FunctionContractCall,
@@ -242,23 +276,17 @@ namespace ir.flat_contracts
     if not hasFunctionTypeEnsures(state, call.contractTypeNode)
       return resultValue
     end
-    let ensuresNode = if call.contractTypeNode > 0
-      call.contractTypeNode
-    else
-      resolveClosureContract(state, 0 - call.contractTypeNode).ensuresNode
-    end
+    let ensuresNode = resolveFunctionTypeEnsuresNode(state, call.contractTypeNode)
     if ensuresNode <= 0
       return resultValue
     end
-    let saved = if resultValue.valueType == MirTypeUnit
-      resultValue
-    else
-      savedValue(edit state, resultValue)
-    end
-    let clauses = functionTypeContracts(state.index.tree, ensuresNode)
+    let saved = materializeCallResult(edit state, resultValue)
+    let postCallReverse = state.reverse
+    let savedCaptures = state.captures
     let original = state.scope
-    let boundCall = FunctionContractCall(ensuresNode, call.signature, call.arguments)
-    bindFunctionContractParameters(edit state, boundCall)
+    state.reverse = MirNil
+    state.captures = MirNil
+    let bindings = bindFunctionContractParameters(edit state, FunctionContractCall(ensuresNode, call.signature, call.arguments))
     let returnType = typeAt(state.index.types, call.signature).second
     let symbol = resultSymbol(edit state.index)
     let resultSlot = match saved.kind
@@ -270,37 +298,102 @@ namespace ir.flat_contracts
         local
     end
     state.scope.slots = MirCons(own(FlatSlot(symbol, resultSlot, returnType)), own(state.scope.slots))
-    for position in 0..childListLength(state.index.tree, clauses)
-      let clause = childAt(state.index.tree, clauses, position)
-      let node = flatNode(state, clause)
-      if nodeTag(node) == tagEnsures()
-        beginContractClause(edit state)
-        let condition = lowerValue(edit state, leftOf(node))
-        let span = flatSpan(edit state, clause)
-        let site = TrapSite(state.instance.name, span, Contract, "ensures")
-        emitCheckWithOrigin(edit state, CheckedTrap(condition, site, "ensures"))
-        endContractClause(edit state)
-      end
+    let clauses = functionTypeContracts(state.index.tree, ensuresNode)
+    emitFunctionTypeClauses(edit state, clauses, true)
+    let ensuresChecks = orderedMir(state.reverse)
+    let oldCaptures = orderedMir(state.captures)
+    state.captures = savedCaptures
+    if hasItems(oldCaptures)
+      state.reverse = MirNil
+      beginContractClause(edit state)
+      appendFlat(edit state, bindings.preBindings)
+      appendFlat(edit state, oldCaptures)
+      endContractClause(edit state)
+      let preCallStatements = orderedMir(state.reverse)
+      state.reverse = postCallReverse
+      spliceAtOldAnchor(edit state, preCallStatements)
+      appendFlat(edit state, bindings.postRefreshes)
+    else
+      state.reverse = postCallReverse
+      spliceAtOldAnchor(edit state, MirNil)
+      appendFlat(edit state, bindings.preBindings)
     end
+    appendFlat(edit state, ensuresChecks)
     state.scope = original
     return saved
   end
 
-  private function bindFunctionContractParameters(edit state: FlatState, call: FunctionContractCall) effects [alloc]
+  private function materializeCallResult(edit state: FlatState, resultValue: MirExpression) returns MirExpression effects [alloc]
+  do
+    if resultValue.valueType == MirTypeUnit
+      return match resultValue.kind
+        case MirExpressionZero
+          resultValue
+        case MirExpressionLocal(_)
+          resultValue
+        else
+          emitFlat(edit state, MirExpressionStatement(resultValue))
+          zeroValue(MirTypeUnit)
+      end
+    end
+    return match resultValue.kind
+      case MirExpressionLocal(_)
+        resultValue
+      else
+        savedValue(edit state, resultValue)
+    end
+  end
+
+  private function spliceAtOldAnchor(edit state: FlatState, inserted: MirSeq<MirStatement>) effects [alloc]
+  do
+    var afterAnchor: MirSeq<MirStatement> = MirNil
+    var cursor = state.reverse
+    var found = false
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let statement = unbox(head)
+          cursor = unbox(tail)
+          let isAnchor = match statement
+            case MirLet(name, _, _)
+              util::text::startsWith(name, "$fn_old_anchor$")
+            else
+              false
+          end
+          if isAnchor
+            found = true
+            break
+          end
+          afterAnchor = MirCons(own(statement), own(afterAnchor))
+      end
+    end
+    if not found
+      return
+    end
+    state.reverse = reverseOnto(afterAnchor, reverseOnto(inserted, cursor))
+  end
+
+  private function bindFunctionContractParameters(
+    edit state: FlatState,
+    call: FunctionContractCall
+  ) returns ContractParameterBindings
+    effects [alloc]
   do
     let tree = state.index.tree
-    let functionNode = functionTypeNode(tree, call.contractTypeNode)
-    let parameterList = leftOf(flatNode(state, functionNode))
+    let parameterList = leftOf(flatNode(state, functionTypeNode(tree, call.contractTypeNode)))
     var typeCursor = typeAt(state.index.types, call.signature).first
     var argumentCursor = call.arguments
+    var preReverse: MirSeq<MirStatement> = MirNil
+    var postReverse: MirSeq<MirStatement> = MirNil
     for position in 0..childListLength(tree, parameterList)
       if typeCursor == 0
         break
       end
       let parameterType = listItem(state.index.types, typeCursor) >> 2
       typeCursor = listRest(state.index.types, typeCursor)
-      let item = childAt(tree, parameterList, position)
-      let symbol = functionTypeParameterName(tree, item)
+      let symbol = functionTypeParameterName(tree, childAt(tree, parameterList, position))
       match argumentCursor
         case MirNil
           break
@@ -309,35 +402,32 @@ namespace ir.flat_contracts
           if symbol == 0
             continue
           end
-          let localName = argumentSlotName(edit state, unbox(head))
+          let localName = match unbox(head)
+            case MirArgumentValue(value)
+              match value.kind
+                case MirExpressionLocal(name)
+                  name
+                else
+                  let local = freshName(edit state, "contract")
+                  preReverse = MirCons(own(MirLet(local, value.valueType, value)), own(preReverse))
+                  local
+              end
+            case MirArgumentPlace(place)
+              match place
+                case PlaceLocal(name, _)
+                  name
+                case PlaceField(_, _, _)
+                  let expression = placeValueExpression(place)
+                  let local = freshName(edit state, "contract")
+                  preReverse = MirCons(own(MirLet(local, expression.valueType, expression)), own(preReverse))
+                  postReverse = MirCons(own(MirAssign(PlaceLocal(local, expression.valueType), expression)), own(postReverse))
+                  local
+              end
+          end
           state.scope.slots = MirCons(own(FlatSlot(symbol, localName, parameterType)), own(state.scope.slots))
       end
     end
-  end
-
-  private function argumentSlotName(edit state: FlatState, argument: MirArgument) returns String effects [alloc]
-  do
-    return match argument
-      case MirArgumentValue(value)
-        match value.kind
-          case MirExpressionLocal(name)
-            name
-          else
-            let local = freshName(edit state, "contract")
-            emitFlat(edit state, MirLet(local, value.valueType, value))
-            local
-        end
-      case MirArgumentPlace(place)
-        match place
-          case PlaceLocal(name, _)
-            name
-          case PlaceField(_, _, _)
-            let expression = placeValueExpression(place)
-            let local = freshName(edit state, "contract")
-            emitFlat(edit state, MirLet(local, expression.valueType, expression))
-            local
-        end
-    end
+    return ContractParameterBindings(orderedMir(preReverse), orderedMir(postReverse))
   end
 
   private function placeValueExpression(place: MirPlace) returns MirExpression effects [alloc]

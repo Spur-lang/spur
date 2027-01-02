@@ -3,6 +3,8 @@ namespace shell.law_tests_tests
 
   use diag::render
 
+  use shell::cli_args
+
   use shell::fs_io
 
   use shell::law_tests
@@ -155,5 +157,68 @@ namespace shell.law_tests_tests
     assertEq(outcome.exitCode, 0)
     assertEq(listLength(outcome.outputLines), 1)
     assert(containsText(listGet(outcome.outputLines, 0), "law sample::readsText"))
+  end
+
+  test "A59: impacted, changed, and symbols test runs respect property flags and targetFilesMayHaveLaw pre-check" effects [alloc]
+  do
+    let lines = ["test --impacted --prop-cases 7 --prop-seed 42 --exhaustive-limit 16 --no-prop-cache sample.spur", "test --changed sample::step --prop-cases 7 --prop-seed 42 --exhaustive-limit 16 --no-prop-cache sample.spur", "test --symbols sample::stepLaw --prop-cases 7 --prop-seed 42 --exhaustive-limit 16 --no-prop-cache sample.spur"]
+    for index in 0..3
+      match parseCommandLine(words(arrayGet(lines, index)))
+        case Err(reason)
+          assertEq(reason, "")
+        case Ok(parsed)
+          match buildPropertyOptionsForCommand(parsed)
+            case Err(reason)
+              assertEq(reason, "")
+            case Ok(options)
+              assertEq(options.cases, 7)
+              assertEq(options.seed, Some(42 as UInt64))
+              assertEq(options.exhaustiveLimit, 16)
+              assert(options.noCache)
+          end
+      end
+    end
+
+    let source = "namespace demo\n  function step(value: Int) returns Int\n    requires value >= -500 and value <= 500\n  do\n    return value + 1\n  end\n  law stepIncreases(value: Int)\n    requires value >= -500 and value <= 500\n    ensures step(value) > value\n  end\n  law boolIdempotent(flag: Bool)\n    ensures (not (not flag)) == flag\n  end\nend\n"
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("demo.spur", source))
+
+    let bySymbols = runFiles(words("test --symbols demo::stepIncreases --prop-cases 7 --prop-seed 42 --exhaustive-limit 1 --no-prop-cache demo.spur"), files)
+    assertEq(bySymbols.exitCode, 0)
+    assertEq(listLength(bySymbols.outputLines), 1)
+    assertEq(listGet(bySymbols.outputLines, 0), "PASS law demo::stepIncreases (7 cases, 0 discarded)")
+
+    let byChanged = runFiles(words("test --changed demo::step --prop-cases 5 --prop-seed 13 --exhaustive-limit 1 --no-prop-cache demo.spur"), files)
+    assertEq(byChanged.exitCode, 0)
+    assertEq(listLength(byChanged.outputLines), 1)
+    assertEq(listGet(byChanged.outputLines, 0), "PASS law demo::stepIncreases (5 cases, 0 discarded)")
+
+    let exhaustiveSymbol = runFiles(words("test --symbols demo::boolIdempotent --prop-cases 9 --prop-seed 7 --exhaustive-limit 16 --no-prop-cache demo.spur"), files)
+    assertEq(exhaustiveSymbol.exitCode, 0)
+    assertEq(listLength(exhaustiveSymbol.outputLines), 1)
+    assertEq(listGet(exhaustiveSymbol.outputLines, 0), "PASS law demo::boolIdempotent (2 cases exhaustive, 0 discarded)")
+
+    var plainFiles: List<SourceFile> = listNew()
+    listPush(edit plainFiles, SourceFile("plain.spur", "namespace plain\n  test \"ok\" do\n  end\nend\n"))
+    assert(not shell::native_entry::targetFilesMayHaveLaw(plainFiles, "", 0))
+    assert(shell::native_entry::targetFilesMayHaveLaw(files, "demo::stepIncreases", 0))
+    assert(not shell::native_entry::targetFilesMayHaveLaw(files, "absent::name", 0))
+    listPush(edit plainFiles, SourceFile("demo.spur", source))
+    assert(not shell::native_entry::targetFilesMayHaveLaw(plainFiles, "", 1))
+    assert(shell::native_entry::targetFilesMayHaveLaw(plainFiles, "", 2))
+  end
+
+  test "A50: --help advertises current test, prove, and bench flags without removed --es300 or component" effects [alloc]
+  do
+    let outcome = runFiles(words("--help"), listNew())
+    assertEq(outcome.exitCode, 0)
+    let helpText = joinText(outcome.outputLines, "\n")
+    assert(not containsText(helpText, "--es300"))
+    assert(not containsText(helpText, "|component"))
+    let expectedFlags = words("--vm --native --filter --replay --prop-cases --prop-seed --exhaustive-limit --no-prop-cache --allow-skipped")
+    for index in 0..listLength(expectedFlags)
+      assert(containsText(helpText, listGet(expectedFlags, index)))
+    end
+    assert(containsText(helpText, "spur bench"))
   end
 end

@@ -98,12 +98,36 @@ namespace frontend.flat_check.gpu_recursion
     return ""
   end
 
+  private function isComputeOnlyGpuIntrinsic(name: String) returns Bool
+  do
+    let computeOnly = ["workgroupBarrier", "storageBarrier", "localInvocationId", "globalInvocationId", "workgroupId", "numWorkgroups", "localInvocationIndex", "workgroupReadAt", "workgroupWriteAt"]
+    for index in 0..9
+      if name == arrayGet(computeOnly, index)
+        return true
+      end
+    end
+    return false
+  end
+
   private function checkGpuStageIntrinsic(edit walk: SafetyWalk, site: GpuIntrinsicSite) effects [alloc]
   do
     if site.callee > 0 and site.callee < walk.index.builtins.firstDeclaration
       return
     end
     let calleeName = gpuCallNameOf(walk, site.nodeId, site.callee)
+    if isComputeOnlyGpuIntrinsic(calleeName)
+      if site.stageKind == gpuStageVertex() or site.stageKind == gpuStageFragment()
+        let stageName = if site.stageKind == gpuStageVertex()
+          "gpu vertex"
+        else
+          "gpu fragment"
+        end
+        let message = "`" + calleeName + "` is only valid in `gpu compute` shaders, not `" + stageName + "`"
+        let hint = "move `" + calleeName + "` into a `gpu compute` shader function"
+        reportNode(edit walk.index, stageSafety(), Note(site.nodeId, message, hint))
+      end
+      return
+    end
     if calleeName == "gpuVertexIndex" or calleeName == "gpuInstanceIndex"
       if site.stageKind != gpuStageVertex()
         let message = "`" + calleeName + "` is only valid in `gpu vertex` shaders"
@@ -143,14 +167,92 @@ namespace frontend.flat_check.gpu_recursion
     end
   end
 
+  private record OmittedDefaultCall
+    nodeId: Int
+    callee: Int
+  end
+
+  private function popActiveRecursion(edit state: RecursionState) effects [alloc]
+  do
+    let popped = listLength(state.active) - 1
+    var trimmed: List<Int> = listNew()
+    for index in 0..popped
+      listPush(edit trimmed, listGet(state.active, index))
+    end
+    state.active = trimmed
+  end
+
+  private function findGpuParameterSlot(walk: SafetyWalk, calleeRow: DeclarationRow, symbol: Int) returns Int
+  do
+    for slot in 0..calleeRow.memberCount
+      if listGet(walk.index.parameters, calleeRow.firstMember + slot).symbol == symbol
+        return slot
+      end
+    end
+    return -1
+  end
+
+  private function scanOmittedCallDefaults(edit walk: SafetyWalk, call: OmittedDefaultCall, edit state: RecursionState)
+    effects [alloc]
+  do
+    let calleeRow = listGet(walk.index.declarations, call.callee)
+    let total = calleeRow.memberCount
+    if total == 0
+      return
+    end
+    var provided: List<Bool> = listNew()
+    for _ in 0..total
+      listPush(edit provided, false)
+    end
+    let node = nodeOf(walk, call.nodeId)
+    let calleeExpression = nodeOf(walk, leftOf(node))
+    var positional = 0
+    if nodeTag(calleeExpression) == tagFieldAccess()
+      listSet(edit provided, 0, true)
+      positional = 1
+    end
+    for position in nodeExtra(node)..childListLength(walk.index.tree, rightOf(node))
+      let argumentNode = childAt(walk.index.tree, rightOf(node), position)
+      let argumentRow = nodeOf(walk, argumentNode)
+      var slot = positional
+      if nodeTag(argumentRow) == tagArgument() and rightOf(argumentRow) != 0
+        slot = findGpuParameterSlot(walk, calleeRow, rightOf(argumentRow))
+      else
+        positional = positional + 1
+      end
+      if slot >= 0 and slot < total
+        listSet(edit provided, slot, true)
+      end
+    end
+    listPush(edit state.active, call.callee)
+    for slot in 0..total
+      if not listGet(provided, slot)
+        let parameter = listGet(walk.index.parameters, calleeRow.firstMember + slot)
+        let defaultNode = parameterDefaultNode(walk.index.tree, nodeOf(walk, parameter.node))
+        scanNode(edit walk, defaultNode, edit state)
+      end
+    end
+    popActiveRecursion(edit state)
+  end
+
   private function scanCallNode(edit walk: SafetyWalk, nodeId: Int, edit state: RecursionState) effects [alloc]
   do
     let node = nodeOf(walk, nodeId)
+    let calleeExpressionId = leftOf(node)
+    if calleeExpressionId != 0 and nodeTag(nodeOf(walk, calleeExpressionId)) != tagName()
+      scanNode(edit walk, calleeExpressionId, edit state)
+    end
     let currentRow = listGet(walk.index.declarations, listGet(state.active, listLength(state.active) - 1))
     let namespacePath = pathParent(walk.index, currentRow.path)
     let callee = resolveGpuCallDeclaration(walk, nodeId, namespacePath)
     checkGpuStageIntrinsic(edit walk, GpuIntrinsicSite(nodeId, callee, state.stageKind))
     if state.stageKind != 0 and callee > 0 and callee < walk.index.builtins.firstDeclaration
+      let calleeRow = listGet(walk.index.declarations, callee)
+      if calleeRow.node != 0 and hasFlag(nodeOf(walk, calleeRow.node), flagUnsafe())
+        let calleeName = declarationName(walk.index, callee)
+        let message = "calling `unsafe` function `" + calleeName + "` is not allowed in GPU shader `" + state.ownerName + "`"
+        reportNode(edit walk.index, stageSafety(), Note(nodeId, message, "replace calls to `unsafe` functions with safe GPU-compatible code"))
+      end
       if hasGpuInteger(state.active, callee)
         let calleeName = declarationName(walk.index, callee)
         let message = "recursion is not allowed in GPU shader `" + state.ownerName + "` (recursive call to `" + calleeName + "`)"
@@ -158,9 +260,9 @@ namespace frontend.flat_check.gpu_recursion
         state.reported = true
         return
       end
-      if not hasGpuInteger(state.visited, callee)
-        let calleeRow = listGet(walk.index.declarations, callee)
-        if declarationKind(calleeRow) == declaredFunction() and not declarationHas(calleeRow, declarationExtern())
+      if declarationKind(calleeRow) == declaredFunction() and not declarationHas(calleeRow, declarationExtern())
+        scanOmittedCallDefaults(edit walk, OmittedDefaultCall(nodeId, callee), edit state)
+        if not hasGpuInteger(state.visited, callee)
           listPush(edit state.active, callee)
           let calleeNode = nodeOf(walk, calleeRow.node)
           let calleeBody = partOf(walk.index.tree, rightOf(calleeNode), 4)
@@ -170,12 +272,7 @@ namespace frontend.flat_check.gpu_recursion
             let overrideBody = rightOf(nodeOf(walk, childAt(walk.index.tree, calleeOverrides, overrideIndex)))
             scanChildren(edit walk, overrideBody, edit state)
           end
-          let popped = listLength(state.active) - 1
-          var trimmed: List<Int> = listNew()
-          for index in 0..popped
-            listPush(edit trimmed, listGet(state.active, index))
-          end
-          state.active = trimmed
+          popActiveRecursion(edit state)
           listPush(edit state.visited, callee)
         end
       end
@@ -250,8 +347,7 @@ namespace frontend.flat_check.gpu_recursion
       scanChildren(edit walk, loopBody, edit state)
     else if tag == tagMatch()
       scanNode(edit walk, leftOf(node), edit state)
-      let armCount = childListLength(walk.index.tree, rightOf(node))
-      for position in 0..armCount
+      for position in 0..childListLength(walk.index.tree, rightOf(node))
         let arm = nodeOf(walk, childAt(walk.index.tree, rightOf(node), position))
         let patternId = leftOf(arm)
         if patternId != 0 and nodeTag(nodeOf(walk, patternId)) == tagPatternGuard()
@@ -272,8 +368,18 @@ namespace frontend.flat_check.gpu_recursion
       scanNode(edit walk, upperId, edit state)
       scanNode(edit walk, bodyId, edit state)
     else if tag == tagUnsafeBlock()
+      if state.stageKind != 0
+        let message = "`unsafe do ... end` is not allowed in GPU shader `" + state.ownerName + "`"
+        reportNode(edit walk.index, stageSafety(), Note(nodeId, message, "remove `unsafe do ... end` from GPU shader code and helpers called by GPU shaders"))
+      end
       scanChildren(edit walk, rightOf(node), edit state)
     else if tag == tagLambda()
+      let lambdaParameters = partOf(walk.index.tree, leftOf(node), 1)
+      for parameterIndex in 0..childListLength(walk.index.tree, lambdaParameters)
+        let parameterNode = nodeOf(walk, childAt(walk.index.tree, lambdaParameters, parameterIndex))
+        let defaultNode = parameterDefaultNode(walk.index.tree, parameterNode)
+        scanNode(edit walk, defaultNode, edit state)
+      end
       let lambdaBody = partOf(walk.index.tree, leftOf(node), 2)
       scanChildren(edit walk, lambdaBody, edit state)
     end

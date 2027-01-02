@@ -13,14 +13,14 @@ verify_check_cache() {
   (
     cd "$work"
     cache="cache"; manifest="cache/check.manifest"
-    local integer=$'namespace leaf\nfunction value() returns Int do return 7 end\nend'
-    local boolean=$'namespace leaf\nfunction value() returns Bool do return true end\nend'
-    local caller=$'namespace middle\nuse leaf\nfunction amount() returns Int do return value() end\nend'
-    local consumer=$'namespace client\nuse middle\nfunction total() returns Int do return amount() end\nend'
+    local integer=$'namespace leaf\nfunction value() returns Int do\n  return 7\nend\nend'
+    local boolean=$'namespace leaf\nfunction value() returns Bool do\n  return true\nend\nend'
+    local caller=$'namespace middle\nuse leaf\nfunction amount() returns Int do\n  return value()\nend\nend'
+    local consumer=$'namespace client\nuse middle\nfunction total() returns Int do\n  return amount()\nend\nend'
     printf '%s' "$integer" > leaf.spur
     printf '%s' "$caller" > middle.spur
     printf '%s' "$consumer" > client.spur
-    printf '%s' $'namespace other\nfunction unrelated() do end\nend' > other.spur
+    printf '%s' $'namespace other\nfunction unrelated() do\nend\nend' > other.spur
     local paths=(leaf.spur middle.spur client.spur other.spur)
 
     probe() {
@@ -79,7 +79,7 @@ verify_check_cache() {
     printf 'namespace leaf\nfunction value(' > leaf.spur
     probe "invalid syntax" "leaf.spur" 0
     printf '%s' "$integer" > leaf.spur
-    printf 'namespace middle\nfunction amount() returns Int do return leaf::value() end\nend' > middle.spur
+    printf 'namespace middle\nfunction amount() returns Int do\n  return leaf::value()\nend\nend' > middle.spur
     probe "ambient qualified call" "" 0
     probe "strict rejects non-strict snapshot" "3015" 1
     printf '%s' "$caller" > middle.spur
@@ -92,7 +92,7 @@ verify_check_cache() {
     probe "strict middle breaks client" "client.spur" 1
     printf '%s' "${consumer/Int/Bool}" > client.spur
     probe "strict repaired chain" "" 1
-    printf 'namespace middle\nuse leaf\nfunction amount() returns Bool do return other::unrelated() end\nend' > middle.spur
+    printf 'namespace middle\nuse leaf\nfunction amount() returns Bool do\n  return other::unrelated()\nend\nend' > middle.spur
     probe "strict body requires an import" "3015" 1
     printf '%s' "${caller/Int/Bool}" > middle.spur
     printf '%s' "${boolean/true/false}" > leaf.spur

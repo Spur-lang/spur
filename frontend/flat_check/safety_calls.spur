@@ -143,13 +143,18 @@ namespace frontend.flat_check.safety_calls
     end
     if builtinHas(walk.index.builtins, builtin, traitDropsLinear())
       checkDrops(edit walk, DroppingCall(site.node, builtin, first, second))
-    else if builtin == builtinArrayGet() or builtin == builtinArraySet()
+    else if isIndexedBuiltin(builtin)
       checkSecretIndex(edit walk, second, site.node)
     else if builtin == builtinAssertEq()
       checkAssertion(edit walk, SecretPair(site.node, first, second))
     else if builtin == builtinSecret()
       frontend::flat_check::safety_call_args::checkSecretWrapEffect(edit walk, site, first)
     end
+  end
+
+  private function isIndexedBuiltin(builtin: Int) returns Bool
+  do
+    return builtin == builtinArrayGet() or builtin == builtinArraySet() or builtin == builtinListGet() or builtin == builtinListSet() or builtin == builtinSliceGet() or builtin == builtinSliceSet() or builtin == builtinBytesGet() or builtin == builtinBytesSet() or builtin == builtinStringByteAt() or builtin == builtinStringSliceByteAt() or builtin == builtinMapKeyAt() or builtin == builtinMapValueAt() or builtin == builtinSetGetAt()
   end
 
   function visitArgument(edit walk: SafetyWalk, site: CallSite, position: Int) effects [alloc]
@@ -308,7 +313,9 @@ namespace frontend.flat_check.safety_calls
       frontend::flat_check::mvs_memory_at::checkMemoryAtAccesses(edit walk, site, leading)
     end
     if isOnce and not walk.flow.inContract and not slotHas(walk, slot, bitMoved())
-      moveSlot(edit walk, slot, site.node)
+      if not checkGhostConsume(edit walk, slot, site.node)
+        moveSlot(edit walk, slot, site.node)
+      end
     end
   end
 
@@ -374,6 +381,31 @@ namespace frontend.flat_check.safety_calls
     return true
   end
 
+  private function isGhostConstructorField(walk: SafetyWalk, site: CallSite, position: Int) returns Bool
+  do
+    if site.target.builtin != 0 or site.target.row == 0
+      return false
+    end
+    let run = if site.target.row < 0
+      variantFields(listGet(walk.index.variants, -site.target.row))
+    else
+      frontend::flat_check::program::storedFields(walk.index, listGet(walk.index.declarations, site.target.row))
+    end
+    let symbol = argumentName(walk, argumentAt(walk, site.node, position))
+    let field = if symbol != 0
+      frontend::flat_check::resolve_values::findField(walk.index, run, symbol)
+    else if position < run.count
+      run.first + position
+    else
+      0
+    end
+    if field == 0
+      return false
+    end
+    let fieldNode = listGet(walk.index.fields, field).node
+    return fieldNode != 0 and hasFlag(nodeOf(walk, fieldNode), flagGhost())
+  end
+
   -- The arguments of a constructor become fields, so each one is moved or copied by itself.
   function visitConstructor(edit walk: SafetyWalk, site: CallSite) effects [alloc]
   do
@@ -381,6 +413,12 @@ namespace frontend.flat_check.safety_calls
     for position in 0..argumentCount(walk, site.node)
       let argument = argumentAt(walk, site.node, position)
       let value = argumentValue(walk, argument)
+      let wasGhost = walk.flow.inGhost
+      let savedFloor = walk.flow.ghostFloor
+      if not wasGhost and isGhostConstructorField(walk, site, position)
+        walk.flow.inGhost = true
+        walk.flow.ghostFloor = walk.slotCount
+      end
       checkEscape(edit walk, value, "is stored in a record, choice or container")
       if argumentMode(walk, argument) == 2
         visitTaken(edit walk, value, argument)
@@ -388,6 +426,8 @@ namespace frontend.flat_check.safety_calls
         visitCopied(edit walk, value)
         frontend::flat_check::result_handling::dischargeResultExpression(edit walk, value)
       end
+      walk.flow.inGhost = wasGhost
+      walk.flow.ghostFloor = savedFloor
       let given = typeOf(walk, value)
       if mentionsSecret(walk, given)
         let place = FieldPlace(made, position, argumentName(walk, argument))

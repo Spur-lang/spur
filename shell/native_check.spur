@@ -13,6 +13,8 @@ namespace shell.native_entry
 
   use backends::caps
 
+  use diag::json
+
   use diag::render
 
   use ir::flat_guarantees
@@ -202,6 +204,65 @@ namespace shell.native_entry
     return nativeCachedCheckWithGuarantees(command, edit hints, edit checksGuarantees)
   end
 
+  private function extractGuaranteeSymbol(message: String) returns String effects [alloc]
+  do
+    let markers = ["violated by `", "generic function `"]
+    for markerIndex in 0..2
+      let parts = util::text::splitText(message, arrayGet(markers, markerIndex))
+      if listLength(parts) > 1
+        return listGet(util::text::splitText(listGet(parts, 1), "`"), 0)
+      end
+    end
+    return ""
+  end
+
+  function formatGuaranteeErrorLine(index: FlatIndex, message: String, outputJson: Bool) returns String effects [alloc]
+  do
+    if not outputJson
+      return message
+    end
+    let symbolName = extractGuaranteeSymbol(message)
+    var fileName = ""
+    var span = dummySpan()
+    if symbolName != ""
+      let withoutTypeArguments = listGet(util::text::splitText(symbolName, "<"), 0)
+      let baseSymbol = listGet(util::text::splitText(withoutTypeArguments, "$"), 0)
+      let total = listLength(index.declarations)
+      let limit = if index.builtins.firstDeclaration > 0 and index.builtins.firstDeclaration <= total
+        index.builtins.firstDeclaration
+      else
+        total
+      end
+      for declaration in 1..limit
+        let row = listGet(index.declarations, declaration)
+        let isFunction = declarationKind(row) == frontend::flat_check::declared_kinds::declaredFunction()
+        if not isFunction or row.node == 0 or frontend::flat_check::type_text::pathName(index.types, row.path, "::") != baseSymbol
+          continue
+        end
+        if row.scope >= 0 and row.scope < listLength(index.importScopes.rows)
+          let fileIndex = listGet(index.importScopes.rows, row.scope).file
+          if fileIndex >= 0 and fileIndex < listLength(index.filePaths)
+            fileName = listGet(index.filePaths, fileIndex)
+          end
+          if fileIndex >= 0 and fileIndex < listLength(index.sources) and fileIndex < listLength(index.files)
+            let source = listGet(index.sources, fileIndex)
+            let offset = frontend::flat::ast::nodeOffset(frontend::flat::ast::nodeAt(index.tree, row.node))
+            let position = frontend::flat::spans::positionIn(frontend::flat::spans::lineStarts(source), source, offset)
+            let finish = frontend::flat::spans::tokenEndAt(source, offset)
+            let fileId = listGet(index.files, fileIndex).fileId
+            span = Span(fileId as UInt32, position.line as UInt32, position.column as UInt32, offset as UInt32, finish as UInt32)
+          end
+        end
+        break
+      end
+    end
+    var diagnostic = makeError(0, span, message)
+    if symbolName != ""
+      diagnostic = withSymbol(diagnostic, symbolName)
+    end
+    return renderDiagnosticJson(fileName, diagnostic)
+  end
+
   private function nativeCheckGuarantees(command: ShellCommand) returns Int effects [alloc, ffi]
   do
     let sourcePlan = planCommandSources(command, listNew())
@@ -247,8 +308,8 @@ namespace shell.native_entry
     let errors = checkProgramGuarantees(edit ordered.program, targetCapabilities)
     if listLength(errors) > 0
       for index in 0..listLength(errors)
-        let message = listGet(errors, index)
-        nativeErrorLine(asStrSlice(message))
+        let rendered = formatGuaranteeErrorLine(ordered.program.index, listGet(errors, index), command.outputJson)
+        nativeErrorLine(asStrSlice(rendered))
       end
       return 1
     end

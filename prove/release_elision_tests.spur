@@ -364,4 +364,51 @@ namespace prove.release_elision_tests
     assertEq(countModuleTraps(elided, Contract), beforeContracts)
     assertEq(countModuleTraps(elided, Bounds), beforeBounds)
   end
+
+  private function assertFunctionOverflowNotElided(source: String, targetName: String) effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetLlvm)
+    let entries: List<String> = listNew()
+    let lowerRequest = LowerRequest(listClone(entries), target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let expanded = match ir::check_lower::lowerCheckedForElision(lowered.module, target)
+      case Ok(checked)
+        checked
+      case Err(_)
+        assert(false)
+        lowered.module
+    end
+    let beforeCount = countFunctionTraps(expanded, targetName, Overflow)
+    assert(beforeCount > 0)
+    let factsRequest = ReleaseElisionRequest(listClone(entries), target, expanded)
+    let facts = proveReleaseFacts(edit program, take factsRequest)
+    assert(not hasFactForFunction(facts.sites, targetName))
+    let elideRequest = ReleaseElisionRequest(entries, target, expanded)
+    let elided = elideReleaseModule(edit program, take elideRequest)
+    assertEq(countFunctionTraps(elided, targetName, Overflow), beforeCount)
+  end
+
+  test "N1 regression: erased ghost initializers, interprocedural calls, ensures, asserts, and ghost writes never elide live overflow traps" effects [alloc]
+  do
+    let baseSource = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction bump(input: Int) returns Int\ndo\n  let boxed = Box(value: 1, seen: input + 1000)\n  let _ = boxed.value\n  return input + 1\nend\n"
+    assertFunctionOverflowNotElided(baseSource, "bump")
+
+    let interSource = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction make(input: Int) returns Box\ndo\n  return Box(value: 1, seen: input + 1000)\nend\nfunction bump(input: Int) returns Int\ndo\n  let boxed = make(input)\n  let _ = boxed.value\n  return input + 1\nend\n"
+    assertFunctionOverflowNotElided(interSource, "bump")
+
+    let ensuresSource = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction lie(input: Int) returns Int\n  ensures input < 10\ndefault\n  return input\ntarget(wasm)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  let boxed = Box(value: 1, seen: lie(input))\n  let _ = boxed.value\n  return input + 1\nend\n"
+    assertFunctionOverflowNotElided(ensuresSource, "bump")
+
+    let assertSource = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction checkLimit(input: Int) returns Int\ndo\n  assert(input < 10)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  let boxed = Box(value: 1, seen: checkLimit(input))\n  let _ = boxed.value\n  return input + 1\nend\n"
+    assertFunctionOverflowNotElided(assertSource, "bump")
+
+    let assignSource = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction bump(input: Int) returns Int\ndo\n  var boxed = Box(value: 1, seen: 0)\n  boxed.seen = input + 1000\n  return input + 1\nend\n"
+    assertFunctionOverflowNotElided(assignSource, "bump")
+
+    let assignEnsuresSource = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction lie(input: Int) returns Int\n  ensures input < 10\ndefault\n  return input\ntarget(wasm)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  var boxed = Box(value: 1, seen: 0)\n  boxed.seen = lie(input)\n  return input + 1\nend\n"
+    assertFunctionOverflowNotElided(assignEnsuresSource, "bump")
+  end
 end

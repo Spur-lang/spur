@@ -1,7 +1,25 @@
 namespace shell.cache_tests
-  use shell::native_entry
+  use backends::caps
+
+  use backends::llvm::symbol_digest
+
+  use frontend::flat_check::driver
+
+  use frontend::flat_check::graph
+
+  use ir::flat_pipeline
+
+  use pkg::resolve
 
   use shell::cache_outline
+
+  use shell::emit_targets
+
+  use shell::native_entry
+
+  use shell::symbol_syntax
+
+  use types::span
 
   use util::text
 
@@ -49,17 +67,17 @@ namespace shell.cache_tests
 
   test "outlines find the edges of bodies" effects [alloc]
   do
-    let contract = "function run() returns Int\n requires (function() returns Bool do return true end)()\ndo"
-    let first = " return (function() returns Int do return 1 end)() "
+    let contract = "function run() returns Int\n requires (function() returns Bool do\n return true\n end)()\ndo"
+    let first = "\n return (function() returns Int do\n return 1\n end)()\n"
     let sections = "function pick() returns Int\n  default\n    return 1\n  target(c)\n    return 2\n  end"
-    let checked = "test \"é\" effects none do assert(true) end"
+    let checked = "test \"é\" effects none do\n assert(true)\nend"
     let law = "law holds(value: Int)\n  ensures value == value\nend"
     let source = "namespace app\n" + contract + first + "end\n" + sections + "\n" + checked + "\n" + law + "\nend\n"
     let outline = outlineOf(source)
     assertEq(listLength(outline.items), 4)
     assertEq(itemBody(outline, 0), first)
     assertEq(itemBody(outline, 1), "default\n    return 1\n  target(c)\n    return 2\n  ")
-    assertEq(itemBody(outline, 2), " assert(true) ")
+    assertEq(itemBody(outline, 2), "\n assert(true)\n")
     let texts = [contract + first + "end", sections, checked, law]
     for index in 0..4
       let item = listGet(outline.items, index)
@@ -77,7 +95,7 @@ namespace shell.cache_tests
 
   test "summaries name what a file declares, imports and refers to" effects [alloc]
   do
-    let body = "function run() returns Int do return lib::value() end\ntest \"one\" do end\n"
+    let body = "function run() returns Int do\n return lib::value()\nend\ntest \"one\" do\nend\n"
     let summary = moduleSummary(outlineOf("use base\nnamespace app.core\nuse base::text as short\n" + body + "end\n"))
     let parts = splitText(summary, "|")
     assertEq(listGet(parts, 0), ". app::core")
@@ -85,5 +103,64 @@ namespace shell.cache_tests
     assertEq(listGet(parts, 2), "lib")
     assert(startsWith(listGet(parts, 3), "T"))
     assertEq(moduleSummary(outlineOf("")), "|||")
+  end
+
+  private function syntaxDigestOf(source: String) returns SymbolDigest effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    var walk = newSyntaxWalk(edit program)
+    enterSymbol(edit walk, 1, source)
+    for declaration in 1..program.index.builtins.firstDeclaration
+      let row = listGet(program.index.declarations, declaration)
+      if row.node != 0
+        absorbNode(edit walk, row.node)
+      end
+    end
+    return walk.digest
+  end
+
+  test "symbol_syntax linkForms walks guarantees and flags AST nodes without bounds traps" effects [alloc]
+  do
+    let baseSource = "flags Mode: UInt8\n  readBit = 1\n  writeBit = 2\nend\nflags Plain\n  firstBit = 1\nend\nfunction step(value: Int) returns Int\n  guarantees alloc = 0, rc = 0, locks = 0, no_recursion, static_scratch <= 64, deterministic\ndo\n  let combined = Mode::readBit | Mode::writeBit\n  let plain = Plain::firstBit\n  return value + (flagsRaw(combined) as Int) + (flagsRaw(plain) as Int)\nend\n"
+    let largerScratch = "flags Mode: UInt8\n  readBit = 1\n  writeBit = 2\nend\nflags Plain\n  firstBit = 1\nend\nfunction step(value: Int) returns Int\n  guarantees alloc = 0, rc = 0, locks = 0, no_recursion, static_scratch <= 128, deterministic\ndo\n  let combined = Mode::readBit | Mode::writeBit\n  let plain = Plain::firstBit\n  return value + (flagsRaw(combined) as Int) + (flagsRaw(plain) as Int)\nend\n"
+    let changedFlag = "flags Mode: UInt8\n  readBit = 1\n  writeBit = 4\nend\nflags Plain\n  firstBit = 1\nend\nfunction step(value: Int) returns Int\n  guarantees alloc = 0, rc = 0, locks = 0, no_recursion, static_scratch <= 64, deterministic\ndo\n  let combined = Mode::readBit | Mode::writeBit\n  let plain = Plain::firstBit\n  return value + (flagsRaw(combined) as Int) + (flagsRaw(plain) as Int)\nend\n"
+    let baseDigest = syntaxDigestOf(baseSource)
+    let scratchDigest = syntaxDigestOf(largerScratch)
+    let flagDigest = syntaxDigestOf(changedFlag)
+    assert(baseDigest.first != 0 or baseDigest.second != 0)
+    assert(baseDigest.first != scratchDigest.first or baseDigest.second != scratchDigest.second)
+    assert(baseDigest.first != flagDigest.first or baseDigest.second != flagDigest.second)
+  end
+
+  test "native_check formats post-lowering guarantees failures as compact JSONL diagnostics" effects [alloc]
+  do
+    let source = "namespace demo.check\n  function allocate(seed: Int) returns Int effects [alloc]\n    guarantees alloc = 0\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\n  function identity<item>(value: item) returns item\n    guarantees alloc = 0\n  do\n    return value\n  end\nend\n"
+    var files: List<HeaderSource> = listNew()
+    listPush(edit files, HeaderSource("demo.spur", source, 0))
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit origins, OriginUser)
+    var ordered = checkFileGraphWithOrigins(files, origins, false)
+    assertEq(listLength(ordered.program.diagnostics), 0)
+    let errors = checkProgramGuarantees(edit ordered.program, emitCapabilities(TargetLlvm))
+    assertEq(listLength(errors), 2)
+    let firstMessage = listGet(errors, 0)
+    assertEq(formatGuaranteeErrorLine(ordered.program.index, firstMessage, false), firstMessage)
+    let firstJson = formatGuaranteeErrorLine(ordered.program.index, firstMessage, true)
+    assert(startsWith(firstJson, "{\"code\":0,"))
+    assert(endsWith(firstJson, "}"))
+    assert(not containsText(firstJson, "\n"))
+    assert(containsText(firstJson, "\"file\":\"demo.spur\""))
+    assert(containsText(firstJson, "\"line\":2,"))
+    assert(containsText(firstJson, "\"severity\":\"error\""))
+    assert(containsText(firstJson, "\"symbol\":\"demo::check::allocate\""))
+    assert(containsText(firstJson, "guarantee `alloc = 0` violated by `demo::check::allocate`"))
+    let secondJson = formatGuaranteeErrorLine(ordered.program.index, listGet(errors, 1), true)
+    assert(startsWith(secondJson, "{\"code\":0,"))
+    assert(endsWith(secondJson, "}"))
+    assert(not containsText(secondJson, "\n"))
+    assert(containsText(secondJson, "\"file\":\"demo.spur\""))
+    assert(containsText(secondJson, "\"line\":9,"))
+    assert(containsText(secondJson, "\"symbol\":\"demo::check::identity\""))
   end
 end

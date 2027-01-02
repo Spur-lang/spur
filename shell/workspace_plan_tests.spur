@@ -1,4 +1,8 @@
 namespace shell.workspace_plan_tests
+  use pkg::package_spur
+
+  use pkg::unsafe_policy
+
   use types::mir
 
   use types::span
@@ -178,5 +182,123 @@ namespace shell.workspace_plan_tests
     listPush(edit taggedCommand.inputPaths, shell::native_entry::encodeTaggedOriginPath(OriginStdlib, "spoof.spur"))
     let taggedPlan = shell::native_entry::planCommandSourcesPure(taggedCommand, listNew(), false)
     assert(taggedPlan.hasOriginDelimiter)
+  end
+
+  private function sampleBlockPackageManifest() returns String effects [alloc]
+  do
+    var text = "package csv_to_sqlite \"0.1.0\"\n"
+    text = text + "  entry app::main\n"
+    text = text + "  sources [\"src/main.spur\", \"package.spur\"]\n"
+    text = text + "  use spur::csv \"^0.1.0\"\n"
+    text = text + "  use spur::sqlite \"^0.1.0\" effects [ffi, alloc]\n"
+    text = text + "  override spur::csv path \"vendor/csv\"\n"
+    text = text + "  native_lib spur::sqlite \"native/{triple}/libspur_sqlite_ffi.a\" flags [\"-lsqlite3\", \"-framework\", \"Security\"]\n"
+    text = text + "  unsafe_default \"forbid\"\n"
+    text = text + "  allow_unsafe [spur::sqlite]\n"
+    text = text + "  zone Core {\n"
+    text = text + "    match app::core::*\n"
+    text = text + "  }\n"
+    text = text + "end\n"
+    return text
+  end
+
+  private function sampleEquivalentTomlManifest() returns String effects [alloc]
+  do
+    var text = "[package]\n"
+    text = text + "name = \"csv_to_sqlite\"\n"
+    text = text + "version = \"0.1.0\"\n"
+    text = text + "entry = \"app::main\"\n"
+    text = text + "sources = [\"src/main.spur\", \"package.spur\"]\n"
+    text = text + "native_libs = [{ namespace = \"spur.sqlite\", archive = \"native/{triple}/libspur_sqlite_ffi.a\", link_flags = [\"-lsqlite3\", \"-framework\", \"Security\"] }]\n\n"
+    text = text + "[dependencies]\n"
+    text = text + "csv = { namespace = \"spur.csv\", version = \"^0.1.0\" }\n"
+    text = text + "sqlite = { namespace = \"spur.sqlite\", version = \"^0.1.0\", effects = [\"ffi\", \"alloc\"] }\n\n"
+    text = text + "[overrides]\n"
+    text = text + "csv = { path = \"vendor/csv\", namespace = \"spur.csv\" }\n\n"
+    text = text + "[unsafe]\n"
+    text = text + "default = \"forbid\"\n"
+    text = text + "allow = [\"spur.sqlite\"]\n\n"
+    text = text + "[zones.Core]\n"
+    text = text + "match = [\"app::core::*\"]\n"
+    return text
+  end
+
+  test "block-form and TOML package.spur resolve identical workspace plans and preserve unsafe, effect, and zone metadata" effects [alloc]
+  do
+    let context = shell::workspace_plan::NativeLibraryContext("workspace", "arm64-apple-macosx14.0.0")
+    let blockParsed = match shell::workspace_plan::parseWorkspaceManifest(sampleBlockPackageManifest(), context)
+      case Err(reason)
+        assertEq(reason, "")
+        shell::workspace_plan::ParsedWorkspaceManifest("", listNew(), listNew(), listNew(), listNew(), None)
+      case Ok(parsed)
+        parsed
+    end
+    let tomlParsed = match shell::workspace_plan::parseWorkspaceManifest(sampleEquivalentTomlManifest(), context)
+      case Err(reason)
+        assertEq(reason, "")
+        shell::workspace_plan::ParsedWorkspaceManifest("", listNew(), listNew(), listNew(), listNew(), None)
+      case Ok(parsed)
+        parsed
+    end
+    assertEq(blockParsed.entryName, tomlParsed.entryName)
+    assertEq(blockParsed.entryName, "app::main")
+    assertEq(listLength(blockParsed.sources), listLength(tomlParsed.sources))
+    assertEq(listGet(blockParsed.sources, 0), listGet(tomlParsed.sources, 0))
+    assertEq(shell::workspace_plan::lookupOverridePath(blockParsed, "csv"), "vendor/csv")
+    assertEq(shell::workspace_plan::lookupOverridePath(blockParsed, "spur::csv"), "vendor/csv")
+    assertEq(shell::workspace_plan::lookupOverridePath(tomlParsed, "csv"), "vendor/csv")
+    match blockParsed.manifestDetails
+      case None
+        assert(false)
+      case Some(details)
+        assert(details.manifest.unsafePolicy.defaultMode == UnsafeForbid)
+        assertEq(listLength(details.manifest.unsafePolicy.allowedNamespaces), 1)
+        assertEq(listGet(details.manifest.unsafePolicy.allowedNamespaces, 0), "spur.sqlite")
+        assertEq(listLength(details.dependencyEffects), 1)
+        assertEq(listGet(details.dependencyEffects, 0).namespacePrefix, "spur.sqlite")
+        assertEq(listLength(details.zones.zones), 1)
+    end
+    let request = shell::workspace_plan::WorkspacePlanRequest("workspace/package.spur", "workspace", listNew(), "", "arm64-apple-macosx14.0.0", true)
+    var packageSources: List<String> = listNew()
+    listPush(edit packageSources, "workspace/vendor/csv/src/csv.spur")
+    listPush(edit packageSources, "workspace/vendor/sqlite/src/conn.spur")
+    let blockInputs = shell::workspace_plan::WorkspaceTextInputs("workspace/package.spur", "workspace", sampleBlockPackageManifest(), Some(sampleLockfile()))
+    let tomlInputs = shell::workspace_plan::WorkspaceTextInputs("workspace/package.spur", "workspace", sampleEquivalentTomlManifest(), Some(sampleLockfile()))
+    let blockPlan = match shell::workspace_plan::resolveWorkspacePlanFromTexts(request, blockInputs, packageSources)
+      case Err(reason)
+        assertEq(reason, "")
+        shell::workspace_plan::WorkspaceFilePlan("", "", listNew(), listNew(), listNew(), "", 0)
+      case Ok(resolved)
+        resolved
+    end
+    let tomlPlan = match shell::workspace_plan::resolveWorkspacePlanFromTexts(request, tomlInputs, packageSources)
+      case Err(reason)
+        assertEq(reason, "")
+        shell::workspace_plan::WorkspaceFilePlan("", "", listNew(), listNew(), listNew(), "", 0)
+      case Ok(resolved)
+        resolved
+    end
+    assertEq(blockPlan.manifestPath, tomlPlan.manifestPath)
+    assertEq(blockPlan.entryName, tomlPlan.entryName)
+    assertEq(blockPlan.testTargetCount, tomlPlan.testTargetCount)
+    assertEq(listLength(blockPlan.sourcePaths), listLength(tomlPlan.sourcePaths))
+    for index in 0..listLength(blockPlan.sourcePaths)
+      assertEq(listGet(blockPlan.sourcePaths, index), listGet(tomlPlan.sourcePaths, index))
+    end
+    assertEq(listLength(blockPlan.nativeLibraries), listLength(tomlPlan.nativeLibraries))
+    assertEq(listLength(blockPlan.nativeLibraries), 2)
+    for index in 0..2
+      let blockLibrary = listGet(blockPlan.nativeLibraries, index)
+      let tomlLibrary = listGet(tomlPlan.nativeLibraries, index)
+      assertEq(blockLibrary.namespacePrefix, tomlLibrary.namespacePrefix)
+      assertEq(blockLibrary.archivePath, tomlLibrary.archivePath)
+      assertEq(joinText(blockLibrary.extraLinkFlags, " "), joinText(tomlLibrary.extraLinkFlags, " "))
+    end
+    match shell::workspace_plan::parseWorkspaceManifest("package bad \"0.1.0\"\n  function evil() returns Int\n  do\n    return 1\n  end\nend\n", context)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(containsText(reason, "pure data"))
+    end
   end
 end

@@ -20,125 +20,6 @@ stdlib::errPolicy | function errPolicy() returns Int32 effects none
 stdlib::errSql | function errSql() returns Int32 effects none
 stdlib::errTimeout | function errTimeout() returns Int32 effects none
 
-### stdlib.ai (1/2)
-stdlib.ai::AgentError | choice AgentError = InvalidJson | MissingField | InvalidFieldType | InvalidSchemaJson | ProtocolError
-stdlib.ai::ChatRole | choice ChatRole = System | User | Assistant | Tool
-stdlib.ai::GgufValue | choice GgufValue = GgufUInt8(value: UInt8) | GgufInt8(value: Int8) | GgufUInt16(value: UInt16) | GgufInt16(value: Int16) | GgufUInt32(value: UInt32) | GgufInt32(value: Int32) | GgufFloat32(value: Float32) | GgufBool(value: Bool) | GgufString(value: String) | GgufArray(elementType: UInt32, items: List<stdlib::ai::GgufValue>) | GgufUInt64(value: UInt64) | GgufInt64(value: Int64) | GgufFloat64(value: Float64)
-stdlib.ai::WeightDtype | choice WeightDtype = F64 | F32 | F16 | BF16 | I64 | I32 | I16 | I8 | U8 | Bool | Q4_0 | Q4_K | Q8_0 | Unknown
-stdlib.ai::WeightError | choice WeightError = BufferTooShort | InvalidMagic | UnsupportedVersion | InvalidHeaderJson | InvalidMetadata | OutOfBounds | InvalidOffsetOrder | InvalidDtype | InvalidShape | InvalidBlockSize | UnsupportedType
-stdlib.ai::aiOptionalStringField | function aiOptionalStringField(read document: stdlib::json::JsonDoc, read objectId: Int, read key: String) returns String effects [alloc]
-stdlib.ai::aiPushAscii | function aiPushAscii(edit output: Bytes, read text: String) returns Unit effects [alloc]
-stdlib.ai::aiPushJsonStringField | function aiPushJsonStringField(edit output: Bytes, read key: String, read value: String) returns Unit effects [alloc]
-stdlib.ai::aiStringifySubnode | function aiStringifySubnode(edit document: stdlib::json::JsonDoc, read nodeId: Int) returns String effects [alloc]
-stdlib.ai::aiValidateJson | function aiValidateJson(read rawJson: String) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::assistantToolCallMessage | function assistantToolCallMessage(read content: String, read toolCalls: List<stdlib::ai::ToolCall>) returns stdlib::ai::ChatMessage effects none
-stdlib.ai::bpeAddMerge | function bpeAddMerge(edit vocab: stdlib::ai::BpeVocab, read pair: stdlib::ai::BpePair) returns Option<Int> effects [alloc]
-stdlib.ai::bpeAddMergeExplicit | function bpeAddMergeExplicit(edit vocab: stdlib::ai::BpeVocab, read pair: stdlib::ai::BpePair, read mergedId: Int) returns Bool effects [alloc]
-stdlib.ai::bpeAddSpecialToken | function bpeAddSpecialToken(edit vocab: stdlib::ai::BpeVocab, read label: String) returns Int effects [alloc]
-stdlib.ai::bpeAddToken | function bpeAddToken(edit vocab: stdlib::ai::BpeVocab, read piece: Bytes) returns Int effects [alloc]
-stdlib.ai::bpeByteVocab | function bpeByteVocab() returns stdlib::ai::BpeVocab effects [alloc]
-stdlib.ai::bpeDecode | function bpeDecode(read vocab: stdlib::ai::BpeVocab, read tokens: List<Int>) returns String effects [alloc]
-stdlib.ai::bpeDecodeBytes | function bpeDecodeBytes(read vocab: stdlib::ai::BpeVocab, read tokens: List<Int>) returns Bytes effects [alloc]
-stdlib.ai::bpeDecodeSkippingSpecial | function bpeDecodeSkippingSpecial(read vocab: stdlib::ai::BpeVocab, read tokens: List<Int>) returns String effects [alloc]
-stdlib.ai::bpeEncode | function bpeEncode(read vocab: stdlib::ai::BpeVocab, read text: String) returns List<Int> effects [alloc]
-stdlib.ai::bpeEncodeBytes | function bpeEncodeBytes(read vocab: stdlib::ai::BpeVocab, read rawBytes: Bytes) returns List<Int> effects [alloc]
-stdlib.ai::bpeLookupMergeRank | function bpeLookupMergeRank(read vocab: stdlib::ai::BpeVocab, read pair: stdlib::ai::BpePair) returns Option<Int> effects none
-stdlib.ai::bpeTokenBytes | function bpeTokenBytes(read vocab: stdlib::ai::BpeVocab, read tokenId: Int) returns Option<Bytes> effects [alloc]
-stdlib.ai::bpeVocabSize | function bpeVocabSize(read vocab: stdlib::ai::BpeVocab) returns Int effects none
-stdlib.ai::buildAnthropicMessagesRequest | function buildAnthropicMessagesRequest(read request: stdlib::ai::ChatRequest) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::buildOpenAiChatRequest | function buildOpenAiChatRequest(read request: stdlib::ai::ChatRequest) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::chatMessage | function chatMessage(read role: stdlib::ai::ChatRole, read content: String) returns stdlib::ai::ChatMessage effects [alloc]
-stdlib.ai::dequantizeQ4_0 | function dequantizeQ4_0(read blocks: Bytes) returns Result<List<Float32>, stdlib::ai::WeightError> effects [alloc]
-stdlib.ai::dequantizeQ8_0 | function dequantizeQ8_0(read blocks: Bytes) returns Result<List<Float32>, stdlib::ai::WeightError> effects [alloc]
-stdlib.ai::dtypeByteSize | function dtypeByteSize(read dtype: stdlib::ai::WeightDtype) returns Int effects none
-stdlib.ai::f16ToF32 | function f16ToF32(read bits: UInt16) returns Float32 effects none
-stdlib.ai::f32FromBits | function f32FromBits(read bits: UInt32) returns Float32 effects none
-stdlib.ai::f64FromBits | function f64FromBits(read bits: UInt64) returns Float64 effects none
-stdlib.ai::ggufAlignOffset | function ggufAlignOffset(read offset: Int, read alignment: Int) returns Int effects none
-stdlib.ai::ggufFindMetadata | function ggufFindMetadata(read file: stdlib::ai::GgufFile, read key: String) returns Option<stdlib::ai::GgufValue> effects none
-stdlib.ai::ggufFindTensor | function ggufFindTensor(read file: stdlib::ai::GgufFile, read name: String) returns Option<stdlib::ai::GgufTensorEntry> effects none
-stdlib.ai::ggufTypeToWeightDtype | function ggufTypeToWeightDtype(read ggmlType: UInt32) returns stdlib::ai::WeightDtype effects none
-stdlib.ai::mcpDecodeRequest | function mcpDecodeRequest(read payload: String) returns Result<stdlib::ai::McpRequest, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpDecodeResponse | function mcpDecodeResponse(read payload: String) returns Result<stdlib::ai::McpResponse, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpDecodeToolsListResult | function mcpDecodeToolsListResult(read resultJson: String) returns Result<List<stdlib::ai::ToolDefinition>, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpDeframeContentLength | function mcpDeframeContentLength(read buffer: String) returns Result<stdlib::ai::McpFrameDecode, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpDeframeNdjson | function mcpDeframeNdjson(read buffer: String) returns stdlib::ai::McpFrameDecode effects [alloc]
-stdlib.ai::mcpEncodeErrorResponse | function mcpEncodeErrorResponse(read id: String, read error: stdlib::ai::McpError) returns String effects [alloc]
-stdlib.ai::mcpEncodeRequest | function mcpEncodeRequest(read request: stdlib::ai::McpRequest) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpEncodeResourcesListResult | function mcpEncodeResourcesListResult(read resources: List<stdlib::ai::McpResource>) returns String effects [alloc]
-stdlib.ai::mcpEncodeResponse | function mcpEncodeResponse(read response: stdlib::ai::McpResponse) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpEncodeResultResponse | function mcpEncodeResultResponse(read id: String, read resultJson: String) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpEncodeToolCallResult | function mcpEncodeToolCallResult(read outcome: stdlib::ai::McpToolResult) returns String effects [alloc]
-stdlib.ai::mcpEncodeToolsListResult | function mcpEncodeToolsListResult(read tools: List<stdlib::ai::ToolDefinition>) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpFrameContentLength | function mcpFrameContentLength(read payload: String) returns String effects [alloc]
-stdlib.ai::mcpFrameNdjson | function mcpFrameNdjson(read payload: String) returns String effects [alloc]
-stdlib.ai::mcpInitializeRequest | function mcpInitializeRequest(read id: String, read client: stdlib::ai::McpClientIdentity) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpResourcesListRequest | function mcpResourcesListRequest(read id: String) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpResourcesReadRequest | function mcpResourcesReadRequest(read id: String, read uri: String) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpToolsCallRequest | function mcpToolsCallRequest(read id: String, read call: stdlib::ai::ToolCall) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::mcpToolsListRequest | function mcpToolsListRequest(read id: String) returns Result<String, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::parseAnthropicMessagesResponse | function parseAnthropicMessagesResponse(read body: String) returns Result<stdlib::ai::ChatResponse, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::parseAnthropicStreamDelta | function parseAnthropicStreamDelta(read event: stdlib::ai::SseEvent) returns Result<Option<String>, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::parseGguf | function parseGguf(read buffer: Bytes) returns Result<stdlib::ai::GgufFile, stdlib::ai::WeightError> effects [alloc]
-stdlib.ai::parseOpenAiChatResponse | function parseOpenAiChatResponse(read body: String) returns Result<stdlib::ai::ChatResponse, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::parseOpenAiStreamDelta | function parseOpenAiStreamDelta(read event: stdlib::ai::SseEvent) returns Result<Option<String>, stdlib::ai::AgentError> effects [alloc]
-stdlib.ai::parseSafetensors | function parseSafetensors(read buffer: Bytes) returns Result<stdlib::ai::SafetensorsFile, stdlib::ai::WeightError> effects [alloc]
-stdlib.ai::parseWeightDtype | function parseWeightDtype(read label: String) returns stdlib::ai::WeightDtype effects none
-stdlib.ai::safetensorsFindTensor | function safetensorsFindTensor(read file: stdlib::ai::SafetensorsFile, read name: String) returns Option<stdlib::ai::SafetensorsTensor> effects none
-stdlib.ai::safetensorsSliceTensor | function safetensorsSliceTensor(read buffer: Bytes, read tensor: stdlib::ai::SafetensorsTensor) returns Result<Bytes, stdlib::ai::WeightError> effects [alloc]
-stdlib.ai::sseFeedChunk | function sseFeedChunk(edit parser: stdlib::ai::SseParser, read chunk: String) returns List<stdlib::ai::SseEvent> effects [alloc]
-stdlib.ai::sseFinish | function sseFinish(edit parser: stdlib::ai::SseParser) returns Option<stdlib::ai::SseEvent> effects [alloc]
-stdlib.ai::sseParserNew | function sseParserNew() returns stdlib::ai::SseParser effects [alloc]
-stdlib.ai::toolResultMessage | function toolResultMessage(read toolCallId: String, read content: String) returns stdlib::ai::ChatMessage effects [alloc]
-stdlib.ai::BpeMergeEntry | record BpeMergeEntry { rank: Int, mergedId: Int }
-stdlib.ai::BpePair | record BpePair { first: Int, second: Int }
-stdlib.ai::BpeVocab | record BpeVocab { piecePool: Bytes, pieceStarts: List<Int>, pieceLengths: List<Int>, byteToId: List<Int>, merges: Map<stdlib::ai::BpePair, stdlib::ai::BpeMergeEntry>, nextRank: Int, specialTexts: List<String>, specialIds: List<Int> }
-stdlib.ai::ChatMessage | record ChatMessage { role: stdlib::ai::ChatRole, content: String, toolCallId: String, toolCalls: List<stdlib::ai::ToolCall> }
-stdlib.ai::ChatRequest | record ChatRequest { model: String, systemPrompt: String, messages: List<stdlib::ai::ChatMessage>, tools: List<stdlib::ai::ToolDefinition>, responseSchemaName: String, responseSchemaJson: String, tokenLimit: Int, stream: Bool }
-stdlib.ai::ChatResponse | record ChatResponse { id: String, model: String, content: String, stopReason: String, toolCalls: List<stdlib::ai::ToolCall> }
-stdlib.ai::GgufFile | record GgufFile { version: UInt32, tensorCount: Int, metadataCount: Int, alignment: Int, dataOffset: Int, metadata: List<stdlib::ai::GgufMetadataEntry>, tensors: List<stdlib::ai::GgufTensorEntry> }
-stdlib.ai::GgufMetadataEntry | record GgufMetadataEntry { key: String, value: stdlib::ai::GgufValue }
-stdlib.ai::GgufTensorEntry | record GgufTensorEntry { name: String, dimensions: List<Int>, dtype: stdlib::ai::WeightDtype, relativeOffset: Int, absoluteOffset: Int }
-stdlib.ai::McpClientIdentity | record McpClientIdentity { name: String, version: String }
-stdlib.ai::McpError | record McpError { code: Int, message: String }
-stdlib.ai::McpFrameDecode | record McpFrameDecode { messages: List<String>, remainder: String }
-stdlib.ai::McpRequest | record McpRequest { id: String, idIsNumber: Bool, method: String, parametersJson: String, isNotification: Bool }
-stdlib.ai::McpResource | record McpResource { uri: String, name: String, description: String, mimeType: String }
-stdlib.ai::McpResponse | record McpResponse { id: String, idIsNumber: Bool, isError: Bool, resultJson: String, error: stdlib::ai::McpError }
-stdlib.ai::McpToolResult | record McpToolResult { text: String, isError: Bool }
-stdlib.ai::SafetensorsFile | record SafetensorsFile { headerLength: Int, dataOffset: Int, metadataKeys: List<String>, metadataValues: List<String>, tensors: List<stdlib::ai::SafetensorsTensor> }
-stdlib.ai::SafetensorsTensor | record SafetensorsTensor { name: String, dtype: stdlib::ai::WeightDtype, shape: List<Int>, offsetStart: Int, offsetEnd: Int }
-stdlib.ai::SseEvent | record SseEvent { event: String, data: String, id: String, isDone: Bool }
-stdlib.ai::SseParser | record SseParser { pending: String, eventType: String, dataLines: List<String>, lastEventId: String, hasData: Bool }
-stdlib.ai::ToolCall | record ToolCall { id: String, name: String, argumentsJson: String }
-
-### stdlib.ai (2/2)
-stdlib.ai::ToolDefinition | record ToolDefinition { name: String, description: String, parametersSchemaJson: String }
-
-### stdlib.archive
-stdlib.archive::ArchiveErrorKind | choice ArchiveErrorKind = InvalidHeader | InvalidChecksum | UnexpectedEof | PathTraversal | UnsupportedFormat | CompressionFailed | CrcMismatch | SizeMismatch | NameTooLong
-stdlib.archive::archiveBytesToList | function archiveBytesToList(read data: Bytes) returns List<UInt8> effects [alloc]
-stdlib.archive::archiveFail | function archiveFail(read kind: stdlib::archive::ArchiveErrorKind, read message: String) returns stdlib::archive::ArchiveError effects none
-stdlib.archive::archiveListToBytes | function archiveListToBytes(read items: List<UInt8>) returns Bytes effects [alloc]
-stdlib.archive::archiveValidatePath | function archiveValidatePath(read rawPath: String) returns Result<String, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::tarCreate | function tarCreate(read entries: List<stdlib::archive::TarEntry>) returns Result<Bytes, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::tarDirectoryEntry | function tarDirectoryEntry(read path: String) returns stdlib::archive::TarEntry effects [alloc]
-stdlib.archive::tarEntries | function tarEntries(read archive: Bytes) returns Result<List<String>, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::tarEntryBytes | function tarEntryBytes(read entry: stdlib::archive::TarEntry) returns Bytes effects [alloc]
-stdlib.archive::tarExtract | function tarExtract(read archive: Bytes) returns Result<List<stdlib::archive::TarEntry>, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::tarFileEntry | function tarFileEntry(read path: String, read content: Bytes) returns stdlib::archive::TarEntry effects [alloc]
-stdlib.archive::tarGzCreate | function tarGzCreate(read entries: List<stdlib::archive::TarEntry>) returns Result<Bytes, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::tarGzEntries | function tarGzEntries(read archive: Bytes) returns Result<List<String>, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::tarGzExtract | function tarGzExtract(read archive: Bytes) returns Result<List<stdlib::archive::TarEntry>, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::zipCreate | function zipCreate(read entries: List<stdlib::archive::ZipEntry>) returns Result<Bytes, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::zipEntries | function zipEntries(read archive: Bytes) returns Result<List<String>, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::zipEntryBytes | function zipEntryBytes(read entry: stdlib::archive::ZipEntry) returns Bytes effects [alloc]
-stdlib.archive::zipExtract | function zipExtract(read archive: Bytes) returns Result<List<stdlib::archive::ZipEntry>, stdlib::archive::ArchiveError> effects [alloc]
-stdlib.archive::zipFileEntry | function zipFileEntry(read path: String, read content: Bytes, read compress: Bool) returns stdlib::archive::ZipEntry effects [alloc]
-stdlib.archive::ArchiveError | record ArchiveError { kind: stdlib::archive::ArchiveErrorKind, message: String }
-stdlib.archive::TarEntry | record TarEntry { path: String, content: List<UInt8>, mode: Int, isDirectory: Bool }
-stdlib.archive::ZipEntry | record ZipEntry { path: String, content: List<UInt8>, compress: Bool }
-
 ### stdlib.args
 stdlib.args::CliErrorKind | choice CliErrorKind = UnknownFlag | MissingValue | UnexpectedValue | UnknownSubcommand | MissingRequiredFlag
 stdlib.args::cliHelpText | function cliHelpText(read definition: stdlib::args::CommandDefinition) returns String effects [alloc]
@@ -167,57 +48,6 @@ stdlib.args::FlagBinding | record FlagBinding { name: String, value: String }
 stdlib.args::FlagDefinition | record FlagDefinition { longName: String, shortName: String, takesValue: Bool, required: Bool, hasDefault: Bool, defaultValue: String, valueName: String, helpText: String }
 stdlib.args::ParsedCommand | record ParsedCommand { subcommand: String, bindings: List<stdlib::args::FlagBinding>, positionals: List<String>, helpRequested: Bool }
 stdlib.args::SubcommandDefinition | record SubcommandDefinition { name: String, summary: String, flags: List<stdlib::args::FlagDefinition> }
-
-### stdlib.audio
-stdlib.audio::adsrGainQ10 | function adsrGainQ10(read env: stdlib::audio::Adsr, read elapsed: Int32, read releaseAt: Int32) returns Int32 effects none | ensures result >= 0 and result <= 1024
-stdlib.audio::adsrHoldGainQ10 | function adsrHoldGainQ10(read env: stdlib::audio::Adsr, read elapsed: Int32) returns Int32 effects none | ensures result >= 0 and result <= 1024
-stdlib.audio::applyGainQ10 | function applyGainQ10(read sample: Int32, read gainQ10: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::audioI32ToU32 | function audioI32ToU32(read v: Int32) returns UInt32 effects none
-stdlib.audio::audioU32ToI32 | function audioU32ToI32(read v: UInt32) returns Int32 effects none
-stdlib.audio::clampPcm16 | function clampPcm16(read v: Int64) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::clampQ10 | function clampQ10(read v: Int32) returns Int32 effects none | ensures result >= 0 and result <= 1024
-stdlib.audio::expDecayQ10 | function expDecayQ10(read envQ10: Int32, read rateShift: Int32) returns Int32 effects none | requires rateShift >= 0; ensures result >= 0
-stdlib.audio::fmOsc | function fmOsc(read carrierPhase: Int32, read modPhase: Int32, read modIndex: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::midiSemitoneOct8Q8 | function midiSemitoneOct8Q8(read semi: Int32) returns UInt64 effects none | requires semi >= 0 and semi <= 11
-stdlib.audio::midiToHz | function midiToHz(read note: Int32) returns Int32 effects none | requires note >= 21 and note <= 108; ensures result >= 27 and result <= 4186
-stdlib.audio::mixClamp | function mixClamp(read a: Int32, read b: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::noiseNext | function noiseNext(read seed: Int32) returns Int32 effects none
-stdlib.audio::noiseSample | function noiseSample(read seed: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::phaseStep | function phaseStep(read freqHz: Int32, read sampleRate: Int32) returns Int32 effects none | requires sampleRate > 0; ensures result >= 0
-stdlib.audio::sawOsc | function sawOsc(read phase: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::sineOsc | function sineOsc(read phase: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::sineQuarter | function sineQuarter(read x: Int32) returns Int32 effects none | requires x >= 0 and x <= 256; ensures result >= 0 and result <= 32767
-stdlib.audio::squareOsc | function squareOsc(read phase: Int32, read duty: Int32) returns Int32 effects none | requires duty >= 1 and duty <= 1023; ensures result == 32767 or result == -32767
-stdlib.audio::triOsc | function triOsc(read phase: Int32) returns Int32 effects none | ensures result >= -32767 and result <= 32767
-stdlib.audio::wrapPhase | function wrapPhase(read phase: Int32) returns Int32 effects none | ensures result >= 0 and result < 1024
-stdlib.audio::Adsr | record Adsr { attackSamples: Int32, decaySamples: Int32, sustainQ10: Int32, releaseSamples: Int32 }
-
-### stdlib.audio.output
-stdlib.audio.output::AudioBackendKind | choice AudioBackendKind = AudioBackendCoreAudio | AudioBackendAlsa | AudioBackendWinMm | AudioBackendWebAudio | AudioBackendNull
-stdlib.audio.output::audioPlayBufferBlocking | function audioPlayBufferBlocking(read config: stdlib::audio::output::AudioOutputConfig, read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw, io]
-stdlib.audio.output::audioProbeBackend | function audioProbeBackend() returns stdlib::audio::output::AudioDeviceDetails effects [alloc, ffi, hw]
-stdlib.audio.output::coreAudioLibraryPath | function coreAudioLibraryPath() returns String effects none
-stdlib.audio.output::loadAlsaProcedures | function loadAlsaProcedures() returns Result<stdlib::audio::output::AlsaProcedures, String> effects [alloc, ffi, hw]
-stdlib.audio.output::loadCoreAudioProcedures | function loadCoreAudioProcedures() returns Result<stdlib::audio::output::CoreAudioProcedures, String> effects [alloc, ffi, hw]
-stdlib.audio.output::loadWinMmProcedures | function loadWinMmProcedures() returns Result<stdlib::audio::output::WinMmProcedures, String> effects [alloc, ffi, hw]
-stdlib.audio.output::playAlsaBlocking | function playAlsaBlocking(read bufferFrames: Int32, read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw]
-stdlib.audio.output::playCoreAudioBlocking | function playCoreAudioBlocking(read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw, io]
-stdlib.audio.output::playWinMmBlocking | function playWinMmBlocking(read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Int, String> effects [alloc, ffi, hw, io]
-stdlib.audio.output::AlsaProcedures | record AlsaProcedures { libraryHandle: UInt64, pcmOpen: UInt64, pcmSetParameters: UInt64, pcmWriteInterleaved: UInt64, pcmDrain: UInt64, pcmClose: UInt64 }
-stdlib.audio.output::AudioDeviceDetails | record AudioDeviceDetails { backend: stdlib::audio::output::AudioBackendKind, available: Bool, libraryName: String, sampleRate: Int32, channels: Int32 }
-stdlib.audio.output::AudioOutputConfig | record AudioOutputConfig { sampleRate: Int32, channels: Int32, bufferFrames: Int32, headless: Bool }
-stdlib.audio.output::CoreAudioProcedures | record CoreAudioProcedures { libraryHandle: UInt64, newOutput: UInt64, allocateBuffer: UInt64, enqueueBuffer: UInt64, startQueue: UInt64, stopQueue: UInt64, disposeQueue: UInt64 }
-stdlib.audio.output::WinMmProcedures | record WinMmProcedures { libraryHandle: UInt64, waveOutOpen: UInt64, waveOutPrepareHeader: UInt64, waveOutWrite: UInt64, waveOutUnprepareHeader: UInt64, waveOutClose: UInt64 }
-
-### stdlib.audio.wav
-stdlib.audio.wav::AudioSampleFormat | choice AudioSampleFormat = Pcm16 | Float32Pcm
-stdlib.audio.wav::WavError | choice WavError = WavInvalidHeader | WavUnsupportedFormat(reason: String) | WavTruncatedData
-stdlib.audio.wav::audioFloat32ToPcm16 | function audioFloat32ToPcm16(read sample: Float32) returns Int32 effects none
-stdlib.audio.wav::audioPcm16ToFloat32 | function audioPcm16ToFloat32(read sample: Int32) returns Float32 effects none
-stdlib.audio.wav::audioRenderSineClip | function audioRenderSineClip(read frequencyHz: Int32, read sampleRate: Int32, read sampleCount: Int) returns stdlib::audio::wav::AudioBuffer effects [alloc]
-stdlib.audio.wav::wavDecode | function wavDecode(read data: Bytes) returns Result<stdlib::audio::wav::AudioBuffer, stdlib::audio::wav::WavError> effects [alloc]
-stdlib.audio.wav::wavEncodePcm16 | function wavEncodePcm16(read buffer: stdlib::audio::wav::AudioBuffer) returns Result<Bytes, stdlib::audio::wav::WavError> effects [alloc]
-stdlib.audio.wav::AudioBuffer | record AudioBuffer { sampleRate: Int32, channels: Int32, samplesPcm16: List<Int32> }
 
 ### stdlib.bytes (1/2)
 stdlib.bytes::BufError | choice BufError = UnexpectedEof | InvalidVarint | VarintOverflow | OutOfBounds | LengthTooLarge
@@ -285,8 +115,8 @@ stdlib.bytes::readU8 | function readU8(edit r: stdlib::bytes::ByteReader) return
 stdlib.bytes::readVarintU64 | function readVarintU64(edit r: stdlib::bytes::ByteReader) returns Result<UInt64, stdlib::bytes::BufError> effects none
 stdlib.bytes::readerNew | function readerNew(read data: Bytes) returns stdlib::bytes::ByteReader effects none | ensures result.pos == 0
 stdlib.bytes::remaining | function remaining(read r: stdlib::bytes::ByteReader) returns Int effects none | ensures result >= 0
-stdlib.bytes::spur_runtime_live_allocations | function spur_runtime_live_allocations() returns Int effects [ffi]
 stdlib.bytes::skip | function skip(edit r: stdlib::bytes::ByteReader, read n: Int) returns Result<Unit, stdlib::bytes::BufError> effects none
+stdlib.bytes::spur_runtime_live_allocations | extern function spur_runtime_live_allocations() returns Int effects [ffi]
 stdlib.bytes::u24ToI24 | function u24ToI24(read v: UInt32) returns Int32 effects none | requires v <= 16777215; ensures result >= -8388608 and result <= 8388607
 stdlib.bytes::u32ToI32 | function u32ToI32(read v: UInt32) returns Int32 effects none
 stdlib.bytes::u64ToI64 | function u64ToI64(read v: UInt64) returns Int64 effects none
@@ -340,3 +170,103 @@ stdlib.bytes::Octets3 | record Octets3 { b0: UInt8, b1: UInt8, b2: UInt8 }
 stdlib.bytes::Octets4 | record Octets4 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8 }
 stdlib.bytes::Octets6 | record Octets6 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8, b5: UInt8 }
 stdlib.bytes::Octets8 | record Octets8 { b0: UInt8, b1: UInt8, b2: UInt8, b3: UInt8, b4: UInt8, b5: UInt8, b6: UInt8, b7: UInt8 }
+
+### stdlib.concurrent (1/2)
+stdlib.concurrent::ChannelError | choice ChannelError = ChannelClosed | ChannelCancelled | ChannelInvalid
+stdlib.concurrent::ParallelBudget | choice ParallelBudget = Unlimited | ItemLimit(maximumItems: Int)
+stdlib.concurrent::ParallelError | choice ParallelError<error> = ItemFailed(index: Int, error: error) | BudgetExceeded(itemCount: Int, limit: Int) | Cancelled | InvalidConfig(reason: String)
+stdlib.concurrent::appendAll | function appendAll<output>(edit target: List<output>, read source: List<output>) returns Unit effects [alloc]
+stdlib.concurrent::boundedAdvance | function boundedAdvance(read bounds: stdlib::concurrent::BoundedSpan, read requestedSpan: Int) returns Int effects none
+stdlib.concurrent::channelErrorOf | function channelErrorOf(read status: Int) returns stdlib::concurrent::ChannelError effects none
+stdlib.concurrent::channelNew | function channelNew<item>(read capacity: Int) returns stdlib::concurrent::ChannelPair<item> effects [alloc, concurrent] | requires capacity >= 0
+stdlib.concurrent::channelNewBytes | function channelNewBytes(read capacity: Int) returns stdlib::concurrent::ChannelPair<Bytes> effects [alloc, concurrent] | requires capacity >= 0
+stdlib.concurrent::channelNewInt | function channelNewInt(read capacity: Int) returns stdlib::concurrent::ChannelPair<Int> effects [alloc, concurrent] | requires capacity >= 0
+stdlib.concurrent::channelNewText | function channelNewText(read capacity: Int) returns stdlib::concurrent::ChannelPair<String> effects [alloc, concurrent] | requires capacity >= 0
+stdlib.concurrent::closeChannel | function closeChannel<item>(take pair: stdlib::concurrent::ChannelPair<item>) returns Unit effects [concurrent]
+stdlib.concurrent::closeReceiver | function closeReceiver<item>(take receiver: stdlib::concurrent::ChannelReceiver<item>) returns Unit effects [concurrent]
+stdlib.concurrent::closeSender | function closeSender<item>(take sender: stdlib::concurrent::ChannelSender<item>) returns Unit effects [concurrent]
+stdlib.concurrent::collectOrderedSlots | function collectOrderedSlots<output, error>(read slots: List<Option<List<output>>>) returns Result<List<output>, stdlib::concurrent::ParallelError<error>> effects [alloc]
+stdlib.concurrent::defaultParallelConfig | function defaultParallelConfig() returns stdlib::concurrent::ParallelConfig effects none
+stdlib.concurrent::emptyOptionSlots | function emptyOptionSlots<item>(read count: Int) returns List<Option<item>> effects [alloc]
+stdlib.concurrent::emptyStatusSlots | function emptyStatusSlots(read count: Int) returns List<Int> effects [alloc]
+stdlib.concurrent::epochWakeCurrent | function epochWakeCurrent(read wake: stdlib::concurrent::EpochWake) returns UInt64 effects [ffi]
+stdlib.concurrent::epochWakeDrop | function epochWakeDrop(read wake: stdlib::concurrent::EpochWake) returns Unit effects [concurrent, ffi]
+stdlib.concurrent::epochWakeNew | function epochWakeNew() returns stdlib::concurrent::EpochWake effects [concurrent, ffi]
+stdlib.concurrent::epochWakeNotify | function epochWakeNotify(read wake: stdlib::concurrent::EpochWake) returns UInt64 effects [concurrent, ffi]
+stdlib.concurrent::epochWakeWaitSince | function epochWakeWaitSince(read wake: stdlib::concurrent::EpochWake, read seenEpoch: UInt64) returns UInt64 effects [concurrent, ffi]
+stdlib.concurrent::fiberIsCancelled | function fiberIsCancelled() returns Bool effects [concurrent]
+stdlib.concurrent::fiberYield | function fiberYield() returns Unit effects [concurrent]
+stdlib.concurrent::manualScopeCancel | function manualScopeCancel(edit handle: stdlib::concurrent::ManualScope) returns Unit effects [concurrent]
+stdlib.concurrent::memcpy | extern function memcpy(read target: Int, edit word: Int, read size: Int) returns Int effects [ffi]
+stdlib.concurrent::memmove | extern function memmove(edit word: Int, read source: Int, read size: Int) returns Int effects [ffi]
+stdlib.concurrent::memset | extern function memset(edit word: Int, read byte: Int32, read size: Int) returns Int effects [ffi]
+stdlib.concurrent::moved | function moved<item>(take value: item) returns item effects none
+stdlib.concurrent::parFold | function parFold<item>(read items: List<item>, read identity: item, take combine: Fn(item, item) returns item effects [alloc]) returns item effects [alloc, concurrent]
+stdlib.concurrent::parFoldAssociative | function parFoldAssociative<item>(read items: List<item>, read request: stdlib::concurrent::AssociativeFoldRequest<item>, take combine: Fn(item, item) returns item effects [alloc]) returns Result<item, stdlib::concurrent::ParallelError<String>> effects [alloc, concurrent]
+stdlib.concurrent::parFoldCanonical | function parFoldCanonical<item>(read items: List<item>, read request: stdlib::concurrent::ParallelFoldRequest<item>, take combine: Fn(item, item) returns item effects [alloc]) returns Result<item, stdlib::concurrent::ParallelError<String>> effects [alloc, concurrent]
+stdlib.concurrent::parMapOrdered | function parMapOrdered<item, output>(read items: List<item>, read config: stdlib::concurrent::ParallelConfig, take mapper: Fn(item) returns output effects [alloc]) returns Result<List<output>, stdlib::concurrent::ParallelError<String>> effects [alloc, concurrent]
+stdlib.concurrent::parMapOrderedResult | function parMapOrderedResult<item, output, error>(read items: List<item>, read request: stdlib::concurrent::ParallelMapRequest, take mapper: Fn(item) returns Result<output, error> effects [alloc]) returns Result<List<output>, stdlib::concurrent::ParallelError<error>> effects [alloc, concurrent]
+stdlib.concurrent::parMapOrderedResultWithReadySignal | function parMapOrderedResultWithReadySignal<item, output, error>(read items: List<item>, take readyRequest: stdlib::concurrent::ReadyMapRequest, take mapper: Fn(item) returns Result<output, error> effects [alloc]) returns Result<List<output>, stdlib::concurrent::ParallelError<error>> effects [alloc, concurrent]
+stdlib.concurrent::parallelCancelTokenActive | function parallelCancelTokenActive() returns stdlib::concurrent::ParallelCancelToken effects none
+stdlib.concurrent::parallelCancelTokenCancelled | function parallelCancelTokenCancelled() returns stdlib::concurrent::ParallelCancelToken effects none
+stdlib.concurrent::parallelCancelTokenIsCancelled | function parallelCancelTokenIsCancelled(read token: stdlib::concurrent::ParallelCancelToken) returns Bool effects none
+stdlib.concurrent::parallelCanonicalSplit | function parallelCanonicalSplit(read length: Int) returns Int effects none | requires length >= 2; ensures result >= 1 and result < length
+stdlib.concurrent::parallelClassifyWaveOutcome | function parallelClassifyWaveOutcome<error>(read summary: stdlib::concurrent::WaveOutcomeSummary<error>) returns Result<Unit, stdlib::concurrent::ParallelError<error>> effects none
+stdlib.concurrent::parallelFoldRequest | function parallelFoldRequest<item>(read config: stdlib::concurrent::ParallelConfig, read identity: item) returns stdlib::concurrent::ParallelFoldRequest<item> effects none
+stdlib.concurrent::parallelLeastErrorIndex | function parallelLeastErrorIndex(read leftError: Int, read rightError: Int) returns Int effects none | requires leftError >= -1 and rightError >= -1
+stdlib.concurrent::parallelResolveWaveError | function parallelResolveWaveError(read slotStatuses: List<Int>, read bestErrorSlot: Int) returns Bool effects none
+stdlib.concurrent::parallelSubtreeWorkerLease | function parallelSubtreeWorkerLease(read workerLease: Int) returns Int effects none | requires workerLease >= 1; ensures result >= 1 and result <= workerLease
+stdlib.concurrent::receiveBytes | function receiveBytes(edit receiver: stdlib::concurrent::ChannelReceiver<Bytes>) returns Result<Bytes, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::receiveInt | function receiveInt(edit receiver: stdlib::concurrent::ChannelReceiver<Int>) returns Result<Int, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::receiveText | function receiveText(edit receiver: stdlib::concurrent::ChannelReceiver<String>) returns Result<String, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::schedulerStart | function schedulerStart(read workers: Int) returns Unit effects [concurrent] | requires workers >= 0
+stdlib.concurrent::schedulerStop | function schedulerStop() returns Unit effects [concurrent]
+stdlib.concurrent::scopeCancel | function scopeCancel(edit scope: Scope) returns Unit effects [concurrent]
+stdlib.concurrent::scopeEnter | function scopeEnter() returns stdlib::concurrent::ManualScope effects [alloc, concurrent]
+stdlib.concurrent::scopeExit | function scopeExit(take handle: stdlib::concurrent::ManualScope) returns Int effects [concurrent]
+stdlib.concurrent::sendBytes | function sendBytes(edit sender: stdlib::concurrent::ChannelSender<Bytes>, read data: Bytes) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::sendInt | function sendInt(edit sender: stdlib::concurrent::ChannelSender<Int>, read value: Int) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::sendText | function sendText(edit sender: stdlib::concurrent::ChannelSender<String>, read text: String) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
+stdlib.concurrent::senderClone | function senderClone<item>(edit sender: stdlib::concurrent::ChannelSender<item>) returns stdlib::concurrent::ChannelSender<item> effects [concurrent]
+stdlib.concurrent::sharePromoteBytes | function sharePromoteBytes(read data: Bytes) returns Bytes effects [concurrent, ffi]
+stdlib.concurrent::sharePromoteList | function sharePromoteList<item>(read items: List<item>) returns List<item> effects [concurrent, ffi]
+stdlib.concurrent::sharePromoteText | function sharePromoteText(read text: String) returns String effects [concurrent, ffi]
+stdlib.concurrent::spur_epoch_wake_current | extern function spur_epoch_wake_current(read handle: UInt64) returns UInt64 effects [ffi]
+stdlib.concurrent::spur_epoch_wake_drop | extern function spur_epoch_wake_drop(read handle: UInt64) returns UInt64 effects [ffi]
+stdlib.concurrent::spur_epoch_wake_new | extern function spur_epoch_wake_new() returns UInt64 effects [ffi]
+stdlib.concurrent::spur_epoch_wake_notify | extern function spur_epoch_wake_notify(read handle: UInt64) returns UInt64 effects [ffi]
+stdlib.concurrent::spur_epoch_wake_wait_since | extern function spur_epoch_wake_wait_since(read handle: UInt64, read seenEpoch: UInt64) returns UInt64 effects [ffi]
+stdlib.concurrent::spur_runtime_chan_clone_sender | extern function spur_runtime_chan_clone_sender(read channel: Int) returns Int effects [concurrent]
+stdlib.concurrent::spur_runtime_chan_close_receiver | extern function spur_runtime_chan_close_receiver(read channel: Int) returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_chan_close_sender | extern function spur_runtime_chan_close_sender(read channel: Int) returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_chan_drop | extern function spur_runtime_chan_drop(read channel: Int) returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_chan_new | extern function spur_runtime_chan_new(read capacity: Int) returns Int effects [concurrent]
+stdlib.concurrent::spur_runtime_chan_new_plain | extern function spur_runtime_chan_new_plain(read capacity: Int) returns Int effects [concurrent]
+stdlib.concurrent::spur_runtime_fiber_is_cancelled | extern function spur_runtime_fiber_is_cancelled() returns Int effects [concurrent]
+stdlib.concurrent::spur_runtime_fiber_yield | extern function spur_runtime_fiber_yield() returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_sched_init | extern function spur_runtime_sched_init(read workers: Int) returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_sched_shutdown | extern function spur_runtime_sched_shutdown() returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_scope_cancel | extern function spur_runtime_scope_cancel(read scope: Int) returns Unit effects [concurrent]
+stdlib.concurrent::spur_runtime_scope_enter | extern function spur_runtime_scope_enter() returns Int effects [concurrent]
+stdlib.concurrent::spur_runtime_scope_exit | extern function spur_runtime_scope_exit(read scope: Int) returns Int effects [concurrent]
+stdlib.concurrent::spur_runtime_share_promote | extern function spur_runtime_share_promote(read handle: Int) returns Int effects [concurrent]
+stdlib.concurrent::validateParallelBudget | function validateParallelBudget<error>(read itemCount: Int, read budget: stdlib::concurrent::ParallelBudget) returns Result<Unit, stdlib::concurrent::ParallelError<error>> effects none
+stdlib.concurrent::validateParallelConfig | function validateParallelConfig<error>(read config: stdlib::concurrent::ParallelConfig) returns Result<stdlib::concurrent::ParallelConfig, stdlib::concurrent::ParallelError<error>> effects none
+stdlib.concurrent::AssociativeFoldRequest | record AssociativeFoldRequest<item> { config: stdlib::concurrent::ParallelConfig, identity: item, cancel: stdlib::concurrent::ParallelCancelToken, lawReference: String }
+stdlib.concurrent::BoundedSpan | record BoundedSpan { offset: Int, totalCount: Int }
+stdlib.concurrent::ChannelPair | must record ChannelPair<item> { sender: stdlib::concurrent::ChannelSender<item>, receiver: stdlib::concurrent::ChannelReceiver<item> }
+stdlib.concurrent::ChannelReceiver | must record ChannelReceiver<item> { handle: Int }
+stdlib.concurrent::ChannelSender | must record ChannelSender<item> { handle: Int }
+stdlib.concurrent::EpochWake | record EpochWake { handle: UInt64 }
+stdlib.concurrent::ManualScope | must record ManualScope { handle: Int }
+stdlib.concurrent::ParallelCancelToken | record ParallelCancelToken { cancelled: Bool }
+stdlib.concurrent::ParallelConfig | record ParallelConfig { workerCount: Int, chunkSize: Int }
+stdlib.concurrent::ParallelFoldRequest | record ParallelFoldRequest<item> { config: stdlib::concurrent::ParallelConfig, identity: item, cancel: stdlib::concurrent::ParallelCancelToken }
+
+### stdlib.concurrent (2/2)
+stdlib.concurrent::ParallelMapRequest | record ParallelMapRequest { config: stdlib::concurrent::ParallelConfig, budget: stdlib::concurrent::ParallelBudget, cancel: stdlib::concurrent::ParallelCancelToken }
+stdlib.concurrent::ReadyMapRequest | must record ReadyMapRequest { request: stdlib::concurrent::ParallelMapRequest, readySender: stdlib::concurrent::ChannelSender<Int>, holdReceiver: stdlib::concurrent::ChannelReceiver<Int> }
+stdlib.concurrent::WaveOutcomeSummary | record WaveOutcomeSummary<error> { slotStatuses: List<Int>, bestErrorSlot: Int, bestErrorIndex: Int, bestError: Option<error>, waveChunkCount: Int }
+
+### stdlib.concurrent.language
+stdlib.concurrent.language::spur_runtime_scope_cancel | extern function spur_runtime_scope_cancel(edit scope: Scope) returns Unit effects [concurrent]

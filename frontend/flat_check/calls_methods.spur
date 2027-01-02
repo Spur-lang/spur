@@ -85,7 +85,7 @@ namespace frontend.flat_check.calls_methods
             let recordName = declarationName(checker.index, declared.declaration)
             reportBody(edit checker, id, "ghost field `" + fieldName + "` of record `" + recordName + "` cannot be read in runtime code")
           end
-          let _ = checkReceiver(edit checker, use, 0)
+          checkReceiver(edit checker, use)
           let first = leftOf(bodyNode(checker, id))
           setNodeTarget(edit checker, first, field)
           let inner = leftOf(bodyNode(checker, id))
@@ -94,7 +94,8 @@ namespace frontend.flat_check.calls_methods
         end
       end
     end
-    let builtin = methodOf(checker.index.builtins, receiverKind(checker, base), use.symbol)
+    let receiver = receiverKind(checker, base)
+    let builtin = methodOf(checker.index.builtins, receiver, use.symbol)
     if builtin == builtinAsSlice() and kindOf(checker.index.types, base) == kindArrayType()
       return checkArrayView(edit checker, use, base)
     end
@@ -102,11 +103,15 @@ namespace frontend.flat_check.calls_methods
       let target = builtinRow(checker, builtin)
       return checkFunctionMethod(edit checker, use, target)
     end
+    let phaseOneTarget = phaseOneMethodDeclaration(checker, receiver, use.symbol)
+    if phaseOneTarget != 0
+      return checkFunctionMethod(edit checker, use, phaseOneTarget)
+    end
     let declaration = methodFunction(checker, declared.path, use.symbol)
     if declaration != 0
       return checkFunctionMethod(edit checker, use, declaration)
     end
-    let _ = checkReceiver(edit checker, use, 0)
+    checkReceiver(edit checker, use)
     checkLooseArguments(edit checker, id)
     let name = symbolName(checker.index, use.symbol)
     let message = "cannot call method `" + name + "` on type " + quotedType(checker, receiverType)
@@ -114,10 +119,26 @@ namespace frontend.flat_check.calls_methods
     return typeUnit()
   end
 
+  -- Phase-1 mutating container methods (`List.pop`, `List.truncate`) routed to explicit-`edit` hints.
+  private function phaseOneMethodDeclaration(checker: BodyChecker, receiver: Int, symbol: Int) returns Int effects [alloc]
+  do
+    if receiver != kindListType()
+      return 0
+    end
+    let name = symbolName(checker.index, symbol)
+    if name == "pop"
+      return phaseOneDeclaration(checker.index.builtins, phaseOneListPop())
+    end
+    if name == "truncate"
+      return phaseOneDeclaration(checker.index.builtins, phaseOneListTruncate())
+    end
+    return 0
+  end
+
   -- `array.asSlice()`; the builtin itself is declared for lists.
   function checkArrayView(edit checker: BodyChecker, use: MethodUse, array: Int) returns Int effects [alloc]
   do
-    let _ = checkReceiver(edit checker, use, 0)
+    checkReceiver(edit checker, use)
     var plan = planCall(checker, use.node, builtinRow(checker, builtinAsSlice()))
     setNodeTarget(edit checker, use.node, plan.declaration)
     plan.receiver = array
@@ -198,10 +219,11 @@ namespace frontend.flat_check.calls_methods
       let message = "method `" + symbolName(checker.index, use.symbol) + "` mutates its receiver; write `" + path + "(edit ...)` explicitly"
       reportHinted(edit checker, Note(use.node, message, "explicitly pass mutable ownership with `" + path + "(edit ...)`"))
     end
-    if first.mode == 1 or first.mode == 2 or not checkReceiver(edit checker, use, first.mode)
+    if first.mode == 1 or first.mode == 2
       checkLooseArguments(edit checker, use.node)
       return substituteType(edit checker.index.types, row.valueType, plan.bindings)
     end
+    checkReceiver(edit checker, use)
     checkArguments(edit checker, edit plan)
     if first.valueType != 0
       checkReceiverType(edit checker, edit plan, TypePair(first.valueType, use.receiverType))
@@ -264,23 +286,11 @@ namespace frontend.flat_check.calls_methods
     return itemType
   end
 
-  -- Checks the receiver as an argument with the mode of its parameter. A method that changes the
-  -- receiver needs one that can change.
-  function checkReceiver(edit checker: BodyChecker, use: MethodUse, mode: Int) returns Bool effects [alloc]
+  -- Checks a read-only method receiver when it refers to a local binding.
+  function checkReceiver(edit checker: BodyChecker, use: MethodUse) effects [alloc]
   do
-    if mode != 1
-      if localOf(checker, use.receiver) >= 0
-        let _ = checkExpression(edit checker, use.receiver, 0)
-      end
-      return true
+    if localOf(checker, use.receiver) >= 0
+      let _ = checkExpression(edit checker, use.receiver, 0)
     end
-    setNodeType(edit checker, use.receiver, use.receiverType)
-    let root = rootOf(checker, use.receiver)
-    if hasMark(checker, markContract()) or root >= 0 and localAt(checker.locals, root).marks & localMutable() != 0
-      return true
-    end
-    let message = "cannot call mutating method `" + symbolName(checker.index, use.symbol) + "` on immutable value; declare it `var` or `edit`"
-    reportHinted(edit checker, Note(use.receiver, message, "declare the binding with `var` or receive it as an `edit` parameter"))
-    return false
   end
 end

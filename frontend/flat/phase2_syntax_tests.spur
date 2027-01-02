@@ -139,8 +139,8 @@ namespace frontend.flat.phase2_syntax_tests
 
   test "frontend.flat.phase2 rejects conflicting layout modifiers and malformed gpu clauses" effects [alloc]
   do
-    let badSources = ["gpu_layout c_layout record BadOne\n  value: Int\nend\n", "gpu_layout compact record BadTwo\n  value: Int\nend\n", "gpu unknown function badStage()\ndo\nend\n", "gpu compute(workgroup = (0, 1, 1)) function badZero()\ndo\nend\n", "const BROKEN: Int\n"]
-    for index in 0..5
+    let badSources = ["gpu_layout c_layout record BadOne\n  value: Int\nend\n", "gpu_layout compact record BadTwo\n  value: Int\nend\n", "gpu unknown function badStage()\ndo\nend\n", "gpu compute(workgroup = (0, 1, 1)) function badZero()\ndo\nend\n", "const BROKEN: Int\n", "gpu compute(workgroup = (64, 1, 1)) unsafe function badUnsafeCompute()\ndo\nend\n", "gpu vertex unsafe function badUnsafeVertex(position: Float32) returns Float32\ndo\n  return position\nend\n", "gpu fragment unsafe function badUnsafeFragment() returns Float32\ndo\n  return 1.0\nend\n"]
+    for index in 0..8
       var parser = newParser()
       let _ = parseFile(edit parser, arrayGet(badSources, index), 0)
       assert(listLength(parser.diagnostics) > 0)
@@ -167,5 +167,106 @@ namespace frontend.flat.phase2_syntax_tests
     assertEq(error.code as Int, 2403)
     assert(util::text::containsText(error.message, "unknown target `ts-dts`"))
     assert(util::text::containsText(error.message, "wasi") and util::text::containsText(error.message, "c11") and util::text::containsText(error.message, "embedded"))
+  end
+
+  test "frontend.flat.phase2 defaults omitted Fn and FnOnce return types to Unit" effects [alloc]
+  do
+    let source = "function run(plain: Fn(), withEffects: Fn(Int) effects [io], once: FnOnce(take item: Int) effects [alloc], contracted: Fn(value: Int) effects [io] requires value > 0, nested: Fn(Fn(Int)) returns Int)\ndo\nend\n"
+    var parser = newParser()
+    let file = parseFile(edit parser, source, 0)
+    assertEq(listLength(parser.diagnostics), 0)
+    let declaration = nodeAt(parser.tree, childAt(parser.tree, file.items, 0))
+    let parameters = partOf(parser.tree, rightOf(declaration), 2)
+    assertEq(childListLength(parser.tree, parameters), 5)
+    let plainType = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, parameters, 0))))
+    assertEq(nodeTag(plainType), tagTypeFunction())
+    assertEq(nodeExtra(plainType), 0)
+    assertEq(symbolText(parser.lexer.names, rightOf(nodeAt(parser.tree, rightOf(plainType)))), "Unit")
+    let effectsType = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, parameters, 1))))
+    assertEq(nodeTag(effectsType), tagTypeFunction())
+    assertEq(nodeExtra(effectsType), 2)
+    assertEq(symbolText(parser.lexer.names, rightOf(nodeAt(parser.tree, rightOf(effectsType)))), "Unit")
+    let onceType = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, parameters, 2))))
+    assertEq(nodeTag(onceType), tagTypeFunction())
+    assert(hasFlag(onceType, flagSecond()))
+    assertEq(nodeExtra(onceType), 1)
+    assertEq(symbolText(parser.lexer.names, rightOf(nodeAt(parser.tree, rightOf(onceType)))), "Unit")
+    let contractedType = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, parameters, 3))))
+    assertEq(nodeTag(contractedType), tagTypeFunctionContract())
+    let innerContracted = nodeAt(parser.tree, leftOf(contractedType))
+    assertEq(nodeExtra(innerContracted), 2)
+    assertEq(symbolText(parser.lexer.names, rightOf(nodeAt(parser.tree, rightOf(innerContracted)))), "Unit")
+    let nestedOuter = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, parameters, 4))))
+    let nestedInner = nodeAt(parser.tree, childAt(parser.tree, leftOf(nestedOuter), 0))
+    assertEq(symbolText(parser.lexer.names, rightOf(nodeAt(parser.tree, rightOf(nestedInner)))), "Unit")
+    assertEq(symbolText(parser.lexer.names, rightOf(nodeAt(parser.tree, rightOf(nestedOuter)))), "Int")
+  end
+
+  test "frontend.flat.phase2 parses indexed callable postfix calls and contracted Fn generic calls" effects [alloc]
+  do
+    let source = "function exercise(callbacks: List<Fn(Int) returns Int>, matrix: List<List<Fn(Int) returns Int>>, handler: Fn(value: Int) returns Int requires value > 0)\ndo\n  let first = callbacks[0](1)\n  let second = matrix[0][1](2)\n  let third = getFn()(3)\n  let fourth = callbacks[0](4)(5)\n  let fifth = apply<Fn(value: Int) returns Int requires value > 0>(handler)\n  let sixth = apply<Fn(value: Int) returns Int requires value < 10 and value >= 0 ensures result <= value>(handler)\n  let seventh = apply<Fn(value: Int) effects [io] requires value > 0>(handler)\n  let eighth = apply<List<Fn(value: Int) returns Int requires value > 0>>(callbacks)\n  let ninth = apply<Fn(value: Int) returns Int requires value > 0, Int>(handler, 1)\n  let stored: List<Fn(value: Int) returns Int requires value > 0> = listNew()\n  let compared = first < second\nend\n"
+    var parser = newParser()
+    let file = parseFile(edit parser, source, 0)
+    assertEq(listLength(parser.diagnostics), 0)
+    let declaration = nodeAt(parser.tree, childAt(parser.tree, file.items, 0))
+    let body = partOf(parser.tree, rightOf(declaration), 4)
+    assertEq(childListLength(parser.tree, body), 11)
+    let firstCall = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, body, 0))))
+    assertEq(nodeTag(firstCall), tagCall())
+    assertEq(nodeTag(nodeAt(parser.tree, leftOf(firstCall))), tagIndex())
+    let secondCall = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, body, 1))))
+    assertEq(nodeTag(secondCall), tagCall())
+    let outerIndex = nodeAt(parser.tree, leftOf(secondCall))
+    assertEq(nodeTag(outerIndex), tagIndex())
+    assertEq(nodeTag(nodeAt(parser.tree, leftOf(outerIndex))), tagIndex())
+    let fifthCall = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, body, 4))))
+    assertEq(nodeTag(fifthCall), tagCall())
+    assertEq(nodeExtra(fifthCall), 1)
+    assertEq(nodeTag(nodeAt(parser.tree, childAt(parser.tree, rightOf(fifthCall), 0))), tagTypeFunctionContract())
+    let ninthCall = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, body, 8))))
+    assertEq(nodeTag(ninthCall), tagCall())
+    assertEq(nodeExtra(ninthCall), 2)
+    let compared = nodeAt(parser.tree, rightOf(nodeAt(parser.tree, childAt(parser.tree, body, 10))))
+    assertEq(nodeTag(compared), tagBinary())
+  end
+
+  test "frontend.flat.phase2 rejects empty effects brackets and duplicate effect names" effects [alloc]
+  do
+    let allNine = "function allNine() effects [alloc, io, log, net, hw, ffi, concurrent, fs, proc]\ndo\nend\nfunction pureOne() effects none\ndo\nend\n"
+    var validParser = newParser()
+    let _ = parseFile(edit validParser, allNine, 0)
+    assertEq(listLength(validParser.diagnostics), 0)
+    let emptySource = "function emptyEffects() effects []\ndo\nend\n"
+    var emptyParser = newParser()
+    let _ = parseFile(edit emptyParser, emptySource, 0)
+    assertEq(listLength(emptyParser.diagnostics), 1)
+    let emptyError = listGet(emptyParser.diagnostics, 0)
+    assertEq(emptyError.code as Int, 2010)
+    assert(util::text::containsText(emptyError.message, "effects none"))
+    let duplicateSources = ["function dupAlloc() effects [alloc, alloc]\ndo\nend\n", "function dupFs() effects [io, fs, fs]\ndo\nend\n", "function dupProc() effects [proc, proc]\ndo\nend\n", "function dupFnType(handler: Fn() effects [io, io])\ndo\nend\n"]
+    let expectedNames = ["alloc", "fs", "proc", "io"]
+    for index in 0..4
+      var duplicateParser = newParser()
+      let _ = parseFile(edit duplicateParser, arrayGet(duplicateSources, index), 0)
+      assertEq(listLength(duplicateParser.diagnostics), 1)
+      let duplicateError = listGet(duplicateParser.diagnostics, 0)
+      assertEq(duplicateError.code as Int, 2010)
+      assert(util::text::containsText(duplicateError.message, "duplicate effect `" + arrayGet(expectedNames, index) + "`"))
+    end
+  end
+
+  test "frontend.flat.phase2 requires a newline after match scrutinee" effects [alloc]
+  do
+    let badMatchSources = ["function run(value: Int) returns Int\ndo\n  match value case 1\n    return 1\n  else\n    return 0\n  end\nend\n", "function run(value: Int) returns Int\ndo\n  match value else\n    return 0\n  end\nend\n", "function run(value: Int) returns Int\ndo\n  match value end\n  return 0\nend\n"]
+    for index in 0..3
+      var parser = newParser()
+      let _ = parseFile(edit parser, arrayGet(badMatchSources, index), 0)
+      assert(listLength(parser.diagnostics) > 0)
+      assert(util::text::containsText(listGet(parser.diagnostics, 0).message, "end of line"))
+    end
+    let goodMatch = "function run(value: Int) returns Int\ndo\n  match value\n    case 1\n      return 1\n    else\n      return 0\n  end\nend\n"
+    var goodParser = newParser()
+    let _ = parseFile(edit goodParser, goodMatch, 0)
+    assertEq(listLength(goodParser.diagnostics), 0)
   end
 end

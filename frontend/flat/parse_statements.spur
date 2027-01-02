@@ -25,6 +25,25 @@ namespace frontend.flat.parse_statements
 
   use frontend::flat::words
 
+  -- Whether the tape recorded a line break before the current token (or end of file).
+  function hasLineBreakBefore(parser: FlatParser) returns Bool
+  do
+    let raw = listGet(parser.lexer.tape, parser.position)
+    return raw & newlineBit() != 0 or tokenKind(raw) == kindEndOfFile()
+  end
+
+  -- Requires a line break before the next statement or block terminator.
+  function requireLineBreak(edit parser: FlatParser, extraStop: Int) effects [alloc]
+  do
+    if hasLineBreakBefore(parser)
+      return
+    end
+    failExpected(edit parser, "end of line")
+    while parser.current & newlineBit() == 0 and not atBlockEnd(parser.current, extraStop)
+      step(edit parser)
+    end
+  end
+
   -- Statements up to `end` as a child list. `extraStop` admits more ends: 1 `else`, 2 also `case`.
   function parseBlock(edit parser: FlatParser, extraStop: Int) returns Int effects [alloc]
   do
@@ -32,10 +51,15 @@ namespace frontend.flat.parse_statements
       return 0
     end
     let mark = parser.pendingCount
+    requireLineBreak(edit parser, extraStop)
     skipNewlines(edit parser)
     while not atBlockEnd(parser.current, extraStop)
+      let failuresBefore = parser.failures
       let statement = parseBlockItem(edit parser)
       holdChild(edit parser, statement)
+      if parser.failures == failuresBefore
+        requireLineBreak(edit parser, extraStop)
+      end
       skipNewlines(edit parser)
     end
     leaveDepth(edit parser)
@@ -164,6 +188,12 @@ namespace frontend.flat.parse_statements
       return false
     end
     let after = rawKind(tokenAhead(edit parser, 2))
+    if isWord(next, wordVariable()) and after == kindIdentifier()
+      let third = rawKind(tokenAhead(edit parser, 3))
+      if third == kindEqual() or third == kindColon()
+        return true
+      end
+    end
     if isWord(next, wordScope()) and after == kindIdentifier()
       return true
     end
@@ -195,7 +225,7 @@ namespace frontend.flat.parse_statements
     let offset = tokenOffset(parser.current)
     let head = headAt(tagLet(), offset)
     step(edit parser)
-    if rawKind(parser.current) == kindMut()
+    if isWord(parser.current, wordMut()) and rawKind(tokenAhead(edit parser, 1)) == kindIdentifier()
       failLetMut(edit parser)
       step(edit parser)
       return parseBinding(edit parser, head)

@@ -104,10 +104,42 @@ namespace frontend.flat_check.extern_functions
     checkStatusWidth(edit index, row)
   end
 
+  private function foreignRecordHint(index: FlatIndex, valueType: Int) returns String
+  do
+    let peeled = peeledType(index, valueType)
+    let row = typeAt(index.types, peeled)
+    if rowKind(row) != kindNamedType() or row.second != 0
+      return ""
+    end
+    let declared = declaredOf(index.types, peeled)
+    if declared.kind == declaredChoice()
+      let declaration = listGet(index.declarations, declared.declaration)
+      if declarationHas(declaration, declarationMust())
+        return "linear `must` choices cannot cross an `extern` boundary"
+      end
+      return ""
+    end
+    if declared.kind != declaredRecord()
+      return ""
+    end
+    let declaration = listGet(index.declarations, declared.declaration)
+    if declarationHas(declaration, declarationMust())
+      return "linear `must` records cannot cross an `extern` boundary"
+    end
+    if declarationHas(declaration, declarationCompact())
+      return "`compact` records cannot cross an `extern` boundary; use `c_layout`"
+    end
+    if not declarationHas(declaration, declarationCLayout())
+      return "add `c_layout` to the record declaration if it holds only C-ABI-safe fields"
+    end
+    return ""
+  end
+
   function reportForeign(edit index: FlatIndex, node: Int, valueType: Int) effects [alloc]
   do
     let message = "type `" + formatType(index.types, valueType) + "` is not C-ABI safe in extern `" + siteName(index) + "`"
-    reportNode(edit index, stageWellFormed(), Note(node, message, ""))
+    let hint = foreignRecordHint(index, valueType)
+    reportNode(edit index, stageWellFormed(), Note(node, message, hint))
   end
 
   -- The runtime calls for fibers, scopes and channels (`runtime/c_shim/spur_runtime_fiber.h`), for the
@@ -218,11 +250,21 @@ namespace frontend.flat_check.extern_functions
     if row.second != 0 or declared.flowCount != 0
       return false
     end
-    let run = frontend::flat_check::program::storedFields(index, listGet(index.declarations, declared.declaration))
+    if declared.kind == declaredFlags()
+      return isForeignInteger(listGet(index.declarations, declared.declaration).valueType)
+    end
+    let declaration = listGet(index.declarations, declared.declaration)
+    if declarationHas(declaration, declarationMust())
+      return false
+    end
+    let run = frontend::flat_check::program::storedFields(index, declaration)
     if declared.kind == declaredChoice()
       return run.count == 0
     end
     if declared.kind != declaredRecord()
+      return false
+    end
+    if declarationHas(declaration, declarationCompact()) or not declarationHas(declaration, declarationCLayout())
       return false
     end
     for position in run.first..run.first + run.count

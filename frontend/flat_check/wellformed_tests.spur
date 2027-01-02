@@ -25,8 +25,32 @@ namespace frontend.flat_check.wellformed_tests
 
   test "frontend.flat_check.wellformed linear values" effects [alloc]
   do
-    let source = "must record Ticket\n  number: Int\nend\nrecord Holder\n  ticket: Ticket\n  many: List<Ticket>\n  maybe: Option<Own<Ticket>>\n  call: FnOnce() returns Int\nend\nmust record Fine\n  ticket: Ticket\nend\nchoice Either\n  Left(ticket: Ticket)\n  Right(tickets: Map<Int, Ticket>)\nend\nrecord Box<item>\n  value: item\nend\nrecord Outer\n  boxed: Box<Ticket>\n  chosen: Either\nend\nfunction run(a: Slice<Ticket>, b: Set<Box<Ticket>>)\ndo\nend\n"
+    let source = "must record Ticket\n  number: Int\nend\nrecord Holder\n  ticket: Ticket\n  many: List<Ticket>\n  maybe: Option<Own<Ticket>>\n  call: FnOnce() returns Int\nend\nmust record Fine\n  ticket: Ticket\nend\nmust choice Either\n  Left(ticket: Ticket)\n  Right(tickets: Map<Int, Ticket>)\nend\nrecord Box<item>\n  value: item\nend\nrecord Outer\n  boxed: Box<Ticket>\n  chosen: Either\nend\nfunction run(a: Slice<Ticket>, b: Set<Box<Ticket>>)\ndo\nend\n"
     assertEq(firstReport(source, 10), "non-linear record `Holder` cannot contain linear `must` field `ticket: Ticket`")
+  end
+
+  test "frontend.flat_check.wellformed A22 must choice linearity and A34 GPU effect hint" effects [alloc]
+  do
+    let plainHoldingLinear = "must record Ticket\n  number: Int\nend\nchoice BadEither\n  One(ticket: Ticket)\n  NoneLeft\nend\nchoice BadClosure\n  Step(action: FnOnce() returns Int)\nend\n"
+    let badReport = frontend::flat_check::driver::checkFlatSource(plainHoldingLinear)
+    assertEq(listLength(badReport.diagnostics), 2)
+    assert(util::text::containsText(listGet(badReport.diagnostics, 0).message, "non-linear choice `BadEither` cannot contain linear `must` variant field `ticket: Ticket`"))
+    assertEq(listGet(badReport.diagnostics, 0).hint, Some("declare `must choice BadEither`"))
+    assert(util::text::containsText(listGet(badReport.diagnostics, 1).message, "non-linear choice `BadClosure` cannot contain linear `must` variant field `action: FnOnce() returns Int`"))
+    assertEq(listGet(badReport.diagnostics, 1).hint, Some("declare `must choice BadClosure`"))
+
+    let validMustChoice = "must record Ticket\n  number: Int\nend\nmust choice GoodEither\n  One(ticket: Ticket)\n  NoneLeft\nend\nmust choice LinearFlag\n  First\n  Second\nend\nmust record LinearWrapper\n  flag: LinearFlag\n  either: GoodEither\nend\n"
+    assertEq(listLength(frontend::flat_check::driver::checkFlatSource(validMustChoice).diagnostics), 0)
+
+    let nonLinearHoldingMustChoice = "must choice LinearFlag\n  First\n  Second\nend\nrecord PlainWrapper\n  flag: LinearFlag\nend\n"
+    let wrapperReport = frontend::flat_check::driver::checkFlatSource(nonLinearHoldingMustChoice)
+    assertEq(listLength(wrapperReport.diagnostics), 1)
+    assert(util::text::containsText(listGet(wrapperReport.diagnostics, 0).message, "non-linear record `PlainWrapper` cannot contain linear `must` field `flag: LinearFlag`"))
+
+    let gpuBadEffect = "gpu compute(workgroup = (1, 1, 1)) function kernel() effects [fs]\ndo\nend\n"
+    let gpuReport = frontend::flat_check::driver::checkFlatSource(gpuBadEffect)
+    assertEq(listLength(gpuReport.diagnostics), 1)
+    assertEq(listGet(gpuReport.diagnostics, 0).hint, Some("remove non-GPU effects (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc`) from GPU shaders"))
   end
 
   test "frontend.flat_check.wellformed container slots" effects [alloc]
@@ -127,5 +151,26 @@ namespace frontend.flat_check.wellformed_tests
     let deepAlign = frontend::flat_check::driver::checkFlatSource("align(1) record DeepAligned\n  payload: " + nestedType + "\nend\n")
     assert(listLength(deepAlign.diagnostics) > 0)
     assert(util::text::containsText(listGet(deepAlign.diagnostics, 0).message, "exceeds natural alignment nesting limit"))
+  end
+
+  test "frontend.flat_check.wellformed validates c_layout records and allows flags across export" effects [alloc]
+  do
+    let validLayout = "flags AccessMode: UInt32\n  Read = 1\n  Write = 2\nend\nchoice StatusCode\n  Ready\n  Busy\nend\nunit Milliseconds: UInt64\ntype PortNumber = UInt16 where self > 0\nc_layout record InnerPacket\n  mode: AccessMode\n  status: StatusCode\n  elapsed: Milliseconds\n  port: PortNumber\n  flag: Bool\nend\nc_layout align(4) record ModeWord\n  mode: AccessMode\nend\nc_layout record OuterPacket\n  header: InnerPacket\n  samples: Array<Float32, 4>\nend\nexport \"spur_export_flags\" function combineModes(left: AccessMode, right: AccessMode) returns AccessMode\ndo\n  return left | right\nend\n"
+    assertEq(listLength(frontend::flat_check::driver::checkFlatSource(validLayout).diagnostics), 0)
+
+    let genericCLayout = frontend::flat_check::driver::checkFlatSource("c_layout record GenericBox<item>\n  value: item\nend\n")
+    assertEq(listLength(genericCLayout.diagnostics), 1)
+    assert(util::text::containsText(listGet(genericCLayout.diagnostics, 0).message, "`c_layout` is not allowed on generic record `GenericBox`"))
+
+    let badFields = "record PlainInner\n  value: Int32\nend\nmust record LinearInner\n  value: Int32\nend\nchoice TaggedValue\n  Number(value: Int32)\nend\nc_layout record BadFields\n  text: String\n  raw: Bytes\n  items: List<Int>\n  table: Map<Int, Int>\n  seen: Set<Int>\n  pending: Queue<Int>\n  arena: Pool<Int>\n  boxed: Own<Int>\n  shared: Shared<Int>\n  hidden: Secret<Int>\n  callback: Fn() returns Int\n  amount: Decimal\n  wideSigned: Int128\n  wideUnsigned: UInt128\n  plain: PlainInner\n  linear: LinearInner\n  tagged: TaggedValue\nend\n"
+    let badReport = frontend::flat_check::driver::checkFlatSource(badFields)
+    assert(listLength(badReport.diagnostics) >= 17)
+    var rejectedFieldCount = 0
+    for index in 0..listLength(badReport.diagnostics)
+      if util::text::containsText(listGet(badReport.diagnostics, index).message, "must have a C-ABI-safe plain type")
+        rejectedFieldCount = rejectedFieldCount + 1
+      end
+    end
+    assertEq(rejectedFieldCount, 17)
   end
 end

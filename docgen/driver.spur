@@ -1,6 +1,8 @@
 namespace docgen.driver
   use util::text
 
+  use types::span
+
   use diag::render
 
   use stdlib::args
@@ -119,12 +121,11 @@ namespace docgen.driver
     let output = readDocStream(0)
     let errors = readDocStream(1)
     nativeCommandClear()
-    let exitCode = if status == 0
-      Some(detail)
-    else if status == 3
-      None
-    else
-      Some(128 + detail)
+    var exitCode: Option<Int> = None
+    if status == 0
+      exitCode = Some(detail)
+    else if status != 3
+      exitCode = Some(128 + detail)
     end
     return DocProcessOutcome(exitCode, output, errors)
   end
@@ -134,19 +135,14 @@ namespace docgen.driver
     if folderPath == "" or folderPath == "." or folderPath == "/"
       return true
     end
-    var command: List<String> = listNew()
-    listPush(edit command, "mkdir")
-    listPush(edit command, "-p")
+    var command = words("mkdir -p")
     listPush(edit command, folderPath)
-    let outcome = runDocProcess(command, 10)
-    return outcome.exitCode == Some(0)
+    return runDocProcess(command, 10).exitCode == Some(0)
   end
 
   private function scanDocFolder(folderPath: String) returns Result<List<String>, String> effects [alloc, ffi]
   do
-    var command: List<String> = listNew()
-    listPush(edit command, "sh")
-    listPush(edit command, "-c")
+    var command = words("sh -c")
     listPush(edit command, "[ -d \"$1\" ] || exit 3; exec find -H \"$1\" -name '*.spur' ! -name 'package.spur' '(' -type f -o -type l -exec test -f {} ';' ')' -print0")
     listPush(edit command, "_")
     listPush(edit command, folderPath)
@@ -175,12 +171,9 @@ namespace docgen.driver
 
   private function expandDocSourcePaths(inputs: List<String>) returns Result<List<String>, String> effects [alloc, ffi]
   do
-    let roots: List<String> = if listLength(inputs) > 0
-      inputs
-    else
-      var fallback: List<String> = listNew()
-      listPush(edit fallback, ".")
-      fallback
+    var roots = inputs
+    if listLength(roots) == 0
+      roots = words(".")
     end
     var collected: List<String> = listNew()
     for index in 0..listLength(roots)
@@ -229,10 +222,8 @@ namespace docgen.driver
       let artifact = listGet(artifacts, index)
       let destination = pathJoin(outputFolder, artifact.relativePath)
       let parent = pathDirname(destination)
-      if parent != "" and parent != "."
-        if not ensureDocFolder(parent)
-          return Err("cannot create artifact parent directory: " + parent)
-        end
+      if parent != "" and parent != "." and not ensureDocFolder(parent)
+        return Err("cannot create artifact parent directory: " + parent)
       end
       let content = artifact.content
       if nativeWriteFile(asStrSlice(destination), asStrSlice(content)) == 0
@@ -263,19 +254,28 @@ namespace docgen.driver
     return filtered
   end
 
-  private function filterSourceFiles(sources: List<SourceFile>, excludeTests: Bool) returns List<SourceFile> effects [alloc]
+  private function docFileExists(path: String) returns Bool effects [ffi]
   do
-    if not excludeTests
-      return sources
+    return nativeFileStamp(asStrSlice(path)) != 0
+  end
+
+  private function diskDocOrigins(sources: List<SourceFile>) returns List<SourceOrigin> effects [alloc, ffi]
+  do
+    if docFileExists("shell/native_entry.spur") and docFileExists("frontend/flat_check/extern_functions.spur") and docFileExists("runtime/spur/slab_abi.spur") and docFileExists("stdlib/concurrent/ffi.spur")
+      return defaultDocSourceOrigins(sources)
     end
-    var filtered: List<SourceFile> = listNew()
-    for index in 0..listLength(sources)
-      let source = listGet(sources, index)
-      if not isTestSourcePath(source.name)
-        listPush(edit filtered, source)
-      end
+    var origins: List<SourceOrigin> = listNew()
+    for _ in 0..listLength(sources)
+      listPush(edit origins, OriginUser)
     end
-    return filtered
+    return origins
+  end
+
+  private function failDocError(problem: String) returns Int effects [alloc, ffi]
+  do
+    let message = "error: " + problem
+    nativeErrorLine(asStrSlice(message))
+    return 1
   end
 
   private record SearchAlias
@@ -324,44 +324,60 @@ namespace docgen.driver
     return prefix + ",\n" + joinText(extra, ",\n") + "\n]\n"
   end
 
+  private function singleTextLine(text: String) returns List<String> effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, text)
+    return lines
+  end
+
   function executeDocCommand(arguments: List<String>, sources: List<SourceFile>) returns DocCommandOutcome effects [alloc]
+  do
+    return executeDocCommandWithOrigins(arguments, sources, defaultDocSourceOrigins(sources))
+  end
+
+  function executeDocCommandWithOrigins(
+    arguments: List<String>,
+    sources: List<SourceFile>,
+    origins: List<SourceOrigin>
+  ) returns DocCommandOutcome
+    effects [alloc]
   do
     let definition = buildDocCommandDefinition()
     let parsed = match cliParse(definition, arguments)
       case Err(problem)
-        var errors: List<String> = listNew()
-        listPush(edit errors, "error: " + problem.message)
-        return DocCommandOutcome(1, listNew(), errors, listNew())
+        return DocCommandOutcome(1, listNew(), singleTextLine("error: " + problem.message), listNew())
       case Ok(value)
         value
     end
     if parsed.helpRequested
-      var lines: List<String> = listNew()
-      listPush(edit lines, cliHelpText(definition))
-      return DocCommandOutcome(0, lines, listNew(), listNew())
+      return DocCommandOutcome(0, singleTextLine(cliHelpText(definition)), listNew(), listNew())
     end
     let includeAiIndex = parsedHasFlag(parsed, "ai-index")
-    let formatMode = match parsedGetFlag(parsed, "format")
-      case Some(explicitFormat)
-        explicitFormat
-      case None
-        if includeAiIndex
-          "ai-index"
-        else
-          "all"
-        end
+    var fallbackFormat = "all"
+    if includeAiIndex
+      fallbackFormat = "ai-index"
     end
+    let formatMode = unwrapOr(parsedGetFlag(parsed, "format"), fallbackFormat)
     if formatMode != "html" and formatMode != "markdown" and formatMode != "ai-index" and formatMode != "all"
-      var errors: List<String> = listNew()
-      listPush(edit errors, "error: unsupported --format `" + formatMode + "` (expected html, markdown, ai-index, or all)")
-      return DocCommandOutcome(1, listNew(), errors, listNew())
+      return DocCommandOutcome(1, listNew(), singleTextLine("error: unsupported --format `" + formatMode + "` (expected html, markdown, ai-index, or all)"), listNew())
     end
-    let title = parsedGetFlagOr(parsed, "title", "SPUR API Reference")
-    let includePrivate = parsedHasFlag(parsed, "include-private")
     let excludeTests = parsedHasFlag(parsed, "exclude-tests")
-    let outputDirectory = parsedGetFlagOr(parsed, "output", "target/doc")
-    let selectedSources = filterSourceFiles(sources, excludeTests)
-    let site = extractDocumentation(selectedSources, DocExtractOptions(title, includePrivate))
+    var selectedSources: List<SourceFile> = listNew()
+    var selectedOrigins: List<SourceOrigin> = listNew()
+    for index in 0..listLength(sources)
+      let source = listGet(sources, index)
+      if not excludeTests or not isTestSourcePath(source.name)
+        listPush(edit selectedSources, source)
+        var origin = OriginUser
+        if index < listLength(origins)
+          origin = listGet(origins, index)
+        end
+        listPush(edit selectedOrigins, origin)
+      end
+    end
+    let extractOptions = DocExtractOptions(parsedGetFlagOr(parsed, "title", "SPUR API Reference"), parsedHasFlag(parsed, "include-private"))
+    let site = extractDocumentationWithOrigins(selectedSources, selectedOrigins, extractOptions)
     if site.hasErrors
       return DocCommandOutcome(1, listNew(), site.diagnostics, listNew())
     end
@@ -379,9 +395,7 @@ namespace docgen.driver
         listPush(edit artifacts, DocArtifact(entry.relativePath, entry.content))
       end
     end
-    var lines: List<String> = listNew()
-    listPush(edit lines, "Generated " + integerText(listLength(artifacts)) + " doc artifact(s) for " + integerText(countSiteItems(site)) + " symbol(s) in " + integerText(listLength(site.modules)) + " module(s) -> " + outputDirectory)
-    return DocCommandOutcome(0, lines, site.diagnostics, artifacts)
+    return DocCommandOutcome(0, singleTextLine("Generated " + integerText(listLength(artifacts)) + " doc artifact(s) for " + integerText(countSiteItems(site)) + " symbol(s) in " + integerText(listLength(site.modules)) + " module(s) -> " + parsedGetFlagOr(parsed, "output", "target/doc")), site.diagnostics, artifacts)
   end
 
   function runDocCommand(arguments: List<String>) returns Int effects [alloc, ffi, io]
@@ -389,9 +403,7 @@ namespace docgen.driver
     let definition = buildDocCommandDefinition()
     let parsed = match cliParse(definition, arguments)
       case Err(problem)
-        let message = "error: " + problem.message
-        nativeErrorLine(asStrSlice(message))
-        return 1
+        return failDocError(problem.message)
       case Ok(value)
         value
     end
@@ -401,36 +413,26 @@ namespace docgen.driver
     end
     let discoveredPaths = match expandDocSourcePaths(parsed.positionals)
       case Err(problem)
-        let message = "error: " + problem
-        nativeErrorLine(asStrSlice(message))
-        return 1
+        return failDocError(problem)
       case Ok(paths)
         paths
     end
     let sourcePaths = filterSourcePaths(discoveredPaths, parsedHasFlag(parsed, "exclude-tests"))
     if listLength(sourcePaths) == 0
-      let message = "error: no .spur files found after filtering"
-      nativeErrorLine(asStrSlice(message))
-      return 1
+      return failDocError("no .spur files found after filtering")
     end
     let sources = match loadDocSources(sourcePaths)
       case Err(problem)
-        let message = "error: " + problem
-        nativeErrorLine(asStrSlice(message))
-        return 1
+        return failDocError(problem)
       case Ok(loaded)
         loaded
     end
-    let outcome = executeDocCommand(arguments, sources)
+    let outcome = executeDocCommandWithOrigins(arguments, sources, diskDocOrigins(sources))
     if outcome.exitCode == 0
-      let outputFolder = parsedGetFlagOr(parsed, "output", "target/doc")
-      match writeDocArtifacts(outputFolder, outcome.artifacts)
+      match writeDocArtifacts(parsedGetFlagOr(parsed, "output", "target/doc"), outcome.artifacts)
         case Err(problem)
-          let message = "error: " + problem
-          nativeErrorLine(asStrSlice(message))
-          return 1
+          return failDocError(problem)
         case Ok(_)
-          let _ = 0
       end
     end
     for index in 0..listLength(outcome.stdoutLines)

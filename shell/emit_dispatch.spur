@@ -144,11 +144,40 @@ namespace shell.main
     return count
   end
 
+  -- Filters GPU shader descriptors down to entries whose MIR function was lowered into the active module.
+  private function loweredGpuShaders(shaders: MirSeq<GpuShaderDescriptor>) returns MirSeq<GpuShaderDescriptor> effects [alloc]
+  do
+    var reverse: MirSeq<GpuShaderDescriptor> = MirNil
+    var cursor = shaders
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if unbox(head).mirFunctionFound
+            reverse = MirCons(head, own(reverse))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ir::mir_util::orderedMir(reverse)
+  end
+
   private function gpuEmissionResult(outcome: Result<String, String>) returns Emission effects [alloc]
   do
     return match outcome
       case Ok(text)
         Emission(text, listNew(), listNew())
+      case Err(reason)
+        Emission("", listNew(), splitText(reason, "\n"))
+    end
+  end
+
+  private function gpuBytesEmissionResult(outcome: Result<Bytes, String>) returns Emission effects [alloc]
+  do
+    return match outcome
+      case Ok(content)
+        Emission(backends::wasm::encode::bytesHex(content), listNew(), listNew())
       case Err(reason)
         Emission("", listNew(), splitText(reason, "\n"))
     end
@@ -170,8 +199,10 @@ namespace shell.main
         return gpuEmissionResult(backends::devices::msl_emit::emitMslUnchecked(activeModule, shaders))
       else if deviceTarget == TargetWgsl
         return gpuEmissionResult(backends::devices::wgsl::emitWgslUnchecked(activeModule, shaders))
+      else if deviceTarget == TargetSpirv
+        return gpuBytesEmissionResult(backends::devices::spirv_emit::emitSpirvUnchecked(activeModule, shaders))
       else
-        let stripped = backends::devices::wgsl_unchecked::stripWgslModuleFaults(activeModule)
+        let stripped = ir::gpu_fault_strip::stripGpuModuleFaults(activeModule)
         return emitMirNamedTarget(MirEmitRequest(stripped, command.targetName, deviceTarget, shaders))
       end
     end
@@ -222,7 +253,12 @@ namespace shell.main
       let gpuElided = prove::gpu_elision::proveGpuBoundsElision(archive.checked.program, activeModule)
       activeModule = gpuElided.elidedModule
     end
-    let shaders = extractGpuShaders(archive.checked.program.index, activeModule)
+    let shaders = loweredGpuShaders(extractGpuShaders(archive.checked.program.index, activeModule))
+    if listLength(requested) > 0 and gpuShaderCount(shaders) == 0
+      var problems: List<String> = listNew()
+      listPush(edit problems, "selected entry is not a GPU shader")
+      return Emission("", listNew(), problems)
+    end
     if deviceTarget == TargetGlsl and gpuShaderCount(shaders) > 1
       var problems: List<String> = listNew()
       listPush(edit problems, "GLSL backend emits one shader entry per file; select one with --entry NAME")
@@ -309,5 +345,66 @@ namespace shell.main
       listPush(edit entries, resolved)
     end
     return Ok(entries)
+  end
+
+  test "A49: emit glsl --entry filters unselected shaders on multi-shader files" effects [alloc]
+  do
+    let multiShaderSource = "namespace demo\n" + "  gpu vertex function projectVertex(position: Vec3f) returns Vec4f\n" + "  do\n" + "    return vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)\n" + "  end\n" + "  gpu fragment function shadeFragment(color: Vec4f) returns Vec4f\n" + "  do\n" + "    return color\n" + "  end\n" + "  gpu compute(workgroup = (16, 1, 1)) function computeWork(input: StorageRead<Float32>, edit output: StorageReadWrite<Float32>)\n" + "  do\n" + "    let lane = localInvocationIndex()\n" + "    storageWriteAt(edit output, lane, storageReadAt(input, lane))\n" + "  end\n" + "end\n"
+    var files: List<diag::render::SourceFile> = listNew()
+    listPush(edit files, diag::render::SourceFile("multi.spur", multiShaderSource))
+    let unselected = executeShellCommand(words("emit glsl multi.spur"), files)
+    assertEq(unselected.exitCode, 1)
+    assert(containsText(joinText(unselected.errorLines, "\n"), "--entry"))
+
+    let vertexOutcome = executeShellCommand(words("emit glsl --entry demo::projectVertex multi.spur"), files)
+    assertEq(joinText(vertexOutcome.errorLines, "\n"), "")
+    assertEq(vertexOutcome.exitCode, 0)
+    let vertexText = joinText(vertexOutcome.outputLines, "\n")
+    assert(containsText(vertexText, "#version 300 es"))
+    assert(containsText(vertexText, "gl_Position"))
+    assert(not containsText(vertexText, "shadeFragment"))
+    assert(not containsText(vertexText, "computeWork"))
+
+    let fragmentOutcome = executeShellCommand(words("emit glsl --entry demo::shadeFragment multi.spur"), files)
+    assertEq(joinText(fragmentOutcome.errorLines, "\n"), "")
+    assertEq(fragmentOutcome.exitCode, 0)
+    let fragmentText = joinText(fragmentOutcome.outputLines, "\n")
+    assert(containsText(fragmentText, "#version 300 es"))
+    assert(containsText(fragmentText, "spur_frag_out_0"))
+    assert(not containsText(fragmentText, "projectVertex"))
+    assert(not containsText(fragmentText, "computeWork"))
+  end
+
+  test "A46: emit spirv --no-fault strips checked arithmetic traps and spur_fault end to end" effects [alloc]
+  do
+    let arithmeticSource = "namespace demo\n" + "  gpu compute(workgroup = (16, 1, 1)) function checkedMath(left: StorageRead<Int32>, right: StorageRead<Int32>, edit output: StorageReadWrite<Int32>)\n" + "  do\n" + "    let lane = localInvocationIndex()\n" + "    let first = storageReadAt(left, lane)\n" + "    let second = storageReadAt(right, lane)\n" + "    let combined = (first + second) / second\n" + "    storageWriteAt(edit output, lane, combined)\n" + "  end\n" + "end\n"
+    var files: List<diag::render::SourceFile> = listNew()
+    listPush(edit files, diag::render::SourceFile("math.spur", arithmeticSource))
+    let faultNameHex = backends::wasm::encode::bytesHex(bytesFromString("spur_fault"))
+
+    let checkedOutcome = executeShellCommand(words("emit spirv math.spur"), files)
+    assertEq(joinText(checkedOutcome.errorLines, "\n"), "")
+    assertEq(checkedOutcome.exitCode, 0)
+    let checkedHex = joinText(checkedOutcome.outputLines, "\n")
+    assert(startsWith(checkedHex, "03022307"))
+    assert(containsText(checkedHex, faultNameHex))
+
+    let uncheckedOutcome = executeShellCommand(words("emit spirv --no-fault math.spur"), files)
+    assertEq(joinText(uncheckedOutcome.errorLines, "\n"), "")
+    assertEq(uncheckedOutcome.exitCode, 0)
+    let uncheckedHex = joinText(uncheckedOutcome.outputLines, "\n")
+    assert(startsWith(uncheckedHex, "03022307"))
+    assert(not containsText(uncheckedHex, faultNameHex))
+  end
+
+  test "H3 G2: emit glsl --entry rejects non-shader entrypoints instead of emitting empty shader" effects [alloc]
+  do
+    let source = "namespace demo\n" + "  function cpuHelper(value: Int) returns Int\n" + "  do\n" + "    return value + 1\n" + "  end\n" + "  gpu fragment function shadeFragment(color: Vec4f) returns Vec4f\n" + "  do\n" + "    return color\n" + "  end\n" + "end\n"
+    var files: List<diag::render::SourceFile> = listNew()
+    listPush(edit files, diag::render::SourceFile("mixed.spur", source))
+    let rejected = executeShellCommand(words("emit glsl --entry demo::cpuHelper mixed.spur"), files)
+    assertEq(rejected.exitCode, 1)
+    assert(containsText(joinText(rejected.errorLines, "\n"), "selected entry is not a GPU shader"))
+    assertEq(listLength(rejected.outputLines), 0)
   end
 end

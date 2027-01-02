@@ -1,0 +1,83 @@
+namespace examples.ffi_unsafe
+  -- Exact C-ABI record layout with explicit 16-byte alignment.
+  c_layout align(16) record PacketHeader
+    magic: UInt32
+    length: UInt32
+    sequence: UInt64
+  end
+
+  -- C-ABI export with scalar parameters (`spur emit c-header` / `ts-dts`).
+  export "spur_add_i32" function addI32(left: Int32, right: Int32) returns Int32
+  do
+    return left + right
+  end
+
+  -- C-ABI export with `edit` scalar parameter (emits `int32_t *spur_arg_0` in C).
+  export "spur_bump_i32" function bumpI32(edit counter: Int32, delta: Int32) returns Int32
+  do
+    counter = counter + delta
+    return counter
+  end
+
+  -- Foreign C symbol bound with an explicit link name and `effects [ffi]`.
+  unsafe extern "abs" function cAbs(value: Int32) returns Int32 effects [ffi]
+
+  -- Helper calling a foreign `unsafe extern` inside `unsafe do ... end`.
+  function absViaC(value: Int32) returns Int32 effects [ffi]
+  do
+    -- SAFETY: libc `abs` reads only its `int32_t` argument; caller avoids INT32_MIN.
+    return unsafe do
+      cAbs(value)
+    end
+  end
+
+  -- `unsafe function`: callers must invoke it inside `unsafe do ... end` or another `unsafe function`.
+  private unsafe function writeAndReadWord(address: UInt64, value: Int64) returns Int64 effects [hw]
+  do
+    ptrWrite<Int64>(address, value)
+    return ptrRead<Int64>(address)
+  end
+
+  -- Demonstrates `unsafe do ... end` (statement + expression), LIFO `defer` + `defer unsafe do ... end`,
+  -- `memoryAllocate` / `memoryAsRawPtr` / `ptrWrite` / `ptrRead` / `memoryFree`, and `unsafeAssume`.
+  function roundTripWord(value: Int64) returns Option<Int64> effects [alloc, hw]
+  do
+    let maybeBuffer: Option<Memory<Int64>> = memoryAllocate(1)
+    match maybeBuffer
+      case None
+        return None
+      case Some(buffer)
+        var owned = take buffer
+        -- SAFETY: `owned` has capacity 1, so `base` points to one valid aligned `Int64` slot.
+        let base = unsafe do
+          memoryAsRawPtr(owned)
+        end
+        -- LIFO defers: `ptrWrite` zeroes the slot first while `owned` is still live, then `memoryFree` frees it.
+        defer memoryFree(take owned)
+        -- SAFETY: `memoryAllocate(1)` succeeded, so the base address is non-zero.
+        unsafe do
+          unsafeAssume(base != 0)
+        end
+        -- SAFETY: `base` stays valid until the earlier `defer memoryFree(take owned)` runs after this `defer`.
+        defer unsafe do
+          ptrWrite<Int64>(base, 0)
+        end
+        -- SAFETY: `base` is aligned and live for one `Int64` slot.
+        let observed = unsafe do
+          writeAndReadWord(base, value)
+        end
+        return Some(observed)
+    end
+  end
+
+  test "unsafe blocks, raw memory pointers, and C-ABI exports" effects [alloc, hw]
+  do
+    let header = PacketHeader(magic: 1397773650, length: 16, sequence: 1)
+    assertEq(header.length, 16)
+    assertEq(addI32(10, 32), 42)
+    var counter: Int32 = 10
+    assertEq(bumpI32(edit counter, 5), 15)
+    assertEq(counter, 15)
+    assertEq(roundTripWord(99), Some(99))
+  end
+end

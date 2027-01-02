@@ -9,8 +9,6 @@ namespace shell.native_entry
 
   use shell::law_tests
 
-  use shell::native_laws
-
   use shell::native_tests
 
   use shell::outcome
@@ -25,43 +23,31 @@ namespace shell.native_entry
 
   use util::text
 
-  -- Runs a selection in its order, then those of its laws that only the interpreter can run.
+  private record SelectionRun
+    selection: List<String>
+    propertyOptions: prove::property_regression::PropertyTestOptions
+  end
+
+  -- Runs selected unit tests natively, then selected laws via `runSelectedLawsWithDiskCache`
+  -- with the caller's `PropertyTestOptions` (`--prop-cases`, `--prop-seed`, `--exhaustive-limit`, `--no-prop-cache`).
   private function runSelection(
     edit session: SymbolSession,
     edit program: CheckedFlatProgram,
-    selection: List<String>
+    request: SelectionRun
   ) returns ShellOutcome
     effects [alloc, ffi]
   do
     let files = session.build.files
     let catalog = testCatalog(program)
-    let skipped = otherLaws(catalog, selection)
-    var plan = NativeLawPlan(files, listNew(), listNew(), listNew())
-    if listLength(skipped) < listLength(otherLaws(catalog, listNew()))
-      let planned = planSelectedLaws(files, LawSelection("", listClone(skipped)))
-      let plannedOrigins = if listLength(session.build.fileOrigins) == listLength(planned.files)
-        session.build.fileOrigins
-      else
-        listNew()
-      end
-      let rewritten = checkFlatSourcesWithOrigins(planned.files, plannedOrigins, false)
-      if listLength(rewritten.diagnostics) == 0
-        program = rewritten
-        plan = planned
-      end
-    end
-    let tests = testFunctions(selectedTests(testCatalog(program), selection), plan)
+    let skipped = otherLaws(catalog, request.selection)
+    let tests = unitTestFunctions(selectedTests(catalog, request.selection))
     let outcome = if listLength(tests) > 0
       runTestFunctions(edit session, edit program, tests)
     else
       ShellOutcome(0, listNew(), listNew())
     end
-    if outcome.exitCode != 0 or listLength(tests) == listLength(selection)
+    if outcome.exitCode != 0 or listLength(tests) == listLength(request.selection)
       return outcome
-    end
-    var interpreted = listClone(skipped)
-    for position in 0..listLength(plan.lawNames)
-      listPush(edit interpreted, listGet(plan.lawNames, position))
     end
     let archiveOrigins = if listLength(session.build.fileOrigins) == listLength(files)
       listClone(session.build.fileOrigins)
@@ -69,7 +55,7 @@ namespace shell.native_entry
       listNew()
     end
     let archive = loadSourceArchiveWithOrigins(files, ArchiveLoadRequest(filePaths(files), archiveOrigins, false))
-    return combineShellOutcomes(outcome, runSelectedLaws(archive.checked, LawSelection("", interpreted), defaultLawTestOptions()))
+    return combineShellOutcomes(outcome, runSelectedLawsWithDiskCache(archive.checked, LawSelection("", skipped), request.propertyOptions))
   end
 
   -- `<cache>/tests.manifest` has the format of `shell::symbol_cache`. Its rows are the symbols as they
@@ -125,6 +111,12 @@ namespace shell.native_entry
   -- @sace-calls testSetup
   private function runImpacted(edit session: SymbolSession, command: ShellCommand) returns ShellOutcome effects [alloc, ffi, io]
   do
+    let propertyOptions = match buildPropertyOptionsForCommand(command)
+      case Err(reason)
+        return shellLine(reason, 2)
+      case Ok(validated)
+        validated
+    end
     let setup = testSetup(session)
     if not lockCache(edit session)
       return shellLine(session.report.failure, 1)
@@ -164,7 +156,7 @@ namespace shell.native_entry
         else if isWhole
           nativeTest(activeCommand, session.build.files, session.build.executablePath)
         else
-          runSelection(edit session, edit program, selection)
+          runSelection(edit session, edit program, SelectionRun(selection, propertyOptions))
         end
         if outcome.exitCode != 0
           return outcome
@@ -195,6 +187,12 @@ namespace shell.native_entry
   -- `test --symbols` and `test --changed`, which leave no trace in the manifest.
   private function runNamed(edit session: SymbolSession, command: ShellCommand) returns ShellOutcome effects [alloc, ffi, io]
   do
+    let propertyOptions = match buildPropertyOptionsForCommand(command)
+      case Err(reason)
+        return shellLine(reason, 2)
+      case Ok(validated)
+        validated
+    end
     var activeCommand = command
     if not loadCommandWorkspaceSources(edit activeCommand, edit session.build.files)
       return ShellOutcome(1, listNew(), listNew())
@@ -212,7 +210,7 @@ namespace shell.native_entry
             if listLength(selection) == 0
               return shellLine("0 impacted tests", 0)
             end
-            return runSelection(edit session, edit program, selection)
+            return runSelection(edit session, edit program, SelectionRun(selection, propertyOptions))
         end
     end
   end

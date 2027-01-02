@@ -1,6 +1,8 @@
 namespace backends.devices.gpu_stages
   use types::mir
 
+  use ir::device_operations
+
   use ir::gpu_mir
 
   use backends::devices::common
@@ -127,15 +129,214 @@ namespace backends.devices.gpu_stages
     writer.workgroupSlots = 0
   end
 
-  function validateStageBuiltins(edit writer: DeviceWriter, shader: GpuShaderDescriptor) effects [alloc]
+  private record StageScan
+    functions: MirSeq<MirFunction>
+    stage: GpuStageKind
+    visited: List<String>
+    failure: String
+  end
+
+  private function stageIntrinsicViolation(stage: GpuStageKind, symbol: String) returns String effects [alloc]
   do
-    if shader.stage != GpuVertex
-      if listHas(writer.shaderBuiltins, "vertex_index")
-        let _ = deviceFailure(edit writer, "`gpuVertexIndex` is only valid in `gpu vertex` shaders")
-      else if listHas(writer.shaderBuiltins, "instance_index")
-        let _ = deviceFailure(edit writer, "`gpuInstanceIndex` is only valid in `gpu vertex` shaders")
+    if (stage == GpuVertex or stage == GpuFragment) and isComputeOnlyGpuOperation(symbol)
+      return "`" + gpuIntrinsicSourceName(symbol) + "` is only valid in `gpu compute` shaders"
+    end
+    if stage != GpuVertex and (symbol == "$gpu.vertex_index" or symbol == "$gpu.instance_index")
+      return "`" + gpuIntrinsicSourceName(symbol) + "` is only valid in `gpu vertex` shaders"
+    end
+    if stage != GpuFragment and symbol == "$gpu.texture_sample"
+      return "implicit-LOD `textureSample` is only valid in `gpu fragment` shaders"
+    end
+    return ""
+  end
+
+  private function scanStageExpressions(edit scan: StageScan, expressions: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = expressions
+    while scan.failure == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          scanStageExpression(edit scan, unbox(head))
+          cursor = unbox(tail)
       end
     end
+  end
+
+  private function scanStageFields(edit scan: StageScan, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var cursor = fields
+    while scan.failure == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          scanStageExpression(edit scan, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanStageArguments(edit scan: StageScan, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var cursor = arguments
+    while scan.failure == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              scanStageExpression(edit scan, value)
+            case MirArgumentPlace(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanStageExpression(edit scan: StageScan, expression: MirExpression) effects [alloc]
+  do
+    if scan.failure != ""
+      return
+    end
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let problem = stageIntrinsicViolation(scan.stage, symbol)
+        if problem != ""
+          scan.failure = problem
+        else
+          scanStageExpressions(edit scan, arguments)
+        end
+      case MirExpressionCall(callee, arguments)
+        scanStageArguments(edit scan, arguments)
+        scanStageFunction(edit scan, callee)
+      case MirExpressionField(base, _)
+        scanStageExpression(edit scan, unbox(base))
+      case MirExpressionUnary(_, operand)
+        scanStageExpression(edit scan, unbox(operand))
+      case MirExpressionCast(operand)
+        scanStageExpression(edit scan, unbox(operand))
+      case MirExpressionBitCount(_, operand)
+        scanStageExpression(edit scan, unbox(operand))
+      case MirExpressionOwnNew(value)
+        scanStageExpression(edit scan, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        scanStageExpression(edit scan, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        scanStageExpression(edit scan, unbox(value))
+      case MirExpressionBinary(_, left, right)
+        scanStageExpression(edit scan, unbox(left))
+        scanStageExpression(edit scan, unbox(right))
+      case MirExpressionRotate(_, value, count)
+        scanStageExpression(edit scan, unbox(value))
+        scanStageExpression(edit scan, unbox(count))
+      case MirExpressionWrapping(_, left, right)
+        scanStageExpression(edit scan, unbox(left))
+        scanStageExpression(edit scan, unbox(right))
+      case MirExpressionArrayGet(array, index)
+        scanStageExpression(edit scan, unbox(array))
+        scanStageExpression(edit scan, unbox(index))
+      case MirExpressionArrayLiteral(elements)
+        scanStageExpressions(edit scan, elements)
+      case MirExpressionFloatMath(_, arguments)
+        scanStageExpressions(edit scan, arguments)
+      case MirExpressionView(_, arguments)
+        scanStageExpressions(edit scan, arguments)
+      case MirExpressionRecord(_, fields)
+        scanStageFields(edit scan, fields)
+      case MirExpressionVariant(_, _, fields)
+        scanStageFields(edit scan, fields)
+      else
+    end
+  end
+
+  private function scanStageStatements(edit scan: StageScan, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while scan.failure == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              scanStageExpression(edit scan, value)
+            case MirAssign(_, value)
+              scanStageExpression(edit scan, value)
+            case MirArraySet(_, index, value)
+              scanStageExpression(edit scan, index)
+              scanStageExpression(edit scan, value)
+            case MirIf(condition, thenBody, elseBody)
+              scanStageExpression(edit scan, condition)
+              scanStageStatements(edit scan, thenBody)
+              scanStageStatements(edit scan, elseBody)
+            case MirWhile(condition, body)
+              scanStageExpression(edit scan, condition)
+              scanStageStatements(edit scan, body)
+            case MirForRange(_, _, rangeStart, rangeEnd, body)
+              scanStageExpression(edit scan, rangeStart)
+              scanStageExpression(edit scan, rangeEnd)
+              scanStageStatements(edit scan, body)
+            case MirMatch(scrutinee, arms)
+              scanStageExpression(edit scan, scrutinee)
+              var armCursor = arms
+              while scan.failure == ""
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    scanStageStatements(edit scan, unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(value)
+              match value
+                case Some(inner)
+                  scanStageExpression(edit scan, inner)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              scanStageExpression(edit scan, expression)
+            case MirTrapIf(condition, _, _)
+              scanStageExpression(edit scan, condition)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanStageFunction(edit scan: StageScan, functionName: String) effects [alloc]
+  do
+    if scan.failure != "" or listHas(scan.visited, functionName)
+      return
+    end
+    listPush(edit scan.visited, functionName)
+    var cursor = scan.functions
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == functionName
+            scanStageStatements(edit scan, item.body)
+            return
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  -- Validates that every GPU intrinsic directly or transitively reachable from `shader` is valid for its stage.
+  function validateGpuStageBuiltins(functions: MirSeq<MirFunction>, shader: GpuShaderDescriptor) returns String
+    effects [alloc]
+  do
+    var scan = StageScan(functions, shader.stage, listNew(), "")
+    scanStageFunction(edit scan, shader.name)
+    return scan.failure
   end
 
   private function wgslBuiltinParameters(builtins: List<String>) returns List<String> effects [alloc]
@@ -157,7 +358,6 @@ namespace backends.devices.gpu_stages
   do
     let bindingText = prepareShaderBindings(edit writer, definition, shader)
     let body = writeBody(edit writer, definition)
-    validateStageBuiltins(edit writer, shader)
     var parameters: List<String> = wgslBuiltinParameters(writer.shaderBuiltins)
     var locationIndex = 0
     var cursor = definition.parameters
