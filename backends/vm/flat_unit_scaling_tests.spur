@@ -1,0 +1,81 @@
+namespace backends.vm.flat_unit_scaling_tests
+  use diag::render
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  record ScalingExample
+    source: String
+    entry: String
+  end
+
+  private function scalingFiles(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("unit_scaling.spur", source))
+    return files
+  end
+
+  private function scalingOutcome(example: ScalingExample) returns String effects [alloc]
+  do
+    let request = PipelineRequest(words(example.entry), capabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(scalingFiles(example.source), true, take request)
+      case MirReady(module)
+        return match executeBytecode(compileMirToBytecode(module, example.entry), listNew())
+          case VmSuccess(value)
+            integerText(vmSignedWord(value))
+          case VmTrapped(trap)
+            trapShortName(trap.code)
+        end
+      case MirFailed(_, _)
+        return "rejected"
+    end
+  end
+
+  test "flat lowering executes unit scalar scaling across numeric base types" effects [alloc]
+  do
+    let source = "unit Meters: Int\nunit Pixels: Int32\nunit Distance: Float64\nunit Seconds: Float32\nunit Cents: Decimal\nfunction scaleInteger() returns Int\ndo\n  let baseDistance: Meters = 5 Meters\n  let rightScaled = baseDistance * 3\n  let leftScaled = 4 * baseDistance\n  let divided = 15 Meters / 3\n  let total = rightScaled + leftScaled + divided\n  return total as Int\nend\nfunction scaleInt32() returns Int\ndo\n  let width: Pixels = 6 Pixels\n  let scaled: Pixels = 3 * width * 2 / 4\n  return (scaled as Int32) as Int\nend\nfunction scaleFloat64() returns Int\ndo\n  let span: Distance = 4.5 Distance\n  let doubled = 2.0 * span\n  let halved = doubled * 3.0 / 2.0\n  return (halved as Float64) as Int\nend\nfunction scaleFloat32() returns Int\ndo\n  let elapsed: Seconds = 3.5 Seconds\n  let scaled: Seconds = 4.0 * elapsed / 2.0\n  return (scaled as Float32) as Int\nend\nfunction scaleDecimal() returns Int\ndo\n  let price: Cents = 12.50 Cents\n  let tripled: Cents = price * 3\n  let doubled: Cents = 2 * price\n  let fifth: Cents = price * 0.2\n  let combined = tripled + doubled + fifth\n  return (combined as Decimal) as Int\nend\n"
+    assertEq(scalingOutcome(ScalingExample(source, "scaleInteger")), "40")
+    assertEq(scalingOutcome(ScalingExample(source, "scaleInt32")), "9")
+    assertEq(scalingOutcome(ScalingExample(source, "scaleFloat64")), "13")
+    assertEq(scalingOutcome(ScalingExample(source, "scaleFloat32")), "7")
+    assertEq(scalingOutcome(ScalingExample(source, "scaleDecimal")), "65")
+  end
+
+  test "flat lowering preserves overflow and division-by-zero traps on unit scaling" effects [alloc]
+  do
+    let source = "unit Meters: Int\nunit Pixels: Int32\nfunction overflowRight() returns Int\ndo\n  let largest: Meters = 9223372036854775807 Meters\n  let scaled = largest * 2\n  return scaled as Int\nend\nfunction overflowLeft() returns Int\ndo\n  let largest: Meters = 9223372036854775807 Meters\n  let scaled = 2 * largest\n  return scaled as Int\nend\nfunction overflowNarrow() returns Int\ndo\n  let largest: Pixels = 2147483647 Pixels\n  let scaled = largest * 2\n  return (scaled as Int32) as Int\nend\nfunction divideByZero() returns Int\ndo\n  let distance: Meters = 15 Meters\n  let divisor = 0\n  let scaled = distance / divisor\n  return scaled as Int\nend\nfunction divideMinByNegativeOne() returns Int\ndo\n  let smallest: Pixels = -2147483648 Pixels\n  let minusOne: Int32 = -1\n  let scaled = smallest / minusOne\n  return (scaled as Int32) as Int\nend\n"
+    assertEq(scalingOutcome(ScalingExample(source, "overflowRight")), "overflow")
+    assertEq(scalingOutcome(ScalingExample(source, "overflowLeft")), "overflow")
+    assertEq(scalingOutcome(ScalingExample(source, "overflowNarrow")), "overflow")
+    assertEq(scalingOutcome(ScalingExample(source, "divideByZero")), "division by zero")
+    assertEq(scalingOutcome(ScalingExample(source, "divideMinByNegativeOne")), "overflow")
+  end
+
+  test "flat lowering rejects invalid unit scaling expressions" effects [alloc]
+  do
+    let divideByUnit = "unit Meters: Int\nfunction main() returns Int\ndo\n  let distance: Meters = 5 Meters\n  return (3 / distance) as Int\nend\n"
+    let unitByUnit = "unit Meters: Int\nfunction main() returns Int\ndo\n  let distance: Meters = 5 Meters\n  return (distance * distance) as Int\nend\n"
+    let decimalDivide = "unit Cents: Decimal\nfunction main() returns Int\ndo\n  let price: Cents = 10.0 Cents\n  return ((price / 2.0) as Decimal) as Int\nend\n"
+    assertEq(scalingOutcome(ScalingExample(divideByUnit, "main")), "rejected")
+    assertEq(scalingOutcome(ScalingExample(unitByUnit, "main")), "rejected")
+    assertEq(scalingOutcome(ScalingExample(decimalDivide, "main")), "rejected")
+  end
+end

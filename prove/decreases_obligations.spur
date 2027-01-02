@@ -1,0 +1,447 @@
+namespace prove.decreases_obligations
+  use types::fir
+
+  use types::span
+
+  use util::text
+
+  use ir::fir_types
+
+  use ir::fir_operations
+
+  use prove::callees
+
+  use prove::refined_ids
+
+  private record HelperEntry
+    ownerName: String
+    helper: FirFunction
+  end
+
+  private record ArgumentBundle
+    bindings: List<FirBinding>
+    values: List<FirExpression>
+    references: FirSeq<FirExpression>
+    argumentIds: List<UInt32>
+  end
+
+  private record ModuleContext
+    helpers: List<HelperEntry>
+    nameToIndex: Map<String, Int>
+    reverseEdges: List<List<Int>>
+  end
+
+  private record InstrumentationContext
+    moduleContext: ModuleContext
+    reachesCaller: List<Bool>
+    state: DecreasesState
+  end
+
+  private function ownerNameOfHelper(name: String) returns String effects [alloc]
+  do
+    let marker = ir::flat_decreases::decreasesHelperMarker()
+    return if containsText(name, marker)
+      listGet(splitText(name, marker), 0)
+    else
+      ""
+    end
+  end
+
+  private function collectBodyCalls(root: FirExpression) returns List<String> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    var stack: FirSeq<FirExpression> = FirCons(own(root), own(FirNil))
+    while true
+      match stack
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let expression = unbox(head)
+          stack = unbox(tail)
+          match expression
+            case FirExpressionCall(callee, _)
+              insertSortedUnique(edit names, callee)
+            else
+          end
+          pushChildren(edit stack, expression)
+      end
+    end
+    return names
+  end
+
+  private function buildModuleContext(routines: List<FirFunction>, helpers: List<HelperEntry>) returns ModuleContext
+    effects [alloc]
+  do
+    let count = listLength(routines)
+    var nameToIndex: Map<String, Int> = mapNew()
+    var reverseEdges: List<List<Int>> = listNew()
+    for index in 0..count
+      mapSet(edit nameToIndex, listGet(routines, index).name, index)
+      listPush(edit reverseEdges, listNew())
+    end
+    for callerIndex in 0..count
+      let called = collectBodyCalls(listGet(routines, callerIndex).body)
+      for position in 0..listLength(called)
+        let calleeName = listGet(called, position)
+        if mapHas(nameToIndex, calleeName)
+          let calleeIndex = mapGet(nameToIndex, calleeName)
+          var incoming = listGet(reverseEdges, calleeIndex)
+          listPush(edit incoming, callerIndex)
+          listSet(edit reverseEdges, calleeIndex, incoming)
+        end
+      end
+    end
+    return ModuleContext(helpers, nameToIndex, reverseEdges)
+  end
+
+  -- Marks every function with a directed path to `targetIndex`. For any call edge
+  -- `target -> callee`, `callee` lies in `target`'s SCC iff `callee` can reach `target`.
+  private function reverseReachable(reverseEdges: List<List<Int>>, targetIndex: Int) returns List<Bool> effects [alloc]
+  do
+    var visited: List<Bool> = listNew()
+    for _ in 0..listLength(reverseEdges)
+      listPush(edit visited, false)
+    end
+    var worklist: List<Int> = listNew()
+    listSet(edit visited, targetIndex, true)
+    listPush(edit worklist, targetIndex)
+    var cursor = 0
+    while cursor < listLength(worklist)
+      let callers = listGet(reverseEdges, listGet(worklist, cursor))
+      cursor = cursor + 1
+      for position in 0..listLength(callers)
+        let caller = listGet(callers, position)
+        if not listGet(visited, caller)
+          listSet(edit visited, caller, true)
+          listPush(edit worklist, caller)
+        end
+      end
+    end
+    return visited
+  end
+
+  private function isIntraSccCallee(context: InstrumentationContext, callee: String) returns Bool
+  do
+    if callee == context.state.ownerName
+      return true
+    end
+    if not mapHas(context.moduleContext.nameToIndex, callee)
+      return false
+    end
+    return listGet(context.reachesCaller, mapGet(context.moduleContext.nameToIndex, callee))
+  end
+
+  private function prepareCallArguments(
+    edit context: InstrumentationContext,
+    calleeParameters: FirSeq<FirParameter>,
+    arguments: FirSeq<FirExpression>
+  ) returns ArgumentBundle
+    effects [alloc]
+  do
+    var bindings: List<FirBinding> = listNew()
+    var values: List<FirExpression> = listNew()
+    var argumentIds: List<UInt32> = listNew()
+    var reverseReferences: FirSeq<FirExpression> = FirNil
+    var cursor = arguments
+    var parameterCursor = calleeParameters
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let value = instrumentExpression(edit context, unbox(head))
+          let parameterType = match parameterCursor
+            case FirCons(parameterHead, parameterTail)
+              parameterCursor = unbox(parameterTail)
+              unbox(parameterHead).binding.valueType
+            case FirNil
+              FirTypeInteger(FirInt64)
+          end
+          match value
+            case FirExpressionVariable(variableId)
+              listPush(edit argumentIds, variableId)
+              reverseReferences = FirCons(own(value), own(reverseReferences))
+            else
+              let freshId = freshVariableId(edit context.state)
+              listPush(edit bindings, FirBinding(freshId, parameterType, "$decreases_argument"))
+              listPush(edit values, value)
+              listPush(edit argumentIds, freshId)
+              reverseReferences = FirCons(own(FirExpressionVariable(freshId)), own(reverseReferences))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return ArgumentBundle(bindings, values, orderedFir(reverseReferences), argumentIds)
+  end
+
+  private function failClosedCall(edit context: InstrumentationContext, origin: String, call: FirExpression) returns FirExpression
+    effects [alloc]
+  do
+    let site = allocateSite(edit context.state, ObligationSite(0, SiteContract, PartBody, None, None, origin))
+    return FirExpressionCheck(site, own(FirExpressionLiteral(FirLiteralBool(false))), Contract, own(call))
+  end
+
+  private function instrumentRecursiveCall(
+    edit context: InstrumentationContext,
+    callee: String,
+    arguments: FirSeq<FirExpression>
+  ) returns FirExpression
+    effects [alloc]
+  do
+    var calleeHelper: Option<FirFunction> = None
+    if callee == context.state.ownerName
+      calleeHelper = Some(context.state.helper)
+    else
+      for index in 0..listLength(context.moduleContext.helpers)
+        let entry = listGet(context.moduleContext.helpers, index)
+        if entry.ownerName == callee
+          calleeHelper = Some(entry.helper)
+          break
+        end
+      end
+    end
+    let helper = match calleeHelper
+      case Some(found)
+        found
+      case None
+        let call = FirExpressionCall(callee, instrumentSequence(edit context, arguments))
+        return failClosedCall(edit context, "decreases:missing", call)
+    end
+    if helper.returnType != FirTypeInteger(context.state.measureWidth)
+      let call = FirExpressionCall(callee, instrumentSequence(edit context, arguments))
+      return failClosedCall(edit context, "decreases:step", call)
+    end
+    let bundle = prepareCallArguments(edit context, helper.parameters, arguments)
+    let savedHelper = context.state.helper
+    context.state.helper = helper
+    let nextMeasure = instantiateMeasure(edit context.state, bundle.argumentIds)
+    context.state.helper = savedHelper
+    let nextId = freshVariableId(edit context.state)
+    let width = context.state.measureWidth
+    let nextBinding = FirBinding(nextId, FirTypeInteger(width), "$decreases_next")
+    let stepCondition = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareLess, Some(width)), twoOperands(FirExpressionVariable(nextId), FirExpressionVariable(context.state.entryVariableId)))
+    let stepSite = allocateSite(edit context.state, ObligationSite(0, SiteContract, PartBody, None, None, "decreases:step"))
+    var wrapped: FirExpression = FirExpressionCheck(stepSite, own(stepCondition), Contract, own(FirExpressionCall(callee, bundle.references)))
+    let isSigned = width == FirInt8 or width == FirInt16 or width == FirInt32 or width == FirInt64 or width == FirInt128
+    if isSigned
+      let nonNegativeCondition = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareGreaterEqual, Some(width)), twoOperands(FirExpressionVariable(context.state.entryVariableId), FirExpressionLiteral(FirLiteralInteger(0, width))))
+      let nonNegativeSite = allocateSite(edit context.state, ObligationSite(0, SiteContract, PartBody, None, None, "decreases:nonneg"))
+      wrapped = FirExpressionCheck(nonNegativeSite, own(nonNegativeCondition), Contract, own(wrapped))
+    end
+    wrapped = FirExpressionLet(FirCons(own(nextBinding), own(FirNil)), own(nextMeasure), own(wrapped))
+    var index = listLength(bundle.bindings)
+    while index > 0
+      index = index - 1
+      wrapped = FirExpressionLet(FirCons(own(listGet(bundle.bindings, index)), own(FirNil)), own(listGet(bundle.values, index)), own(wrapped))
+    end
+    return wrapped
+  end
+
+  private function instrumentSequence(
+    edit context: InstrumentationContext,
+    items: FirSeq<FirExpression>
+  ) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    var reverse: FirSeq<FirExpression> = FirNil
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          reverse = FirCons(own(instrumentExpression(edit context, unbox(head))), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return orderedFir(reverse)
+  end
+
+  private function instrumentExpression(edit context: InstrumentationContext, expression: FirExpression) returns FirExpression
+    effects [alloc]
+  do
+    return match expression
+      case FirExpressionCall(callee, arguments)
+        if startsWith(callee, "__spur_environment") and endsWith(callee, "_apply")
+          let call = FirExpressionCall(callee, instrumentSequence(edit context, arguments))
+          failClosedCall(edit context, "decreases:indirect", call)
+        else if isIntraSccCallee(context, callee)
+          instrumentRecursiveCall(edit context, callee, arguments)
+        else
+          FirExpressionCall(callee, instrumentSequence(edit context, arguments))
+        end
+      case FirExpressionLet(bindings, value, body)
+        let nextValue = instrumentExpression(edit context, unbox(value))
+        let nextBody = instrumentExpression(edit context, unbox(body))
+        FirExpressionLet(bindings, own(nextValue), own(nextBody))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        let nextCondition = instrumentExpression(edit context, unbox(condition))
+        let nextThen = instrumentExpression(edit context, unbox(thenBranch))
+        let nextElse = instrumentExpression(edit context, unbox(elseBranch))
+        FirExpressionIfThenElse(own(nextCondition), own(nextThen), own(nextElse))
+      case FirExpressionMatch(scrutinee, arms)
+        let nextScrutinee = instrumentExpression(edit context, unbox(scrutinee))
+        var reverseArms: FirSeq<FirArm> = FirNil
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let arm = unbox(head)
+              let nextArmBody = instrumentExpression(edit context, arm.body)
+              reverseArms = FirCons(own(FirArm(arm.pattern, nextArmBody)), own(reverseArms))
+              cursor = unbox(tail)
+          end
+        end
+        FirExpressionMatch(own(nextScrutinee), orderedFir(reverseArms))
+      case FirExpressionCheck(site, condition, fault, continuation)
+        let nextCondition = instrumentExpression(edit context, unbox(condition))
+        let nextContinuation = instrumentExpression(edit context, unbox(continuation))
+        FirExpressionCheck(site, own(nextCondition), fault, own(nextContinuation))
+      case FirExpressionReturn(value)
+        FirExpressionReturn(own(instrumentExpression(edit context, unbox(value))))
+      case FirExpressionField(base, field)
+        FirExpressionField(own(instrumentExpression(edit context, unbox(base))), field)
+      case FirExpressionWith(base, field, value)
+        let nextBase = instrumentExpression(edit context, unbox(base))
+        let nextValue = instrumentExpression(edit context, unbox(value))
+        FirExpressionWith(own(nextBase), field, own(nextValue))
+      case FirExpressionRequires(callee, clause, items)
+        FirExpressionRequires(callee, clause, instrumentSequence(edit context, items))
+      case FirExpressionTuple(items)
+        FirExpressionTuple(instrumentSequence(edit context, items))
+      case FirExpressionArray(items)
+        FirExpressionArray(instrumentSequence(edit context, items))
+      case FirExpressionPrimitive(primitive, items)
+        FirExpressionPrimitive(primitive, instrumentSequence(edit context, items))
+      case FirExpressionConstructor(valueType, variant, fields)
+        var reverseFields: FirSeq<FirFieldInitializer> = FirNil
+        var fieldCursor = fields
+        while true
+          match fieldCursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let field = unbox(head)
+              let nextField = instrumentExpression(edit context, field.value)
+              reverseFields = FirCons(own(FirFieldInitializer(field.name, nextField)), own(reverseFields))
+              fieldCursor = unbox(tail)
+          end
+        end
+        FirExpressionConstructor(valueType, variant, orderedFir(reverseFields))
+      case FirExpressionForRange(loopVariable, start, finish, invariants, clauseSites, loopState, initialState, body)
+        let nextStart = instrumentExpression(edit context, unbox(start))
+        let nextFinish = instrumentExpression(edit context, unbox(finish))
+        let nextInitial = instrumentSequence(edit context, initialState)
+        let nextBody = instrumentExpression(edit context, unbox(body))
+        FirExpressionForRange(loopVariable, own(nextStart), own(nextFinish), invariants, clauseSites, loopState, nextInitial, own(nextBody))
+      case FirExpressionWhile(condition, invariants, clauseSites, decreases, body, loopState, initialState)
+        let nextCondition = instrumentExpression(edit context, unbox(condition))
+        let nextInitial = instrumentSequence(edit context, initialState)
+        let nextBody = instrumentExpression(edit context, unbox(body))
+        FirExpressionWhile(own(nextCondition), invariants, clauseSites, decreases, own(nextBody), loopState, nextInitial)
+      case FirExpressionForall(boundVariable, lower, upper, body)
+        let nextLower = instrumentExpression(edit context, unbox(lower))
+        let nextUpper = instrumentExpression(edit context, unbox(upper))
+        let nextBody = instrumentExpression(edit context, unbox(body))
+        FirExpressionForall(boundVariable, own(nextLower), own(nextUpper), own(nextBody))
+      case FirExpressionExists(boundVariable, lower, upper, body)
+        let nextLower = instrumentExpression(edit context, unbox(lower))
+        let nextUpper = instrumentExpression(edit context, unbox(upper))
+        let nextBody = instrumentExpression(edit context, unbox(body))
+        FirExpressionExists(boundVariable, own(nextLower), own(nextUpper), own(nextBody))
+      else
+        expression
+    end
+  end
+
+  private function applySingleDecreases(
+    moduleContext: ModuleContext,
+    concrete: FirFunction,
+    helper: FirFunction
+  ) returns FirFunction
+    effects [alloc]
+  do
+    let measureWidth = match helper.returnType
+      case FirTypeInteger(width)
+        width
+      else
+        return concrete
+    end
+    let reachesCaller = reverseReachable(moduleContext.reverseEdges, mapGet(moduleContext.nameToIndex, concrete.name))
+    let startVariable = nextFunctionVariableId(concrete)
+    let initialState = DecreasesState(concrete.name, listNew(), helper, measureWidth, startVariable, startVariable + 1, nextSiteId(concrete.sites), FirNil)
+    var context = InstrumentationContext(moduleContext, reachesCaller, initialState)
+    let called = collectBodyCalls(concrete.body)
+    var needsChecks = false
+    for position in 0..listLength(called)
+      let callee = listGet(called, position)
+      if startsWith(callee, "__spur_environment") and endsWith(callee, "_apply") or isIntraSccCallee(context, callee)
+        needsChecks = true
+        break
+      end
+    end
+    if not needsChecks
+      return concrete
+    end
+    var parameterIds: List<UInt32> = listNew()
+    var parameterCursor = concrete.parameters
+    while true
+      match parameterCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          listPush(edit parameterIds, unbox(head).binding.variableId)
+          parameterCursor = unbox(tail)
+      end
+    end
+    let entryMeasure = instantiateMeasure(edit context.state, parameterIds)
+    let entryBinding = FirBinding(startVariable, FirTypeInteger(measureWidth), "$decreases_entry")
+    let instrumentedBody = instrumentExpression(edit context, concrete.body)
+    let wrappedBody = FirExpressionLet(FirCons(own(entryBinding), own(FirNil)), own(entryMeasure), own(instrumentedBody))
+    let updatedSites = appendSites(concrete.sites, orderedFir(context.state.addedSites))
+    return FirFunction(concrete.name, concrete.parameters, concrete.returnType, concrete.requiresClauses, concrete.ensuresClauses, wrappedBody, updatedSites, concrete.hasTargetOverrides, concrete.isMonomorphized)
+  end
+
+  -- Wires synthetic `<owner>$decreases$<ordinal>` helpers into termination `SiteContract`
+  -- obligations at every intra-SCC recursive call edge (direct or mutual) and fails closed on
+  -- indirect calls or missing callee measures inside recursive SCCs, then strips the helpers.
+  function wireDecreasesObligations(moduleValue: FirModule) returns FirModule effects [alloc]
+  do
+    var helpers: List<HelperEntry> = listNew()
+    var routines: List<FirFunction> = listNew()
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let candidate = unbox(head)
+          let owner = ownerNameOfHelper(candidate.name)
+          if owner != ""
+            listPush(edit helpers, HelperEntry(owner, candidate))
+          else
+            listPush(edit routines, candidate)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(helpers) == 0
+      return moduleValue
+    end
+    let moduleContext = buildModuleContext(routines, helpers)
+    var reverseFunctions: FirSeq<FirFunction> = FirNil
+    for routineIndex in 0..listLength(routines)
+      var concrete = listGet(routines, routineIndex)
+      for index in 0..listLength(helpers)
+        let entry = listGet(helpers, index)
+        if entry.ownerName == concrete.name
+          concrete = applySingleDecreases(moduleContext, concrete, entry.helper)
+        end
+      end
+      reverseFunctions = FirCons(own(concrete), own(reverseFunctions))
+    end
+    return FirModule(moduleValue.records, moduleValue.choices, orderedFir(reverseFunctions), moduleValue.laws)
+  end
+end

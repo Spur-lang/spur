@@ -19,8 +19,147 @@ namespace backends.devices.glsl_webgl
 
   use util::text
 
-  private function filterGlslRecords(records: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration>
+  record WebglTextureState
+    isShaderEntry: Bool
+    textureLocals: List<String>
+    textureBindings: List<String>
+    samplerLocals: List<String>
+    samplerBindings: List<String>
+    declaredTextures: List<String>
+    declaredSamplers: List<String>
+    pairedTextures: List<String>
+    pairedSamplers: List<String>
+    usedSamplers: List<String>
+  end
+
+  private function lookupMappedBinding(locals: List<String>, bindings: List<String>, localName: String) returns String
+  do
+    let slot = listIndexOf(locals, localName)
+    if slot >= 0
+      return listGet(bindings, slot)
+    end
+    return ""
+  end
+
+  function newWebglTextureState(
+    definition: MirFunction,
+    shaderOption: Option<GpuShaderDescriptor>
+  ) returns WebglTextureState
     effects [alloc]
+  do
+    var state = WebglTextureState(isSome(shaderOption), listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), listNew(), listNew())
+    match shaderOption
+      case Some(shader)
+        var cursor = definition.parameters
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              let parameter = unbox(head)
+              let shortName = listGet(splitText(parameter.name, "$"), 0)
+              match findBindingDescriptor(shader.bindings, shortName)
+                case Some(binding)
+                  match binding.bindingKind
+                    case GpuTexture2d
+                      listPush(edit state.textureLocals, parameter.name)
+                      listPush(edit state.textureBindings, binding.parameterName)
+                      listPush(edit state.declaredTextures, binding.parameterName)
+                    case GpuSampler
+                      listPush(edit state.samplerLocals, parameter.name)
+                      listPush(edit state.samplerBindings, binding.parameterName)
+                      listPush(edit state.declaredSamplers, binding.parameterName)
+                    else
+                  end
+                case None
+              end
+              cursor = unbox(tail)
+          end
+        end
+      case None
+    end
+    return state
+  end
+
+  function recordWebglBindingAlias(edit state: WebglTextureState, aliasName: String, value: MirExpression) effects [alloc]
+  do
+    match value.kind
+      case MirExpressionLocal(sourceName)
+        let textureBinding = lookupMappedBinding(state.textureLocals, state.textureBindings, sourceName)
+        if textureBinding != ""
+          listPush(edit state.textureLocals, aliasName)
+          listPush(edit state.textureBindings, textureBinding)
+        end
+        let samplerBinding = lookupMappedBinding(state.samplerLocals, state.samplerBindings, sourceName)
+        if samplerBinding != ""
+          listPush(edit state.samplerLocals, aliasName)
+          listPush(edit state.samplerBindings, samplerBinding)
+        end
+      else
+    end
+  end
+
+  function recordWebglTexturePairing(edit state: WebglTextureState, items: MirSeq<MirExpression>) returns String
+    effects [alloc]
+  do
+    if not state.isShaderEntry
+      return "target glsl-es300 requires textureSample/textureSampleLevel inside a shader entry with Texture2d and Sampler bindings"
+    end
+    var textureBinding = ""
+    var samplerBinding = ""
+    match items
+      case MirCons(first, rest)
+        match unbox(first).kind
+          case MirExpressionLocal(localName)
+            textureBinding = lookupMappedBinding(state.textureLocals, state.textureBindings, localName)
+          else
+        end
+        match unbox(rest)
+          case MirCons(second, _)
+            match unbox(second).kind
+              case MirExpressionLocal(localName)
+                samplerBinding = lookupMappedBinding(state.samplerLocals, state.samplerBindings, localName)
+              else
+            end
+          case MirNil
+        end
+      case MirNil
+    end
+    if textureBinding == "" or samplerBinding == ""
+      return "target glsl-es300 requires textureSample/textureSampleLevel to pair a Texture2d binding with a Sampler binding"
+    end
+    let pairedSlot = listIndexOf(state.pairedTextures, textureBinding)
+    if pairedSlot >= 0
+      let existingSampler = listGet(state.pairedSamplers, pairedSlot)
+      if existingSampler != samplerBinding
+        return "target glsl-es300 cannot sample Texture2d `" + textureBinding + "` with multiple Sampler parameters (`" + existingSampler + "` and `" + samplerBinding + "`)"
+      end
+    else
+      listPush(edit state.pairedTextures, textureBinding)
+      listPush(edit state.pairedSamplers, samplerBinding)
+    end
+    insertSortedUnique(edit state.usedSamplers, samplerBinding)
+    return ""
+  end
+
+  function verifyWebglTextureBindings(state: WebglTextureState) returns String effects [alloc]
+  do
+    for index in 0..listLength(state.declaredTextures)
+      let textureName = listGet(state.declaredTextures, index)
+      if not listHas(state.pairedTextures, textureName)
+        return "target glsl-es300 requires Texture2d parameter `" + textureName + "` to be paired with a Sampler in textureSample/textureSampleLevel"
+      end
+    end
+    for index in 0..listLength(state.declaredSamplers)
+      let samplerName = listGet(state.declaredSamplers, index)
+      if not listHas(state.usedSamplers, samplerName)
+        return "target glsl-es300 requires Sampler parameter `" + samplerName + "` to be paired with a Texture2d in textureSample/textureSampleLevel"
+      end
+    end
+    return ""
+  end
+
+  private function filterGlslRecords(records: MirSeq<MirRecordDeclaration>) returns MirSeq<MirRecordDeclaration> effects [alloc]
   do
     return match records
       case MirNil
@@ -36,8 +175,7 @@ namespace backends.devices.glsl_webgl
     end
   end
 
-  private function glslStruct(edit writer: DeviceWriter, declaration: MirRecordDeclaration) returns String
-    effects [alloc]
+  private function glslStruct(edit writer: DeviceWriter, declaration: MirRecordDeclaration) returns String effects [alloc]
   do
     var members: List<String> = listNew()
     let leadingPads = backends::devices::gpu_layout_emit::gpuRecordLeadingPadWords(declaration, writer.records, writer.choices)
@@ -159,12 +297,12 @@ namespace backends.devices.glsl_webgl
       case Ok(module)
         module
     end
-    let cleanModule = MirModule(filterGlslRecords(compiled.lowered.records), compiled.module.choices, compiled.module.externs, compiled.module.functions, compiled.module.trapSites)
+    let cleanModule = MirModule(filterGlslRecords(compiled.module.records), compiled.module.choices, compiled.module.externs, compiled.module.functions, compiled.module.trapSites)
     let profileFailure = validateGlslEssl300(cleanModule, shaders)
     if profileFailure != ""
       return Err(profileFailure)
     end
-    match prepareDevice(cleanModule, LanguageGlsl, true)
+    match preparePreverifiedDevice(cleanModule, LanguageGlsl)
       case Err(reason)
         return Err(reason)
       case Ok(prepared)

@@ -174,14 +174,30 @@ namespace backends.devices.glsl_tests
     requireFragments(text, fragments)
   end
 
-  test "GLSL textures: gpuSample binds one combined sampler" effects [alloc]
+  test "GLSL ES 3.00 textures: Texture2d and Sampler lower to combined sampler2D" effects [alloc]
   do
-    let source = "function shade(across: Float32, down: Float32) returns Float32\ndo\nreturn gpuSampleR(across, down)\nend\n"
-    let text = emitted(LanguageGlsl, source)
-    var fragments: List<String> = listNew()
-    listPush(edit fragments, "uniform sampler2D spur_tex;")
-    listPush(edit fragments, "textureLod(spur_tex, vec2(spur_temp0, spur_temp1), 0.0).x")
-    requireFragments(text, fragments)
+    let fragmentSource = "gpu fragment function shade(albedo: Texture2d, detail: Texture2d, linearSampler: Sampler, uv: Vec2f) returns Vec4f\ndo\n  let base = textureSample(albedo, linearSampler, uv)\n  let mip = textureSampleLevel(albedo, linearSampler, uv, 1.0)\n  let extra = textureSampleLevel(detail, linearSampler, uv, 0.0)\n  return vec4fAdd(vec4fMul(base, mip), extra)\nend\n"
+    let fragmentText = expectGlslSuccess(emitEssl300Source(fragmentSource))
+    var fragmentParts: List<String> = listNew()
+    listPush(edit fragmentParts, "uniform sampler2D spur_ns_4demo5shade_albedo;")
+    listPush(edit fragmentParts, "uniform sampler2D spur_ns_4demo5shade_detail;")
+    listPush(edit fragmentParts, "texture(spur_ns_4demo5shade_albedo, ")
+    listPush(edit fragmentParts, "textureLod(spur_ns_4demo5shade_albedo, ")
+    listPush(edit fragmentParts, "textureLod(spur_ns_4demo5shade_detail, ")
+    requireFragments(fragmentText, fragmentParts)
+    assert(not containsText(fragmentText, "sampler2D("))
+    assert(not containsText(fragmentText, "linearSampler"))
+    assert(not containsText(fragmentText, "spur_tex"))
+    assert(not containsText(fragmentText, "spur_fault"))
+
+    let vertexSource = "gpu vertex function displace(heightMap: Texture2d, linearSampler: Sampler, uv: Vec2f) returns Vec4f\ndo\n  return textureSampleLevel(heightMap, linearSampler, uv, 0.0)\nend\n"
+    let vertexText = expectGlslSuccess(emitEssl300Source(vertexSource))
+    var vertexParts: List<String> = listNew()
+    listPush(edit vertexParts, "uniform sampler2D spur_ns_4demo8displace_heightMap;")
+    listPush(edit vertexParts, "textureLod(spur_ns_4demo8displace_heightMap, ")
+    listPush(edit vertexParts, "gl_Position = ")
+    requireFragments(vertexText, vertexParts)
+    assert(not containsText(vertexText, "sampler2D("))
   end
 
   test "GLSL limits: Float64, 64-bit and narrow integers have no spelling" effects [alloc]
@@ -221,13 +237,12 @@ namespace backends.devices.glsl_tests
 
   test "GLSL ES 3.00 emits WebGL2 prologue and strips spur_fault and binding layouts" effects [alloc]
   do
-    let source = "function shade(point: Vec4f, step: Int32) returns Vec4f\ndo\nlet count = step + 1\nlet tex = gpuSampleR(vec4fGet(point, 0), vec4fGet(point, 1))\nreturn vec4fAdd(point, vec4fSplat(tex + (count as Float32)))\nend\n"
-    let module = lowerGlslModule(source)
-    let text = expectGlslSuccess(backends::devices::glsl_webgl::emitGlslEssl300(module))
+    let source = "gpu fragment function shade(albedo: Texture2d, linearSampler: Sampler, point: Vec4f, step: Int32) returns Vec4f\ndo\n  let count = step + 1\n  let texel = textureSample(albedo, linearSampler, vec2fNew(vec4fGet(point, 0), vec4fGet(point, 1)))\n  return vec4fAdd(texel, vec4fSplat(count as Float32))\nend\n"
+    let text = expectGlslSuccess(emitEssl300Source(source))
     var fragments: List<String> = listNew()
     listPush(edit fragments, "#version 300 es\nprecision highp float;\nprecision highp int;\n")
-    listPush(edit fragments, "uniform sampler2D spur_tex;")
-    listPush(edit fragments, "vec4 spur_ns_4demo5shade(vec4 point_spur1, int step_spur2)")
+    listPush(edit fragments, "uniform sampler2D spur_ns_4demo5shade_albedo;")
+    listPush(edit fragments, "vec4 spur_ns_4demo5shade(vec4 point_spur3, int step_spur4)")
     requireFragments(text, fragments)
     assert(not containsText(text, "layout(binding = 0)"))
     assert(not containsText(text, "set ="))
@@ -306,4 +321,25 @@ namespace backends.devices.glsl_tests
     assert(containsText(halfError, "Float16"))
   end
 
+  test "GLSL ES 3.00 rejects conflicting or unpaired Texture2d/Sampler bindings and retired gpuSample" effects [alloc]
+  do
+    let multiSampler = "gpu fragment function badMulti(albedo: Texture2d, nearestSampler: Sampler, linearSampler: Sampler, uv: Vec2f) returns Vec4f\ndo\n  let first = textureSample(albedo, nearestSampler, uv)\n  let second = textureSample(albedo, linearSampler, uv)\n  return vec4fAdd(first, second)\nend\n"
+    let multiError = expectGlslFailure(emitEssl300Source(multiSampler))
+    assert(containsText(multiError, "multiple Sampler parameters"))
+
+    let unpairedSampler = "gpu fragment function badSampler(linearSampler: Sampler, color: Vec4f) returns Vec4f\ndo\n  return color\nend\n"
+    let samplerError = expectGlslFailure(emitEssl300Source(unpairedSampler))
+    assert(containsText(samplerError, "Sampler parameter"))
+
+    let extraSampler = "gpu fragment function badExtraSampler(albedo: Texture2d, usedSampler: Sampler, unusedSampler: Sampler, uv: Vec2f) returns Vec4f\ndo\n  return textureSample(albedo, usedSampler, uv)\nend\n"
+    let extraSamplerError = expectGlslFailure(emitEssl300Source(extraSampler))
+    assert(containsText(extraSamplerError, "Sampler parameter"))
+
+    let unpairedTexture = "gpu fragment function badTexture(albedo: Texture2d, color: Vec4f) returns Vec4f\ndo\n  return color\nend\n"
+    let textureError = expectGlslFailure(emitEssl300Source(unpairedTexture))
+    assert(containsText(textureError, "Texture2d parameter"))
+
+    let retiredChecked = checkFlatSource("namespace demo\nfunction legacy(across: Float32, down: Float32) returns Float32\ndo\n  return gpuSampleR(across, down)\nend\nend\n")
+    assert(listLength(retiredChecked.diagnostics) > 0)
+  end
 end

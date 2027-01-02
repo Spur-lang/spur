@@ -19,15 +19,13 @@ namespace backends.text.c11
     end
     match valueType
       case MirTypeRecord(name)
-        let simdKey = c11SimdTypeKey(name)
-        if simdKey != ""
-          return simdKey
+        if c11SimdTypeKey(name) != ""
+          return c11SimdTypeKey(name)
         end
         return "rec_" + llvmName(name)
       case MirTypeContainer(name, _)
-        let simdKey = c11SimdTypeKey(name)
-        if simdKey != ""
-          return simdKey
+        if c11SimdTypeKey(name) != ""
+          return c11SimdTypeKey(name)
         end
         return "handle"
       case MirTypeChoice(name)
@@ -63,15 +61,12 @@ namespace backends.text.c11
   do
     if width == MirInt128
       return "__int128"
-    end
-    if width == MirUInt128
+    else if width == MirUInt128
       return "unsigned __int128"
+    else if mirIntegerSigned(width)
+      return "int" + integerText(mirIntegerBits(width) as Int) + "_t"
     end
-    let bits = integerText(mirIntegerBits(width) as Int)
-    if mirIntegerSigned(width)
-      return "int" + bits + "_t"
-    end
-    return "uint" + bits + "_t"
+    return "uint" + integerText(mirIntegerBits(width) as Int) + "_t"
   end
 
   function unsupportedMapKey(keyType: MirType) returns String effects [alloc]
@@ -88,6 +83,34 @@ namespace backends.text.c11
     end
   end
 
+  private function rejectOnce(edit builder: SourceBuilder, message: String) effects [alloc]
+  do
+    if message != "" and claimName(edit builder.defined, "error " + message)
+      let _ = rejectSource(edit builder, message)
+    end
+  end
+
+  private function defineHandle(edit builder: SourceBuilder) effects [alloc]
+  do
+    if claimName(edit builder.defined, "type handle")
+      writeLine(edit builder.types, "typedef int64_t spur_handle;\n")
+    end
+  end
+
+  private function validateFields(edit builder: SourceBuilder, fields: MirSeq<MirField>) effects [alloc]
+  do
+    var cursor = fields
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          validateContainerType(edit builder, unbox(head).valueType)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
   function validateContainerType(edit builder: SourceBuilder, valueType: MirType) effects [alloc]
   do
     match plainType(valueType)
@@ -95,26 +118,16 @@ namespace backends.text.c11
         if ir::simd_operations::isSimdTypeName(name)
           return
         end
-        let cowHeap = flagSet(builder.defined, "mode cow_heap")
         let cowOnly = name == "Set" or name == "Queue" or name == "Pool" or name == "Id"
-        if cowOnly and not cowHeap
-          let message = backends::caps::unsupportedFeatureDiagnostic(backends::caps::TargetC11, "container `" + name + "` (requires `spur emit c --heap`)")
-          if claimName(edit builder.defined, "error " + message)
-            let _ = rejectSource(edit builder, message)
-          end
+        if cowOnly and not flagSet(builder.defined, "mode cow_heap")
+          rejectOnce(edit builder, backends::caps::unsupportedFeatureDiagnostic(backends::caps::TargetC11, "container `" + name + "` (requires `spur emit c --heap`)"))
         else if name != "List" and name != "Map" and not cowOnly
-          let message = backends::caps::unsupportedFeatureDiagnostic(backends::caps::TargetC11, "container `" + name + "`")
-          if claimName(edit builder.defined, "error " + message)
-            let _ = rejectSource(edit builder, message)
-          end
+          rejectOnce(edit builder, backends::caps::unsupportedFeatureDiagnostic(backends::caps::TargetC11, "container `" + name + "`"))
         end
         if name == "Map"
           match arguments
             case MirCons(first, _)
-              let failure = unsupportedMapKey(unbox(first))
-              if failure != "" and claimName(edit builder.defined, "error " + failure)
-                let _ = rejectSource(edit builder, failure)
-              end
+              rejectOnce(edit builder, unsupportedMapKey(unbox(first)))
             case MirNil
           end
         end
@@ -138,16 +151,7 @@ namespace backends.text.c11
         if claimName(edit builder.defined, "validated record " + name)
           match indexedName(builder.records, name)
             case Some(declaration)
-              var cursor = declaration.fields
-              while true
-                match cursor
-                  case MirNil
-                    break
-                  case MirCons(head, tail)
-                    validateContainerType(edit builder, unbox(head).valueType)
-                    cursor = unbox(tail)
-                end
-              end
+              validateFields(edit builder, declaration.fields)
             case None
           end
         end
@@ -161,16 +165,7 @@ namespace backends.text.c11
                   case MirNil
                     break
                   case MirCons(variantHead, variantTail)
-                    var fieldCursor = unbox(variantHead).fields
-                    while true
-                      match fieldCursor
-                        case MirNil
-                          break
-                        case MirCons(fieldHead, fieldTail)
-                          validateContainerType(edit builder, unbox(fieldHead).valueType)
-                          fieldCursor = unbox(fieldTail)
-                      end
-                    end
+                    validateFields(edit builder, unbox(variantHead).fields)
                     variantCursor = unbox(variantTail)
                 end
               end
@@ -207,10 +202,9 @@ namespace backends.text.c11
         validateContainerType(edit builder, unbox(element))
         if claimName(edit builder.defined, "type " + typeKey(plain))
           let spelling = cType(edit builder, unbox(element))
-          let count = if length == 0
-            1
-          else
-            length as Int
+          var count = length as Int
+          if count == 0
+            count = 1
           end
           openBrace(edit builder.types, "typedef struct")
           writeLine(edit builder.types, spelling + " items[" + integerText(count) + "];")
@@ -231,19 +225,13 @@ namespace backends.text.c11
           defineSimdType(edit builder, name)
         else
           validateContainerType(edit builder, plain)
-          if claimName(edit builder.defined, "type handle")
-            writeLine(edit builder.types, "typedef int64_t spur_handle;\n")
-          end
+          defineHandle(edit builder)
         end
       case MirTypeOwn(inner)
         validateContainerType(edit builder, unbox(inner))
-        if claimName(edit builder.defined, "type handle")
-          writeLine(edit builder.types, "typedef int64_t spur_handle;\n")
-        end
+        defineHandle(edit builder)
       else
-        if claimName(edit builder.defined, "type handle")
-          writeLine(edit builder.types, "typedef int64_t spur_handle;\n")
-        end
+        defineHandle(edit builder)
     end
     return "spur_" + typeKey(plain)
   end
@@ -271,8 +259,7 @@ namespace backends.text.c11
         case MirNil
           break
         case MirCons(head, tail)
-          let field = unbox(head)
-          listPush(edit lines, cType(edit builder, field.valueType) + " " + fieldName(field.name) + ";")
+          listPush(edit lines, cType(edit builder, unbox(head).valueType) + " " + fieldName(unbox(head).name) + ";")
           cursor = unbox(tail)
       end
     end
@@ -330,10 +317,9 @@ namespace backends.text.c11
             case MirNil
               break
             case MirCons(head, tail)
-              let variant = unbox(head)
-              let lines = memberLines(edit builder, variant.fields)
+              let lines = memberLines(edit builder, unbox(head).fields)
               if listLength(lines) > 0
-                listPush(edit members, "struct { " + joinText(lines, " ") + " } " + variantMember(variant.tag) + ";")
+                listPush(edit members, "struct { " + joinText(lines, " ") + " } " + variantMember(unbox(head).tag) + ";")
               end
               cursor = unbox(tail)
           end
@@ -374,10 +360,6 @@ namespace backends.text.c11
         if ir::simd_operations::isSimdTypeName(name)
           return false
         end
-      case MirTypeRecord(name)
-        if ir::simd_operations::isSimdTypeName(name)
-          return false
-        end
       else
     end
     if handleType(plain)
@@ -392,6 +374,9 @@ namespace backends.text.c11
     var managed = false
     match plain
       case MirTypeRecord(name)
+        if ir::simd_operations::isSimdTypeName(name)
+          return false
+        end
         match indexedName(builder.records, name)
           case Some(declaration)
             managed = managedFields(edit builder, declaration.fields)
@@ -421,5 +406,44 @@ namespace backends.text.c11
     end
     indexName(edit builder.traits, key, own(managed))
     return managed
+  end
+
+  function cLayoutAliasText(
+    builder: SourceBuilder,
+    records: MirSeq<MirRecordDeclaration>,
+    blocked: List<String>
+  ) returns String
+    effects [alloc]
+  do
+    var seen: List<String> = listNew()
+    var skipped = listClone(blocked)
+    var entries: List<String> = listNew()
+    var cursor = records
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.cLayout and flagSet(builder.defined, "record " + item.name)
+            let parts = splitText(item.name, "::")
+            let leaf = listGet(parts, listLength(parts) - 1)
+            if listHas(seen, leaf) or not portableName(LanguageC11, leaf) or startsWith(leaf, "spur_") or listHas(skipped, leaf)
+              listPush(edit skipped, leaf)
+            else
+              listPush(edit seen, leaf)
+              listPush(edit entries, "typedef spur_rec_" + llvmName(item.name) + " " + leaf + ";\n")
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    var aliases = ""
+    for index in 0..listLength(seen)
+      if not listHas(skipped, listGet(seen, index))
+        aliases = aliases + listGet(entries, index)
+      end
+    end
+    return aliases
   end
 end

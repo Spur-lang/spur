@@ -157,7 +157,7 @@ namespace frontend.flat_check.safety_branches
     var movedLinear = false
     for position in moves..walk.moves.count
       let entry = listGet(walk.moves.items, position)
-      if (entry & 1) == 0 and (entry >> 1) <= walk.slotCount
+      if entry & 1 == 0 and entry >> 1 <= walk.slotCount
         movedLinear = true
       end
     end
@@ -193,7 +193,7 @@ namespace frontend.flat_check.safety_branches
     if tag == tagPatternBind()
       return rightOf(row) == walk.ignored
     end
-    return tag == tagPatternWildcard() or tag == tagPatternRecord()
+    return tag == tagPatternWildcard()
   end
 
   -- Whether a name in a pattern is a variant of the matched type instead of a new local.
@@ -216,11 +216,56 @@ namespace frontend.flat_check.safety_branches
   function isVariableVariant(walk: SafetyWalk, pattern: Int, id: Int) returns Bool
   do
     let row = nodeOf(walk, pattern)
-    if nodeTag(row) != tagPatternVariant() or hasFlag(row, flagQualified()) or leftOf(row) != 0
+    if nodeTag(row) != tagPatternVariant() or hasFlag(row, flagQualified()) or leftOf(row) != 0 or nodeExtra(row) != 0
       return false
     end
     let symbol = rightOf(row)
     return not namesVariant(walk, symbol, id) and symbolInitial(walk.index, symbol) >= 97
+  end
+
+  function resolvedFieldType(edit walk: SafetyWalk, owner: Int, fieldNodeId: Int) returns Int effects [alloc]
+  do
+    let fieldIndex = targetOf(walk, fieldNodeId)
+    if fieldIndex > 0 and fieldIndex < listLength(walk.index.fields)
+      let shape = shapeOf(walk.index, owner)
+      let rawFieldType = listGet(walk.index.fields, fieldIndex).valueType
+      return instanceType(edit walk, shape, rawFieldType)
+    end
+    let fieldSymbol = leftOf(nodeOf(walk, fieldNodeId))
+    return memberType(edit walk, owner, fieldSymbol)
+  end
+
+  function checkOmittedLinearFields(edit walk: SafetyWalk, use: PatternUse, owner: Int) effects [alloc]
+  do
+    let shape = shapeOf(walk.index, owner)
+    let declared = declaredOf(walk.index.types, shape)
+    if declared.kind != declaredRecord()
+      return
+    end
+    let recordRow = listGet(walk.index.declarations, declared.declaration)
+    let list = leftOf(nodeOf(walk, use.pattern))
+    let given = childListLength(walk.index.tree, list)
+    for offset in 0..recordRow.memberCount
+      let expectedField = recordRow.firstMember + offset
+      let fieldRow = listGet(walk.index.fields, expectedField)
+      var found = false
+      for position in 0..given
+        let childId = childAt(walk.index.tree, list, position)
+        let resolved = targetOf(walk, childId)
+        if resolved == expectedField or resolved == 0 and leftOf(nodeOf(walk, childId)) == fieldRow.symbol
+          found = true
+          break
+        end
+      end
+      if not found
+        let valueType = instanceType(edit walk, shape, fieldRow.valueType)
+        if isLinear(walk, valueType)
+          let name = symbolName(walk.index, fieldRow.symbol)
+          let message = "record pattern omits linear field `" + name + "` of type `" + typeText(walk, valueType) + "`"
+          reportPlain(edit walk, use.node, message)
+        end
+      end
+    end
   end
 
   -- What is matched: whether the scrutinee carries a secret inside a closure.
@@ -266,10 +311,12 @@ namespace frontend.flat_check.safety_branches
         checkLinearWildcard(edit walk, part, valueType)
       end
     else if tag == tagPatternRecord()
+      checkOmittedLinearFields(edit walk, PatternUse(pattern, pattern, PatternOrigin(false)), id)
       let list = leftOf(row)
       for position in 0..childListLength(walk.index.tree, list)
-        let field = nodeOf(walk, childAt(walk.index.tree, list, position))
-        let valueType = memberType(edit walk, id, leftOf(field))
+        let childId = childAt(walk.index.tree, list, position)
+        let field = nodeOf(walk, childId)
+        let valueType = resolvedFieldType(edit walk, id, childId)
         checkLinearWildcard(edit walk, rightOf(field), valueType)
       end
     end
@@ -335,10 +382,12 @@ namespace frontend.flat_check.safety_branches
         bindPattern(edit walk, PatternUse(part, use.node, use.origin), valueType)
       end
     else if tag == tagPatternRecord()
+      checkOmittedLinearFields(edit walk, use, id)
       let list = leftOf(row)
       for position in 0..childListLength(walk.index.tree, list)
-        let field = nodeOf(walk, childAt(walk.index.tree, list, position))
-        let valueType = memberType(edit walk, id, leftOf(field))
+        let childId = childAt(walk.index.tree, list, position)
+        let field = nodeOf(walk, childId)
+        let valueType = resolvedFieldType(edit walk, id, childId)
         bindPattern(edit walk, PatternUse(rightOf(field), use.node, use.origin), valueType)
       end
     end
@@ -370,6 +419,14 @@ namespace frontend.flat_check.safety_branches
       return row.first
     end
     let declared = declaredOf(walk.index.types, shape)
+    if declared.kind == declaredRecord()
+      let recordRow = listGet(walk.index.declarations, declared.declaration)
+      if place.position >= recordRow.memberCount
+        return 0
+      end
+      let valueType = listGet(walk.index.fields, recordRow.firstMember + place.position).valueType
+      return instanceType(edit walk, shape, valueType)
+    end
     if declared.kind != declaredChoice()
       return 0
     end

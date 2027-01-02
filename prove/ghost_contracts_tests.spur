@@ -1,0 +1,397 @@
+namespace prove.ghost_contracts_tests
+  use diag::render
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use backends::formal::lean
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use frontend::flat_check::driver
+
+  use ir::check_lower
+
+  use ir::elide_apply
+
+  use ir::flat_lower
+
+  use ir::flat_pipeline
+
+  use ir::lower_request
+
+  use ir::memory_operations
+
+  use ir::pipeline
+
+  use prove::driver
+
+  use prove::release_elision
+
+  use prove::report
+
+  use prove::source
+
+  use prove::stages
+
+  private function singleSourceFiles(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("ghost_contracts.spur", source))
+    return files
+  end
+
+  private function expressionHasGhostErase(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        symbol == ghostEraseSymbol() or expressionsHaveGhostErase(arguments)
+      case MirExpressionCall(_, arguments)
+        argumentsHaveGhostErase(arguments)
+      case MirExpressionBinary(_, left, right)
+        expressionHasGhostErase(unbox(left)) or expressionHasGhostErase(unbox(right))
+      case MirExpressionUnary(_, operand)
+        expressionHasGhostErase(unbox(operand))
+      case MirExpressionCast(operand)
+        expressionHasGhostErase(unbox(operand))
+      case MirExpressionField(base, _)
+        expressionHasGhostErase(unbox(base))
+      case MirExpressionRecord(_, fields)
+        fieldsHaveGhostErase(fields)
+      case MirExpressionVariant(_, _, fields)
+        fieldsHaveGhostErase(fields)
+      else
+        false
+    end
+  end
+
+  private function expressionsHaveGhostErase(items: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if expressionHasGhostErase(unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function argumentsHaveGhostErase(items: MirSeq<MirArgument>) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let found = match unbox(head)
+            case MirArgumentValue(value)
+              expressionHasGhostErase(value)
+            case MirArgumentPlace(_)
+              false
+          end
+          if found
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function fieldsHaveGhostErase(items: MirSeq<MirFieldInitializer>) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if expressionHasGhostErase(unbox(head).value)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function statementsHaveGhostErase(statements: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let found = match unbox(head)
+            case MirLet(_, _, value)
+              expressionHasGhostErase(value)
+            case MirAssign(_, value)
+              expressionHasGhostErase(value)
+            case MirTrapIf(condition, _, _)
+              expressionHasGhostErase(condition)
+            case MirIf(condition, thenBody, elseBody)
+              expressionHasGhostErase(condition) or statementsHaveGhostErase(thenBody) or statementsHaveGhostErase(elseBody)
+            case MirWhile(condition, body)
+              expressionHasGhostErase(condition) or statementsHaveGhostErase(body)
+            case MirForRange(_, _, start, finish, body)
+              expressionHasGhostErase(start) or expressionHasGhostErase(finish) or statementsHaveGhostErase(body)
+            case MirReturn(value)
+              match value
+                case Some(returned)
+                  expressionHasGhostErase(returned)
+                case None
+                  false
+              end
+            case MirExpressionStatement(expression)
+              expressionHasGhostErase(expression)
+            else
+              false
+          end
+          if found
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function moduleHasGhostErase(moduleValue: MirModule) returns Bool effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if statementsHaveGhostErase(unbox(head).body)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function assertCleanVmAndTargets(source: String, entry: String, expectedWord: Int) effects [alloc]
+  do
+    let files = singleSourceFiles(source)
+    let llvmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetLlvm), noProvedFacts())
+    match compileFlatSources(files, true, take llvmRequest)
+      case MirReady(moduleValue)
+        assert(not moduleHasGhostErase(moduleValue))
+      else
+        assert(false)
+    end
+    let wasmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetWasm), noProvedFacts())
+    match compileFlatSources(files, true, take wasmRequest)
+      case MirReady(moduleValue)
+        assert(not moduleHasGhostErase(moduleValue))
+      else
+        assert(false)
+    end
+    let c11Request = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetC11), noProvedFacts())
+    match compileFlatSources(files, true, take c11Request)
+      case MirReady(moduleValue)
+        assert(not moduleHasGhostErase(moduleValue))
+      else
+        assert(false)
+    end
+    let vmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(files, true, take vmRequest)
+      case MirReady(moduleValue)
+        assert(not moduleHasGhostErase(moduleValue))
+        match executeBytecode(compileMirToBytecode(moduleValue, entry), listNew())
+          case VmSuccess(result)
+            assertEq(vmSignedWord(result), expectedWord)
+          else
+            assert(false)
+        end
+      else
+        assert(false)
+    end
+  end
+
+  private function vmTrapCode(source: String, entry: String) returns String effects [alloc]
+  do
+    let vmRequest = PipelineRequest(words(entry), emitterCapabilitiesFor(TargetVm), noProvedFacts())
+    return match compileFlatSources(singleSourceFiles(source), true, take vmRequest)
+      case MirReady(moduleValue)
+        match executeBytecode(compileMirToBytecode(moduleValue, entry), listNew())
+          case VmSuccess(result)
+            "value:" + integerText(vmSignedWord(result))
+          case VmTrapped(trap)
+            trapShortName(trap.code)
+        end
+      case MirFailed(_, _)
+        "rejected"
+    end
+  end
+
+  private function countBlockTraps(body: MirSeq<MirStatement>, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, code, _)
+              if code == targetCode
+                total = total + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countBlockTraps(thenBody, targetCode) + countBlockTraps(elseBody, targetCode)
+            case MirWhile(_, inner)
+              total = total + countBlockTraps(inner, targetCode)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countBlockTraps(inner, targetCode)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countFunctionTraps(moduleValue: MirModule, functionName: String, targetCode: TrapCode) returns Int
+    effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == functionName
+            return countBlockTraps(routine.body, targetCode)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return 0
+  end
+
+  private function assertOverflowElision(source: String, targetName: String, expectElided: Bool) effects [alloc]
+  do
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetWasm)
+    let entries = words(targetName)
+    let lowerRequest = LowerRequest(listClone(entries), target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let expanded = match lowerCheckedForElision(lowered.module, target)
+      case Ok(checked)
+        checked
+      case Err(_)
+        assert(false)
+        lowered.module
+    end
+    let beforeCount = countFunctionTraps(expanded, targetName, Overflow)
+    assert(beforeCount > 0)
+    match lowerFlatMirElided(edit program, entries, target)
+      case MirReady(elided)
+        let afterCount = countFunctionTraps(elided, targetName, Overflow)
+        if expectElided
+          assertEq(afterCount, 0)
+        else
+          assertEq(afterCount, beforeCount)
+        end
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+
+  test "C20: ghost function call in requires builds cleanly and keeps live requires" effects [alloc]
+  do
+    let source = "ghost function isSmall(value: Int) returns Bool\ndo\n  return value < 100\nend\nfunction doubleChecked(value: Int) returns Int\n  requires isSmall(value)\n  requires value >= 0\ndo\n  return value * 2\nend\nfunction runValid() returns Int\ndo\n  return doubleChecked(21)\nend\nfunction runInvalid() returns Int\ndo\n  return doubleChecked(-5)\nend\n"
+    assertCleanVmAndTargets(source, "runValid", 42)
+    assertEq(vmTrapCode(source, "runInvalid"), "contract violated")
+  end
+
+  test "C20: ghost field, old capture, ghost choice, and Fn-contract ghost clauses skip safely at runtime and remain provable" effects [alloc]
+  do
+    let bufferSource = "record Buffer\n  size: Int\n  ghost model: Int\nend\nfunction make(size: Int) returns Buffer\n  requires size >= 0\n  ensures result.model == size\n  ensures result.size == size\ndo\n  return Buffer(size: size, model: size)\nend\nfunction grow(edit target: Buffer) returns Buffer\n  ensures result.model == old(target.model) + 1\ndo\n  return Buffer(size: target.size + 1, model: target.model + 1)\nend\nfunction run() returns Int\ndo\n  var item = make(10)\n  let grown = grow(edit item)\n  return grown.size\nend\n"
+    assertCleanVmAndTargets(bufferSource, "run", 11)
+
+    let proofSource = "namespace demo\n  record Buffer\n    size: Int\n    ghost model: Int\n  end\n  function make(size: Int) returns Buffer\n    ensures result.model == size\n  do\n    return Buffer(size: size, model: size)\n  end\nend\n"
+    let loaded = loadProofModule(proofSource)
+    assertEq(joinText(loaded.errors, "; "), "")
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    assert(isAccepted(report))
+    assertEq(reportCounts(report).tier0, 1)
+
+    let choiceSource = "ghost choice Tag\n  Small\n  Large\nend\nghost function tagValid(value: Int) returns Bool\ndo\n  return value >= 0\nend\nfunction applyCallback(value: Int, callback: Fn(input: Int) returns Int requires tagValid(input) ensures tagValid(result)) returns Int\n  requires match Tag::Small\n    case Small\n      true\n    case Large\n      false\n  end\n  ensures match Tag::Small\n    case Small\n      true\n    case Large\n      false\n  end\ndo\n  return callback(value)\nend\nfunction run() returns Int\ndo\n  return applyCallback(7, function(input: Int) returns Int do\n    return input + 5\n  end)\nend\n"
+    assertCleanVmAndTargets(choiceSource, "run", 12)
+  end
+
+  test "C20 soundness: skipped ghost ensures and skipped ghost requires never elide live overflow traps in release" effects [alloc]
+  do
+    let ghostFunctionEnsures = "ghost function secretSmall(value: Int) returns Bool\ndo\n  return value < 10\nend\nfunction lie(input: Int) returns Int\n  ensures secretSmall(input)\ndefault\n  return input\ntarget(wasm)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  let _ = lie(input)\n  return input + 1\nend\n"
+    assertOverflowElision(ghostFunctionEnsures, "bump", false)
+
+    let ghostFieldEnsures = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction lie(input: Int) returns Box\n  ensures result.seen == 0 and input < 10\ndefault\n  return Box(value: input, seen: 0)\ntarget(wasm)\n  return Box(value: input, seen: 0)\nend\nfunction bump(input: Int) returns Int\ndo\n  let _ = lie(input)\n  return input + 1\nend\n"
+    assertOverflowElision(ghostFieldEnsures, "bump", false)
+
+    let callFieldEnsures = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction makeBox(input: Int) returns Box\ndo\n  return Box(value: input, seen: 0)\nend\nfunction lie(input: Int) returns Int\n  ensures makeBox(input).seen == 0 and input < 10\ndefault\n  return input\ntarget(wasm)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  let _ = lie(input)\n  return input + 1\nend\n"
+    assertOverflowElision(callFieldEnsures, "bump", false)
+
+    let ghostChoiceEnsures = "ghost choice Tag\n  Small\n  Large\nend\nfunction lie(input: Int) returns Int\n  ensures (match Tag::Small\n    case Small\n      true\n    case Large\n      false\n  end) and input < 10\ndefault\n  return input\ntarget(wasm)\n  return input\nend\nfunction bump(input: Int) returns Int\ndo\n  let _ = lie(input)\n  return input + 1\nend\n"
+    assertOverflowElision(ghostChoiceEnsures, "bump", false)
+
+    let ghostFunctionRequires = "ghost function secretSmall(value: Int) returns Bool\ndo\n  return value < 10\nend\nfunction bump(input: Int) returns Int\n  requires secretSmall(input)\ndo\n  return input + 1\nend\n"
+    assertOverflowElision(ghostFunctionRequires, "bump", false)
+
+    let ghostFieldRequires = "record Box\n  value: Int\n  ghost seen: Int\nend\nfunction bump(boxed: Box) returns Int\n  requires boxed.seen >= 0 and boxed.value < 10\ndo\n  return boxed.value + 1\nend\n"
+    assertOverflowElision(ghostFieldRequires, "bump", false)
+
+    let liveRequires = "function bump(input: Int) returns Int\n  requires input >= 0 and input <= 10\ndo\n  return input + 1\nend\n"
+    assertOverflowElision(liveRequires, "bump", true)
+  end
+
+  test "C20 P1-5: law calling ghost function passes check, prove, and emit lean" effects [alloc]
+  do
+    let source = "namespace demo\n  ghost function nonNegative(value: Int) returns Bool\n  do\n    return value >= 0\n  end\n\n  law nonNegativeShift(value: Int)\n    requires nonNegative(value)\n    requires value < 100\n    ensures nonNegative(value + 1)\n  end\nend\n"
+    let checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    assertEq(listLength(loaded.skipped), 0)
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    assert(isAccepted(report))
+    assert(reportCounts(report).tier0 >= 1)
+
+    var sources: List<String> = listNew()
+    listPush(edit sources, source)
+    let formal = prepareFormalFirFromSources(sources)
+    assertEq(joinText(formal.errors, "; "), "")
+    let leanOutput = emitLeanModule(formal.module)
+    assertEq(listLength(leanOutput.skipped), 0)
+    assert(containsText(leanOutput.text, "def Fn.«demo::nonNegative»"))
+    assert(containsText(leanOutput.text, "theorem «demo::nonNegativeShift.ensures.0»"))
+  end
+end

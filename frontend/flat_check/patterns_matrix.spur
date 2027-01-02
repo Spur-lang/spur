@@ -57,20 +57,25 @@ namespace frontend.flat_check.patterns_matrix
       return false
     end
     let node = bodyNode(checker, id)
-    if nodeTag(node) != tagPatternVariant() or hasFlag(node, flagQualified()) or leftOf(node) != 0
+    if nodeTag(node) != tagPatternVariant() or hasFlag(node, flagQualified()) or leftOf(node) != 0 or nodeExtra(node) != 0
       return false
     end
     return nodeTargetOf(checker, id) == 0 and symbolInitial(checker.index, rightOf(node)) >= 97
   end
 
-  -- The resolved variant target for either a `PatternVariant` or a unit `PatternBind`, or 0.
+  function isRecordDeclarationTarget(checker: BodyChecker, target: Int) returns Bool
+  do
+    return target > 0 and target < checker.index.builtins.firstDeclaration and declarationKind(listGet(checker.index.declarations, target)) == declaredRecord()
+  end
+
+  -- The resolved constructor target (variant or record) for a pattern node, or 0.
   function patternVariantTarget(checker: BodyChecker, id: Int) returns Int
   do
     if id == 0
       return 0
     end
     let tag = nodeTag(bodyNode(checker, id))
-    if tag == tagPatternVariant() or tag == tagPatternBind()
+    if tag == tagPatternVariant() or tag == tagPatternBind() or tag == tagPatternRecord()
       return nodeTargetOf(checker, id)
     end
     return 0
@@ -93,6 +98,9 @@ namespace frontend.flat_check.patterns_matrix
     if target < 0
       return listGet(checker.index.variants, -target).fieldCount
     end
+    if isRecordDeclarationTarget(checker, target)
+      return listGet(checker.index.declarations, target).memberCount
+    end
     if target == checker.index.builtins.firstDeclaration + builtinNone() - 1
       return 0
     end
@@ -103,6 +111,10 @@ namespace frontend.flat_check.patterns_matrix
   do
     if payload.first < 0
       let field = listGet(checker.index.variants, -payload.first).firstField + payload.count
+      return fieldType(edit checker, instance, field)
+    end
+    if isRecordDeclarationTarget(checker, payload.first)
+      let field = listGet(checker.index.declarations, payload.first).firstMember + payload.count
       return fieldType(edit checker, instance, field)
     end
     let row = typeAt(checker.index.types, instance)
@@ -136,6 +148,24 @@ namespace frontend.flat_check.patterns_matrix
     let target = patternVariantTarget(checker, head)
     let arity = variantPayloadCount(checker, target)
     let node = bodyNode(checker, head)
+    if nodeTag(node) == tagPatternRecord()
+      let recordRow = listGet(checker.index.declarations, target)
+      let fields = leftOf(node)
+      let fieldCount = childListLength(checker.index.tree, fields)
+      for position in 0..arity
+        let expectedField = recordRow.firstMember + position
+        var matched = 0
+        for index in 0..fieldCount
+          let childId = childAt(checker.index.tree, fields, index)
+          if nodeTargetOf(checker, childId) == expectedField
+            matched = rightOf(bodyNode(checker, childId))
+            break
+          end
+        end
+        listPush(edit output, matched)
+      end
+      return
+    end
     let children = if nodeTag(node) == tagPatternVariant()
       leftOf(node)
     else
@@ -247,7 +277,7 @@ namespace frontend.flat_check.patterns_matrix
     return PatternMatrix(nextTypes, cells, nextWidth, count)
   end
 
-  function specializeBool(checker: BodyChecker, matrix: PatternMatrix, expectedValue: Int) returns PatternMatrix
+  private function narrowColumnZero(checker: BodyChecker, matrix: PatternMatrix, expectedBool: Int) returns PatternMatrix
     effects [alloc]
   do
     var cells: List<Int> = matrix.cells
@@ -257,7 +287,7 @@ namespace frontend.flat_check.patterns_matrix
     var count = 0
     for rowIndex in 0..matrix.rowCount
       let head = cellAt(matrix, rowIndex, 0)
-      let matchesBool = head != 0 and nodeTag(bodyNode(checker, head)) == tagBool() and bodyNode(checker, head).links == expectedValue
+      let matchesBool = expectedBool >= 0 and head != 0 and nodeTag(bodyNode(checker, head)) == tagBool() and bodyNode(checker, head).links == expectedBool
       if isWildcardPattern(checker, head) or matchesBool
         pushTailCells(edit cells, MatrixRow(matrix, rowIndex))
         count = count + 1
@@ -269,23 +299,15 @@ namespace frontend.flat_check.patterns_matrix
     return PatternMatrix(tailItems(matrix.types), cells, matrix.width - 1, count)
   end
 
+  function specializeBool(checker: BodyChecker, matrix: PatternMatrix, expectedValue: Int) returns PatternMatrix
+    effects [alloc]
+  do
+    return narrowColumnZero(checker, matrix, expectedValue)
+  end
+
   function specializeDefault(checker: BodyChecker, matrix: PatternMatrix) returns PatternMatrix effects [alloc]
   do
-    var cells: List<Int> = matrix.cells
-    if matrix.width > 1
-      cells = listNew()
-    end
-    var count = 0
-    for rowIndex in 0..matrix.rowCount
-      if isWildcardPattern(checker, cellAt(matrix, rowIndex, 0))
-        pushTailCells(edit cells, MatrixRow(matrix, rowIndex))
-        count = count + 1
-      end
-    end
-    if matrix.width == 1 or count == 0
-      return PatternMatrix(matrix.types, matrix.cells, matrix.width - 1, count)
-    end
-    return PatternMatrix(tailItems(matrix.types), cells, matrix.width - 1, count)
+    return narrowColumnZero(checker, matrix, -1)
   end
 
   function matrixMentionsVariant(checker: BodyChecker, matrix: PatternMatrix, target: Int) returns Bool
@@ -398,6 +420,20 @@ namespace frontend.flat_check.patterns_matrix
         end
       end
       return None
+    end
+    if declared.kind == declaredRecord()
+      let row = listGet(checker.index.declarations, declared.declaration)
+      let specialized = specializeVariant(edit checker, expanded, declared.declaration)
+      match missingWitness(edit checker, specialized, depth + 1)
+        case Some(text)
+          let name = symbolName(checker.index, pathSymbol(checker.index, row.path))
+          if row.memberCount == 0
+            return Some(name + "()")
+          end
+          return Some(name + "(" + text + ")")
+        case None
+          return None
+      end
     end
     let defaultMatrix = specializeDefault(checker, expanded)
     if isNone(missingWitness(edit checker, defaultMatrix, depth + 1))

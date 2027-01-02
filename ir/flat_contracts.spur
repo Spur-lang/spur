@@ -39,15 +39,14 @@ namespace ir.flat_contracts
     postRefreshes: MirSeq<MirStatement>
   end
 
-  -- `requires` runs before the body and `ensures` at every way out, where `result` is what the
-  -- function gives. A proof gets each clause as a predicate of its own instead.
+  -- `requires` runs before the body and `ensures` at every exit (`result` is the return value).
   function lowerContracts(edit state: FlatState, row: DeclarationRow) effects [alloc]
   do
     let parts = rightOf(flatNode(state, row.node))
     let clauses = partOf(state.index.tree, parts, 3)
-    let isProof = state.request.mode == ProofMir
-    if isProof
+    if state.request.mode == ProofMir
       lowerPredicates(edit state, parts)
+      ir::flat_decreases::lowerFunctionDecreases(edit state, row)
       return
     end
     let original = state.scope
@@ -58,6 +57,9 @@ namespace ir.flat_contracts
       let clause = childAt(state.index.tree, clauses, position)
       let node = flatNode(state, clause)
       if nodeTag(node) == tagDecreases() or nodeTag(node) == tagGuarantees()
+        continue
+      end
+      if ir::flat_record_checks::clauseIsProofOnly(edit state, 0, leftOf(node))
         continue
       end
       let isEnsures = nodeTag(node) == tagEnsures()
@@ -179,51 +181,50 @@ namespace ir.flat_contracts
     if contractTypeNode == 0 or state.request.mode != ExecutableMir
       return 0
     end
-    let ensuresNode = if contractTypeNode > 0
-      contractTypeNode
-    else
-      resolveClosureContract(state, 0 - contractTypeNode).ensuresNode
+    var ensuresNode = contractTypeNode
+    if ensuresNode < 0
+      ensuresNode = resolveClosureContract(state, 0 - contractTypeNode).ensuresNode
     end
-    return if ensuresNode > 0
-      ensuresNode
-    else
-      0
+    if ensuresNode > 0
+      return ensuresNode
     end
+    return 0
   end
 
-  -- Whether the `Fn`-type contract descriptor has any universally guaranteed `ensures` clause.
-  function hasFunctionTypeEnsures(state: FlatState, contractTypeNode: Int) returns Bool effects [alloc]
+  private function hasRuntimeFunctionTypeClause(edit state: FlatState, clauses: Int, targetTag: Int) returns Bool effects [alloc]
   do
-    let ensuresNode = resolveFunctionTypeEnsuresNode(state, contractTypeNode)
-    if ensuresNode <= 0
-      return false
-    end
-    let clauses = functionTypeContracts(state.index.tree, ensuresNode)
     for position in 0..childListLength(state.index.tree, clauses)
-      let clause = childAt(state.index.tree, clauses, position)
-      if nodeTag(flatNode(state, clause)) == tagEnsures()
+      let node = flatNode(state, childAt(state.index.tree, clauses, position))
+      if nodeTag(node) == targetTag and not ir::flat_record_checks::clauseIsProofOnly(edit state, 0, leftOf(node))
         return true
       end
     end
     return false
   end
 
+  -- Whether the `Fn`-type contract descriptor has any universally guaranteed runtime `ensures` clause.
+  function hasFunctionTypeEnsures(edit state: FlatState, contractTypeNode: Int) returns Bool effects [alloc]
+  do
+    let ensuresNode = resolveFunctionTypeEnsuresNode(state, contractTypeNode)
+    if ensuresNode > 0
+      let clauses = functionTypeContracts(state.index.tree, ensuresNode)
+      return hasRuntimeFunctionTypeClause(edit state, clauses, tagEnsures())
+    end
+    return false
+  end
+
   private function emitFunctionTypeClauses(edit state: FlatState, clauses: Int, isEnsures: Bool) effects [alloc]
   do
-    let targetTag = if isEnsures
-      tagEnsures()
-    else
-      tagRequires()
-    end
-    let label = if isEnsures
-      "ensures"
-    else
-      "requires"
+    var targetTag = tagRequires()
+    var label = "requires"
+    if isEnsures
+      targetTag = tagEnsures()
+      label = "ensures"
     end
     for position in 0..childListLength(state.index.tree, clauses)
       let clause = childAt(state.index.tree, clauses, position)
       let node = flatNode(state, clause)
-      if nodeTag(node) == targetTag
+      if nodeTag(node) == targetTag and not ir::flat_record_checks::clauseIsProofOnly(edit state, 0, leftOf(node))
         beginContractClause(edit state)
         let condition = lowerValue(edit state, leftOf(node))
         let span = flatSpan(edit state, clause)
@@ -252,13 +253,16 @@ namespace ir.flat_contracts
     for nodeIndex in 0..listLength(typeNodes)
       let activeNode = listGet(typeNodes, nodeIndex)
       let clauses = functionTypeContracts(state.index.tree, activeNode)
+      if not hasRuntimeFunctionTypeClause(edit state, clauses, tagRequires())
+        continue
+      end
       let original = state.scope
       let bindings = bindFunctionContractParameters(edit state, FunctionContractCall(activeNode, call.signature, call.arguments))
       appendFlat(edit state, bindings.preBindings)
       emitFunctionTypeClauses(edit state, clauses, false)
       state.scope = original
     end
-    if hasFunctionTypeEnsures(state, call.contractTypeNode)
+    if hasFunctionTypeEnsures(edit state, call.contractTypeNode)
       let anchor = freshName(edit state, "$fn_old_anchor")
       emitFlat(edit state, MirLet(anchor, MirTypeBool, MirExpression(MirExpressionBool(true), MirTypeBool)))
     end
@@ -273,7 +277,7 @@ namespace ir.flat_contracts
   ) returns MirExpression
     effects [alloc]
   do
-    if not hasFunctionTypeEnsures(state, call.contractTypeNode)
+    if not hasFunctionTypeEnsures(edit state, call.contractTypeNode)
       return resultValue
     end
     let ensuresNode = resolveFunctionTypeEnsuresNode(state, call.contractTypeNode)

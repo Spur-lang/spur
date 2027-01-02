@@ -7,19 +7,9 @@ namespace frontend.flat_check.body_names
 
   use frontend::flat_check::body_state
 
-  use frontend::flat_check::builtin_names
-
-  use frontend::flat_check::builtins
-
   use frontend::flat_check::declared_kinds
 
   use frontend::flat_check::builtin_ids
-
-  use frontend::flat_check::calls_constructors
-
-  use frontend::flat_check::calls_payloads
-
-  use frontend::flat_check::const_eval
 
   use frontend::flat_check::imports
 
@@ -27,15 +17,13 @@ namespace frontend.flat_check.body_names
 
   use frontend::flat_check::notes
 
-  use frontend::flat_check::reports
-
   use frontend::flat_check::resolve_values
 
   use frontend::flat_check::scalar_types
 
   use frontend::flat_check::table
 
-  use frontend::flat_check::type_text
+  use frontend::flat_check::type_operations
 
   use frontend::flat_check::types
 
@@ -71,7 +59,7 @@ namespace frontend.flat_check.body_names
         end
       end
     end
-    if meaning.kind == meansBuiltin() and builtinHas(checker.index.builtins, meaning.row, traitDiagnosticOnly())
+    if meaning.kind == meansBuiltin() and frontend::flat_check::builtins::builtinHas(checker.index.builtins, meaning.row, frontend::flat_check::builtins::traitDiagnosticOnly())
       let diagnosticName = symbolName(checker.index, name)
       checkDiagnosticAccess(edit checker, id, diagnosticName)
     end
@@ -93,8 +81,13 @@ namespace frontend.flat_check.body_names
   function checkName(edit checker: BodyChecker, id: Int, expected: Int) returns Int effects [alloc]
   do
     let node = bodyNode(checker, id)
+    let typeArguments = leftOf(node)
+    for position in 0..childListLength(checker.index.tree, typeArguments)
+      let child = childAt(checker.index.tree, typeArguments, position)
+      let _ = frontend::flat_check::units_rules::checkTypeNode(edit checker, child)
+    end
     if hasFlag(node, flagQualified())
-      match literalAt(checker.index, node)
+      match frontend::flat_check::const_eval::literalAt(checker.index, node)
         case Some(bound)
           return bound.castTo
         case None
@@ -107,6 +100,7 @@ namespace frontend.flat_check.body_names
     end
     let entry = localAt(checker.locals, position)
     let valueType = entry.valueType
+    rejectTypeArguments(edit checker, id)
     if entry.marks & localGhost() != 0 and not checker.inGhostContext and not hasMark(checker, markContract())
       let name = symbolName(checker.index, rightOf(node))
       reportBody(edit checker, id, "ghost binding `" + name + "` cannot be read in runtime code")
@@ -119,6 +113,14 @@ namespace frontend.flat_check.body_names
       checker.lowestMoved = min(checker.lowestMoved, position)
     end
     return valueType
+  end
+
+  private function rejectTypeArguments(edit checker: BodyChecker, id: Int) effects [alloc]
+  do
+    if leftOf(bodyNode(checker, id)) != 0
+      let name = nodeName(checker, id)
+      reportBody(edit checker, id, "`" + name + "` is not generic and takes no type arguments")
+    end
   end
 
   private function checkQualifiedFlagsMember(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
@@ -147,16 +149,14 @@ namespace frontend.flat_check.body_names
       return 0
     end
     if declarationHas(row, declarationPrivate()) and not isVisible(checker.index, row)
-      let flagName = declarationName(checker.index, ownerMeaning.row)
-      let message = "flags `" + flagName + "` " + privateOwnerPhrase(checker.index, row)
+      let message = "flags `" + declarationName(checker.index, ownerMeaning.row) + "` " + privateOwnerPhrase(checker.index, row)
       reportBody(edit checker, id, message)
     end
     let memberSymbol = pathSymbol(checker.index, fullPath)
     let flagType = namedType(edit checker.index.types, row.declared, 0)
     if isNone(frontend::flat_check::flags_rules::flagsMemberMask(checker.index, ownerMeaning.row, memberSymbol))
-      let flagName = declarationName(checker.index, ownerMeaning.row)
-      let memberName = symbolName(checker.index, memberSymbol)
-      reportBody(edit checker, id, "flags `" + flagName + "` has no member `" + memberName + "`")
+      let message = "flags `" + declarationName(checker.index, ownerMeaning.row) + "` has no member `" + symbolName(checker.index, memberSymbol) + "`"
+      reportBody(edit checker, id, message)
       return flagType
     end
     setNodeTarget(edit checker, id, ownerMeaning.row)
@@ -167,21 +167,25 @@ namespace frontend.flat_check.body_names
   do
     let node = bodyNode(checker, id)
     if not hasFlag(node, flagQualified()) and scalarOfWord(rightOf(node)) == typeUnit()
+      rejectTypeArguments(edit checker, id)
       return typeUnit()
     end
     let qualifiedFlags = checkQualifiedFlagsMember(edit checker, id)
     if qualifiedFlags != 0
+      rejectTypeArguments(edit checker, id)
       return qualifiedFlags
     end
     let meaning = meaningOf(edit checker, id, wantsValue())
     let target = targetOf(checker, meaning)
     setNodeTarget(edit checker, id, target)
     if meaning.kind == meansVariant()
-      return checkBareVariant(edit checker, VariantUse(id, meaning.row, expected))
+      rejectTypeArguments(edit checker, id)
+      return frontend::flat_check::calls_constructors::checkBareVariant(edit checker, frontend::flat_check::calls_constructors::VariantUse(id, meaning.row, expected))
     end
     if meaning.kind == meansBuiltin()
       if meaning.row == builtinNone()
-        return checkNone(edit checker, id, expected)
+        rejectTypeArguments(edit checker, id)
+        return frontend::flat_check::calls_payloads::checkNone(edit checker, id, expected)
       end
       if meaning.row >= builtinSome() and meaning.row <= builtinFailure()
         let name = nodeName(checker, id)
@@ -197,8 +201,9 @@ namespace frontend.flat_check.body_names
     let row = listGet(checker.index.declarations, meaning.row)
     if declarationKind(row) == declaredGlobal()
       let isConst = nodeTag(bodyNode(checker, row.node)) == tagConst()
+      let name = declarationName(checker.index, meaning.row)
+      rejectTypeArguments(edit checker, id)
       if declarationHas(row, declarationPrivate()) and not isVisible(checker.index, row)
-        let name = declarationName(checker.index, meaning.row)
         let label = if isConst
           "constant `"
         else
@@ -208,7 +213,6 @@ namespace frontend.flat_check.body_names
         reportBody(edit checker, id, message)
       end
       if not isConst
-        let name = declarationName(checker.index, meaning.row)
         if hasMark(checker, markContract())
           reportBody(edit checker, id, "cannot access mutable global variable `" + name + "` inside a specification or contract")
         else if checker.inGhostContext
@@ -218,43 +222,78 @@ namespace frontend.flat_check.body_names
             reportBody(edit checker, id, "accessing global variable `" + name + "` requires an `unsafe do ... end` block or `unsafe function`")
           end
           if enclosingEffects(checker, id) & 16 == 0
-            let message = "effect violation: accessing mutable global variable `" + name + "` requires `effects [hw]`"
-            reportHinted(edit checker, Note(id, message, "add `hw` to the enclosing function's `effects [...]` clause"))
+            reportHinted(edit checker, Note(id, "effect violation: accessing mutable global variable `" + name + "` requires `effects [hw]`", "add `hw` to the enclosing function's `effects [...]` clause"))
           end
         end
       end
       return row.valueType
     end
+    return checkFunctionValue(edit checker, id, meaning.row)
+  end
+
+  private function checkFunctionValue(edit checker: BodyChecker, id: Int, declaration: Int) returns Int effects [alloc]
+  do
+    let row = listGet(checker.index.declarations, declaration)
     let functionNode = bodyNode(checker, row.node)
+    let typeArguments = leftOf(bodyNode(checker, id))
+    let expectedCount = childListLength(checker.index.tree, row.typeParameters)
+    let givenCount = childListLength(checker.index.tree, typeArguments)
+    let name = declarationName(checker.index, declaration)
     if hasFlag(functionNode, flagUnsafe())
-      let name = declarationName(checker.index, meaning.row)
-      let message = "unsafe function `" + name + "` cannot be used as a function value; call it directly inside an `unsafe do ... end` block or `unsafe function`"
-      reportBody(edit checker, id, message)
-      if childListLength(checker.index.tree, row.typeParameters) > 0
+      reportBody(edit checker, id, "unsafe function `" + name + "` cannot be used as a function value; call it directly inside an `unsafe do ... end` block or `unsafe function`")
+      if expectedCount > 0
         return typeNever()
       end
-    else if childListLength(checker.index.tree, row.typeParameters) > 0
-      checkFunctionAccess(edit checker, id, meaning.row)
-      let name = declarationName(checker.index, meaning.row)
-      let message = "generic function `" + name + "` cannot be used as a bare function value"
-      let hint = "wrap `" + name + "` in a concrete closure, e.g. `function(value: Int) returns Int do return " + name + "(value) end`"
-      reportHinted(edit checker, Note(id, message, hint))
-      return typeNever()
-    else
-      checkFunctionAccess(edit checker, id, meaning.row)
+      return declaredFunctionType(edit checker, declaration)
     end
-    return declaredFunctionType(edit checker, meaning.row)
+    checkFunctionAccess(edit checker, id, declaration)
+    if expectedCount == 0
+      rejectTypeArguments(edit checker, id)
+      return declaredFunctionType(edit checker, declaration)
+    end
+    if givenCount == 0
+      let hint = "supply explicit type arguments like `" + name + "<Int>`, or wrap `" + name + "` in a concrete closure"
+      reportHinted(edit checker, Note(id, "generic function `" + name + "` cannot be used as a bare function value", hint))
+      return typeNever()
+    end
+    if declaration >= checker.index.builtins.firstDeclaration
+      reportBody(edit checker, id, "built-in function `" + name + "` cannot be used as a function value")
+      return typeNever()
+    end
+    if givenCount != expectedCount
+      reportBody(edit checker, id, "`" + name + "` expects " + util::text::integerText(expectedCount) + " type argument(s), got " + util::text::integerText(givenCount))
+      return typeNever()
+    end
+    var bindings = emptyBindings()
+    let isGpuCallee = hasFlag(functionNode, flagGpu())
+    for position in 0..expectedCount
+      let symbol = childAt(checker.index.tree, row.typeParameters, position)
+      let given = nodeTypeOf(checker, childAt(checker.index.tree, typeArguments, position))
+      bindType(edit bindings, symbol, given)
+      if not isGpuCallee and given >= scalarTypeCount() and frontend::flat_check::container_slots::containsGpuResourceType(edit checker.index, given)
+        let message = "type parameter `" + symbolName(checker.index, symbol) + "` of `" + name + "` cannot be instantiated with GPU resource type " + quotedType(checker, given)
+        reportHinted(edit checker, Note(id, message, "opaque GPU resources and records containing them cannot be passed to generic CPU functions"))
+      end
+    end
+    let scheme = frontend::flat_check::generics_instantiate::TypeScheme(id, row.typeParameters, bindings)
+    if not frontend::flat_check::generics_instantiate::isSound(edit checker, scheme)
+      frontend::flat_check::generics_instantiate::reportScheme(edit checker, scheme, name)
+    end
+    let plan = frontend::flat_check::calls_arguments::CallPlan(id, declaration, 0, 0, row.firstMember, row.firstMember + row.memberCount, 1, 0, row.typeParameters, bindings, 0, true)
+    let returned = substituteType(edit checker.index.types, row.valueType, bindings)
+    frontend::flat_check::generics_instantiate::checkSlots(edit checker, plan, returned)
+    frontend::flat_check::generics_instantiate::checkCopies(edit checker, plan)
+    return instantiatedFunctionType(edit checker, declaration, bindings)
   end
 
   function checkFunctionAccess(edit checker: BodyChecker, node: Int, declaration: Int) effects [alloc]
   do
     let row = listGet(checker.index.declarations, declaration)
     if declarationHas(row, declarationPrivate()) and not isVisible(checker.index, row)
-      let name = declarationName(checker.index, declaration)
-      let message = "function `" + name + "` " + privateOwnerPhrase(checker.index, row)
+      let message = "function `" + declarationName(checker.index, declaration) + "` " + privateOwnerPhrase(checker.index, row)
       reportBody(edit checker, node, message)
     end
-    if declaration >= checker.index.builtins.firstDeclaration + builtinCount()
+    if declaration >= checker.index.builtins.firstDeclaration + frontend::flat_check::builtin_names::builtinCount()
       let builtinName = symbolName(checker.index, pathSymbol(checker.index, row.path))
       if builtinName == "cowIsUnique"
         checkDiagnosticAccess(edit checker, node, builtinName)
@@ -262,13 +301,13 @@ namespace frontend.flat_check.body_names
     end
     let functionNode = bodyNode(checker, row.node)
     if hasFlag(functionNode, flagUnsafe()) and not checker.inUnsafeBlock
-      let name = declarationName(checker.index, declaration)
-      reportBody(edit checker, node, "unsafe function `" + name + "` can only be called inside an `unsafe do ... end` block or `unsafe function`")
+      let message = "unsafe function `" + declarationName(checker.index, declaration) + "` can only be called inside an `unsafe do ... end` block or `unsafe function`"
+      reportBody(edit checker, node, message)
     end
     if hasFlag(functionNode, flagGhost())
       if not checker.inGhostContext and not hasMark(checker, markContract())
-        let name = declarationName(checker.index, declaration)
-        reportBody(edit checker, node, "ghost function `" + name + "` cannot be called in runtime code")
+        let message = "ghost function `" + declarationName(checker.index, declaration) + "` cannot be called in runtime code"
+        reportBody(edit checker, node, message)
       else if checker.inGhostContext and declaration == checker.index.site.declaration
         checker.calledSelf = true
       end
@@ -276,8 +315,7 @@ namespace frontend.flat_check.body_names
       let isExternUser = declarationHas(row, declarationExtern()) and declaration < checker.index.builtins.firstDeclaration
       let isImpure = nodeExtra(functionNode) & allEffectBits() != 0
       if isImpure or isExternUser or hasFlag(functionNode, flagUnsafe()) and checker.inUnsafeBlock
-        let name = declarationName(checker.index, declaration)
-        let message = "ghost function cannot call impure or foreign function `" + name + "` (only `ghost` functions and pure `effects none` functions are allowed)"
+        let message = "ghost function cannot call impure or foreign function `" + declarationName(checker.index, declaration) + "` (only `ghost` functions and pure `effects none` functions are allowed)"
         reportBody(edit checker, node, message)
       end
     end
@@ -286,16 +324,25 @@ namespace frontend.flat_check.body_names
   -- The type of a function as a value.
   function declaredFunctionType(edit checker: BodyChecker, declaration: Int) returns Int effects [alloc]
   do
+    let empty = checker.noBindings
+    return instantiatedFunctionType(edit checker, declaration, empty)
+  end
+
+  private function instantiatedFunctionType(edit checker: BodyChecker, declaration: Int, bindings: TypeBindings) returns Int
+    effects [alloc]
+  do
     let row = listGet(checker.index.declarations, declaration)
     var parameters = 0
     var position = row.firstMember + row.memberCount
     while position > row.firstMember
       position = position - 1
       let parameter = listGet(checker.index.parameters, position)
-      parameters = consType(edit checker.index.types, parameter.valueType << 2 | parameter.mode, parameters)
+      let parameterType = substituteType(edit checker.index.types, parameter.valueType, bindings)
+      parameters = consType(edit checker.index.types, parameterType << 2 | parameter.mode, parameters)
     end
+    let returnType = substituteType(edit checker.index.types, row.valueType, bindings)
     let effectBits = nodeExtra(bodyNode(checker, row.node)) & allEffectBits()
-    return functionType(edit checker.index.types, effectTraits(effectBits), PairRow(parameters, row.valueType))
+    return functionType(edit checker.index.types, effectTraits(effectBits), PairRow(parameters, returnType))
   end
 
   -- A name as it is written.
@@ -309,7 +356,7 @@ namespace frontend.flat_check.body_names
   function resolvedName(edit checker: BodyChecker, id: Int, wanted: Int) returns String effects [alloc]
   do
     let path = resolvedPath(edit checker, id, wanted)
-    return pathName(checker.index.types, path, "::")
+    return frontend::flat_check::type_text::pathName(checker.index.types, path, "::")
   end
 
   -- The same for a name that may be a variant. Those go by their namespace and their own name, and by
@@ -329,7 +376,7 @@ namespace frontend.flat_check.body_names
     if home == 0
       return name
     end
-    return pathName(checker.index.types, home, "::") + "::" + name
+    return frontend::flat_check::type_text::pathName(checker.index.types, home, "::") + "::" + name
   end
 
   function resolvedPath(edit checker: BodyChecker, id: Int, wanted: Int) returns Int effects [alloc]
@@ -370,14 +417,11 @@ namespace frontend.flat_check.body_names
       return
     end
     if hasMark(checker, markContract()) or checker.inGhostContext
-      let message = "physical reference-count diagnostic `" + name + "` cannot be used in specifications, contracts, or ghost code"
-      reportNode(edit checker.index, stageResolution(), Note(id, message, ""))
+      reportNode(edit checker.index, frontend::flat_check::reports::stageResolution(), Note(id, "physical reference-count diagnostic `" + name + "` cannot be used in specifications, contracts, or ghost code", ""))
       return
     end
     if not isDiagnosticNamespace(checker.index)
-      let message = "physical reference-count diagnostic `" + name + "` is an internal runtime/test diagnostic and is not available in ordinary SPUR code"
-      let hint = "physical reference counts expose optimization-dependent sharing; use logical operations instead"
-      reportNode(edit checker.index, stageResolution(), Note(id, message, hint))
+      reportNode(edit checker.index, frontend::flat_check::reports::stageResolution(), Note(id, "physical reference-count diagnostic `" + name + "` is an internal runtime/test diagnostic and is not available in ordinary SPUR code", "physical reference counts expose optimization-dependent sharing; use logical operations instead"))
     end
   end
 

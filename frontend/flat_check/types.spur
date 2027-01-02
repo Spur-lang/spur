@@ -190,8 +190,14 @@ namespace frontend.flat_check.types
   -- The id of the type with this kind, effects and links, new or known.
   function internType(edit table: TypeTable, key: TypeRow) returns Int effects [alloc]
   do
-    if rowKind(key) == kindSecretType() and kindOf(table, key.first) == kindSecretType()
-      return key.first
+    if rowKind(key) == kindSecretType()
+      if kindOf(table, key.first) == kindSecretType()
+        return key.first
+      end
+      let innerCanonical = canonicalOf(table, key.first)
+      if kindOf(table, innerCanonical) == kindSecretType()
+        return innerCanonical
+      end
     end
     let hash = rowHash(key)
     var slot = hash & table.slotMask
@@ -287,8 +293,14 @@ namespace frontend.flat_check.types
   -- `Secret` is an idempotent security label: `Secret<Secret<T>>` flattens to `Secret<T>`.
   function wrapperType(edit table: TypeTable, kind: Int, inner: Int) returns Int effects [alloc]
   do
-    if kind == kindSecretType() and kindOf(table, inner) == kindSecretType()
-      return inner
+    if kind == kindSecretType()
+      if kindOf(table, inner) == kindSecretType()
+        return inner
+      end
+      let innerCanonical = canonicalOf(table, inner)
+      if kindOf(table, innerCanonical) == kindSecretType()
+        return innerCanonical
+      end
     end
     return internType(edit table, TypeRow(kind, inner, 0))
   end
@@ -376,5 +388,57 @@ namespace frontend.flat_check.types
   do
     let row = listGet(table.rows, id)
     return id != typeUnknown() and (rowKind(row) != kindNamedType() or row.first > 0)
+  end
+
+  -- Updates the canonical id stored in bits 33..63 of `id`, keeping kind, effects and facts.
+  function setCanonical(edit table: TypeTable, id: Int, canonical: Int) returns Bool effects [alloc]
+  do
+    let row = listGet(table.rows, id)
+    let kept = row.head & 8589934591
+    let updated = kept | canonical << 33
+    if updated == row.head
+      return false
+    end
+    listSet(edit table.rows, id, TypeRow(updated, row.first, row.second))
+    return true
+  end
+
+  -- Recomputes canonical ids of all existing rows after plain aliases learn their targets.
+  function refreshCanonicals(edit table: TypeTable) returns Bool effects [alloc]
+  do
+    var changed = false
+    let count = listLength(table.rows)
+    for id in 0..count
+      let row = listGet(table.rows, id)
+      let kind = rowKind(row)
+      if kind == kindScalarType() or kind == kindParameterType()
+        continue
+      end
+      if kind == kindNamedType() and row.second == 0
+        let target = canonicalOf(table, rowCanonical(row))
+        if setCanonical(edit table, id, target)
+          changed = true
+        end
+        continue
+      end
+      if kind == kindSecretType()
+        let innerCanonical = canonicalOf(table, row.first)
+        if kindOf(table, innerCanonical) == kindSecretType()
+          if setCanonical(edit table, id, innerCanonical)
+            changed = true
+          end
+          continue
+        end
+      end
+      let twin = canonicalKey(edit table, row)
+      if twin.first != row.first or twin.second != row.second
+        let canonicalId = internType(edit table, TypeRow(row.head & identityMask(), twin.first, twin.second))
+        let target = canonicalOf(table, canonicalId)
+        if setCanonical(edit table, id, target)
+          changed = true
+        end
+      end
+    end
+    return changed
   end
 end

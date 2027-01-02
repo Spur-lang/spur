@@ -1,0 +1,99 @@
+namespace ir.flat_decreases
+  use types::mir
+
+  use types::span
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::table
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  use ir::lower_request
+
+  use ir::mir_util
+
+  function decreasesHelperMarker() returns String
+  do
+    return "$decreases$"
+  end
+
+  private function readOnlyParameters(edit state: FlatState, row: DeclarationRow) returns MirSeq<MirParameter> effects [alloc]
+  do
+    var reverse: MirSeq<MirParameter> = MirNil
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(state.index.parameters, position)
+      let slot = findSlot(state.scope.slots, parameter.symbol)
+      let valueType = concreteType(edit state, parameter.valueType)
+      let added = MirParameter(slot.name, mirType(edit state, valueType), MirModeRead)
+      reverse = MirCons(own(added), own(reverse))
+    end
+    return orderedMir(reverse)
+  end
+
+  -- Lowers every function-level `decreases <measure>` clause in `ProofMir` as a pure synthetic
+  -- helper function `<owner>$decreases$<ordinal>` so FIR lowering translates the measure using
+  -- the exact same type/expression rules as ordinary bodies, without touching `ExecutableMir`.
+  function lowerFunctionDecreases(edit state: FlatState, row: DeclarationRow) effects [alloc]
+  do
+    if state.request.mode != ProofMir
+      return
+    end
+    let parts = rightOf(flatNode(state, row.node))
+    let clauses = partOf(state.index.tree, parts, 3)
+    var ordinal = 0
+    var parameters: MirSeq<MirParameter> = MirNil
+    var hasParameters = false
+    for position in 0..childListLength(state.index.tree, clauses)
+      let clause = childAt(state.index.tree, clauses, position)
+      let node = flatNode(state, clause)
+      if nodeTag(node) != tagDecreases()
+        continue
+      end
+      if not hasParameters
+        parameters = readOnlyParameters(edit state, row)
+        hasParameters = true
+      end
+      let originalScope = state.scope
+      let savedReverse = state.reverse
+      let savedCaptures = state.captures
+      let savedSites = state.sites
+      state.reverse = MirNil
+      state.captures = MirNil
+      state.sites = listNew()
+      let value = lowerValue(edit state, leftOf(node))
+      emitFlat(edit state, MirReturn(Some(value)))
+      let body = orderedMir(state.reverse)
+      state.reverse = state.captures
+      state.captures = MirNil
+      appendFlat(edit state, body)
+      let helperBody = orderedMir(state.reverse)
+      let helperName = state.instance.name + decreasesHelperMarker() + util::text::integerText(ordinal)
+      let span = flatSpan(edit state, clause)
+      let origin = frontend::flat_check::table::fileOriginOf(state.index, state.file)
+      let helper = MirFunction(
+        name: helperName,
+        parameters: parameters,
+        returnType: value.valueType,
+        effectMask: kernels::effect::effectNone(),
+        body: helperBody,
+        span: Some(span),
+        origin: origin,
+      )
+      state.output.module.functions = MirCons(own(helper), own(state.output.module.functions))
+      state.scope = originalScope
+      state.reverse = savedReverse
+      state.captures = savedCaptures
+      state.sites = savedSites
+      ordinal = ordinal + 1
+    end
+  end
+end

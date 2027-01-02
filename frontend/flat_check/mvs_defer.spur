@@ -31,10 +31,10 @@ namespace frontend.flat_check.mvs_defer
       reportPlain(edit walk, node, "nested `defer` is not allowed inside `defer`")
       return
     end
-    let body = leftOf(nodeOf(walk, node))
+    let row = nodeOf(walk, node)
     let hasReturned = walk.flow.hasReturned
     walk.flow.inDefer = true
-    checkDeferControlFlow(edit walk, body)
+    checkDeferControlFlow(edit walk, node)
     let moves = walk.moves.count
     let borrows = walk.borrows.count
     let handled = walk.handled.count
@@ -43,7 +43,11 @@ namespace frontend.flat_check.mvs_defer
     let handledAfterRearm = walk.handled.count
     let start = openScope(edit walk)
     walk.flow.hasReturned = false
-    visitStatement(edit walk, body)
+    if hasFlag(row, flagSecond())
+      visitBlock(edit walk, rightOf(row))
+    else
+      visitStatement(edit walk, leftOf(row))
+    end
     closeScope(edit walk, start, node)
     walk.flow.inDefer = false
     walk.flow.hasReturned = hasReturned
@@ -55,8 +59,27 @@ namespace frontend.flat_check.mvs_defer
     end
     let finish = walk.moves.count
     undoMoves(edit walk, moves)
-    holdPlaces(edit walk, body)
+    holdPlaces(edit walk, node)
     holdMovedRange(edit walk, DeferMoveSpan(moves, finish, node))
+  end
+
+  private function scanDeferBody(edit walk: SafetyWalk, deferNode: Int) effects [alloc]
+  do
+    let row = nodeOf(walk, deferNode)
+    if hasFlag(row, flagSecond())
+      scanBlock(edit walk, rightOf(row))
+    else
+      scanStatement(edit walk, leftOf(row))
+    end
+  end
+
+  private function deferBodyConsumes(walk: SafetyWalk, deferNode: Int, slot: Int) returns Bool
+  do
+    let row = nodeOf(walk, deferNode)
+    if hasFlag(row, flagSecond())
+      return blockConsumes(walk, rightOf(row), slot)
+    end
+    return statementConsumes(walk, leftOf(row), slot)
   end
 
   private function rearmOuterResultsForDefer(edit walk: SafetyWalk) effects [alloc]
@@ -76,8 +99,7 @@ namespace frontend.flat_check.mvs_defer
     outerSlots: Int
   end
 
-  private function collectDeferredHandledResults(walk: SafetyWalk, range: DeferResultRange) returns List<Int>
-    effects [alloc]
+  private function collectDeferredHandledResults(walk: SafetyWalk, range: DeferResultRange) returns List<Int> effects [alloc]
   do
     var collected: List<Int> = listNew()
     if walk.mustHandleSlots == 0
@@ -93,11 +115,11 @@ namespace frontend.flat_check.mvs_defer
   end
 
   -- Reports control flow (`defer`, `return`, `break`, `continue`, `try`) forbidden inside `defer`.
-  function checkDeferControlFlow(edit walk: SafetyWalk, body: Int) effects [alloc]
+  function checkDeferControlFlow(edit walk: SafetyWalk, deferNode: Int) effects [alloc]
   do
     walk.useCount = 0
     walk.scansDefer = true
-    scanStatement(edit walk, body)
+    scanDeferBody(edit walk, deferNode)
     walk.scansDefer = false
     showNames(edit walk, 0)
     for position in 0..walk.useCount
@@ -113,11 +135,11 @@ namespace frontend.flat_check.mvs_defer
   end
 
   -- Marks outer places used or unconditionally consumed by the `defer` body.
-  function holdPlaces(edit walk: SafetyWalk, body: Int) effects [alloc]
+  function holdPlaces(edit walk: SafetyWalk, deferNode: Int) effects [alloc]
   do
     walk.useCount = 0
     walk.scansDefer = true
-    scanStatement(edit walk, body)
+    scanDeferBody(edit walk, deferNode)
     walk.scansDefer = false
     showNames(edit walk, 0)
     for position in 0..walk.useCount
@@ -126,7 +148,7 @@ namespace frontend.flat_check.mvs_defer
         continue
       end
       if use.mode == 2
-        if not seenTakeBefore(walk, position, use.root) and statementConsumes(walk, body, use.root)
+        if not seenTakeBefore(walk, position, use.root) and deferBodyConsumes(walk, deferNode, use.root)
           if not slotHas(walk, use.root, bitDeferTake()) and not slotHas(walk, use.root, bitMoved())
             deferTake(edit walk, use.root, use.node)
           end
@@ -159,11 +181,10 @@ namespace frontend.flat_check.mvs_defer
   -- What the body unconditionally consumed without a `take`, as `match` does, is held as well.
   function holdMovedRange(edit walk: SafetyWalk, span: DeferMoveSpan) effects [alloc]
   do
-    let body = leftOf(nodeOf(walk, span.node))
     for position in span.first..span.finish
       let entry = listGet(walk.moves.items, position)
       let slot = entry >> 1
-      if (entry & 1) == 0 and slot <= walk.slotCount and not slotHas(walk, slot, bitDeferTake()) and not slotHas(walk, slot, bitMoved()) and not hasExplicitTake(walk, slot) and statementConsumes(walk, body, slot)
+      if entry & 1 == 0 and slot <= walk.slotCount and not slotHas(walk, slot, bitDeferTake()) and not slotHas(walk, slot, bitMoved()) and not hasExplicitTake(walk, slot) and deferBodyConsumes(walk, span.node, slot)
         deferTake(edit walk, slot, span.node)
       end
     end
@@ -195,7 +216,11 @@ namespace frontend.flat_check.mvs_defer
       return blockConsumes(walk, rightOf(row), slot)
     end
     if tag == tagLet() or tag == tagVariable()
-      return expressionConsumes(walk, boundValue(walk, row), slot)
+      let value = boundValue(walk, row)
+      if hasFlag(row, flagTake())
+        return isDirectConsume(walk, value, slot) or expressionConsumes(walk, value, slot)
+      end
+      return expressionConsumes(walk, value, slot)
     end
     if tag == tagLetPattern()
       if hasFlag(row, flagTake())

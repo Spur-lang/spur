@@ -79,6 +79,87 @@ namespace frontend.flat_check.container_slots
     return walk.stack.count > 0
   end
 
+  -- True when `id` resolves to the built-in linear `EmptySlot<T>` type.
+  function isEmptySlotNamedType(index: FlatIndex, id: Int) returns Bool effects [alloc]
+  do
+    let canonical = canonicalOf(index.types, id)
+    if kindOf(index.types, canonical) != kindNamedType()
+      return false
+    end
+    let declared = declaredOf(index.types, canonical)
+    if declared.kind != declaredRecord() or pathParent(index, declared.path) != 0
+      return false
+    end
+    let phaseOneFloor = index.builtins.firstDeclaration + frontend::flat_check::builtin_names::builtinCount()
+    if declared.declaration < phaseOneFloor
+      return false
+    end
+    return frontend::flat_check::notes::symbolName(index, pathSymbol(index, declared.path)) == "EmptySlot"
+  end
+
+  -- True when `id` is `EmptySlot<T>` or transitively contains one through records, choices,
+  -- arrays, options, results, containers, `Own`, `Secret`, or function returns (cycle-safe, fail-closed).
+  function containsEmptySlotType(edit index: FlatIndex, id: Int) returns Bool effects [alloc]
+  do
+    if id < scalarTypeCount()
+      return false
+    end
+    var walk = walkFrom(index.types, id)
+    while walk.steps < gpuResourceStepLimit()
+      let current = nextType(edit walk)
+      if current < 0
+        return false
+      end
+      let peeled = peeledType(index, canonicalOf(index.types, current))
+      if isEmptySlotNamedType(index, peeled)
+        return true
+      end
+      if isVisited(walk, peeled)
+        continue
+      end
+      let row = typeAt(index.types, peeled)
+      let kind = rowKind(row)
+      if kind == kindScalarType() or kind == kindParameterType()
+        continue
+      end
+      if listLength(walk.visited) >= gpuResourceVisitedLimit()
+        return true
+      end
+      listPush(edit walk.visited, peeled)
+      if kind == kindFunctionType()
+        pushType(edit walk.stack, row.second)
+        continue
+      end
+      if kind == kindNamedType() and row.second != 0
+        var rest = row.second
+        while rest != 0
+          pushType(edit walk.stack, listItem(index.types, rest))
+          rest = listRest(index.types, rest)
+        end
+      end
+      pushContained(edit index, peeled, edit walk.stack)
+    end
+    return walk.stack.count > 0
+  end
+
+  -- True when `id` wraps `EmptySlot<T>` inside another type (or nests `EmptySlot` inside `EmptySlot`).
+  function containsNestedEmptySlotType(edit index: FlatIndex, id: Int) returns Bool effects [alloc]
+  do
+    if id < scalarTypeCount()
+      return false
+    end
+    let peeled = peeledType(index, canonicalOf(index.types, id))
+    if isEmptySlotNamedType(index, peeled)
+      let row = typeAt(index.types, peeled)
+      if row.second == 0
+        return false
+      end
+      let firstArgument = listItem(index.types, row.second)
+      return containsEmptySlotType(edit index, firstArgument)
+    end
+    return containsEmptySlotType(edit index, id)
+  end
+
   -- Why the container cannot hold the element, or "".
   function slotViolation(edit index: FlatIndex, use: SlotUse) returns String effects [alloc]
   do
@@ -100,10 +181,6 @@ namespace frontend.flat_check.container_slots
     let size = oversizedArray(edit index, use.element)
     if size > 0
       return prefix + element + ": it keeps container handles in an `Array` of " + integerText(size) + " elements, more than the 256 a container read can alias (use a `List` instead of the large array)"
-    end
-    let inner = peeledValue(index, use.element)
-    if kindOf(index.types, inner) == kindPoolType()
-      return prefix + "`Pool` handle " + element
     end
     let words = slotWords(edit index, use.element, 0)
     if words > 4096
@@ -181,8 +258,8 @@ namespace frontend.flat_check.container_slots
     if peeled == typeStringSlice() or kind == kindSliceType()
       return "borrowed `Slice` / `StrSlice` views cannot outlive their source inside a container"
     end
-    if kind == kindPoolType()
-      return "a `Pool` handle has no runtime clone or child kind, so a stored copy could not own it (store an `Id` or index instead)"
+    if isEmptySlotNamedType(index, peeled)
+      return "non-escaping `EmptySlot` cannot be stored inside a container"
     end
     if peeled == typeNever()
       return "a `Never` handle has no runtime clone or child kind"

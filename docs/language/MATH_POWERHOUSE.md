@@ -35,7 +35,7 @@ end
 
 ### 2. Built-In Exact Base-10 `Decimal` (Money Without Rounding Drift)
 
-In IEEE-754 binary floating point, `0.1 + 0.2 != 0.3`. Spur ships a first-class, stack-value 128-bit exact base-10 `Decimal` (up to 34 significant digits, fractional scales `0..28`). Addition, subtraction, multiplication, unary negation, and comparisons are exact—and unrounded `/` and `%` are **rejected at compile time** so silent financial rounding never slips into a ledger.
+In IEEE-754 binary floating point, `0.1 + 0.2 != 0.3`. Spur ships a first-class 128-bit exact base-10 `Decimal` (up to 34 significant digits, fractional scales `0..28`; currently runtime-managed in MIR and upgrading to stack-inline `alloc = 0` in Batch C). Addition, subtraction, multiplication, unary negation, and comparisons are exact—and unrounded `/` and `%` are **rejected at compile time** so silent financial rounding never slips into a ledger.
 
 - **Receipts:** Exact scaling, alignment, and rounding modes (`RoundTrunc`, `RoundHalfEven`, `RoundHalfAway`) live in [`kernels/decimal.spur`](../../kernels/decimal.spur) and are tested up to 34-digit boundaries in [`runtime/spur/values_abi_tests.spur`](../../runtime/spur/values_abi_tests.spur).
 
@@ -147,12 +147,30 @@ end
 > [!NOTE]
 > Everything in Part 2 is **planned target design**—not parsed by today's compiler yet. Every code snippet below is tagged `-- Planned roadmap syntax`.
 
-Why can Spur deliver all 17 of these superpowers cohesively where C, Rust, Go, and Zig struggle to bolt them on? Because Spur already has the four structural pillars these features require:
+Why can Spur deliver all 21 of these superpowers cohesively where C, Rust, Go, and Zig struggle to bolt them on? Because Spur already has the four structural pillars these features require:
 
 1. **Pure functions by default (`effects none`)** (no hidden global mutation breaking differentiation, symbolic simplification, solver inlining, or GPU offload).
 2. **Value semantics with O(1) CoW and no aliasing pointers** (no `restrict` guesswork, no borrow-checker fights on matrices or CAD graphs, and instant zero-copy snapshots/undo).
 3. **A built-in prover and `law` system** (safety contracts, matrix structure, and algebraic rules are first-class compiler knowledge, not comments).
 4. **One compiler pipeline across CPU, bare-metal embedded, WASM, and 4 GPU backends** (write a physical, ML, or CAD math kernel once, verify it once, run it anywhere).
+
+### Architecture & Grammar Spec (Agent-Ready Implementation Contract)
+
+To keep Spur's grammar tiny and unambiguous across all 21 superpowers, every roadmap capability follows three locked rules:
+
+1. **`guarantees deterministic` IEEE-754 Float Policy:** Inside `guarantees deterministic` functions, deterministic IEEE-754 basic operations (`+`, `-`, `*`, `/`, `sqrt` with FMA contraction disabled and canonical quiet NaN), `sumExact`, and the portable correctly-rounded transcendentals (`exactLn`, `exactSin`, `exactCos`, `exactExp`, `exactPow`) are **allowed**. Host `libm` transcendentals (`ln`, `sin`, `cos`, `exp`, `pow`) and non-`sumExact` float reductions remain **banned** under `guarantees deterministic`.
+2. **Minimal Grammar Extensions (4 total — no `space` keyword, no user operator overloading):**
+   - **D.1:** Level 3 `unit` dimensional algebra (`unit Newtons = Kilograms * Meters / Seconds^2`) and affine units (`affine unit Celsius: Float64 delta DeltaCelsius`).
+   - **D.2:** Single-evaluation chained comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`).
+   - **D.19:** Linear conserved units (`must unit USD: Decimal<2>`).
+   - **D.21:** Contextual `guarantees branchless` clause (in `frontend/flat/parse_guarantees.spur`).
+   - **Zero `space` keyword:** Coordinate spaces (D.4) use empty nominal marker records (`record WorldSpace end`) plus phantom type parameters—zero new syntax.
+3. **Compiler Built-Ins vs. Stdlib Free-Functions Boundary:**
+
+| Layer | Capabilities | Notes |
+|---|---|---|
+| **Compiler Built-Ins** *(native operators / typechecker / MIR lowering)* | Integer generic parameters (`<rows: Int, cols: Int>`, lowercase per `GRAMMAR.md`), Level 3 `unit`s, `FiniteFloat32` / `FiniteFloat64`, `Decimal<scale>`, `Fixed<bits, scale>`, `Rational`, `BigInt` / `BigFloat`, `Matrix<rows, cols, t>` / `Vector<n, t>`, `SoA<t>`, `grad` / `diff`, proved-`law` optimizer hooks | Lower directly across LLVM, VM, WASM, C11, GPU, and prover where target-supported. |
+| **Stdlib / Builtin Free Functions** *(zero user operator overloading, zero new grammar)* | `Complex<t>` *(migrating/unifying existing `stdlib/math/complex.spur`)*, `Quaternion` *(migrating existing `stdlib/math/linalg.spur::Quatf`)*, PGA `Motor3D` / `Point3D` / `Line3D` / `Plane3D` (`pgaTransform`, `pgaMeet`, `pgaJoin`), `Normal` / `Uniform` / `Bernoulli` / `monteCarlo` *(using existing `stdlib::rand::rngFromSeed` + `edit`)*, `solve` / `minimize` / `integrate`, `convertUnit`, `sumExact`, `exactLn` / `exactSin` / `exactCos` / `exactExp` / `exactPow`, `near`, `roundToInt` / `floorToInt` / `ceilToInt` / `approxFloat64` / `exactFloat64`, `roundTo` / `split` / `allocate`, `mortonEncode3D` / `mortonDecode3D` / `floatSortKey` / `floatFromSortKey`, `orient2dExact` / `orient3dExact` | Clean free-function APIs (`read` / `edit` / `take` modes); zero hidden trait dispatch or custom infix operators. |
 
 ---
 
@@ -160,13 +178,19 @@ Why can Spur deliver all 17 of these superpowers cohesively where C, Rust, Go, a
 
 Today's `unit` catches `Meters + Feet`, which is Level 1 (distinct labels). **Level 3 Units of Measure** gives the compiler full **dimensional exponent algebra**—just like F# units of measure, except working at **zero runtime cost across native CPU, bare-metal microcontrollers, and GPU shaders**.
 
-Multiply `Meters * Meters` and the compiler infers `Meters^2`. Divide `Meters / Seconds` and you get velocity. Take `sqrt(Meters^2)` and you get `Meters`; try `sqrt(Meters)` and the compiler stops you cold with a crystal-clear dimensional error. Define named aliases like `unit Newtons = Kilograms * Meters / Seconds^2` and they unify seamlessly with their expanded dimensions.
+Multiply `Meters * Meters` and the compiler infers `Meters^2`. Divide `Meters / Seconds` and you get velocity. Take `sqrt(Meters^2)` and you get `Meters`; try `sqrt(Meters)` and the compiler stops you cold with a crystal-clear dimensional error. Define named aliases like `unit Newtons = Kilograms * Meters / Seconds^2` and they unify seamlessly with their expanded dimensions. And when converting between scaled or angular units (`Meters` ↔ `Feet`, `Degrees` ↔ `Radians`), `convertUnit` performs **exact rational scaling with a single final rounding**, eliminating chained float conversion drift and manual `0.01745329...` constant typos.
+
+Spur also distinguishes **affine point units from linear delta units** (such as absolute temperature `Celsius`/`Kelvin` vs. `DeltaKelvin`, or `Timestamp` vs. `Duration`): subtracting two temperatures yields a temperature difference (`t2 - t1 -> DeltaCelsius`), adding a difference shifts a temperature (`t1 + dt -> Celsius`), `convertUnit<Kelvin>(25.0 Celsius)` handles exact affine offsets, and accidentally adding two absolute temperatures (`20.0 Celsius + 20.0 Celsius`) is rejected at compile time.
 
 ```spur
 -- Planned roadmap syntax
 unit Meters: Float64
 unit Seconds: Float64
 unit Kilograms: Float64
+unit Degrees: Float64
+unit Radians: Float64
+unit DeltaCelsius: Float64
+affine unit Celsius: Float64 delta DeltaCelsius
 unit Newtons = Kilograms * Meters / Seconds^2
 
 function kineticForce(mass: Kilograms, distance: Meters, dt: Seconds) returns Newtons
@@ -181,6 +205,18 @@ do
   return sqrt(w * w + h * h)   -- sqrt(Meters^2) -> Meters!
 end
 
+function headingCos(heading: Degrees) returns Float64
+do
+  let rad: Radians = convertUnit<Radians>(heading)  -- exact rational scale, single rounding
+  return cos(rad)
+end
+
+function tempRise(start: Celsius, finish: Celsius) returns DeltaCelsius
+do
+  return finish - start                            -- point - point -> linear delta!
+end
+
+-- Compile error: cannot add two affine `Celsius` temperatures (`20.0 Celsius + 20.0 Celsius`)
 -- Compile error: `sqrt` requires even dimension exponents; got `Meters^1`
 -- let invalid = sqrt(5.0 Meters)
 ```
@@ -235,13 +271,13 @@ end
 
 In 3D games, VR headsets, drones, and autonomous vehicles, one of the deadliest silent bugs is adding a vector in `WorldSpace` to a vector in `CameraSpace` or `RobotBodySpace`. Both have type `Vec3f`. Both have units `Meters`. The math runs without a single warning—and the drone steers into a wall.
 
-Spur tags vectors with a **zero-cost phantom coordinate space**, so the compiler physically refuses to mix frames unless you apply an explicit typed `Transform<FromSpace, ToSpace>`:
+Spur tags vectors with a **zero-cost phantom coordinate space** using ordinary empty marker records (`record WorldSpace end`)—requiring **zero new grammar keywords**—so the compiler physically refuses to mix frames unless you apply an explicit typed `Transform<from, to>`:
 
 ```spur
 -- Planned roadmap syntax
-space WorldSpace
-space CameraSpace
-space RobotFrame
+record WorldSpace end
+record CameraSpace end
+record RobotFrame end
 
 function targetInCamera(
   worldToCamera: Transform<WorldSpace, CameraSpace>,
@@ -295,9 +331,9 @@ Real engineering does not live on `Int64` and `Float64` alone. Different domains
 | **`Float32` / `Float64`** | **Ships today** | General scientific & GPU math | IEEE-754 hardware speed |
 | **`Decimal`** | **Ships today** | Money, invoices, tax, accounting | Exact base-10 (34 digits); no hidden `/` rounding |
 | **`Rational`** | **Planned** | Exact geometry, CAD, music/timing, symbolic math | Exact fractions: `1/3 + 1/3 + 1/3 == 1` with zero drift |
-| **`Fixed<Bits, Scale>`** | **Planned** | No-FPU microcontrollers, audio/DSP, deterministic lockstep games | Bit-for-bit identical across x86, ARM, RISC-V, WASM |
-| **`Complex<T>`** | **Planned** | FFTs, radar, RF signal processing, quantum & control theory | Native real+imag value type lowering cleanly to SIMD |
-| **`Quaternion`** | **Planned** | 3D games, drones, satellites, robotics | Built-in `invariant normSquared == 1.0`—zero gimbal lock |
+| **`Fixed<bits, scale>`** | **Planned** | No-FPU microcontrollers, audio/DSP, deterministic lockstep games | Bit-for-bit identical across x86, ARM, RISC-V, WASM |
+| **`Complex<t>`** | **Planned** *(migrating `stdlib/math/complex.spur`)* | FFTs, radar, RF signal processing, quantum & control theory | Stdlib value type + free functions lowering cleanly to SIMD |
+| **`Quaternion`** | **Planned** *(migrating `stdlib/math/linalg.spur::Quatf`)* | 3D games, drones, satellites, robotics | Built-in `invariant normSquared == 1.0`—zero gimbal lock |
 
 ```spur
 -- Planned roadmap syntax
@@ -319,10 +355,20 @@ end
 
 Training neural networks, optimizing trajectories, solving inverse kinematics, or pricing financial derivatives all need exact gradients. Today that forces you to pull in a 4 GB Python + PyTorch/JAX runtime, build dynamic tape graphs at runtime, and lose static safety.
 
-Because Spur functions are **pure value functions** with explicit effects, the compiler itself can generate exact forward-mode (`diff`) and reverse-mode (`grad`) derivatives at compile time—with **zero tape allocation**, **zero Python runtime**, and direct compilation to native CPU, 32 KB microcontrollers, and GPU shaders:
+Because Spur functions are **pure value functions** with explicit effects, the compiler itself can generate exact forward-mode (`diff`) and reverse-mode (`grad`) derivatives at compile time (with **zero tape allocation**, **zero Python runtime**, and direct compilation to native CPU, 32 KB microcontrollers, and GPU shaders). It also composes cleanly with outward-rounded `Interval` enclosures (interval automatic differentiation), so certified Krawczyk and interval-Newton solvers get exact Jacobian bounds with zero hand-derived analytical derivatives:
 
 ```spur
 -- Planned roadmap syntax
+record ParamsGrad
+  dw: Float32
+  db: Float32
+end
+
+record UpdatedParams
+  weight: Float32
+  bias: Float32
+end
+
 function loss(weight: Float32, bias: Float32, x: Float32, target: Float32) returns Float32
 do
   let pred = weight * x + bias
@@ -330,10 +376,10 @@ do
   return err * err
 end
 
-function trainStep(w: Float32, b: Float32, x: Float32, y: Float32, lr: Float32) returns (Float32, Float32)
+function trainStep(w: Float32, b: Float32, x: Float32, y: Float32, lr: Float32) returns UpdatedParams
 do
-  let (dw, db) = grad(loss, wrt: (w, b))(w, b, x, y)
-  return (w - lr * dw, b - lr * db)
+  let grads: ParamsGrad = grad(loss, wrt: (w, b))(w, b, x, y)
+  return UpdatedParams(weight: w - lr * grads.dw, bias: b - lr * grads.db)
 end
 ```
 
@@ -350,7 +396,7 @@ Why do C and Rust compilers frequently refuse to auto-vectorize loops or fuse nu
 
 Spur already has pure value functions (zero pointer aliasing!) and first-class `law` blocks. In the Math Powerhouse roadmap, **proved `law`s feed directly into the optimizer**:
 
-- Proved **associativity & commutativity** legally unlock parallel SIMD tree reductions and GPU workgroup reductions—without `-ffast-math`!
+- Proved **associativity, commutativity & monoid/rollup `law`s** legally unlock parallel SIMD tree reductions, streaming time-window rollups, and GPU workgroup reductions—without `-ffast-math` and without paying runtime `O(N^3)` associativity/identity law checks in tests or production!
 - Proved **monotonicity & interval bounds** legally eliminate bounds checks, overflow checks, and dead branches across entire loops.
 - Proved **purity & fusion laws** (`map(f, map(g, xs)) == map(compose(f, g), xs)`) legally fuse multi-pass array pipelines into a single cache-hot loop or single GPU dispatch.
 
@@ -360,8 +406,13 @@ law combineAssociative(a: Energy, b: Energy, c: Energy)
   ensures combine(combine(a, b), c) == combine(a, combine(b, c))
 end
 
--- Because `combineAssociative` is proved, the compiler may legally tree-reduce
--- `reduce(items, combine)` across AVX-512 SIMD lanes or a GPU workgroup.
+law combineIdentity(a: Energy)
+  ensures combine(zeroEnergy(), a) == a and combine(a, zeroEnergy()) == a
+end
+
+-- Because both monoid/rollup laws are proved at compile time (no runtime O(N^3) checks),
+-- the compiler may legally tree-reduce `reduce(items, combine)` across AVX-512 SIMD lanes,
+-- streaming rollup buckets, or a GPU workgroup.
 ```
 
 **Safety does not compete with performance in Spur. Proofs *are* the optimization hints—except the compiler verifies them instead of trusting you blindly.**
@@ -441,28 +492,45 @@ end
 
 ---
 
-### Superpower 12: Bit-Identical Reproducible Sums & GPU Reductions (`sumExact`)
+### Superpower 12: Bit-Identical Reproducible Sums, GPU Reductions & Portable Transcendentals (`sumExact`, `exactLn`, `exactSin`, `exactCos`, `exactExp`, `exactPow`)
 
-Because floating-point addition is not associative (`(a + b) + c != a + (b + c)`), parallel reductions across CPU threads, SIMD lane widths, and GPU workgroups produce subtly different answers from run to run—and completely different answers between x86, ARM, and Metal/Vulkan. In AI training, quantitative finance, climate/physics simulation, and deterministic rollback netcode, that non-deterministic drift turns debugging into a nightmare.
+Two silent sources of cross-platform floating-point drift break AI training, quantitative finance, search ranking, climate/physics simulation, and deterministic rollback netcode:
 
-Spur provides first-class **bit-identical reproducible sums and parallel reductions (`sumExact`)** backed by compensated / exact superaccumulator reductions that produce the **exact same bit pattern** regardless of thread count, SIMD width, CPU architecture, or GPU backend:
+1. **Non-associative parallel reductions:** Because `(a + b) + c != a + (b + c)`, parallel sums across CPU threads, SIMD lane widths, and GPU workgroups produce subtly different answers from run to run.
+2. **OS/libm transcendental ULP drift:** Standard `ln`, `sin`, `cos`, `exp`, and `pow` return slightly different last-bit answers between macOS `libSystem`, Linux `glibc`/`musl`, Windows UCRT, ARM vs. x86, WASM, and GPU shader intrinsics—breaking bit-exact replay even on single-threaded code!
+
+Spur solves both at the language level—and codifies a crisp **`guarantees deterministic` IEEE-754 float policy**: inside `guarantees deterministic`, deterministic IEEE-754 basic ops (`+`, `-`, `*`, `/`, `sqrt` with FMA contraction disabled and canonical quiet NaN), `sumExact`, and `exactLn`/`exactSin`/`exactCos`/`exactExp`/`exactPow` are **allowed**, while host `libm` transcendentals and non-`sumExact` float reductions remain **banned**:
+
+- **`sumExact`:** First-class compensated / exact superaccumulator sums and parallel reductions producing the **exact same bit pattern** regardless of thread count, SIMD width, CPU architecture, or GPU backend.
+- **Portable correctly-rounded transcendentals (`exactLn`, `exactSin`, `exactCos`, `exactExp`, `exactPow`):** Bit-identical across macOS, Linux, Windows, ARM, x86, WASM, and GPU—permitted inside `guarantees deterministic` functions so you never accidentally inherit host `libm` drift.
 
 ```spur
 -- Planned roadmap syntax
 function totalPortfolioRisk(exposures: List<Float64>) returns Float64
+  guarantees deterministic
 do
   -- Bit-for-bit identical across x86 AVX-512, Apple Silicon NEON, WASM, and GPU compute!
   return sumExact(exposures)
 end
 
-gpu compute function reduceEnergy(values: StorageBuffer<Float32>) returns Float32
+function deterministicBm25Idf(docCount: FiniteFloat64, docFreq: FiniteFloat64) returns FiniteFloat64
+  requires docCount > 0.0 and 0.0 <= docFreq <= docCount
+  guarantees deterministic
+do
+  -- Inside `guarantees deterministic`, IEEE-754 basic ops (no FMA contraction, canonical NaN)
+  -- and `exactLn` guarantee identical bits across macOS, Linux, Windows, ARM, x86, WASM, and GPU.
+  let ratio = (docCount - docFreq + 0.5) / (docFreq + 0.5)
+  return exactLn(1.0 + ratio)
+end
+
+gpu compute (workgroup = (64, 1, 1)) function reduceEnergy(values: StorageRead<Float32>, out: StorageReadWrite<Float32>) returns Unit
 do
   -- Deterministic workgroup reduction with zero thread-scheduling drift
-  return sumExact(values)
+  storageWrite(out, 0, sumExact(values))
 end
 ```
 
-- **Why it fits Spur:** Pure functions and alias-free value semantics guarantee reduction inputs never race or mutate mid-pass, and Spur's unified compiler pipeline lets one `sumExact` primitive lower consistently across CPU SIMD and all 4 GPU shader targets (SPIR-V, WGSL, MSL, GLSL).
+- **Why it fits Spur:** Pure functions and alias-free value semantics guarantee reduction inputs never race or mutate mid-pass; `guarantees deterministic` is already a compiler-verified MIR contract; and Spur's unified compiler pipeline lowers `sumExact` and `exact*` transcendentals consistently across CPU SIMD, WASM, and all 4 GPU shader targets (SPIR-V, WGSL, MSL, GLSL).
 
 ---
 
@@ -470,7 +538,7 @@ end
 
 3D graphics, robotics, and physics engines normally juggle six incompatible types—points, direction vectors, lines, planes, quaternions, and 4×4 homogeneous matrices—plus dozens of special-case intersection and transformation formulas.
 
-**Projective Geometric Algebra (PGA)** replaces all of them with **one unified algebraic object**: points, lines, planes, and rigid motions (`Motor3D`, combining rotation *and* translation without gimbal lock) all live in the same algebra, transform with one sandwich product (`motor * geom * ~motor`), and intersect via the meet (`^`) and join (`v`) operators:
+**Projective Geometric Algebra (PGA)** replaces all of them with **one unified algebraic object**: points (`Point3D`), lines (`Line3D`), planes (`Plane3D`), and rigid motions (`Motor3D`, combining rotation *and* translation without gimbal lock) all live in the same algebra, exposed as clean stdlib free functions (`pgaTransform`, `pgaMeet`, `pgaJoin`)—with **zero custom operator overloading** and compile-time SIMD packing straight into `Vec4f` register pairs:
 
 ```spur
 -- Planned roadmap syntax
@@ -480,8 +548,8 @@ function moveCameraRay(
   wall: Plane3D<Float32>
 ) returns Point3D<Float32>
 do
-  let movedRay = pose * ray * ~pose   -- One unified rigid transform (rotation + translation, zero gimbal lock)
-  return movedRay ^ wall              -- Exact line-plane intersection via the PGA meet operator
+  let movedRay = pgaTransform(pose, ray)   -- Unified rigid transform (rotation + translation, zero gimbal lock)
+  return pgaMeet(movedRay, wall)           -- Exact line-plane intersection via PGA meet (zero operator overloading)
 end
 ```
 
@@ -507,10 +575,10 @@ function simulateOptionPayoff(
   requires spot > 0.0 and vol > 0.0 and paths > 0
 do
   let shocks = Normal(mean: 0.0, std: vol)   -- `std > 0.0` proved & elided at compile time!
-  let rng = Rng::seeded(seed)
-  let payoffs = monteCarlo(rng, paths, |sampleRng| do
-    let z = sample(shocks, sampleRng)
-    return max(0.0, spot * exp(z) - strike)
+  var rng = rngFromSeed(seed)
+  let payoffs = monteCarlo(edit rng, paths, function(edit sampleRng: Rng) returns Float64 do
+    let z = sample(shocks, edit sampleRng)
+    return max(0.0, spot * exactExp(z) - strike)
   end)
   return sumExact(payoffs) / (paths as Float64)
 end
@@ -537,7 +605,14 @@ function maxSafeSpeed(runwayMeters: Float64) returns Float64
   requires runwayMeters > 0.0
 do
   -- Root finding inlined into a zero-allocation tight native loop
-  return solve(|v| brakingDistance(v) - runwayMeters, bracket: 0.0..200.0, tol: 1.0e-6)
+  return solve(
+    function(v: Float64) returns Float64 do
+      return brakingDistance(v) - runwayMeters
+    end,
+    low: 0.0,
+    high: 200.0,
+    tol: 1.0e-6
+  )
 end
 
 function minControlEnergy(initialGain: Float64) returns Float64
@@ -586,28 +661,215 @@ Spur's paradigm fuses three capabilities into a next-generation **120 FPS CAD / 
 
 ```spur
 -- Planned roadmap syntax
-function filletedBracketSdf(p: Vec3<Millimeters>) returns Millimeters
+unit Millimeters32: Float32
+
+function filletedBracketSdf(p: Vec3<Millimeters32>) returns Millimeters32
 do
-  let plate = sdBox(p, halfSize: Vec3(40.0, 20.0, 5.0))
-  let bore = sdCylinderZ(p - Vec3(15.0, 0.0, 0.0), radius: 6.0)
+  -- GPU shaders use Float32-backed units (GPU targets reject Float64 per BACKEND_MATRIX.md)
+  let plate = sdBox(p, halfSize: vec3fNew(40.0, 20.0, 5.0))
+  let bore = sdCylinderZ(p - vec3fNew(15.0, 0.0, 0.0), radius: 6.0)
   return smoothSubtract(plate, bore, radius: 1.5)
 end
 
-gpu fragment function shadeCadSurface(p: Vec3<Millimeters>) returns Vec3f
+gpu fragment function shadeCadSurface(p: Vec3<Millimeters32>) returns Vec3f
 do
   -- Exact analytical normal via compile-time `grad` on the GPU—zero finite-difference artifacts!
-  let normal = normalize(grad(filletedBracketSdf, wrt: p)(p))
-  return normal * 0.5 + Vec3f(0.5, 0.5, 0.5)
+  let normal = vec3fNormalize(grad(filletedBracketSdf, wrt: p)(p))
+  return vec3fAdd(vec3fMul(normal, vec3fSplat(0.5)), vec3fNew(0.5, 0.5, 0.5))
 end
 
 function robustEdgeSide(a: Vec2<Float64>, b: Vec2<Float64>, c: Vec2<Float64>) returns Sign
 do
-  -- Fast float filter with automatic exact Rational/BigInt fallback: never misclassifies coplanar edges
+  -- Fast CPU float filter with automatic exact Rational/BigInt fallback: never misclassifies coplanar edges
   return orient2dExact(a, b, c)
 end
 ```
 
 - **Why it fits Spur:** No other systems language brings every ingredient of modern CAD into one cohesive model—`Pool<T>`/`Id<T>` + O(1) CoW for instant undo/branching, exact `Rational`/`BigInt` geometric predicates for crash-free topology, pure functions + `grad` for exact analytical normals/curvature, Level 3 `Millimeters`/`Inches` units, and native 4-target GPU shaders for 120 FPS F-Rep rendering and CNC simulation.
+
+---
+
+### Superpower 18: Exact Float Tolerance (`near`) & Safe Explicit Conversions (`roundToInt`, `floorToInt`, `ceilToInt`, `approxFloat64`, `exactFloat64`)
+
+Two quiet numeric footguns plague almost every systems codebase:
+
+1. **Broken float comparisons:** Writing `abs(a - b) <= eps` fails across magnitudes, breaks near zero, or misbehaves on extreme exponents—forcing teams in testing, geometry, and finance to hand-roll fragile IEEE-754 bit-unpacking or big-int tolerance helpers.
+2. **Silent `as` truncation and precision loss:** In C, Rust, and Go, casting `3.9 as Int` silently truncates toward zero, out-of-range float-to-int casts trigger undefined behavior or silent saturation, and converting a 64-bit `Int` above `2^53` to `Float64` quietly drops low bits without a peep.
+
+Spur replaces guesswork with **exact tolerance predicates and explicit, intention-revealing numeric conversions**:
+
+- **`near(a, b, abs: ..., rel: ...)`:** Exact tolerance comparison evaluated with exact multi-precision semantics (no intermediate rounding drift, no overflow on `a - b`, and zero manual IEEE-754 bit-unpacking).
+- **`roundToInt`, `floorToInt`, `ceilToInt`:** Explicit rounding policy for float-to-integer conversions with checked overflow traps (or prover-elided checks under `--elide-proved`)—eliminating silent `as` truncation.
+- **`exactFloat64` vs. `approxFloat64`:** Converting an integer to `Float64` forces you to state whether precision loss is allowed (`approxFloat64`) or forbidden (`exactFloat64`, statically proved when `|n| <= 2^53` or checked at the boundary).
+
+```spur
+-- Planned roadmap syntax
+record PixelSample
+  pixel: Int
+  timestampApprox: Float64
+end
+
+function quantizedSamplesMatch(measured: FiniteFloat64, target: FiniteFloat64, count: Int) returns Bool
+  requires -9_007_199_254_740_992 <= count <= 9_007_199_254_740_992
+do
+  -- Proved lossless Int -> Float64 conversion (`|count| <= 2^53` discharged at compile time)
+  let exactCount: FiniteFloat64 = exactFloat64(count)
+  let scaled = measured * exactCount
+  -- Exact absolute + relative tolerance without manual IEEE-754 bit-unpacking
+  return near(scaled, target, abs: 1.0e-9, rel: 1.0e-6)
+end
+
+function pixelIndex(coord: FiniteFloat64, bigTimestamp: Int) returns PixelSample
+  requires 0.0 <= coord <= 16384.0
+do
+  let px: Int = floorToInt(coord)          -- Explicit rounding; bounds check elided by prover
+  let tsApprox: Float64 = approxFloat64(bigTimestamp)  -- Explicitly opts in to >2^53 rounding
+  return PixelSample(pixel: px, timestampApprox: tsApprox)
+end
+```
+
+- **Why it fits Spur:** Spur already rejects silent integer wraparound and silent `Decimal` division rounding. Applying the exact same explicit-intent rule to float comparisons and float/int conversions removes the last remaining silent precision traps—while `--elide-proved` keeps the generated machine code just as fast as raw hardware instructions.
+
+---
+
+### Superpower 19: Fixed-Scale & Conserved Financial Math (`Decimal<scale>`, `must unit`, `FxRate`, `roundTo`, `split`, `allocate`)
+
+Spur's built-in 128-bit `Decimal` already eliminates binary float drift (`0.1 + 0.2 != 0.3`) and bans unrounded `/`. Production ledgers, payment rails, and multi-currency clearing systems need three even stronger compile-time guarantees:
+
+1. **Fixed-scale `Decimal<scale>` (with explicit bare `Decimal` interop):** Encode currency decimal places directly in the type (`Decimal<2>` for USD/EUR cents, `Decimal<0>` for JPY yen, `Decimal<6>` for FX quotes) so mismatched scales are caught at compile time with zero runtime rescaling overhead. Bare `Decimal` remains the dynamic-scale 128-bit base-10 type; explicit `roundTo<Decimal<scale>>(value, mode)` and `fixed as Decimal` bridge cleanly between them with zero implicit rescaling.
+2. **Single-round FX arithmetic (`FxRate<to, from>` + `convertCurrency` + `roundTo`):** Converting `EUR` with `FxRate<USD, EUR>` (or Level 3 `USD / EUR`) computes the exact intermediate product and forces a single explicit rounding boundary (`roundTo<USD>(..., RoundHalfEven)`)—preventing double-rounding and inverted-rate bugs (`USD/EUR` vs `EUR/USD`). Division always goes through explicit `decimalDivRound` (never bare `/`).
+3. **Linear conserved money (`must unit USD: Decimal<2>`):** Marking a currency `must unit` makes money **linear**: the compiler physically forbids duplicating, dropping, or inventing pennies anywhere outside privileged `zone` `mint`/`burn` functions! Splitting an amount uses proved value-conserving `split(take total, firstPart)` (`left + right == total`, returning a linear `must record SplitPair<t>`) and exact proportional `allocate(take total, weights)` (distributing remainder pennies deterministically with zero penny loss).
+
+```spur
+-- Planned roadmap syntax
+must unit USD: Decimal<2>
+must unit EUR: Decimal<2>
+unit FxRate<to, from>: Decimal<6>
+
+must record SplitPair<t>
+  left: t
+  right: t
+end
+
+function settleCrossCurrency(
+  take invoice: EUR,
+  rate: FxRate<USD, EUR>,
+  feeBps: Int
+) returns SplitPair<USD>
+  requires 0 <= feeBps <= 10_000
+do
+  -- Single exact multiply + one explicit Banker's rounding step into conserved USD
+  let gross: USD = roundTo<USD>(convertCurrency(take invoice, rate), RoundHalfEven)
+  let feeShare: Decimal<2> = decimalDivRound(
+    (gross as Decimal<2>) * decimalFromInt(feeBps),
+    10_000.00,
+    RoundHalfEven
+  )
+  -- `split` consumes `gross` linearly and proves `left + right == gross` with zero penny leakage!
+  return split(take gross, feeShare)
+end
+
+-- Compile error: `USD` is a linear `must unit`; cannot drop `left` or duplicate `gross`
+-- outside a privileged `zone` with `mint`/`burn` capability!
+```
+
+- **Why other languages struggle:** In Java, Go, Python, and Rust, money is an ordinary copyable struct or heap `BigDecimal`—nothing stops a bug from dropping a fee, double-crediting a balance, or rounding twice during FX conversion. Spur already has linear `must` types, `Decimal`, nominal `unit`s, and `package.spur` `zone`s—combining them turns double-entry conservation of money into a zero-cost compile-time invariant.
+
+---
+
+### Superpower 20: Spatial & Index Bit-Math Builtins (`mortonEncode3D` / `mortonDecode3D`, `floatSortKey` / `floatFromSortKey`)
+
+High-performance 3D CAD octrees, BVH collision trees, geospatial grids, B-trees, LSM-tree indexes, and SIMD radix sorts all rely on two tricky bit-level primitives: **3D Morton Z-order codes** and **total-ordered floating-point sort keys**. In C, C++, and Rust, engineers end up writing unreadable bit-dilation masks, platform-specific x86 BMI2 `#ifdef`s, and `unsafe` IEEE-754 bit-cast tricks that quietly break on `-0.0`, negative numbers, or `NaN`.
+
+Spur provides **verified, hardware-accelerated spatial and index bit-math builtins**:
+
+- **`mortonEncode3D` / `mortonDecode3D`:** Verified 3D bit-interleaving that lowers straight to single-cycle hardware BMI2 `PDEP`/`PEXT` instructions on x86-64 (and verified branchless bit-gather/scatter on ARM, RISC-V, WASM, and GPU shaders) with proved round-trip identity.
+- **`floatSortKey` / `floatFromSortKey`:** A proved order-preserving bijection from `FiniteFloat64` (and `FiniteFloat32`) to unsigned integers (`a < b` if and only if `floatSortKey(a) < floatSortKey(b)`)—powering B-tree byte keys, database indexes, and radix sorts with zero `unsafe` casts and zero `NaN` corruption.
+
+```spur
+-- Planned roadmap syntax
+type MortonCoord = UInt32 where self < 2_097_152
+
+function voxelCellKey(x: MortonCoord, y: MortonCoord, z: MortonCoord) returns UInt64
+  guarantees alloc = 0, deterministic
+do
+  -- Lowers to BMI2 PDEP on x86-64 and verified branchless bit-interleave on ARM/GPU
+  return mortonEncode3D(x, y, z)
+end
+
+function priceBucketKey(price: FiniteFloat64) returns UInt64
+  guarantees alloc = 0, deterministic
+do
+  -- Proved total order: `a < b` iff `floatSortKey(a) < floatSortKey(b)`, no unsafe bit-twiddling
+  return floatSortKey(price)
+end
+```
+
+- **Why it fits Spur:** Because these builtins carry Lean-proved bit-level specifications and target-independent semantics, the compiler emits optimal ISA instructions (`PDEP`/`PEXT` on x86, NEON/scalar elsewhere) automatically while keeping user code 100% safe, portable, and verifiable by `spur prove`.
+
+---
+
+### Superpower 21: Zero-Jitter Kernels & Certified Drop-In Packaging (`guarantees branchless`, `SoA<T>`, `spur build --kernel`)
+
+You shouldn't have to rewrite an entire existing C++, Rust, Python, or OCaml platform just to get Spur's verified math speed on your hottest inner loops. Quant/HFT desks, database engines, audio/DSP plugins, and robotics stacks need **zero-jitter numeric kernels** that drop straight into an existing codebase with machine-checkable proof of what they guarantee.
+
+Spur pairs two performance-determinism primitives with one-command certified kernel packaging:
+
+1. **`guarantees branchless`:** A post-lowering static guarantee (alongside `alloc = 0, rc = 0, locks = 0, deterministic`) verifying that hot conditionals lower strictly to branchless `cmov` / SIMD lane masks—eliminating CPU branch-misprediction stalls for flat p99.99 tail latency (and constant-time execution).
+2. **`SoA<Record>` (Structure-of-Arrays layout):** First-class columnar storage over normal Spur value records so inner loops load contiguous fields straight into AVX-512 / NEON / GPU SIMD lanes without manual array-splitting boilerplate. Across `export`, `SoA<Quote>` lowers to a deterministic C-ABI struct of contiguous column pointers plus element length in the generated `.h` header (`struct QuoteSoA { const double *bid; const double *ask; const double *weight; size_t len; };`).
+3. **`spur build --kernel`:** Packages verified Spur kernels into a drop-in bundle: a multi-ISA SIMD-dispatched native library (`.a`/`.so` selecting AVX-512, AVX2, or NEON cleanly), a clean C ABI `.h` header, generated Rust / Python / OCaml bindings, optional GPU shaders, and a **signed `.spurproof` certificate** attesting zero UB, zero allocations, branchless execution, and verified `±ε` error bounds.
+
+```spur
+-- Planned roadmap syntax
+record Quote
+  bid: FiniteFloat64
+  ask: FiniteFloat64
+  weight: FiniteFloat64
+end
+
+export "spur_weighted_mid"
+function weightedMidpoint(quotes: SoA<Quote>, threshold: FiniteFloat64) returns FiniteFloat64
+  guarantees alloc = 0, rc = 0, locks = 0, branchless, deterministic
+do
+  var weightedSum: FiniteFloat64 = 0.0
+  var totalWeight: FiniteFloat64 = 0.0
+  -- Contiguous SIMD loads over `SoA<Quote>` (exported C ABI: column pointer struct + length);
+  -- conditionals lower strictly to branchless cmov/SIMD masks.
+  for i in 0..quotes.length()
+    let spread = quotes.ask[i] - quotes.bid[i]
+    let active =
+      if spread <= threshold
+        quotes.weight[i]
+      else
+        0.0
+      end
+    let mid = (quotes.bid[i] + quotes.ask[i]) * 0.5
+    weightedSum = weightedSum + mid * active
+    totalWeight = totalWeight + active
+  end
+  if totalWeight > 0.0
+    return weightedSum / totalWeight
+  else
+    return 0.0
+  end
+end
+
+-- Build command (planned):
+-- spur build --kernel --release pricing_kernel.spur
+--   -> libpricing_kernel.{a,so} (multi-ISA AVX-512/AVX2/NEON dispatch)
+--   -> pricing_kernel.h + Rust/Python/OCaml bindings + GPU shader bundle
+--   -> pricing_kernel.spurproof (signed certificate: 0 UB, alloc=0, branchless, ±ε bounds)
+```
+
+- **Why it fits Spur:** Spur already enforces post-lowering MIR `guarantees` (`alloc = 0, rc = 0, locks = 0, no_recursion, static_scratch <= N, deterministic`), zero-aliasing value semantics, and HMAC-signed proof artifacts (`SPURFACT-MAC`). Adding `guarantees branchless`, `SoA<T>`, and `spur build --kernel` turns Spur into an instant, drop-in verified math accelerator for any language ecosystem.
+
+### Out-of-Band Stdlib & Ecosystem Packages
+
+To keep the core compiler lean, two adjacent math domains intentionally live in first-party packages built *on top of* Batch D rather than adding core grammar:
+
+- **DSP & Streaming Signal Processing (`stdlib::dsp`):** Fixed-capacity `RingWindow`, numerically stable Welford variance/mean, Kalman filters, FIR/IIR biquads, and radix-2/4 FFTs—composed cleanly from Batch D's `Complex<t>`, `Fixed<bits, scale>`, integer generic parameters, `guarantees alloc = 0, branchless, deterministic`, and proved monoid rollups.
+- **Finite-Field & Modular Arithmetic (`Mod<p>`, `GF(2^n)`):** Prime-field and binary-extension-field arithmetic for error-correcting codes, ZK proofs, and post-quantum cryptography—composed cleanly from Batch D's integer generics, `BigInt`, `Secret<T>`, and `guarantees branchless`.
+- **Pre-D.19 Bridge (`decimalDivRound`):** Exposing the already-proved rounding modes in `kernels/decimal.spur` (`RoundTrunc`, `RoundHalfEven`, `RoundHalfAway`) as a user-facing `decimalDivRound` builtin gives financial code explicit rounded `Decimal` division immediately in Wave D0, before full fixed-scale `Decimal<scale>` and `must unit` land in D.19.
 
 ---
 
@@ -618,11 +880,12 @@ Instead of stitching together four incompatible languages, runtimes, and verific
 | Domain | Today's Duct-Tape Stack | The Spur Math-Native Paradigm |
 |---|---|---|
 | **Robotics & Aerospace** | Python prototypes + C++ real-time code + custom unit macros + external formal tools | One zero-GC language with Level 3 units, `WorldSpace`/`RobotFrame` safety, `Quaternion`s, proved bounds, and bare-metal `--no-runtime` compilation |
-| **Fintech & Ledgers** | Go/Java + heap `BigDecimal` + runtime overflow/rounding surprises + separate audit models | Built-in stack-value 34-digit `Decimal` (ships today), banned unrounded `/`, record `invariant`s, and Lean/SMT-verified financial rules |
+| **Fintech & Ledgers** | Go/Java + heap `BigDecimal` + runtime overflow/rounding surprises + penny-leakage bugs + separate audit models | Built-in 34-digit `Decimal` (ships today), fixed-scale `Decimal<scale>`, single-round `FxRate`, linear `must unit` conserved money (`split`/`allocate`) with `zone`-gated `mint`/`burn`, and Lean/SMT-verified financial rules |
+| **Quant / HFT & Drop-In Kernels** | Hand-tuned C++/intrinsics + branch-misprediction p99.99 spikes + libm OS drift + fragile Python/OCaml FFI wrappers | `guarantees branchless, alloc = 0, deterministic`, `SoA<T>` SIMD layouts, proved monoid rollups, bit-identical `sumExact`/`exact*`, and `spur build --kernel` (multi-ISA native lib + C/Rust/Python/OCaml bindings + signed `.spurproof`) |
 | **AI / ML & Edge Inference** | 4 GB Python + PyTorch + hand-written CUDA/Triton + separate C++ edge export | Pure value kernels with compile-time shape checks, built-in `grad`, and direct compilation to native CPU, microcontrollers, and 4 GPU shader targets |
 | **3D Engines & Games** | C++ + separate HLSL/WGSL/MSL shaders + silent `NaN`s + frame-mix bugs | Shared CPU/GPU math types (`Vec*`/`Mat*`, ships today) + 4 shader targets + `WorldSpace`/`CameraSpace` + `Quaternion`s + deterministic `Fixed` lockstep |
-| **Embedded & Audio / DSP** | C + manual fixed-point bit-shifting + undefined behavior + zero static proofs | Checked math + `Fixed<Bits, Scale>` + `Complex` + verified error bounds + 8 KiB embedded stack budget + `--elide-proved` zero-overhead release code |
-| **CAD / Computational Geometry** | Legacy C++ B-Rep monoliths + floating-point boolean crashes + manual undo stacks + separate GPU shaders | `Pool<T>`/`Id<T>` + O(1) CoW instant undo/branching + exact `Rational`/`BigInt` geometric predicates + hybrid Analytic CSG / GPU F-Rep with `grad` exact normals & 120 FPS shaders |
+| **Embedded & Audio / DSP** | C + manual fixed-point bit-shifting + undefined behavior + zero static proofs | Checked math + `Fixed<bits, scale>` + `Complex<t>` + verified error bounds + 8 KiB embedded stack budget + `--elide-proved` zero-overhead release code |
+| **CAD / Spatial Indexes** | Legacy C++ B-Rep monoliths + floating-point boolean crashes + hand-rolled Morton/IEEE-754 bit hacks + separate GPU shaders | `Pool<T>`/`Id<T>` + O(1) CoW instant undo/branching + exact `Rational`/`BigInt` geometric predicates + `mortonEncode3D`/`floatSortKey` + exact `near` tolerance + GPU F-Rep with `grad` exact normals & 120 FPS shaders |
 
 ---
 

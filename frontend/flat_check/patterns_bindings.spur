@@ -99,13 +99,24 @@ namespace frontend.flat_check.patterns_bindings
     else if tag == tagInteger()
       checkIntegerPattern(edit checker, id, use)
     else if tag == tagText()
+      rejectRefutableLet(edit checker, use.place)
       if plainType(checker, use.valueType) != typeString()
         let message = "string pattern does not match scrutinee of type " + quotedType(checker, use.valueType)
         reportBody(edit checker, use.place, message)
       end
-    else if tag == tagBool() and plainType(checker, use.valueType) != typeBool()
-      let message = "boolean pattern does not match scrutinee of type " + quotedType(checker, use.valueType)
-      reportBody(edit checker, use.place, message)
+    else if tag == tagBool()
+      rejectRefutableLet(edit checker, use.place)
+      if plainType(checker, use.valueType) != typeBool()
+        let message = "boolean pattern does not match scrutinee of type " + quotedType(checker, use.valueType)
+        reportBody(edit checker, use.place, message)
+      end
+    end
+  end
+
+  private function rejectRefutableLet(edit checker: BodyChecker, place: Int) effects [alloc]
+  do
+    if nodeTag(bodyNode(checker, place)) == tagLetPattern()
+      reportBody(edit checker, place, "refutable pattern in `let` binding: use `if let` or `match` instead")
     end
   end
 
@@ -158,6 +169,7 @@ namespace frontend.flat_check.patterns_bindings
     let base = plainType(checker, use.valueType)
     let target = memberVariant(checker, base, symbol)
     if target != 0
+      rejectRefutableLet(edit checker, use.place)
       setNodeTarget(edit checker, id, target)
       checkGhostChoice(edit checker, base, use.place)
       let expected = payloadCount(checker, target)
@@ -187,17 +199,30 @@ namespace frontend.flat_check.patterns_bindings
   do
     let node = bodyNode(checker, id)
     let base = plainType(checker, use.valueType)
-    let isBareLowercase = not hasFlag(node, flagQualified()) and leftOf(node) == 0 and symbolInitial(checker.index, rightOf(node)) >= 97 and memberVariant(checker, base, rightOf(node)) == 0
+    let isBareLowercase = not hasFlag(node, flagQualified()) and leftOf(node) == 0 and nodeExtra(node) == 0 and symbolInitial(checker.index, rightOf(node)) >= 97 and memberVariant(checker, base, rightOf(node)) == 0
     if isBareLowercase
       pushPatternBinding(edit checker, id, use)
+      return
+    end
+    let declared = declaredOf(checker.index.types, base)
+    if declared.kind == declaredRecord()
+      bindPositionalRecord(edit checker, id, use)
       return
     end
     if nodeTargetOf(checker, id) == 0
       findArmVariant(edit checker, id, base)
     end
     if nodeTargetOf(checker, id) != 0
+      rejectRefutableLet(edit checker, use.place)
       checkGhostChoice(edit checker, base, use.place)
       checkPatternPayload(edit checker, id, PatternUse(use.place, base, use.mark))
+      return
+    end
+    let typeMeaning = resolveNameSilent(edit checker.index, NameRequest(rightOf(node), hasFlag(node, flagQualified()), id, wantsType()))
+    if isRecordPatternMeaning(checker, typeMeaning)
+      let name = resolvedName(edit checker, id, wantsType())
+      let message = "record pattern `" + name + "` does not match scrutinee of type " + quotedType(checker, use.valueType)
+      reportBody(edit checker, use.place, message)
       return
     end
     let name = variantName(edit checker, id, wantsPattern())
@@ -206,6 +231,7 @@ namespace frontend.flat_check.patterns_bindings
 
   function bindOrPattern(edit checker: BodyChecker, id: Int, use: PatternUse) effects [alloc]
   do
+    rejectRefutableLet(edit checker, use.place)
     let list = leftOf(bodyNode(checker, id))
     let count = childListLength(checker.index.tree, list)
     if count == 0
@@ -234,6 +260,7 @@ namespace frontend.flat_check.patterns_bindings
 
   function checkRangePattern(edit checker: BodyChecker, id: Int, use: PatternUse) effects [alloc]
   do
+    rejectRefutableLet(edit checker, use.place)
     checkRangePatternNode(edit checker, id, RangeSite(use.place, use.valueType))
   end
 
@@ -273,10 +300,57 @@ namespace frontend.flat_check.patterns_bindings
 
   function checkIntegerPattern(edit checker: BodyChecker, id: Int, use: PatternUse) effects [alloc]
   do
+    rejectRefutableLet(edit checker, use.place)
     checkIntegerNodeFits(edit checker, id, RangeSite(use.place, use.valueType))
   end
 
-  -- `Record(field: name, ...)`
+  private function checkRecordFieldVisibility(edit checker: BodyChecker, place: Int, member: MemberRun) effects [alloc]
+  do
+    let ownerRow = listGet(checker.index.declarations, member.first)
+    let fieldRow = listGet(checker.index.fields, member.count)
+    let fieldNode = bodyNode(checker, fieldRow.node)
+    if hasFlag(fieldNode, flagPrivate()) and not canAccessPrivate(checker.index, ownerRow)
+      let owner = declarationName(checker.index, member.first)
+      let name = symbolName(checker.index, fieldRow.symbol)
+      let message = "field `" + name + "` of record `" + owner + "` " + privateFieldPhrase(checker.index, ownerRow)
+      reportBody(edit checker, place, message)
+    end
+    if hasFlag(fieldNode, flagGhost()) and not checker.inGhostContext and not hasMark(checker, markContract())
+      let owner = declarationName(checker.index, member.first)
+      let name = symbolName(checker.index, fieldRow.symbol)
+      reportBody(edit checker, place, "ghost field `" + name + "` of record `" + owner + "` cannot be destructured in runtime code")
+    end
+  end
+
+  -- Positional `Record(first, second, ...)` in `match`, `if let`, or nested patterns.
+  function bindPositionalRecord(edit checker: BodyChecker, id: Int, use: PatternUse) effects [alloc]
+  do
+    let base = plainType(checker, use.valueType)
+    let declared = declaredOf(checker.index.types, base)
+    let meaning = meaningOf(edit checker, id, wantsType())
+    setNodeTarget(edit checker, id, declared.declaration)
+    let owner = declarationName(checker.index, declared.declaration)
+    if not matchesRecordPatternTarget(checker, meaning, base) and not isShortRecordName(checker, id, declared.declaration)
+      let name = resolvedName(edit checker, id, wantsType())
+      reportBody(edit checker, use.place, "record pattern `" + name + "` does not match scrutinee of type `" + owner + "`")
+    end
+    let recordRow = listGet(checker.index.declarations, declared.declaration)
+    let fieldCount = recordRow.memberCount
+    let list = leftOf(bodyNode(checker, id))
+    let given = childListLength(checker.index.tree, list)
+    for position in 0..min(fieldCount, given)
+      let field = recordRow.firstMember + position
+      checkRecordFieldVisibility(edit checker, use.place, MemberRun(declared.declaration, field))
+      let valueType = fieldType(edit checker, base, field)
+      let child = childAt(checker.index.tree, list, position)
+      bindPattern(edit checker, child, PatternUse(use.place, valueType, use.mark))
+    end
+    if given != fieldCount
+      reportBody(edit checker, use.place, "record `" + owner + "` expects " + integerText(fieldCount) + " field(s), got " + integerText(given))
+    end
+  end
+
+  -- `Record(field: name, ...)` (named, punned, or positional in `let`).
   function bindRecord(edit checker: BodyChecker, id: Int, use: PatternUse) effects [alloc]
   do
     let base = plainType(checker, use.valueType)
@@ -299,11 +373,33 @@ namespace frontend.flat_check.patterns_bindings
     end
     setNodeTarget(edit checker, id, declared.declaration)
     let owner = declarationName(checker.index, declared.declaration)
-    if meaning.row != declared.declaration and not isShortName(checker, id, declared.declaration)
+    if not matchesRecordPatternTarget(checker, meaning, base) and not isShortRecordName(checker, id, declared.declaration)
       let name = resolvedName(edit checker, id, wantsType())
       reportBody(edit checker, use.place, "record pattern `" + name + "` does not match scrutinee of type `" + owner + "`")
     end
+    if recordPatternMixesModes(checker, id)
+      reportBody(edit checker, use.place, "cannot mix positional and named fields in record pattern `" + owner + "`")
+    end
     let list = leftOf(bodyNode(checker, id))
+    if recordPatternIsPositional(checker, id, declared.declaration)
+      let recordRow = listGet(checker.index.declarations, declared.declaration)
+      let fieldCount = recordRow.memberCount
+      let given = childListLength(checker.index.tree, list)
+      for position in 0..min(fieldCount, given)
+        let field = recordRow.firstMember + position
+        let child = childAt(checker.index.tree, list, position)
+        checkRecordFieldVisibility(edit checker, use.place, MemberRun(declared.declaration, field))
+        let valueType = fieldType(edit checker, base, field)
+        setNodeTarget(edit checker, child, field)
+        setNodeType(edit checker, child, valueType)
+        let subpattern = rightOf(bodyNode(checker, child))
+        bindPattern(edit checker, subpattern, PatternUse(use.place, valueType, use.mark))
+      end
+      if given != fieldCount
+        reportBody(edit checker, use.place, "record `" + owner + "` expects " + integerText(fieldCount) + " field(s), got " + integerText(given))
+      end
+      return
+    end
     for position in 0..childListLength(checker.index.tree, list)
       let child = childAt(checker.index.tree, list, position)
       if repeatsField(checker, list, position)
@@ -312,14 +408,6 @@ namespace frontend.flat_check.patterns_bindings
       end
       bindField(edit checker, child, PatternUse(use.place, base, use.mark))
     end
-  end
-
-  -- Whether an unresolved pattern name is the plain name of the record.
-  function isShortName(checker: BodyChecker, id: Int, declaration: Int) returns Bool
-  do
-    let node = bodyNode(checker, id)
-    let path = listGet(checker.index.declarations, declaration).path
-    return not hasFlag(node, flagQualified()) and rightOf(node) == pathSymbol(checker.index, path) and memberEntry(checker.index, checker.index.site.namespacePath, rightOf(node)).typeRow == 0
   end
 
   function repeatsField(checker: BodyChecker, list: Int, position: Int) returns Bool
@@ -344,20 +432,7 @@ namespace frontend.flat_check.patterns_bindings
       return
     end
     let declared = declaredOf(checker.index.types, use.valueType)
-    let ownerRow = listGet(checker.index.declarations, declared.declaration)
-    let fieldRow = listGet(checker.index.fields, field)
-    let fieldNode = bodyNode(checker, fieldRow.node)
-    if hasFlag(fieldNode, flagPrivate()) and not canAccessPrivate(checker.index, ownerRow)
-      let owner = declarationName(checker.index, declared.declaration)
-      let name = symbolName(checker.index, leftOf(node))
-      let message = "field `" + name + "` of record `" + owner + "` " + privateFieldPhrase(checker.index, ownerRow)
-      reportBody(edit checker, use.place, message)
-    end
-    if hasFlag(fieldNode, flagGhost()) and not checker.inGhostContext and not hasMark(checker, markContract())
-      let owner = declarationName(checker.index, declared.declaration)
-      let name = symbolName(checker.index, leftOf(node))
-      reportBody(edit checker, use.place, "ghost field `" + name + "` of record `" + owner + "` cannot be destructured in runtime code")
-    end
+    checkRecordFieldVisibility(edit checker, use.place, MemberRun(declared.declaration, field))
     let valueType = fieldType(edit checker, use.valueType, field)
     setNodeTarget(edit checker, id, field)
     setNodeType(edit checker, id, valueType)

@@ -21,31 +21,99 @@ namespace prove.ghost_regions
     expression: FirExpression
     runtimeVariables: List<Int>
     ghostVariables: List<Int>
+    isProofOnly: Bool
   end
 
   private record SequenceOutcome
     items: FirSeq<FirExpression>
     runtimeVariables: List<Int>
     ghostVariables: List<Int>
+    isProofOnly: Bool
   end
 
   private record FieldOutcome
     fields: FirSeq<FirFieldInitializer>
     runtimeVariables: List<Int>
     ghostVariables: List<Int>
+    isProofOnly: Bool
   end
 
   private record ArmOutcome
     arms: FirSeq<FirArm>
     runtimeVariables: List<Int>
     ghostVariables: List<Int>
+    isProofOnly: Bool
   end
 
-  private function isolateSequence(edit state: IsolationState, items: FirSeq<FirExpression>) returns SequenceOutcome
-    effects [alloc]
+  private record RegionState
+    inner: IsolationState
+    choices: List<String>
+  end
+
+  private record GhostSymbols
+    catalog: GhostCatalog
+    choices: List<String>
+  end
+
+  private function collectGhostChoices(index: FlatIndex) returns List<String> effects [alloc]
+  do
+    var entries: List<String> = listNew()
+    for declaration in 1..index.builtins.firstDeclaration
+      let row = listGet(index.declarations, declaration)
+      if row.node != 0 and row.path != 0 and declarationKind(row) == frontend::flat_check::declared_kinds::declaredChoice() and frontend::flat::ast::hasFlag(frontend::flat::ast::nodeAt(index.tree, row.node), frontend::flat::ast::flagGhost())
+        let name = frontend::flat_check::type_text::pathName(index.types, row.path, "::")
+        listPush(edit entries, name)
+        listPush(edit entries, "__spur_m_" + ir::mono_layout::encodedName(name) + "_L")
+      end
+    end
+    return entries
+  end
+
+  private function isGhostChoiceName(choices: List<String>, name: String) returns Bool
+  do
+    for index in 0..listLength(choices)
+      let entry = listGet(choices, index)
+      if entry == name or startsWith(entry, "__spur_m_") and startsWith(name, entry)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function isGhostChoiceType(choices: List<String>, valueType: FirType) returns Bool
+  do
+    return match valueType
+      case FirTypeChoice(name)
+        isGhostChoiceName(choices, name)
+      else
+        false
+    end
+  end
+
+  private function extendedRecordName(state: IsolationState, expression: FirExpression) returns String effects [alloc]
+  do
+    let direct = inferRecordName(state, expression)
+    if direct != ""
+      return direct
+    end
+    return match expression
+      case FirExpressionCall(callee, _)
+        match functionReturnType(state.functions, callee)
+          case FirTypeRecord(name)
+            name
+          else
+            ""
+        end
+      else
+        ""
+    end
+  end
+
+  private function isolateSequence(edit region: RegionState, items: FirSeq<FirExpression>) returns SequenceOutcome effects [alloc]
   do
     var runtimeVariables: List<Int> = listNew()
     var ghostVariables: List<Int> = listNew()
+    var proofOnly = false
     var reverse: FirSeq<FirExpression> = FirNil
     var cursor = items
     while true
@@ -53,18 +121,19 @@ namespace prove.ghost_regions
         case FirNil
           break
         case FirCons(head, tail)
-          let result = isolateExpression(edit state, unbox(head))
+          let result = isolateExpression(edit region, unbox(head))
           reverse = FirCons(own(result.expression), own(reverse))
           appendUniqueIntegers(edit runtimeVariables, result.runtimeVariables)
           appendUniqueIntegers(edit ghostVariables, result.ghostVariables)
+          proofOnly = proofOnly or result.isProofOnly
           cursor = unbox(tail)
       end
     end
-    return SequenceOutcome(orderedFir(reverse), runtimeVariables, ghostVariables)
+    return SequenceOutcome(orderedFir(reverse), runtimeVariables, ghostVariables, proofOnly)
   end
 
   private function isolateFields(
-    edit state: IsolationState,
+    edit region: RegionState,
     recordName: String,
     fields: FirSeq<FirFieldInitializer>
   ) returns FieldOutcome
@@ -72,6 +141,7 @@ namespace prove.ghost_regions
   do
     var runtimeVariables: List<Int> = listNew()
     var ghostVariables: List<Int> = listNew()
+    var proofOnly = false
     var reverse: FirSeq<FirFieldInitializer> = FirNil
     var cursor = fields
     while true
@@ -80,27 +150,30 @@ namespace prove.ghost_regions
           break
         case FirCons(head, tail)
           let field = unbox(head)
-          if recordName != "" and isGhostField(state.catalog, recordName, field.name)
+          if recordName != "" and isGhostField(region.inner.catalog, recordName, field.name)
             collectFreeVariables(field.value, edit ghostVariables)
-            let fieldType = recordFieldType(state.records, recordName, field.name)
-            let wrapped = wrapGhostExpression(edit state, field.value, fieldType)
+            proofOnly = proofOnly or expressionUsesGhost(region.inner, field.value)
+            let fieldType = recordFieldType(region.inner.records, recordName, field.name)
+            let wrapped = wrapGhostExpression(edit region.inner, field.value, fieldType)
             reverse = FirCons(own(FirFieldInitializer(field.name, wrapped)), own(reverse))
           else
-            let result = isolateExpression(edit state, field.value)
+            let result = isolateExpression(edit region, field.value)
             reverse = FirCons(own(FirFieldInitializer(field.name, result.expression)), own(reverse))
             appendUniqueIntegers(edit runtimeVariables, result.runtimeVariables)
             appendUniqueIntegers(edit ghostVariables, result.ghostVariables)
+            proofOnly = proofOnly or result.isProofOnly
           end
           cursor = unbox(tail)
       end
     end
-    return FieldOutcome(orderedFir(reverse), runtimeVariables, ghostVariables)
+    return FieldOutcome(orderedFir(reverse), runtimeVariables, ghostVariables, proofOnly)
   end
 
-  private function isolateArms(edit state: IsolationState, arms: FirSeq<FirArm>) returns ArmOutcome effects [alloc]
+  private function isolateArms(edit region: RegionState, arms: FirSeq<FirArm>) returns ArmOutcome effects [alloc]
   do
     var runtimeVariables: List<Int> = listNew()
     var ghostVariables: List<Int> = listNew()
+    var proofOnly = false
     var reverse: FirSeq<FirArm> = FirNil
     var cursor = arms
     while true
@@ -109,49 +182,61 @@ namespace prove.ghost_regions
           break
         case FirCons(head, tail)
           let arm = unbox(head)
-          let result = isolateExpression(edit state, arm.body)
+          let patternGhost = match arm.pattern
+            case FirPatternVariant(choiceName, _, _)
+              isGhostChoiceName(region.choices, choiceName)
+            else
+              false
+          end
+          let result = isolateExpression(edit region, arm.body)
           reverse = FirCons(own(FirArm(arm.pattern, result.expression)), own(reverse))
           appendUniqueIntegers(edit runtimeVariables, result.runtimeVariables)
           appendUniqueIntegers(edit ghostVariables, result.ghostVariables)
+          proofOnly = proofOnly or patternGhost or result.isProofOnly
           cursor = unbox(tail)
       end
     end
-    return ArmOutcome(orderedFir(reverse), runtimeVariables, ghostVariables)
+    return ArmOutcome(orderedFir(reverse), runtimeVariables, ghostVariables, proofOnly)
   end
 
   private function mergeVariables(edit target: IsolationOutcome, incoming: IsolationOutcome) effects [alloc]
   do
     appendUniqueIntegers(edit target.runtimeVariables, incoming.runtimeVariables)
     appendUniqueIntegers(edit target.ghostVariables, incoming.ghostVariables)
+    target.isProofOnly = target.isProofOnly or incoming.isProofOnly
   end
 
-  private function isolateExpression(edit state: IsolationState, expression: FirExpression) returns IsolationOutcome
-    effects [alloc]
+  private function mergeSequence(edit target: IsolationOutcome, incoming: SequenceOutcome) effects [alloc]
+  do
+    appendUniqueIntegers(edit target.runtimeVariables, incoming.runtimeVariables)
+    appendUniqueIntegers(edit target.ghostVariables, incoming.ghostVariables)
+    target.isProofOnly = target.isProofOnly or incoming.isProofOnly
+  end
+
+  private function isolateExpression(edit region: RegionState, expression: FirExpression) returns IsolationOutcome effects [alloc]
   do
     match expression
       case FirExpressionLiteral(_)
-        return IsolationOutcome(expression, listNew(), listNew())
+        return IsolationOutcome(expression, listNew(), listNew(), false)
       case FirExpressionDefault(_)
-        return IsolationOutcome(expression, listNew(), listNew())
+        return IsolationOutcome(expression, listNew(), listNew(), false)
       case FirExpressionVariable(variableId)
         var runtimeVariables: List<Int> = listNew()
         listPush(edit runtimeVariables, variableId as Int)
-        return IsolationOutcome(expression, runtimeVariables, listNew())
+        let isGhost = mapHas(region.inner.variableTypes, variableId as Int) and isGhostChoiceType(region.choices, mapGet(region.inner.variableTypes, variableId as Int))
+        return IsolationOutcome(expression, runtimeVariables, listNew(), isGhost)
       case FirExpressionLet(bindings, value, body)
-        let bodyResult = isolateExpression(edit state, unbox(body))
-        let usedInRuntime = hasAnyBindingId(bindings, bodyResult.runtimeVariables)
-        let usedInGhost = hasAnyBindingId(bindings, bodyResult.ghostVariables)
+        let bodyResult = isolateExpression(edit region, unbox(body))
         var runtimeVariables = withoutBindingIds(bodyResult.runtimeVariables, bindings)
         var ghostVariables = withoutBindingIds(bodyResult.ghostVariables, bindings)
-        if not usedInRuntime and usedInGhost
+        if not hasAnyBindingId(bindings, bodyResult.runtimeVariables) and hasAnyBindingId(bindings, bodyResult.ghostVariables)
           collectFreeVariables(unbox(value), edit ghostVariables)
-          let marked = markGhostBindings(bindings)
-          return IsolationOutcome(FirExpressionLet(marked, value, own(bodyResult.expression)), runtimeVariables, ghostVariables)
+          return IsolationOutcome(FirExpressionLet(markGhostBindings(bindings), value, own(bodyResult.expression)), runtimeVariables, ghostVariables, bodyResult.isProofOnly or expressionUsesGhost(region.inner, unbox(value)))
         end
-        let valueResult = isolateExpression(edit state, unbox(value))
+        let valueResult = isolateExpression(edit region, unbox(value))
         appendUniqueIntegers(edit runtimeVariables, valueResult.runtimeVariables)
         appendUniqueIntegers(edit ghostVariables, valueResult.ghostVariables)
-        return IsolationOutcome(FirExpressionLet(bindings, own(valueResult.expression), own(bodyResult.expression)), runtimeVariables, ghostVariables)
+        return IsolationOutcome(FirExpressionLet(bindings, own(valueResult.expression), own(bodyResult.expression)), runtimeVariables, ghostVariables, valueResult.isProofOnly or bodyResult.isProofOnly)
       case FirExpressionConstructor(valueType, variant, fields)
         let recordName = match valueType
           case FirTypeRecord(name)
@@ -159,135 +244,124 @@ namespace prove.ghost_regions
           else
             ""
         end
-        let result = isolateFields(edit state, recordName, fields)
-        return IsolationOutcome(FirExpressionConstructor(valueType, variant, result.fields), result.runtimeVariables, result.ghostVariables)
+        let result = isolateFields(edit region, recordName, fields)
+        return IsolationOutcome(FirExpressionConstructor(valueType, variant, result.fields), result.runtimeVariables, result.ghostVariables, isGhostChoiceType(region.choices, valueType) or result.isProofOnly)
       case FirExpressionWith(base, field, value)
-        var baseResult = isolateExpression(edit state, unbox(base))
-        let recordName = inferRecordName(state, unbox(base))
-        if recordName != "" and isGhostField(state.catalog, recordName, field)
+        var baseResult = isolateExpression(edit region, unbox(base))
+        let recordName = extendedRecordName(region.inner, unbox(base))
+        if recordName != "" and isGhostField(region.inner.catalog, recordName, field)
           collectFreeVariables(unbox(value), edit baseResult.ghostVariables)
-          let fieldType = recordFieldType(state.records, recordName, field)
-          let wrapped = wrapGhostExpression(edit state, unbox(value), fieldType)
-          return IsolationOutcome(FirExpressionWith(own(baseResult.expression), field, own(wrapped)), baseResult.runtimeVariables, baseResult.ghostVariables)
+          let fieldType = recordFieldType(region.inner.records, recordName, field)
+          let wrapped = wrapGhostExpression(edit region.inner, unbox(value), fieldType)
+          return IsolationOutcome(FirExpressionWith(own(baseResult.expression), field, own(wrapped)), baseResult.runtimeVariables, baseResult.ghostVariables, true)
         end
-        let valueResult = isolateExpression(edit state, unbox(value))
+        let valueResult = isolateExpression(edit region, unbox(value))
         mergeVariables(edit baseResult, valueResult)
-        return IsolationOutcome(FirExpressionWith(own(baseResult.expression), field, own(valueResult.expression)), baseResult.runtimeVariables, baseResult.ghostVariables)
+        return IsolationOutcome(FirExpressionWith(own(baseResult.expression), field, own(valueResult.expression)), baseResult.runtimeVariables, baseResult.ghostVariables, baseResult.isProofOnly)
       case FirExpressionCall(callee, items)
-        if isGhostFunction(state.catalog, callee)
+        if isGhostFunction(region.inner.catalog, callee)
           var ghostVariables: List<Int> = listNew()
           collectSequenceVariables(items, edit ghostVariables)
-          let returnType = functionReturnType(state.functions, callee)
-          let wrapped = wrapGhostExpression(edit state, expression, returnType)
-          return IsolationOutcome(wrapped, listNew(), ghostVariables)
+          let returnType = functionReturnType(region.inner.functions, callee)
+          let wrapped = wrapGhostExpression(edit region.inner, expression, returnType)
+          return IsolationOutcome(wrapped, listNew(), ghostVariables, true)
         end
-        let result = isolateSequence(edit state, items)
-        return IsolationOutcome(FirExpressionCall(callee, result.items), result.runtimeVariables, result.ghostVariables)
+        let result = isolateSequence(edit region, items)
+        return IsolationOutcome(FirExpressionCall(callee, result.items), result.runtimeVariables, result.ghostVariables, isGhostChoiceType(region.choices, functionReturnType(region.inner.functions, callee)) or result.isProofOnly)
       case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
-        var conditionResult = isolateExpression(edit state, unbox(condition))
-        let thenResult = isolateExpression(edit state, unbox(thenBranch))
-        let elseResult = isolateExpression(edit state, unbox(elseBranch))
+        var conditionResult = isolateExpression(edit region, unbox(condition))
+        let thenResult = isolateExpression(edit region, unbox(thenBranch))
+        let elseResult = isolateExpression(edit region, unbox(elseBranch))
         mergeVariables(edit conditionResult, thenResult)
         mergeVariables(edit conditionResult, elseResult)
-        return IsolationOutcome(FirExpressionIfThenElse(own(conditionResult.expression), own(thenResult.expression), own(elseResult.expression)), conditionResult.runtimeVariables, conditionResult.ghostVariables)
+        return IsolationOutcome(FirExpressionIfThenElse(own(conditionResult.expression), own(thenResult.expression), own(elseResult.expression)), conditionResult.runtimeVariables, conditionResult.ghostVariables, conditionResult.isProofOnly)
       case FirExpressionMatch(scrutinee, arms)
-        let scrutineeResult = isolateExpression(edit state, unbox(scrutinee))
-        let armsResult = isolateArms(edit state, arms)
-        var runtimeVariables = scrutineeResult.runtimeVariables
-        var ghostVariables = scrutineeResult.ghostVariables
-        appendUniqueIntegers(edit runtimeVariables, armsResult.runtimeVariables)
-        appendUniqueIntegers(edit ghostVariables, armsResult.ghostVariables)
-        return IsolationOutcome(FirExpressionMatch(own(scrutineeResult.expression), armsResult.arms), runtimeVariables, ghostVariables)
+        var scrutineeResult = isolateExpression(edit region, unbox(scrutinee))
+        let armsResult = isolateArms(edit region, arms)
+        appendUniqueIntegers(edit scrutineeResult.runtimeVariables, armsResult.runtimeVariables)
+        appendUniqueIntegers(edit scrutineeResult.ghostVariables, armsResult.ghostVariables)
+        return IsolationOutcome(FirExpressionMatch(own(scrutineeResult.expression), armsResult.arms), scrutineeResult.runtimeVariables, scrutineeResult.ghostVariables, scrutineeResult.isProofOnly or armsResult.isProofOnly)
       case FirExpressionField(base, field)
-        let result = isolateExpression(edit state, unbox(base))
-        return IsolationOutcome(FirExpressionField(own(result.expression), field), result.runtimeVariables, result.ghostVariables)
+        let result = isolateExpression(edit region, unbox(base))
+        let isGhost = isGhostField(region.inner.catalog, extendedRecordName(region.inner, unbox(base)), field)
+        return IsolationOutcome(FirExpressionField(own(result.expression), field), result.runtimeVariables, result.ghostVariables, isGhost or result.isProofOnly)
       case FirExpressionCheck(site, condition, fault, continuation)
-        var conditionResult = isolateExpression(edit state, unbox(condition))
-        let nextResult = isolateExpression(edit state, unbox(continuation))
+        var conditionResult = isolateExpression(edit region, unbox(condition))
+        let nextResult = isolateExpression(edit region, unbox(continuation))
         mergeVariables(edit conditionResult, nextResult)
-        return IsolationOutcome(FirExpressionCheck(site, own(conditionResult.expression), fault, own(nextResult.expression)), conditionResult.runtimeVariables, conditionResult.ghostVariables)
+        return IsolationOutcome(FirExpressionCheck(site, own(conditionResult.expression), fault, own(nextResult.expression)), conditionResult.runtimeVariables, conditionResult.ghostVariables, conditionResult.isProofOnly)
       case FirExpressionRequires(callee, clause, items)
-        let result = isolateSequence(edit state, items)
-        return IsolationOutcome(FirExpressionRequires(callee, clause, result.items), result.runtimeVariables, result.ghostVariables)
+        let result = isolateSequence(edit region, items)
+        return IsolationOutcome(FirExpressionRequires(callee, clause, result.items), result.runtimeVariables, result.ghostVariables, result.isProofOnly)
       case FirExpressionTuple(items)
-        let result = isolateSequence(edit state, items)
-        return IsolationOutcome(FirExpressionTuple(result.items), result.runtimeVariables, result.ghostVariables)
+        let result = isolateSequence(edit region, items)
+        return IsolationOutcome(FirExpressionTuple(result.items), result.runtimeVariables, result.ghostVariables, result.isProofOnly)
       case FirExpressionArray(items)
-        let result = isolateSequence(edit state, items)
-        return IsolationOutcome(FirExpressionArray(result.items), result.runtimeVariables, result.ghostVariables)
+        let result = isolateSequence(edit region, items)
+        return IsolationOutcome(FirExpressionArray(result.items), result.runtimeVariables, result.ghostVariables, result.isProofOnly)
       case FirExpressionPrimitive(primitive, items)
-        let result = isolateSequence(edit state, items)
-        return IsolationOutcome(FirExpressionPrimitive(primitive, result.items), result.runtimeVariables, result.ghostVariables)
+        let result = isolateSequence(edit region, items)
+        return IsolationOutcome(FirExpressionPrimitive(primitive, result.items), result.runtimeVariables, result.ghostVariables, result.isProofOnly)
       case FirExpressionReturn(value)
-        let result = isolateExpression(edit state, unbox(value))
-        return IsolationOutcome(FirExpressionReturn(own(result.expression)), result.runtimeVariables, result.ghostVariables)
+        let result = isolateExpression(edit region, unbox(value))
+        return IsolationOutcome(FirExpressionReturn(own(result.expression)), result.runtimeVariables, result.ghostVariables, result.isProofOnly)
       else
-        return isolateLoopExpression(edit state, expression)
+        return isolateLoopExpression(edit region, expression)
     end
   end
 
-  private function isolateLoopExpression(edit state: IsolationState, expression: FirExpression) returns IsolationOutcome
+  private function isolateLoopExpression(edit region: RegionState, expression: FirExpression) returns IsolationOutcome
     effects [alloc]
   do
     match expression
       case FirExpressionForRange(loopVariable, start, finish, invariants, clauseSites, loopState, initialState, body)
-        var combined = isolateExpression(edit state, unbox(start))
-        let finishResult = isolateExpression(edit state, unbox(finish))
-        let invariantResult = isolateSequence(edit state, invariants)
-        let initialResult = isolateSequence(edit state, initialState)
-        let bodyResult = isolateExpression(edit state, unbox(body))
+        var combined = isolateExpression(edit region, unbox(start))
+        let finishResult = isolateExpression(edit region, unbox(finish))
+        let invariantResult = isolateSequence(edit region, invariants)
+        let initialResult = isolateSequence(edit region, initialState)
+        let bodyResult = isolateExpression(edit region, unbox(body))
         mergeVariables(edit combined, finishResult)
-        appendUniqueIntegers(edit combined.runtimeVariables, invariantResult.runtimeVariables)
-        appendUniqueIntegers(edit combined.runtimeVariables, initialResult.runtimeVariables)
-        appendUniqueIntegers(edit combined.ghostVariables, invariantResult.ghostVariables)
-        appendUniqueIntegers(edit combined.ghostVariables, initialResult.ghostVariables)
+        mergeSequence(edit combined, invariantResult)
+        mergeSequence(edit combined, initialResult)
         mergeVariables(edit combined, bodyResult)
-        let rebuilt = FirExpressionForRange(loopVariable, own(combined.expression), own(finishResult.expression), invariantResult.items, clauseSites, loopState, initialResult.items, own(bodyResult.expression))
-        return IsolationOutcome(rebuilt, combined.runtimeVariables, combined.ghostVariables)
+        return IsolationOutcome(FirExpressionForRange(loopVariable, own(combined.expression), own(finishResult.expression), invariantResult.items, clauseSites, loopState, initialResult.items, own(bodyResult.expression)), combined.runtimeVariables, combined.ghostVariables, combined.isProofOnly)
       case FirExpressionWhile(condition, invariants, clauseSites, decreases, body, loopState, initialState)
-        var combined = isolateExpression(edit state, unbox(condition))
-        let invariantResult = isolateSequence(edit state, invariants)
-        let initialResult = isolateSequence(edit state, initialState)
-        let bodyResult = isolateExpression(edit state, unbox(body))
-        appendUniqueIntegers(edit combined.runtimeVariables, invariantResult.runtimeVariables)
-        appendUniqueIntegers(edit combined.runtimeVariables, initialResult.runtimeVariables)
-        appendUniqueIntegers(edit combined.ghostVariables, invariantResult.ghostVariables)
-        appendUniqueIntegers(edit combined.ghostVariables, initialResult.ghostVariables)
+        var combined = isolateExpression(edit region, unbox(condition))
+        let invariantResult = isolateSequence(edit region, invariants)
+        let initialResult = isolateSequence(edit region, initialState)
+        let bodyResult = isolateExpression(edit region, unbox(body))
+        mergeSequence(edit combined, invariantResult)
+        mergeSequence(edit combined, initialResult)
         mergeVariables(edit combined, bodyResult)
         let nextDecreases = match decreases
           case Some(measure)
-            let measureResult = isolateExpression(edit state, unbox(measure))
+            let measureResult = isolateExpression(edit region, unbox(measure))
             mergeVariables(edit combined, measureResult)
             Some(own(measureResult.expression))
           case None
             None
         end
-        let rebuilt = FirExpressionWhile(own(combined.expression), invariantResult.items, clauseSites, nextDecreases, own(bodyResult.expression), loopState, initialResult.items)
-        return IsolationOutcome(rebuilt, combined.runtimeVariables, combined.ghostVariables)
+        return IsolationOutcome(FirExpressionWhile(own(combined.expression), invariantResult.items, clauseSites, nextDecreases, own(bodyResult.expression), loopState, initialResult.items), combined.runtimeVariables, combined.ghostVariables, combined.isProofOnly)
       case FirExpressionForall(boundVariable, lower, upper, body)
-        var combined = isolateExpression(edit state, unbox(lower))
-        let upperResult = isolateExpression(edit state, unbox(upper))
-        let bodyResult = isolateExpression(edit state, unbox(body))
+        var combined = isolateExpression(edit region, unbox(lower))
+        let upperResult = isolateExpression(edit region, unbox(upper))
+        let bodyResult = isolateExpression(edit region, unbox(body))
         mergeVariables(edit combined, upperResult)
         mergeVariables(edit combined, bodyResult)
-        return IsolationOutcome(FirExpressionForall(boundVariable, own(combined.expression), own(upperResult.expression), own(bodyResult.expression)), combined.runtimeVariables, combined.ghostVariables)
+        return IsolationOutcome(FirExpressionForall(boundVariable, own(combined.expression), own(upperResult.expression), own(bodyResult.expression)), combined.runtimeVariables, combined.ghostVariables, true)
       case FirExpressionExists(boundVariable, lower, upper, body)
-        var combined = isolateExpression(edit state, unbox(lower))
-        let upperResult = isolateExpression(edit state, unbox(upper))
-        let bodyResult = isolateExpression(edit state, unbox(body))
+        var combined = isolateExpression(edit region, unbox(lower))
+        let upperResult = isolateExpression(edit region, unbox(upper))
+        let bodyResult = isolateExpression(edit region, unbox(body))
         mergeVariables(edit combined, upperResult)
         mergeVariables(edit combined, bodyResult)
-        return IsolationOutcome(FirExpressionExists(boundVariable, own(combined.expression), own(upperResult.expression), own(bodyResult.expression)), combined.runtimeVariables, combined.ghostVariables)
+        return IsolationOutcome(FirExpressionExists(boundVariable, own(combined.expression), own(upperResult.expression), own(bodyResult.expression)), combined.runtimeVariables, combined.ghostVariables, true)
       else
-        return IsolationOutcome(expression, listNew(), listNew())
+        return IsolationOutcome(expression, listNew(), listNew(), false)
     end
   end
 
-  private function isolateClauses(
-    edit state: IsolationState,
-    clauses: FirSeq<FirClause>,
-    markEnsures: Bool
-  ) returns FirSeq<FirClause>
+  private function isolateClauses(edit region: RegionState, clauses: FirSeq<FirClause>, isEnsures: Bool) returns FirSeq<FirClause>
     effects [alloc]
   do
     var reverse: FirSeq<FirClause> = FirNil
@@ -298,11 +372,16 @@ namespace prove.ghost_regions
           break
         case FirCons(head, tail)
           let clause = unbox(head)
-          let isolated = isolateExpression(edit state, clause.body).expression
-          let body = if markEnsures and expressionUsesGhost(state, isolated)
-            wrapGhostEnsures(edit state, isolated)
-          else
-            isolated
+          let outcome = isolateExpression(edit region, clause.body)
+          let proofOnly = outcome.isProofOnly or expressionUsesGhost(region.inner, outcome.expression)
+          var body = outcome.expression
+          if proofOnly and isEnsures
+            body = wrapGhostEnsures(edit region.inner, body)
+          else if proofOnly
+            let freshId = region.inner.nextVariableId
+            region.inner.nextVariableId = freshId + 1 as UInt32
+            let binding = FirBinding(freshId, FirTypeBool, "ghost$ghost_requires")
+            body = FirExpressionLet(FirCons(own(binding), own(FirNil)), own(body), own(FirExpressionVariable(freshId)))
           end
           reverse = FirCons(own(FirClause(clause.index, clause.site, clause.parameters, body)), own(reverse))
           cursor = unbox(tail)
@@ -311,24 +390,20 @@ namespace prove.ghost_regions
     return orderedFir(reverse)
   end
 
-  private function isolateFunction(catalog: GhostCatalog, moduleValue: FirModule, concrete: FirFunction) returns FirFunction
+  private function isolateFunction(symbols: GhostSymbols, moduleValue: FirModule, concrete: FirFunction) returns FirFunction
     effects [alloc]
   do
     let types = populateFunctionTypes(concrete)
-    let indexedFunctions = prove::keys::indexFirFunctions(moduleValue.functions)
-    var state = IsolationState(catalog, moduleValue.records, indexedFunctions, types, nextFunctionVariableId(concrete))
-    let requiresClauses = isolateClauses(edit state, concrete.requiresClauses, false)
-    let ensuresClauses = isolateClauses(edit state, concrete.ensuresClauses, true)
-    let body = isolateExpression(edit state, concrete.body).expression
+    var region = RegionState(IsolationState(symbols.catalog, moduleValue.records, prove::keys::indexFirFunctions(moduleValue.functions), types, nextFunctionVariableId(concrete)), symbols.choices)
+    let requiresClauses = isolateClauses(edit region, concrete.requiresClauses, false)
+    let ensuresClauses = isolateClauses(edit region, concrete.ensuresClauses, true)
+    let body = isolateExpression(edit region, concrete.body).expression
     return FirFunction(concrete.name, concrete.parameters, concrete.returnType, requiresClauses, ensuresClauses, body, concrete.sites, concrete.hasTargetOverrides, concrete.isMonomorphized)
   end
 
   function isolateGhostRegions(moduleValue: FirModule, index: FlatIndex) returns FirModule effects [alloc]
   do
-    let catalog = collectGhostCatalog(index)
-    if isGhostCatalogEmpty(catalog)
-      return moduleValue
-    end
+    let symbols = GhostSymbols(collectGhostCatalog(index), collectGhostChoices(index))
     var reverse: FirSeq<FirFunction> = FirNil
     var cursor = moduleValue.functions
     while true
@@ -336,7 +411,7 @@ namespace prove.ghost_regions
         case FirNil
           break
         case FirCons(head, tail)
-          reverse = FirCons(own(isolateFunction(catalog, moduleValue, unbox(head))), own(reverse))
+          reverse = FirCons(own(isolateFunction(symbols, moduleValue, unbox(head))), own(reverse))
           cursor = unbox(tail)
       end
     end
@@ -346,7 +421,8 @@ namespace prove.ghost_regions
   function sourcesMayHaveGhost(sources: List<String>) returns Bool
   do
     for index in 0..listLength(sources)
-      if containsText(listGet(sources, index), "ghost")
+      let text = listGet(sources, index)
+      if containsText(text, "ghost") or containsText(text, "forall") or containsText(text, "exists")
         return true
       end
     end

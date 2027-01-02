@@ -277,7 +277,7 @@ namespace prove.source
     if listLength(loaded.errors) > 0
       return loaded
     end
-    let orderedModule = promoteInvariantRequires(loaded.module, lowered.contracts)
+    let orderedModule = prove::decreases_obligations::wireDecreasesObligations(promoteInvariantRequires(loaded.module, lowered.contracts))
     var skipped = loaded.skipped
     let refined = applySourceRefinementsChecked(orderedModule, sources)
     for index in 0..listLength(refined.skipped)
@@ -305,6 +305,44 @@ namespace prove.source
     return stripContractFreeGpuShaders(checked.index, lowered)
   end
 
+  -- Runtime check elision must never assume a `requires` clause skipped in `ExecutableMir`.
+  private function neutralizeProofOnlyRequires(moduleValue: FirModule) returns FirModule effects [alloc]
+  do
+    var functions: FirSeq<FirFunction> = FirNil
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          var concrete = unbox(head)
+          var clauses: FirSeq<FirClause> = FirNil
+          var clauseCursor = concrete.requiresClauses
+          while true
+            match clauseCursor
+              case FirNil
+                break
+              case FirCons(clauseHead, clauseTail)
+                var clause = unbox(clauseHead)
+                match clause.body
+                  case FirExpressionLet(FirCons(bindingHead, _), _, _)
+                    if util::text::endsWith(unbox(bindingHead).hint, "$ghost_requires")
+                      clause = FirClause(clause.index, clause.site, clause.parameters, FirExpressionLiteral(FirLiteralBool(true)))
+                    end
+                  else
+                end
+                clauses = FirCons(own(clause), own(clauses))
+                clauseCursor = unbox(clauseTail)
+            end
+          end
+          concrete.requiresClauses = ir::fir_types::orderedFir(clauses)
+          functions = FirCons(own(concrete), own(functions))
+          cursor = unbox(tail)
+      end
+    end
+    return FirModule(moduleValue.records, moduleValue.choices, ir::fir_types::orderedFir(functions), moduleValue.laws)
+  end
+
   -- Shared lazy FIR builder for checked programs (used by `release_elision` and proof consumers).
   -- Normalizes closures, verifies proof MIR, lowers canonical FIR, fails closed on fatal
   -- `fir.errors` (such as unproved effectful contracts or malformed MIR) and skipped refinements
@@ -318,8 +356,7 @@ namespace prove.source
     if listLength(proofLowered.errors) > 0
       return PreparedFir(emptyPreparedModule(), proofLowered.errors, listNew())
     end
-    let hostLowered = stripContractFreeGpuShaders(program.index, proofLowered)
-    let normalized = normalizeClosureMir(hostLowered)
+    let normalized = normalizeClosureMir(stripContractFreeGpuShaders(program.index, proofLowered))
     let rejected = rejectedFunctionsForTarget(normalized, request.target)
     if listLength(rejected) > 0
       return PreparedFir(emptyPreparedModule(), prefixPrepareMessages("MIR verification failed: ", rejected), listNew())
@@ -329,8 +366,7 @@ namespace prove.source
     if request.failClosedOnErrors and listLength(fatalErrors) > 0
       return PreparedFir(emptyPreparedModule(), fatalErrors, listNew())
     end
-    let orderedModule = promoteInvariantRequires(fir.module, normalized.contracts)
-    let refined = applyCheckedRefinements(orderedModule, program)
+    let refined = applyCheckedRefinements(prove::decreases_obligations::wireDecreasesObligations(promoteInvariantRequires(fir.module, normalized.contracts)), program)
     if request.failClosedOnErrors and listLength(refined.skipped) > 0
       return PreparedFir(emptyPreparedModule(), refined.skipped, refined.skipped)
     end
@@ -338,7 +374,7 @@ namespace prove.source
     for index in 0..listLength(refined.skipped)
       listPush(edit skipped, listGet(refined.skipped, index))
     end
-    return PreparedFir(refined.moduleValue, listNew(), skipped)
+    return PreparedFir(neutralizeProofOnlyRequires(refined.moduleValue), listNew(), skipped)
   end
 
   private function finishPreparedSources(
@@ -352,7 +388,7 @@ namespace prove.source
     if listLength(loaded.errors) > 0
       return loaded
     end
-    let orderedModule = promoteInvariantRequires(loaded.module, lowered.contracts)
+    let orderedModule = prove::decreases_obligations::wireDecreasesObligations(promoteInvariantRequires(loaded.module, lowered.contracts))
     var skipped = loaded.skipped
     appendSourceSkips(sources, orderedModule, edit skipped)
     let refined = applySourceRefinementsChecked(orderedModule, sources)

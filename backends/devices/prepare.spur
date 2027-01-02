@@ -27,7 +27,6 @@ namespace backends.devices.prepare
 
   use backends::devices::glsl_webgl
 
-
   use backends::devices::wgsl
 
   private function checkErrorText(reason: MirCheckError) returns String
@@ -216,6 +215,37 @@ namespace backends.devices.prepare
       return Err(checkErrorText(rejection.error) + " in function " + rejection.functionName)
     end
     return Ok(lowered)
+  end
+
+  -- Gate, legalize and order an already-verified (and optionally fault-stripped) device module.
+  function preparePreverifiedDevice(program: MirModule, language: DeviceLanguage) returns Result<DeviceCode, String>
+    effects [alloc]
+  do
+    let target = capabilitiesFor(targetOfLanguage(language))
+    let problem = deviceProblem(target, program)
+    if problem != ""
+      return Err(unsupportedText(language, problem))
+    end
+    let moduleScan = scanDeviceModule(target, program)
+    if (target.id == TargetWgsl or target.id == TargetGlsl) and moduleScan.usesGpuBuiltins and moduleScan.bodyProblem != ""
+      return Err(unsupportedText(language, moduleScan.bodyProblem))
+    end
+    match orderedRecords(program.records)
+      case Err(reason)
+        return Err(unsupportedText(language, reason))
+      case Ok(records)
+        match orderedFunctions(program.functions, true)
+          case Err(reason)
+            return Err(unsupportedText(language, reason))
+          case Ok(code)
+            let prepared = DeviceCode(records, program.choices, code.functions)
+            let excess = stackProblem(prepared, code.calls, target.maximumStackBytes as Int)
+            if excess != ""
+              return Err(unsupportedText(language, excess))
+            end
+            return Ok(prepared)
+        end
+    end
   end
 
   -- Gate, lower, verify, legalize and order `program`. The error is the complete rejection.

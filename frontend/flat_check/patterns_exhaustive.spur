@@ -15,6 +15,8 @@ namespace frontend.flat_check.patterns_exhaustive
 
   use frontend::flat_check::declared_kinds
 
+  use frontend::flat_check::expr_access
+
   use frontend::flat_check::imports
 
   use frontend::flat_check::notes
@@ -102,10 +104,29 @@ namespace frontend.flat_check.patterns_exhaustive
       end
       return
     end
+    if tag == tagPatternRecord()
+      let declared = declaredOf(checker.index.types, base)
+      if declared.kind != declaredRecord()
+        return
+      end
+      findArmRecord(edit checker, id, declared.declaration)
+      let list = leftOf(node)
+      for position in 0..childListLength(checker.index.tree, list)
+        let child = childAt(checker.index.tree, list, position)
+        let field = fieldOf(checker, base, leftOf(bodyNode(checker, child)))
+        if field != 0
+          setNodeTarget(edit checker, child, field)
+          let childType = fieldType(edit checker, base, field)
+          let subpattern = rightOf(bodyNode(checker, child))
+          resolvePatternTargets(edit checker, subpattern, childType)
+        end
+      end
+      return
+    end
     if tag != tagPatternVariant()
       return
     end
-    if not hasFlag(node, flagQualified()) and leftOf(node) == 0 and symbolInitial(checker.index, rightOf(node)) >= 97 and memberVariantTarget(checker, base, rightOf(node)) == 0
+    if not hasFlag(node, flagQualified()) and leftOf(node) == 0 and nodeExtra(node) == 0 and symbolInitial(checker.index, rightOf(node)) >= 97 and memberVariantTarget(checker, base, rightOf(node)) == 0
       return
     end
     findArmVariant(edit checker, id, base)
@@ -190,6 +211,10 @@ namespace frontend.flat_check.patterns_exhaustive
       end
     end
     let declared = declaredOf(checker.index.types, base)
+    if declared.kind == declaredRecord()
+      findArmRecord(edit checker, id, declared.declaration)
+      return
+    end
     if declared.kind != declaredChoice()
       return
     end
@@ -207,29 +232,6 @@ namespace frontend.flat_check.patterns_exhaustive
       let value = -findVariant(checker.index, choiceRow, variantSymbol(checker, id))
       setNodeTarget(edit checker, id, value)
     end
-  end
-
-  -- The variant that a pattern means, or 0, and the choice that is matched.
-  record NearVariant
-    variant: Int
-    choiceRow: Int
-  end
-
-  -- Whether a pattern that means no variant of the choice may still name one of its variants: by
-  -- its bare name, behind the choice, or because another choice of the namespace shares the name.
-  function isNamedNear(checker: BodyChecker, id: Int, near: NearVariant) returns Bool
-  do
-    let node = bodyNode(checker, id)
-    let choicePath = listGet(checker.index.declarations, near.choiceRow).path
-    if near.variant != 0
-      let owner = listGet(checker.index.variants, near.variant).owner
-      return pathParent(checker.index, listGet(checker.index.declarations, owner).path) == pathParent(checker.index, choicePath)
-    end
-    if not hasFlag(node, flagQualified())
-      return true
-    end
-    let prefix = pathParent(checker.index, rightOf(node))
-    return pathParent(checker.index, prefix) == 0 and pathSymbol(checker.index, prefix) == pathSymbol(checker.index, choicePath)
   end
 
   -- The last name of a variant pattern.
@@ -261,9 +263,14 @@ namespace frontend.flat_check.patterns_exhaustive
   do
     let node = bodyNode(checker, pattern)
     let tag = nodeTag(node)
-    if tag == tagPatternVariant()
+    if tag == tagPatternVariant() or tag == tagPatternRecord()
       if nodeTargetOf(checker, pattern) == 0
-        return resolvedName(edit checker, pattern, wantsPattern())
+        let wanted = if tag == tagPatternRecord()
+          wantsType()
+        else
+          wantsPattern()
+        end
+        return resolvedName(edit checker, pattern, wanted)
       end
       return symbolName(checker.index, variantSymbol(checker, pattern))
     end
@@ -323,6 +330,23 @@ namespace frontend.flat_check.patterns_exhaustive
       return reportBuiltins(edit checker, id, BuiltinScan(matrix, first))
     end
     let declared = declaredOf(checker.index.types, scan.base)
+    if declared.kind == declaredRecord()
+      let specialized = specializeVariant(edit checker, matrix, declared.declaration)
+      match missingWitness(edit checker, specialized, 0)
+        case Some(text)
+          let owner = declarationName(checker.index, declared.declaration)
+          let row = listGet(checker.index.declarations, declared.declaration)
+          let missing = if row.memberCount == 0
+            owner + "()"
+          else
+            owner + "(" + text + ")"
+          end
+          reportUncovered(edit checker, id, UncoveredArm(owner, missing, false))
+          return false
+        case None
+          return true
+      end
+    end
     if declared.kind != declaredChoice()
       if isIntegerScalar(scan.base) and coversIntegerDomainNodes(checker, scan.base, columnZeroNodes(matrix))
         return true

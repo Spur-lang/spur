@@ -1,0 +1,149 @@
+namespace backends.vm.lower_defer_block_tests
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat_check::driver
+
+  use frontend::fmt::format
+
+  use ir::pipeline
+
+  use types::diag
+
+  use types::span
+
+  use util::text
+
+  private function evaluateProgram(source: String, entry: String) returns Int effects [alloc]
+  do
+    match runSourceOnVm(source, entry, listNew())
+      case RunSuccess(value)
+        return vmSignedWord(value)
+      case RunTrapped(fault)
+        return -1000 - trapCodeNumber(fault.code) as Int
+      else
+        return -2000
+    end
+  end
+
+  private function hasDiagnosticText(diagnostics: List<Diagnostic>, needle: String) returns Bool
+  do
+    for index in 0..listLength(diagnostics)
+      if containsText(listGet(diagnostics, index).message, needle)
+        return true
+      end
+    end
+    return false
+  end
+
+  private function formattedRoundTrip(source: String) returns String effects [alloc]
+  do
+    match formatSource(source)
+      case FormatSuccess(text)
+        if not checkFormatted(text)
+          return "NOT_FIXED_POINT: " + text
+        end
+        return text
+      case FormatFailure(diagnostic)
+        return "FORMAT_ERROR: " + diagnostic.message
+    end
+  end
+
+  test "C3 defer block executes forward internally and LIFO with single-line defer" effects [alloc]
+  do
+    let source = "function pushDigits(edit trace: List<Int>) effects [alloc]\ndo\n  defer do\n    listPush(edit trace, 1)\n    listPush(edit trace, 2)\n  end\n  defer listPush(edit trace, 3)\n  defer do\n    listPush(edit trace, 4)\n    listPush(edit trace, 5)\n  end\n  defer do\n  end\n  listPush(edit trace, 9)\nend\nfunction entry() returns Int effects [alloc]\ndo\n  var trace: List<Int> = listNew()\n  pushDigits(edit trace)\n  var encoded = 0\n  for index in 0..listLength(trace)\n    encoded = encoded * 10 + listGet(trace, index)\n  end\n  return encoded\nend\n"
+    -- Body pushes 9, then empty defer, then [4, 5], then 3, then [1, 2] => 945312.
+    assertEq(evaluateProgram(source, "entry"), 945312)
+  end
+
+  test "C3 defer block runs on early return, break, continue, and try failure" effects [alloc]
+  do
+    let returnSource = "function earlyExit(flag: Bool, edit trace: List<Int>) returns Int effects [alloc]\ndo\n  var snapshot = 10\n  defer do\n    snapshot = snapshot + 5\n    listPush(edit trace, snapshot)\n    listPush(edit trace, 7)\n  end\n  if flag\n    snapshot = 20\n    return snapshot\n  end\n  return 99\nend\nfunction entry() returns Int effects [alloc]\ndo\n  var trace: List<Int> = listNew()\n  let returned = earlyExit(true, edit trace)\n  return returned * 1000 + listGet(trace, 0) * 10 + listGet(trace, 1)\nend\n"
+    -- Return expression evaluates 20 before defer mutates snapshot to 25 and pushes 25, 7.
+    assertEq(evaluateProgram(returnSource, "entry"), 20257)
+
+    let loopSource = "function loopTrace(edit trace: List<Int>) effects [alloc]\ndo\n  defer do\n    listPush(edit trace, 9)\n  end\n  for index in 0..4\n    defer do\n      listPush(edit trace, index + 1)\n      listPush(edit trace, 8)\n    end\n    if index == 1\n      continue\n    end\n    if index == 2\n      break\n    end\n  end\nend\nfunction entry() returns Int effects [alloc]\ndo\n  var trace: List<Int> = listNew()\n  loopTrace(edit trace)\n  var encoded = 0\n  for index in 0..listLength(trace)\n    encoded = encoded * 10 + listGet(trace, index)\n  end\n  return encoded\nend\n"
+    -- Iterations 0 (normal), 1 (continue), 2 (break) run inner defer [1,8], [2,8], [3,8], then outer [9].
+    assertEq(evaluateProgram(loopSource, "entry"), 1828389)
+
+    let trySource = "function maybeFail(flag: Bool) returns Result<Int, Int>\ndo\n  if flag\n    return Err(4)\n  end\n  return Ok(6)\nend\nfunction guarded(flag: Bool, edit trace: List<Int>) returns Result<Int, Int> effects [alloc]\ndo\n  defer do\n    listPush(edit trace, 2)\n    listPush(edit trace, 3)\n  end\n  defer listPush(edit trace, 1)\n  let value = try maybeFail(flag)\n  listPush(edit trace, value)\n  return Ok(value)\nend\nfunction entry() returns Int effects [alloc]\ndo\n  var trace: List<Int> = listNew()\n  let outcome = guarded(true, edit trace)\n  let code = match outcome\n    case Ok(number)\n      number\n    case Err(problem)\n      problem\n  end\n  return code * 1000 + listGet(trace, 0) * 100 + listGet(trace, 1) * 10 + listGet(trace, 2)\nend\n"
+    -- `try` fails with Err(4); defers run LIFO: 1, then 2, 3 => 4123.
+    assertEq(evaluateProgram(trySource, "entry"), 4123)
+  end
+
+  test "C3 defer block supports scoped local let and var bindings without leaking" effects [alloc]
+  do
+    let runtimeSource = "function runScoped(edit trace: List<Int>) returns Int effects [alloc]\ndo\n  var outer = 5\n  defer do\n    let bonus = 3\n    var running = outer + bonus\n    running = running * 2\n    let outer = 99\n    listPush(edit trace, running)\n    listPush(edit trace, outer)\n  end\n  outer = 7\n  return outer\nend\nfunction entry() returns Int effects [alloc]\ndo\n  var trace: List<Int> = listNew()\n  let returned = runScoped(edit trace)\n  return returned * 10000 + listGet(trace, 0) * 100 + listGet(trace, 1)\nend\n"
+    -- At exit outer is 7; running = (7 + 3) * 2 = 20; shadowed outer = 99 => 72099.
+    assertEq(evaluateProgram(runtimeSource, "entry"), 72099)
+
+    let leakedScope = "function badLeak() returns Int\ndo\n  defer do\n    let hidden = 1\n    let _ = hidden\n  end\n  return hidden\nend\n"
+    let leakedProgram = checkFlatSource(leakedScope)
+    assert(listLength(leakedProgram.diagnostics) > 0)
+  end
+
+  test "C3 defer block enforces must linearity, edit/take rules, Result handling, and Secret flow" effects [alloc]
+  do
+    let consumeMust = "must record Handle\n  identifier: Int\nend\nfunction closeHandle(take handle: Handle) returns Int\ndo\n  let Handle(identifier) = take handle\n  return identifier\nend\nfunction recordStep(edit trace: List<Int>, step: Int) effects [alloc]\ndo\n  listPush(edit trace, step)\nend\nfunction validDirect(edit trace: List<Int>) returns Int effects [alloc]\ndo\n  let handle = Handle(42)\n  defer do\n    recordStep(edit trace, handle.identifier)\n    let _ = closeHandle(take handle)\n  end\n  return 1\nend\nfunction validViaLocalTake() returns Int\ndo\n  let handle = Handle(7)\n  defer do\n    let moved = take handle\n    let _ = closeHandle(take moved)\n  end\n  return 2\nend\nfunction validDestructure() returns Int\ndo\n  let handle = Handle(9)\n  defer do\n    let Handle(identifier) = take handle\n    let _ = identifier\n  end\n  return 3\nend\nfunction entry() returns Int effects [alloc]\ndo\n  var trace: List<Int> = listNew()\n  let total = validDirect(edit trace) + validViaLocalTake() + validDestructure()\n  return total * 100 + listGet(trace, 0)\nend\n"
+    assertEq(listLength(checkFlatSource(consumeMust).diagnostics), 0)
+    assertEq(evaluateProgram(consumeMust, "entry"), 642)
+
+    let doubleConsume = "must record Handle\n  identifier: Int\nend\nfunction closeHandle(take handle: Handle)\ndo\n  let Handle(identifier: _) = take handle\nend\nfunction badDouble() returns Int\ndo\n  let handle = Handle(1)\n  defer do\n    closeHandle(take handle)\n  end\n  closeHandle(take handle)\n  return 0\nend\n"
+    assert(listLength(checkFlatSource(doubleConsume).diagnostics) > 0)
+
+    let unconsumedInside = "must record Handle\n  identifier: Int\nend\nfunction badInside()\ndo\n  defer do\n    let leaked = Handle(1)\n    let _ = leaked.identifier\n  end\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(unconsumedInside).diagnostics, "linear `must` value"))
+
+    let movedAfterDeferRead = "record Box\n  items: List<Int>\nend\nfunction dropBox(take box: Box)\ndo\n  let _ = listLength(box.items)\nend\nfunction badMove() returns Int effects [alloc]\ndo\n  let box = Box(listNew())\n  defer do\n    let count = listLength(box.items)\n    let _ = count\n  end\n  dropBox(take box)\n  return 0\nend\n"
+    assert(listLength(checkFlatSource(movedAfterDeferRead).diagnostics) > 0)
+
+    let handledResult = "function fallible() returns Result<Int, Int>\ndo\n  return Ok(1)\nend\nfunction goodResult()\ndo\n  let outcome = fallible()\n  defer do\n    let _ = 1\n    ignoreResult(outcome)\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(handledResult).diagnostics), 0)
+
+    let secretSink = "function leakInDefer(raw: Int) effects [io]\ndo\n  let hidden = secret(raw)\n  defer do\n    let copy = hidden\n    printInt(copy)\n  end\nend\n"
+    assert(listLength(checkFlatSource(secretSink).diagnostics) > 0)
+
+    let secretBranch = "function branchInDefer(raw: Int)\ndo\n  let hidden = secret(raw > 0)\n  defer do\n    if hidden\n      let _ = 1\n    end\n  end\nend\n"
+    assert(listLength(checkFlatSource(secretBranch).diagnostics) > 0)
+  end
+
+  test "C3 defer block rejects return, break, continue, try, nested defer, and inline blocks" effects [alloc]
+  do
+    let badReturn = "function f() returns Int\ndo\n  defer do\n    return 1\n  end\n  return 0\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(badReturn).diagnostics, "cannot use `return` inside a `defer` block"))
+
+    let badBreak = "function f()\ndo\n  for index in 0..3\n    defer do\n      break\n    end\n  end\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(badBreak).diagnostics, "cannot use `break` inside a `defer` block"))
+
+    let badContinue = "function f()\ndo\n  for index in 0..3\n    defer do\n      continue\n    end\n  end\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(badContinue).diagnostics, "cannot use `continue` inside a `defer` block"))
+
+    let badTry = "function fallible() returns Result<Int, Int>\ndo\n  return Ok(1)\nend\nfunction f() returns Result<Int, Int>\ndo\n  defer do\n    let _ = try fallible()\n  end\n  return Ok(0)\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(badTry).diagnostics, "`try`"))
+
+    let nestedInsideBlock = "function f()\ndo\n  defer do\n    defer let _ = 1\n  end\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(nestedInsideBlock).diagnostics, "nested `defer`"))
+
+    let nestedBlockInsideSingle = "function f()\ndo\n  defer defer do\n    let _ = 1\n  end\nend\n"
+    assert(hasDiagnosticText(checkFlatSource(nestedBlockInsideSingle).diagnostics, "nested `defer`"))
+
+    var inlineParser = newParser()
+    let _ = parseFile(edit inlineParser, "function f()\ndo\n  defer do let _ = 1 end\nend\n", 1)
+    assert(hasDiagnosticText(inlineParser.diagnostics, "expected end of line"))
+
+    let variableNamedDefer = "function f() returns Int\ndo\n  var defer = 1\n  defer = 4\n  return defer\nend\n"
+    assertEq(listLength(checkFlatSource(variableNamedDefer).diagnostics), 0)
+  end
+
+  test "C3 formatter round-trips defer blocks cleanly alongside single-line defer" effects [alloc]
+  do
+    let messy = "function cleanup(edit items:List<Int>) effects [alloc]\ndo\n  defer do\n    let first=1\n    listPush( edit items,first )\n  end\n  defer listPush( edit items,2 )\n  defer do\n  end\n  listPush( edit items,3 )\nend\n"
+    let expected = "function cleanup(edit items: List<Int>) effects [alloc]\ndo\n  defer do\n    let first = 1\n    listPush(edit items, first)\n  end\n  defer listPush(edit items, 2)\n  defer do\n  end\n  listPush(edit items, 3)\nend\n"
+    assertEq(formattedRoundTrip(messy), expected)
+  end
+end

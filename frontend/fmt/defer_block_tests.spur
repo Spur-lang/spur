@@ -1,0 +1,76 @@
+namespace frontend.fmt.defer_block_tests
+  use frontend::flat::ast
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::fmt::format
+
+  use frontend::fmt::simplify
+
+  use util::text
+
+  private function formattedRoundTrip(source: String) returns String effects [alloc]
+  do
+    match formatSource(source)
+      case FormatSuccess(text)
+        if not checkFormatted(text)
+          return "NOT_FIXED_POINT: " + text
+        end
+        return text
+      case FormatFailure(diagnostic)
+        return "FORMAT_ERROR: " + diagnostic.message
+    end
+  end
+
+  private function simplifiedOutput(source: String) returns String effects [alloc]
+  do
+    var session = newFormatSession()
+    return match simplifyNext(edit session, source)
+      case FormatSuccess(text)
+        text
+      case FormatFailure(diagnostic)
+        "FORMAT_ERROR: " + diagnostic.message
+    end
+  end
+
+  test "C3 parser and formatter handle defer do blocks alongside single-line defer" effects [alloc]
+  do
+    var parsed = newParser()
+    let validSource = "function cleanup(edit items: List<Int>) effects [alloc]\ndo\n  defer do\n    let first = 1\n    listPush(edit items, first)\n  end\n  defer listPush(edit items, 2)\n  defer do\n  end\n  defer = 4\nend\n"
+    let syntax = parseFile(edit parsed, validSource, 1)
+    assertEq(listLength(parsed.diagnostics), 0)
+    let routine = nodeAt(parsed.tree, childAt(parsed.tree, syntax.items, 0))
+    let body = partOf(parsed.tree, rightOf(routine), 4)
+    assertEq(childListLength(parsed.tree, body), 4)
+    let firstDefer = nodeAt(parsed.tree, childAt(parsed.tree, body, 0))
+    let secondDefer = nodeAt(parsed.tree, childAt(parsed.tree, body, 1))
+    let emptyDefer = nodeAt(parsed.tree, childAt(parsed.tree, body, 2))
+    let fourthAssign = nodeAt(parsed.tree, childAt(parsed.tree, body, 3))
+    assertEq(nodeTag(firstDefer), tagDefer())
+    assert(hasFlag(firstDefer, flagSecond()))
+    assertEq(childListLength(parsed.tree, rightOf(firstDefer)), 2)
+    assertEq(nodeTag(secondDefer), tagDefer())
+    assert(not hasFlag(secondDefer, flagSecond()))
+    assertEq(nodeTag(emptyDefer), tagDefer())
+    assert(hasFlag(emptyDefer, flagSecond()))
+    assertEq(childListLength(parsed.tree, rightOf(emptyDefer)), 0)
+    assertEq(nodeTag(fourthAssign), tagAssign())
+
+    var inlineParser = newParser()
+    let _ = parseFile(edit inlineParser, "function bad()\ndo\n  defer do let _ = 1 end\nend\n", 2)
+    assert(listLength(inlineParser.diagnostics) > 0)
+    assert(containsText(listGet(inlineParser.diagnostics, 0).message, "expected end of line"))
+
+    let messy = "function cleanup(edit items:List<Int>) effects [alloc]\ndo\n  defer do\n    let first=1\n    listPush( edit items,first )\n  end\n  defer listPush( edit items,2 )\n  defer do\n  end\n\n  listPush( edit items,3 )\nend\n"
+    let expected = "function cleanup(edit items: List<Int>) effects [alloc]\ndo\n  defer do\n    let first = 1\n    listPush(edit items, first)\n  end\n  defer listPush(edit items, 2)\n  defer do\n  end\n\n  listPush(edit items, 3)\nend\n"
+    assertEq(formattedRoundTrip(messy), expected)
+
+    let withDiscard = "function tidy(edit items: List<Int>) effects [alloc]\ndo\n  defer do\n    let _ = listPush(edit items, 1)\n  end\n  defer do\n    let _ = 0\n  end\nend\n"
+    let expectedSimplified = "function tidy(edit items: List<Int>) effects [alloc]\ndo\n  defer do\n    listPush(edit items, 1)\n  end\n  defer do\n  end\nend\n"
+    assertEq(simplifiedOutput(withDiscard), expectedSimplified)
+  end
+end

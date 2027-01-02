@@ -7,6 +7,8 @@ namespace prove.lean
 
   use prove::solver
 
+  use prove::lean_scan
+
   -- Lean 4 runs are trusted only through the kernel: a clean exit, no error, no
   -- mention of `sorry`, and an axiom report that lists standard axioms alone.
   -- Everything else is rejected, the missing report included.
@@ -16,119 +18,16 @@ namespace prove.lean
     LeanUnknown(reason: String)
   end
 
-  private function isNameByte(byte: Int) returns Bool
-  do
-    let isDigit = byte >= 48 and byte <= 57
-    let isLetter = byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122
-    return isDigit or isLetter or byte == 95 or byte == 39 or byte >= 128
-  end
-
-  -- End of the string that opens at `start`, or -1.
-  private function stringEnd(text: String, start: Int) returns Int
-  do
-    var cursor = start + 1
-    while cursor < stringLength(text)
-      let byte = stringByteAt(text, cursor)
-      if byte == 34
-        return cursor + 1
-      end
-      if byte == 92
-        cursor = cursor + 1
-      end
-      cursor = cursor + 1
-    end
-    return -1
-  end
-
-  -- End of the comment that opens at `start`, or -1. Block comments nest.
-  private function commentEnd(text: String, start: Int) returns Int
-  do
-    let size = stringLength(text)
-    var cursor = start
-    if matchAt(text, start, "--")
-      while cursor < size and stringByteAt(text, cursor) != 10
-        cursor = cursor + 1
-      end
-      return cursor
-    end
-    var depth = 0
-    while cursor < size
-      if matchAt(text, cursor, "/-")
-        depth = depth + 1
-        cursor = cursor + 2
-      else if matchAt(text, cursor, "-/")
-        depth = depth - 1
-        cursor = cursor + 2
-        if depth == 0
-          return cursor
-        end
-      else
-        cursor = cursor + 1
-      end
-    end
-    return -1
-  end
-
-  -- End of the quoted name `«...»` that opens at `start`, or -1.
   function quotedEnd(text: String, start: Int) returns Int
   do
-    for cursor in start + 2..stringLength(text)
-      if stringByteAt(text, cursor) == 10
-        return -1
-      end
-      if matchAt(text, cursor, "»")
-        return cursor + 2
-      end
-    end
-    return -1
-  end
-
-  -- Names in code, each part of a dotted name on its own and a quoted part
-  -- whole. `None` for an open quote or comment, which would swallow the audit.
-  private function codeNames(text: String) returns Option<List<String>> effects [alloc]
-  do
-    var names: List<String> = listNew()
-    let size = stringLength(text)
-    var cursor = 0
-    while cursor < size
-      let start = cursor
-      let byte = stringByteAt(text, cursor)
-      if matchAt(text, cursor, "--") or matchAt(text, cursor, "/-")
-        cursor = commentEnd(text, cursor)
-      else if matchAt(text, cursor, "'\"'")
-        cursor = cursor + 3
-      else if byte == 34
-        cursor = stringEnd(text, cursor)
-      else if byte == 35
-        cursor = cursor + 1
-        if cursor < size and isNameByte(stringByteAt(text, cursor))
-          listPush(edit names, "#")
-        end
-      else if matchAt(text, cursor, "«")
-        cursor = quotedEnd(text, cursor)
-        if cursor > 0
-          listPush(edit names, stringSlice(text, start + 2, cursor - 2))
-        end
-      else if isNameByte(byte)
-        while cursor < size and isNameByte(stringByteAt(text, cursor))
-          cursor = cursor + 1
-        end
-        listPush(edit names, stringSlice(text, start, cursor))
-      else
-        cursor = cursor + 1
-      end
-      if cursor < 0
-        return None
-      end
-    end
-    return Some(names)
+    return prove::lean_scan::quotedEnd(text, start)
   end
 
   -- Words that add axioms, trust compiled code, or let the file print a report
   -- of its own.
   private function bannedNames() returns List<String> effects [alloc]
   do
-    return words("# sorry sorryAx admit stop axiom axioms opaque unsafe native_decide ofReduceBool ofReduceNat trustCompiler implemented_by extern csimp macro macro_rules syntax notation elab elab_rules run_cmd run_elab run_tac run_meta initialize builtin_initialize skipKernelTC addDecl logInfo dbg_trace")
+    return words("# sorry sorryAx admit stop axiom axioms opaque unsafe native_decide ofReduceBool ofReduceNat trustCompiler implemented_by extern csimp macro macro_rules syntax notation elab elab_rules run_cmd run_elab run_tac run_meta initialize builtin_initialize skipKernelTC addDecl logInfo dbg_trace command_elab term_elab tactic_elab Elab CommandElab CommandElabM TermElab TermElabM TacticM MetaM CoreM IO BaseIO EIO System Process setsid unsafeIO unsafeBaseIO importModules registerEnvExtension registerSimplePersistentEnvExtension declare_syntax_cat Compiler")
   end
 
   -- The script without our own prelude, which defines the search tactics with
@@ -170,7 +69,7 @@ namespace prove.lean
       return false
     end
     for position in 0..stringLength(part)
-      if not isNameByte(stringByteAt(part, position))
+      if not isLeanNameByte(stringByteAt(part, position))
         return false
       end
     end
@@ -202,17 +101,98 @@ namespace prove.lean
     return ""
   end
 
-  function leanQueryProblem(query: SolverQuery) returns String effects [alloc]
-  do
-    if not isTheoremName(auditedTheorem(query))
-      return "no theorem to audit"
-    end
-    return leanScriptProblem(query.script)
+  -- Decoded payload of an isolated two-stage external Lean 4 verification bundle.
+  record ExternalLeanBundle
+    theoremName: String
+    lawSpecification: String
+    userProofSource: String
   end
 
-  -- The script with the audit appended.
+  function isExternalLeanBundle(script: String) returns Bool
+  do
+    return startsWith(script, externalLeanBundleHeader())
+  end
+
+  private function readBundleSection(script: String, edit cursor: Int, label: String) returns Option<String> effects [alloc]
+  do
+    let prefix = "-- " + label + ": "
+    if not matchAt(script, cursor, prefix)
+      return None
+    end
+    let size = stringLength(script)
+    let digitsStart = cursor + stringLength(prefix)
+    var lineEnd = digitsStart
+    var bodyLength = 0
+    while lineEnd < size and stringByteAt(script, lineEnd) != 10
+      let byte = stringByteAt(script, lineEnd)
+      if byte < 48 or byte > 57 or bodyLength > 100000000
+        return None
+      end
+      bodyLength = bodyLength * 10 + (byte - 48)
+      lineEnd = lineEnd + 1
+    end
+    let bodyStart = lineEnd + 1
+    let bodyEnd = bodyStart + bodyLength
+    if lineEnd == digitsStart or bodyEnd >= size or stringByteAt(script, bodyEnd) != 10
+      return None
+    end
+    cursor = bodyEnd + 1
+    return Some(stringSlice(script, bodyStart, bodyEnd))
+  end
+
+  function decodeExternalLeanBundle(script: String) returns Option<ExternalLeanBundle> effects [alloc]
+  do
+    let header = externalLeanBundleHeader()
+    if not startsWith(script, header)
+      return None
+    end
+    var cursor = stringLength(header)
+    let labels = ["theorem", "specification", "user"]
+    var sections: List<String> = listNew()
+    for index in 0..3
+      match readBundleSection(script, edit cursor, arrayGet(labels, index))
+        case Some(value)
+          listPush(edit sections, value)
+        case None
+          return None
+      end
+    end
+    if cursor != stringLength(script)
+      return None
+    end
+    return Some(ExternalLeanBundle(listGet(sections, 0), listGet(sections, 1), listGet(sections, 2)))
+  end
+
+  function leanQueryProblem(query: SolverQuery) returns String effects [alloc]
+  do
+    let theorem = auditedTheorem(query)
+    if not isTheoremName(theorem)
+      return "no theorem to audit"
+    end
+    if not isExternalLeanBundle(query.script)
+      return leanScriptProblem(query.script)
+    end
+    return match decodeExternalLeanBundle(query.script)
+      case None
+        "malformed external Lean verification bundle"
+      case Some(bundle)
+        if bundle.theoremName != theorem
+          "external Lean bundle theorem name mismatch"
+        else if not startsWith(bundle.lawSpecification, leanPrelude())
+          "external Lean specification missing trusted prelude"
+        else
+          leanScriptProblem(bundle.userProofSource)
+        end
+    end
+  end
+
+  -- The script with the audit appended. External Lean bundles carry their own
+  -- two-stage isolated kernel verifier and never append `#print axioms`.
   function auditedScript(query: SolverQuery) returns String effects [alloc]
   do
+    if isExternalLeanBundle(query.script)
+      return query.script
+    end
     return query.script + "\n#print axioms " + auditedTheorem(query) + "\n"
   end
 
@@ -271,6 +251,9 @@ namespace prove.lean
     var problem = ""
     for index in 0..listLength(lines)
       let line = listGet(lines, index)
+      if startsWith(line, "SPUR_VERIFY_ERR: ")
+        return LeanRejected(stringSlice(line, 17, stringLength(line)))
+      end
       if isErrorLine(line)
         return LeanRejected("Lean reports an error: " + line)
       end

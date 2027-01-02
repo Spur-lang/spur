@@ -100,7 +100,9 @@ namespace frontend.flat_check.safety_statements
       else
         visitCopied(edit walk, rightOf(row))
       end
-      checkIgnoredFields(edit walk, leftOf(row), source)
+      if nodeTag(nodeOf(walk, leftOf(row))) == tagPatternRecord()
+        checkIgnoredFields(edit walk, leftOf(row), source)
+      end
       let isTainted = walk.flow.hasTaint and leakIn(walk, rightOf(row)) != 0
       bindPattern(edit walk, PatternUse(leftOf(row), node, PatternOrigin(isTainted)), source)
     else if tag == tagBreak()
@@ -117,6 +119,7 @@ namespace frontend.flat_check.safety_statements
       visitSelect(edit walk, node)
     else
       visit(edit walk, node)
+      frontend::flat_check::mvs_slots::clearStagedSlotOrigins(edit walk)
       if endsHere(walk, node)
         walk.flow.hasReturned = true
       else
@@ -159,11 +162,14 @@ namespace frontend.flat_check.safety_statements
       valueType = typeOf(walk, value)
     end
     if leftOf(row) == walk.ignored
+      frontend::flat_check::mvs_slots::clearStagedSlotOrigins(edit walk)
+      frontend::flat_check::mvs_slots::checkEmptySlotBinding(edit walk, node, valueType)
       checkDiscard(edit walk, valueType, node)
       checkDiscardedResultInspection(edit walk, value, node)
       dischargeResultExpression(edit walk, value)
       return
     end
+    frontend::flat_check::mvs_slots::checkEmptySlotBinding(edit walk, node, valueType)
     dischargeResultExpression(edit walk, value)
     var bits = linearBits(walk, valueType) | resultBits(walk, valueType)
     if nodeTag(row) == tagVariable()
@@ -202,9 +208,13 @@ namespace frontend.flat_check.safety_statements
   -- What a local has to remember about its value: borrows and views.
   function noteValue(edit walk: SafetyWalk, bound: BoundValue) effects [alloc]
   do
+    frontend::flat_check::mvs_slots::checkEmptySlotLambdaCapture(edit walk, bound.value)
     noteClosure(edit walk, bound.slot, bound.value)
-    if isViewType(walk, slotAt(walk, bound.slot).valueType)
+    let valueType = slotAt(walk, bound.slot).valueType
+    if isViewType(walk, valueType)
       noteView(edit walk, bound)
+    else if frontend::flat_check::mvs_slots::isEmptySlotType(walk, valueType)
+      frontend::flat_check::mvs_slots::noteEmptySlot(edit walk, bound)
     end
   end
 
@@ -303,6 +313,8 @@ namespace frontend.flat_check.safety_statements
       reportPlain(edit walk, node, "cannot use `return` inside a `defer` block")
     end
     if value != 0
+      frontend::flat_check::mvs_slots::checkEmptySlotEscape(edit walk, value, "cannot return non-escaping `EmptySlot` from a function or closure")
+      frontend::flat_check::mvs_slots::checkEmptySlotLambdaCapture(edit walk, value)
       checkEscape(edit walk, value, "is returned")
       let returnedSlot = localOf(walk, nodeOf(walk, value))
       if returnedSlot == 0 or not checkGhostConsume(edit walk, returnedSlot, node)

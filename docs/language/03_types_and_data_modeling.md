@@ -16,7 +16,7 @@ Spur is not C, Rust, Go, or TypeScript. Instead of asking you to pick between "f
 - **Hardware-exact memory layouts when you need them, automatic efficiency when you don't.** Plain records are value types with no inheritance or hidden vtables. When talking to a C library or a GPU shader, `c_layout`, `gpu_layout`, and `align(N)` lock down the exact byte order and alignment.
 
 > [!TIP]
-> **Want the full math story?** See [**Spur: The Math-Native Systems Paradigm**](./MATH_POWERHOUSE.md) for verified receipts of Spur's math & prover stack today plus the 9-superpower roadmap (Level 3 Units of Measure, shape-checked tensors, coordinate spaces, built-in `grad`, and proof-unlocked optimizations).
+> **Want the full math story?** See [**Spur: The Math-Native Systems Paradigm**](./MATH_POWERHOUSE.md) for verified receipts of Spur's math & prover stack today plus the 21-superpower roadmap (Level 3 Units of Measure, shape-checked tensors, coordinate spaces, conserved financial math, built-in `grad`, and proof-unlocked optimizations).
 
 ---
 

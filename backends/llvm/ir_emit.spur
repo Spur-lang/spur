@@ -46,18 +46,16 @@ namespace backends.llvm.ir_emit
         case MirCons(head, tail)
           let parameter = unbox(head)
           let isUnitValue = parameter.mode != MirModeEdit and parameter.valueType == MirTypeUnit
-          let baseSpelling = if isUnitValue
-            "i8"
-          else
-            passedType(builder.module, parameter.valueType)
+          var baseSpelling = passedType(builder.module, parameter.valueType)
+          if isUnitValue
+            baseSpelling = "i8"
           end
           var spelling = baseSpelling
           let indirect = context != ForeignDeclaration and parameter.mode == MirModeRead and aggregateParameter(parameter.valueType)
           if parameter.mode == MirModeEdit
-            spelling = if builder.emitNoalias and context != ForeignDeclaration
-              "ptr noalias"
-            else
-              "ptr"
+            spelling = "ptr"
+            if builder.emitNoalias and context != ForeignDeclaration
+              spelling = "ptr noalias"
             end
           else if indirect
             spelling = "ptr readonly"
@@ -69,9 +67,7 @@ namespace backends.llvm.ir_emit
           end
           if definition
             let argument = freshRegister(edit builder)
-            chunkWriteText(edit output, spelling)
-            chunkWriteText(edit output, " ")
-            chunkWriteText(edit output, argument)
+            chunkWriteText(edit output, spelling + " " + argument)
             if ir::memory_operations::isGhostBinding(parameter.name) or isUnitValue
               parameterCount = parameterCount + 1
               cursor = unbox(tail)
@@ -127,26 +123,101 @@ namespace backends.llvm.ir_emit
               let _ = llvmError(edit builder, "extern `" + symbol + "` cannot cross foreign FFI boundary with Secret<T>")
             end
             if not startsWith(symbol, "spur_runtime_")
+              var declaration = backends::llvm::calls::budgetedForeignDeclaration(builder.module, external)
               if isSome(ir::mir_util::indexedName(builder.module.multiExterns, symbol))
-                insertSortedUnique(edit lines, "declare ptr @" + symbol + "(...)")
-              else
-                insertSortedUnique(edit lines, backends::llvm::calls::foreignDeclaration(builder.module, external))
+                declaration = "declare ptr @" + symbol + "(...)"
               end
+              insertSortedUnique(edit lines, declaration)
             end
           end
           cursor = unbox(tail)
       end
     end
-    let lineCount = listLength(lines)
-    if lineCount == 0
+    if listLength(lines) == 0
       return "\n"
     end
-    var output = newChunkBuffer()
-    for index in 0..lineCount
-      chunkWriteText(edit output, listGet(lines, index))
-      chunkWriteText(edit output, "\n")
+    return joinText(lines, "\n") + "\n"
+  end
+
+  private function emitExportTrampoline(module: LlvmIndex, item: MirFunction, exportName: String) returns String effects [alloc]
+  do
+    var trampoline = indexedBuilder(module, "")
+    var state = backends::llvm::calls::TrampolineState(listNew(), listNew(), backends::llvm::calls::createCAbiBudget(module.triple))
+    let passedReturn = passedType(module, item.returnType)
+    var returnHeader = backends::llvm::calls::cAbiExtendAttribute(item.returnType) + passedReturn
+    var indirectSlot = ""
+    var directPieces: List<String> = listNew()
+    if backends::llvm::calls::isForeignAggregate(item.returnType)
+      match backends::llvm::calls::classifyForeignReturn(module, item.returnType)
+        case backends::llvm::calls::CAbiIndirectReturn(structSpelling, alignment)
+          backends::llvm::calls::consumeIndirectReturnBudget(edit state.budget)
+          returnHeader = "void"
+          indirectSlot = freshRegister(edit trampoline)
+          listPush(edit state.formals, "ptr sret(" + structSpelling + ") align " + integerText(alignment) + " " + indirectSlot)
+        case backends::llvm::calls::CAbiDirectReturn(llvmSpelling, pieceTypes)
+          returnHeader = llvmSpelling
+          directPieces = pieceTypes
+      end
     end
-    return finishChunkBuffer(edit output)
+    var cursor = item.parameters
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          backends::llvm::calls::appendTrampolineParameter(edit trampoline, edit state, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+    let callText = "@spur_fn_" + llvmName(item.name) + "(" + joinText(state.arguments, ", ") + ")"
+    if item.returnType == MirTypeUnit
+      instruction(edit trampoline, "call void " + callText)
+      instruction(edit trampoline, "ret void")
+    else
+      let returned = registerValue(edit trampoline, "call " + passedReturn + " " + callText)
+      if indirectSlot != ""
+        let returnAlign = backends::llvm::calls::aggregateLayout(module, item.returnType).alignment
+        instruction(edit trampoline, "store " + passedReturn + " " + returned + ", ptr " + indirectSlot + ", align " + integerText(returnAlign))
+        instruction(edit trampoline, "ret void")
+      else if listLength(directPieces) > 0
+        backends::llvm::calls::emitDirectTrampolineReturn(edit trampoline, LlvmValue(item.returnType, returned), directPieces)
+      else
+        instruction(edit trampoline, "ret " + passedReturn + " " + returned)
+      end
+    end
+    var linkage = ""
+    if item.origin == types::span::OriginRuntimeAbi
+      linkage = "weak_odr "
+    end
+    return "define " + linkage + returnHeader + " @" + exportName + "(" + joinText(state.formals, ", ") + ") #0 {\nentry:\n" + bytesToString(trampoline.slots) + bytesToString(trampoline.body) + "}\n\n"
+  end
+
+  private function indexSplitExports(edit lookup: LlvmIndex, externs: MirSeq<MirExtern>) effects [alloc]
+  do
+    var rebuilt: ir::mir_util::MirNameIndex<String> = ir::mir_util::MirNameEmpty
+    var cursor = externs
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match ir::global_operations::parseExportMarker(unbox(head).name)
+            case Some(mapping)
+              var key = mapping.spurName
+              match ir::mir_util::indexedName(lookup.routines, mapping.spurName)
+                case Some(signature)
+                  if backends::llvm::calls::needsExportTrampoline(signature.parameters, signature.returnType)
+                    key = "$trampoline:" + mapping.spurName
+                  end
+                case None
+              end
+              ir::mir_util::indexName(edit rebuilt, key, own(mapping.exportName))
+            case None
+          end
+          cursor = unbox(tail)
+      end
+    end
+    lookup.exports = rebuilt
   end
 
   function llvmDefinition(edit builder: LlvmBuilder, item: MirFunction) returns String effects [alloc]
@@ -163,10 +234,9 @@ namespace backends.llvm.ir_emit
     builder.resultType = llvmTypeForModule(builder.module, item.returnType)
     builder.owners = listNew()
     builder.spans = listNew()
-    let erasedBody = if ir::verify_state::hasGhostStatements(item.body)
-      ir::memory_operations::eraseGhostStatements(item.body)
-    else
-      item.body
+    var erasedBody = item.body
+    if ir::verify_state::hasGhostStatements(item.body)
+      erasedBody = ir::memory_operations::eraseGhostStatements(item.body)
     end
     let cleanBody = fuseBytesAppendStrings(erasedBody)
     builder.borrowed = borrowedSlots(cleanBody, item.parameters)
@@ -186,39 +256,37 @@ namespace backends.llvm.ir_emit
       end
       appendIndentedLine(edit builder.slots, resultLine)
     end
-    let symbolName = llvmSymbolName(builder.module, item.name)
-    let subprogramSuffix = if builder.debug.enabled
-      backends::llvm::debug_metadata::openDebugSubprogram(edit builder.debug, backends::llvm::debug_metadata::DebugSubprogramRequest(item.name, symbolName, item.parameters, item.returnType, item.span))
-    else
-      ""
+    let targetExport = unwrapOr(exportedSymbolFor(builder.module, item.name), "")
+    let isExported = targetExport != ""
+    let usesTrampoline = isExported and backends::llvm::calls::needsExportTrampoline(item.parameters, item.returnType)
+    let directExport = isExported and not usesTrampoline
+    var symbolName = llvmSymbolName(builder.module, item.name)
+    if usesTrampoline
+      symbolName = "spur_fn_" + llvmName(item.name)
     end
-    let isExported = isSome(ir::mir_util::indexedName(builder.module.exports, item.name))
+    var subprogramSuffix = ""
+    if builder.debug.enabled
+      subprogramSuffix = backends::llvm::debug_metadata::openDebugSubprogram(edit builder.debug, backends::llvm::debug_metadata::DebugSubprogramRequest(item.name, symbolName, item.parameters, item.returnType, item.span))
+    end
     if isExported and backends::llvm::secret_guards::signatureContainsSecret(builder.module, item.parameters, item.returnType)
       return llvmError(edit builder, "export `" + symbolName + "` cannot cross C ABI boundary with Secret<T>")
     end
-    let parameterContext = if isExported
-      ExportedDefinition
-    else
-      FunctionDefinition
+    var parameterContext = FunctionDefinition
+    var returnAttribute = ""
+    if directExport
+      parameterContext = ExportedDefinition
+      returnAttribute = backends::llvm::calls::cAbiExtendAttribute(item.returnType)
     end
     let parameters = llvmParameters(edit builder, item.parameters, parameterContext)
     let passed = passedType(builder.module, item.returnType)
-    let returnAttribute = if isExported
-      backends::llvm::calls::cAbiExtendAttribute(item.returnType)
-    else
-      ""
+    -- Runtime ABI modules (`runtime::spur::*_abi`) use `weak_odr` to retain under `-O2` while deduplicating cleanly.
+    var linkage = ""
+    if item.origin == types::span::OriginRuntimeAbi
+      linkage = "weak_odr "
     end
-    -- Runtime ABI modules (`runtime::spur::*_abi`) are linked into the runtime object and may also
-    -- be compiled into user/test objects; `weak_odr` retains them under `-O2` while deduplicating cleanly.
-    let linkage = if item.origin == types::span::OriginRuntimeAbi
-      "weak_odr "
-    else
-      ""
-    end
-    let unwindFlag = if item.origin == types::span::OriginCompilerRuntime and symbolName == "spur_runtime_record_trap_site"
-      " uwtable"
-    else
-      ""
+    var unwindFlag = ""
+    if item.origin == types::span::OriginCompilerRuntime and symbolName == "spur_runtime_record_trap_site"
+      unwindFlag = " uwtable"
     end
     emitStatements(edit builder, cleanBody, LoopLabels("", "", 0))
     zeroReturn(edit builder)
@@ -234,29 +302,14 @@ namespace backends.llvm.ir_emit
       end
       finishBlock(edit builder, "ret " + passed + " " + result)
     end
-    var output = bytesNew()
+    var text = "define " + linkage + returnAttribute + passed + " @" + symbolName + parameters + backends::llvm::llvm_total::totalAttributeGroup(builder.module.totalFunctions, item.name) + unwindFlag + subprogramSuffix + " {\nentry:\n" + bytesToString(builder.slots) + bytesToString(builder.body) + "}\n\n"
     if builder.debug.enabled
-      appendLlvmFragment(edit output, backends::llvm::debug_metadata::debugStringConstantsText(builder.debug))
+      text = backends::llvm::debug_metadata::debugStringConstantsText(builder.debug) + text
     end
-    appendLlvmFragment(edit output, "define ")
-    appendLlvmFragment(edit output, linkage)
-    appendLlvmFragment(edit output, returnAttribute)
-    appendLlvmFragment(edit output, passed)
-    appendLlvmFragment(edit output, " @")
-    appendLlvmFragment(edit output, symbolName)
-    appendLlvmFragment(edit output, parameters)
-    appendLlvmFragment(edit output, backends::llvm::llvm_total::totalAttributeGroup(builder.module.totalFunctions, item.name))
-    appendLlvmFragment(edit output, unwindFlag)
-    appendLlvmFragment(edit output, subprogramSuffix)
-    appendLlvmFragment(edit output, " {\nentry:\n")
-    if bytesLength(builder.slots) > 0
-      bytesAppend(edit output, builder.slots)
+    if usesTrampoline
+      text = text + emitExportTrampoline(builder.module, item, targetExport)
     end
-    if bytesLength(builder.body) > 0
-      bytesAppend(edit output, builder.body)
-    end
-    appendLlvmFragment(edit output, "}\n\n")
-    return bytesToString(output)
+    return text
   end
 
   -- The entry runs in the plain thread of the process, which waits by blocking.
@@ -274,10 +327,9 @@ namespace backends.llvm.ir_emit
     builder.trapFreeRuntime = false
     let mainSuffix = backends::llvm::debug_metadata::openDebugSubprogram(edit builder.debug, backends::llvm::debug_metadata::DebugSubprogramRequest("main", "main", MirNil, MirTypeInteger(MirInt32), item.span))
     let entryCall = llvmSymbolName(builder.module, item.name) + "()"
-    let returnAttribute = if isSome(ir::mir_util::indexedName(builder.module.exports, item.name))
-      backends::llvm::calls::cAbiExtendAttribute(item.returnType)
-    else
-      ""
+    var returnAttribute = ""
+    if isSome(ir::mir_util::indexedName(builder.module.exports, item.name))
+      returnAttribute = backends::llvm::calls::cAbiExtendAttribute(item.returnType)
     end
     let result = emitInvocation(edit builder, returnAttribute + llvmType(item.returnType), entryCall)
     var code = "0"
@@ -304,18 +356,9 @@ namespace backends.llvm.ir_emit
     end
     let statusCode = registerValue(edit builder, "trunc i64 " + fault + " to i32")
     let selected = registerValue(edit builder, "select i1 " + failed + ", i32 " + statusCode + ", i32 " + code)
-
     instruction(edit builder, "call void @spur_runtime_reset_runtime()")
     instruction(edit builder, "ret i32 " + selected)
-    var output = bytesNew()
-    appendLlvmFragment(edit output, "define i32 @main() #0")
-    appendLlvmFragment(edit output, mainSuffix)
-    appendLlvmFragment(edit output, " {\nentry:\n")
-    if bytesLength(builder.body) > 0
-      bytesAppend(edit output, builder.body)
-    end
-    appendLlvmFragment(edit output, "}\n")
-    return bytesToString(output)
+    return "define i32 @main() #0" + mainSuffix + " {\nentry:\n" + bytesToString(builder.body) + "}\n"
   end
 
   function freshBuilder() returns LlvmBuilder effects [alloc]
@@ -326,7 +369,9 @@ namespace backends.llvm.ir_emit
 
   function setLayouts(edit builder: LlvmBuilder, module: MirModule) returns String effects [alloc]
   do
+    builder.module.exports = ir::mir_util::MirNameEmpty
     let layouts = llvmLayouts(edit builder.module, module)
+    indexSplitExports(edit builder.module, module.externs)
     match builder.module.canSetSticky
       case ir::mir_util::MirNameEmpty
         backends::llvm::runtime_thread::attachThreadTouch(edit builder.module, module, true)

@@ -1,0 +1,80 @@
+namespace backends.vm.flat_record_patterns_tests
+  use diag::render
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  private record CaseQuery
+    source: String
+    entry: String
+  end
+
+  private function singleFile(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("record_patterns.spur", source))
+    return files
+  end
+
+  private function runVm(query: CaseQuery) returns String effects [alloc]
+  do
+    let request = PipelineRequest(words(query.entry), capabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(singleFile(query.source), true, take request)
+      case MirReady(module)
+        return match executeBytecode(compileMirToBytecode(module, query.entry), listNew())
+          case VmSuccess(resultValue)
+            integerText(vmSignedWord(resultValue))
+          case VmTrapped(trap)
+            trapShortName(trap.code)
+        end
+      case MirFailed(_, _)
+        return "rejected"
+    end
+  end
+
+  private function compilesForTarget(query: CaseQuery, target: TargetId) returns Bool effects [alloc]
+  do
+    let request = PipelineRequest(words(query.entry), capabilitiesFor(target), noProvedFacts())
+    return match compileFlatSources(singleFile(query.source), true, take request)
+      case MirReady(_)
+        true
+      case MirFailed(_, _)
+        false
+    end
+  end
+
+  test "ir.flat_record_patterns lowers positional, named, punned, nested, and or-patterns in let and match" effects [alloc]
+  do
+    let source = "record Point\n  horizontal: Int\n  vertical: Int\nend\nrecord Box<item>\n  inner: item\n  tag: Int\nend\nrecord Empty\nend\ntype PointAlias = Point\nfunction scorePoint(point: PointAlias) returns Int\ndo\n  let Point(first, second) = point\n  let Point(_, kept) = point\n  let Point(vertical: swapped, horizontal) = point\n  let matched = match point\n    case Point(0, 0)\n      1000\n    case Point(0, offset)\n      100 + offset\n    case Point(horizontal: 1 | 2, vertical)\n      200 + vertical\n    case Point(horizontal: 3..=5, vertical: amount) if amount > 0\n      300 + amount\n    case Point(left, right)\n      left * 10 + right\n  end\n  return first + second + kept + swapped + horizontal + matched\nend\nfunction scoreNested(boxed: Box<Option<Point>>, empty: Empty) returns Int\ndo\n  let Empty() = empty\n  let emptyScore = match empty\n    case Empty()\n      5\n  end\n  let boxScore = match boxed\n    case Box(inner: Some(Point(horizontal: 0, vertical)))\n      vertical * 10\n    case Box(Some(Point(left, right)), tag)\n      left + right + tag\n    case Box(inner: None, tag)\n      tag * 100\n  end\n  return emptyScore + boxScore\nend\nfunction runRecordMatch() returns Int\ndo\n  let one = scorePoint(Point(0, 0))\n  let two = scorePoint(Point(0, 7))\n  let three = scorePoint(Point(2, 4))\n  let four = scorePoint(Point(4, 3))\n  let five = scorePoint(Point(6, 1))\n  let six = scoreNested(Box(Some(Point(0, 9)), 2), Empty())\n  let seven = scoreNested(Box(Some(Point(3, 5)), 8), Empty())\n  let eight = scoreNested(Box(None, 4), Empty())\n  return one + two + three + four + five + six + seven + eight\nend\n"
+    assertEq(runVm(CaseQuery(source, "runRecordMatch")), "2265")
+    assert(compilesForTarget(CaseQuery(source, "runRecordMatch"), TargetLlvm))
+    assert(compilesForTarget(CaseQuery(source, "runRecordMatch"), TargetWasm))
+    assert(compilesForTarget(CaseQuery(source, "runRecordMatch"), TargetC11))
+  end
+
+  test "ir.flat_record_patterns lowers if let and linear must record patterns" effects [alloc]
+  do
+    let source = "record Point\n  horizontal: Int\n  vertical: Int\nend\nmust record Ticket\n  code: Int\n  bonus: Int\nend\nmust record Holder\n  ticket: Ticket\n  weight: Int\nend\nfunction inspectIfLet(point: Point, maybePoint: Option<Point>) returns Int\ndo\n  var total = 0\n  if let Point(0, vertical) = point\n    total = total + vertical * 10\n  else if let Point(horizontal: 1, vertical) = point\n    total = total + vertical * 100\n  else\n    total = total + 1\n  end\n  let picked = if let Some(Point(horizontal: 2, vertical: amount)) = maybePoint\n    amount + 50\n  else\n    7\n  end\n  return total + picked\nend\nfunction consumeHolder(take holder: Holder) returns Int\ndo\n  return match holder\n    case Holder(Ticket(0, bonus), weight)\n      bonus + weight * 10\n    case Holder(ticket: Ticket(code, bonus: extra), weight)\n      code + extra + weight\n  end\nend\nfunction consumeIfLet(take maybeTicket: Option<Ticket>, take direct: Ticket) returns Int\ndo\n  let first = if let Some(Ticket(code, bonus)) = maybeTicket\n    code + bonus\n  else\n    3\n  end\n  let second = if let Ticket(code:, bonus:) = direct\n    code * 2 + bonus\n  else\n    0\n  end\n  return first + second\nend\nfunction runIfLetAndLinear() returns Int\ndo\n  let partOne = inspectIfLet(Point(0, 4), Some(Point(2, 6)))\n  let partTwo = inspectIfLet(Point(1, 3), Some(Point(9, 1)))\n  let partThree = inspectIfLet(Point(5, 5), None)\n  let holderOne = Holder(Ticket(0, 8), 2)\n  let holderTwo = Holder(Ticket(11, 4), 5)\n  let directOne = Ticket(6, 7)\n  let directTwo = Ticket(2, 1)\n  let linearOne = consumeHolder(take holderOne) + consumeHolder(take holderTwo)\n  let optOne: Option<Ticket> = Some(Ticket(9, 1))\n  let optTwo: Option<Ticket> = None\n  let linearTwo = consumeIfLet(take optOne, take directOne) + consumeIfLet(take optTwo, take directTwo)\n  return partOne + partTwo + partThree + linearOne + linearTwo\nend\n"
+    assertEq(runVm(CaseQuery(source, "runIfLetAndLinear")), "496")
+    assert(compilesForTarget(CaseQuery(source, "runIfLetAndLinear"), TargetLlvm))
+    assert(compilesForTarget(CaseQuery(source, "runIfLetAndLinear"), TargetWasm))
+    assert(compilesForTarget(CaseQuery(source, "runIfLetAndLinear"), TargetC11))
+  end
+end

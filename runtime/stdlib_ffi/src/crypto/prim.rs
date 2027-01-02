@@ -12,7 +12,9 @@ use super::{Aead, ERR_INVALID_KEY, Res, bytes_arg, output_len, secret_arg};
 
 use crate::ffi_helpers;
 
-use crate::handles::{ERR_INVALID_HANDLE, ERR_LIMIT, HandleTable};
+use crate::handles::{ERR_INVALID_ARG, ERR_INVALID_HANDLE, ERR_LIMIT, HandleTable};
+
+use crate::runtime_bridge::read_spur_str;
 
 use zeroize::Zeroizing;
 

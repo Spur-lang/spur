@@ -1,0 +1,72 @@
+namespace backends.vm.flat_generic_function_values_tests
+  use diag::render
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  record GenericValueExample
+    source: String
+    entry: String
+  end
+
+  private function genericValueFiles(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("generic_function_values.spur", source))
+    return files
+  end
+
+  private function genericValueOutcome(example: GenericValueExample) returns String effects [alloc]
+  do
+    let request = PipelineRequest(words(example.entry), capabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(genericValueFiles(example.source), true, take request)
+      case MirReady(module)
+        return match executeBytecode(compileMirToBytecode(module, example.entry), listNew())
+          case VmSuccess(value)
+            integerText(vmSignedWord(value))
+          case VmTrapped(trap)
+            trapShortName(trap.code)
+        end
+      case MirFailed(_, _)
+        return "rejected"
+    end
+  end
+
+  test "flat lowering executes explicit generic function values via locals, qualified paths, multi-param, and higher-order callbacks" effects [alloc]
+  do
+    let source = "namespace library\n  function identity<item>(value: item) returns item\n  do\n    return value\n  end\n\n  function first<left, right>(firstValue: left, secondValue: right) returns left\n  do\n    let _ = secondValue\n    return firstValue\n  end\n\n  function second<left, right>(firstValue: left, secondValue: right) returns right\n  do\n    let _ = firstValue\n    return secondValue\n  end\nend\n\nuse library\n\nfunction identity<item>(value: item) returns item\n  effects none\ndo\n  return value\nend\n\nfunction double(value: Int) returns Int\ndo\n  return value * 2\nend\n\nfunction applyInt(action: Fn(Int) returns Int, value: Int) returns Int\ndo\n  return action(value)\nend\n\nfunction applyAlloc(action: Fn(Int) returns Int effects [alloc], value: Int) returns Int effects [alloc]\ndo\n  return action(value)\nend\n\nfunction makeIdentity<element>() returns Fn(element) returns element\ndo\n  return identity<element>\nend\n\nfunction makeSingleton<item>(value: item) returns List<item> effects [alloc]\ndo\n  var items: List<item> = listNew()\n  listPush(edit items, value)\n  return items\nend\n\nfunction runGenericValues() returns Int effects [alloc]\ndo\n  let intIdentity = identity<Int>\n  let stringIdentity = library::identity<String>\n  let pickFirst = library::first<Int, String>\n  let pickSecond = library::second<Int, String>\n  let boxedSingleton = makeSingleton<Int>\n  let nestedIdentity = makeIdentity<Int>()\n  let directMono = identity<Int>(5)\n  let viaLocal = intIdentity(10)\n  let viaCallback = applyInt(identity<Int>, 12)\n  let viaCoercedCallback = applyAlloc(identity<Int>, 4)\n  let viaNonGeneric = applyInt(double, 3)\n  let viaClosure = applyInt(function(number: Int) returns Int do\n    return number + 1\n  end, 2)\n  let qualifiedText = stringIdentity(\"hello\")\n  let chosenFirst = pickFirst(7, \"ignored\")\n  let chosenSecond = pickSecond(99, \"ok\")\n  let createdList = boxedSingleton(8)\n  let fromNested = nestedIdentity(6)\n  let comparisons = if 1 < 2 and 4 > 3 and 2<5 and 6>1\n    1\n  else\n    0\n  end\n  return directMono + viaLocal + viaCallback + viaCoercedCallback + viaNonGeneric + viaClosure + stringLength(qualifiedText) + chosenFirst + stringLength(chosenSecond) + listGet(createdList, 0) + fromNested + comparisons\nend\n"
+    assertEq(genericValueOutcome(GenericValueExample(source, "runGenericValues")), "69")
+  end
+
+  test "flat lowering enforces contracts on monomorphized generic function values" effects [alloc]
+  do
+    let source = "function checkedIdentity<item>(value: item, guardValue: Int) returns item\n  requires guardValue > 0\ndo\n  return value\nend\n\nfunction validCall() returns Int\ndo\n  let checked = checkedIdentity<Int>\n  return checked(42, 1)\nend\n\nfunction invalidCall() returns Int\ndo\n  let checked = checkedIdentity<Int>\n  return checked(42, 0)\nend\n"
+    assertEq(genericValueOutcome(GenericValueExample(source, "validCall")), "42")
+    assertEq(genericValueOutcome(GenericValueExample(source, "invalidCall")), "contract violated")
+  end
+
+  test "flat lowering rejects bare uninstantiated generic function values and wrong arity" effects [alloc]
+  do
+    let bareSource = "function identity<item>(value: item) returns item\ndo\n  return value\nend\nfunction main() returns Int\ndo\n  let broken = identity\n  let _ = broken\n  return 0\nend\n"
+    let badArity = "function identity<item>(value: item) returns item\ndo\n  return value\nend\nfunction main() returns Int\ndo\n  let broken = identity<Int, String>\n  let _ = broken\n  return 0\nend\n"
+    assertEq(genericValueOutcome(GenericValueExample(bareSource, "main")), "rejected")
+    assertEq(genericValueOutcome(GenericValueExample(badArity, "main")), "rejected")
+  end
+end

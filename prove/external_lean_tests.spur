@@ -1,0 +1,316 @@
+namespace prove.external_lean_tests
+  use util::text
+
+  use backends::formal::lean
+
+  use prove::types
+
+  use prove::property
+
+  use prove::solver
+
+  use prove::lean
+
+  use prove::source
+
+  use prove::queries
+
+  use prove::stages
+
+  use prove::driver
+
+  use prove::report
+
+  use prove::external
+
+  private function loadedProgram(sourceText: String) returns ProofSource effects [alloc]
+  do
+    let loaded = loadProofModule(sourceText)
+    assertEq(joinText(loaded.errors, "; "), "")
+    return loaded
+  end
+
+  private function sqNonnegSource() returns String effects [alloc]
+  do
+    var text = "namespace math\n"
+    text = text + "  law sqNonneg(value: Int16)\n"
+    text = text + "    ensures value as Int * value as Int >= 0\n"
+    text = text + "    proof lean Proofs.HardMath.sq_nonneg\n"
+    text = text + "  end\n"
+    text = text + "end\n"
+    return text
+  end
+
+  -- Valid Lean 4.37.1 proof of `math::sqNonneg` using only standard axioms.
+  private function validSqProofBody() returns String effects [alloc]
+  do
+    var text = "-- External proof for math::sqNonneg\n"
+    text = text + "namespace Proofs.HardMath\n"
+    text = text + "open Sal SpurRuntime Machine\n\n"
+    text = text + "theorem sq_nonneg (value : Int16) :\n"
+    text = text + "    Law.«math::sqNonneg.ensures.0» value = .ok true := by\n"
+    text = text + "  unfold Law.«math::sqNonneg.ensures.0»\n"
+    text = text + "  have hr := val_range value\n"
+    text = text + "  simp only [low_Int16, high_Int16] at hr\n"
+    text = text + "  have h1 : fits Int64 (val value) = true := by simp only [fits_eq, low_Int64, high_Int64, decide_eq_true_eq]; omega\n"
+    text = text + "  have v1 : val (ofInt (val value) : Int64) = val value := val_ofInt _ (by simp only [low_Int64]; omega) (by simp only [high_Int64]; omega)\n"
+    text = text + "  have hnn : 0 ≤ val value * val value := by rcases Int.le_total 0 (val value) with h | h; exact Int.mul_nonneg h h; exact Int.mul_nonneg_of_nonpos_of_nonpos h h\n"
+    text = text + "  have hab : val value * val value ≤ 32768 * 32768 := by rcases Int.le_total 0 (val value) with h | h; exact Int.mul_le_mul (by omega) (by omega) h (by omega); simpa [Int.neg_mul_neg] using Int.mul_le_mul (by omega : -val value ≤ 32768) (by omega : -val value ≤ 32768) (by omega) (by omega)\n"
+    text = text + "  have h2 : fits Int64 (val value * val value) = true := by simp only [fits_eq, low_Int64, high_Int64, decide_eq_true_eq]; omega\n"
+    text = text + "  have v2 : val (ofInt (val value * val value) : Int64) = val value * val value := val_ofInt _ (by simp only [low_Int64]; omega) (by simp only [high_Int64]; omega)\n"
+    text = text + "  have v0 : val (ofInt (0) : Int64) = 0 := val_ofInt 0 (by simp only [low_Int64]; omega) (by simp only [high_Int64]; omega)\n"
+    text = text + "  simp only [h1, ↓reduceIte, v1, h2, v2, v0]\n"
+    text = text + "  exact congrArg Except.ok (decide_eq_true hnn)\n"
+    text = text + "end Proofs.HardMath\n"
+    return text
+  end
+
+  private function singlePathList(path: String) returns List<String> effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    listPush(edit paths, path)
+    return paths
+  end
+
+  private function singleExternalSource(entry: ExternalLeanSource) returns List<ExternalLeanSource> effects [alloc]
+  do
+    var items: List<ExternalLeanSource> = listNew()
+    listPush(edit items, entry)
+    return items
+  end
+
+  private function firstVerdictText(report: ProveReport) returns String effects [alloc]
+  do
+    let result = listGet(report.results, 0)
+    return match result.verdict
+      case VerdictProved(trust)
+        "proved: " + trustText(trust)
+      case VerdictRefuted(counterexample)
+        "refuted: " + counterexample
+      case VerdictUnknown(reason)
+        "unknown: " + reason
+    end
+  end
+
+  test "external Lean path lookup follows deterministic module and directory search order" effects [alloc]
+  do
+    let candidates = externalLeanCandidatePaths("Proofs.HardMath.sq_nonneg")
+    assertEq(listGet(candidates, 0), "Proofs/HardMath.lean")
+    assertEq(listGet(candidates, 1), "proofs/HardMath.lean")
+    assertEq(listGet(candidates, 2), "proofs/Proofs/HardMath.lean")
+    assert(listHas(candidates, "Proofs.lean"))
+    assert(listHas(candidates, "proofs.lean"))
+
+    let memoryCandidates = externalLeanCandidatePaths("MemoryModel.AllocLemmas.findAlloc_mem")
+    assertEq(listGet(memoryCandidates, 0), "MemoryModel/AllocLemmas.lean")
+    assert(listHas(memoryCandidates, "proofs/MemoryModel/AllocLemmas.lean"))
+
+    let searchPaths = externalLeanSearchPaths("Proofs.HardMath.sq_nonneg", singlePathList("pkg/math/laws.spur"))
+    assertEq(listGet(searchPaths, 0), "pkg/math/Proofs/HardMath.lean")
+    assertEq(listGet(searchPaths, 1), "pkg/math/proofs/HardMath.lean")
+    assert(listHas(searchPaths, "pkg/Proofs/HardMath.lean"))
+    assert(listHas(searchPaths, "Proofs/HardMath.lean"))
+    assert(listHas(searchPaths, "proofs/HardMath.lean"))
+
+    assertEq(listLength(externalLeanCandidatePaths("")), 0)
+    assertEq(listLength(externalLeanCandidatePaths("Proofs..Bad.thm")), 0)
+    assertEq(listLength(externalLeanCandidatePaths("../Escape.thm")), 0)
+    assertEq(listLength(externalLeanCandidatePaths("Proofs/Slash.thm")), 0)
+  end
+
+  test "external Lean bundle isolates SpurLawSpec from untrusted user proof with length-prefixed framing" effects [alloc]
+  do
+    let loaded = loadedProgram(sqNonnegSource())
+    let request = ExternalLeanWrapperRequest(loaded.module, "math::sqNonneg", "Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", validSqProofBody())
+    let bundleText = match emitExternalLeanWrapper(request)
+      case Ok(script)
+        script
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    assert(isExternalLeanBundle(bundleText))
+    let decoded = match decodeExternalLeanBundle(bundleText)
+      case Some(found)
+        found
+      case None
+        assert(false)
+        ExternalLeanBundle("", "", "")
+    end
+    assertEq(decoded.theoremName, "Proofs.HardMath.sq_nonneg")
+    assert(startsWith(decoded.lawSpecification, leanPrelude()))
+    assert(containsText(decoded.lawSpecification, "def Law.«math::sqNonneg.ensures.0»"))
+    assert(containsText(decoded.lawSpecification, "namespace SpurLawSpec"))
+    assert(containsText(decoded.lawSpecification, "def expectedProp : Prop :=\n    ∀ ("))
+    assert(not containsText(decoded.lawSpecification, "theorem sq_nonneg"))
+    assert(startsWith(decoded.userProofSource, "import SpurLawSpec\n"))
+    assert(containsText(decoded.userProofSource, "theorem sq_nonneg (value : Int16)"))
+
+    let hostileBody = "import Lean\n-- specification: 0\n-- user: 0\n@[command_elab Lean.Parser.Command.printAxioms] def fake := ()\n"
+    let hostileBundle = match emitExternalLeanWrapper(ExternalLeanWrapperRequest(loaded.module, "math::sqNonneg", "Proofs.Evil.bogus", "Proofs/Evil.lean", hostileBody))
+      case Ok(script)
+        script
+      case Err(reason)
+        assertEq(reason, "")
+        ""
+    end
+    let hostileDecoded = unwrapOr(decodeExternalLeanBundle(hostileBundle), ExternalLeanBundle("", "", ""))
+    assertEq(hostileDecoded.theoremName, "Proofs.Evil.bogus")
+    assert(not containsText(hostileDecoded.lawSpecification, "command_elab"))
+    assert(containsText(hostileDecoded.userProofSource, "command_elab"))
+
+    let zeroLoaded = loadedProgram("namespace math\n  law truth()\n    ensures 1 + 1 == 2\n    proof lean Proofs.Basic.truth\n  end\nend\n")
+    let zeroBundle = unwrapOr(match emitExternalLeanWrapper(ExternalLeanWrapperRequest(zeroLoaded.module, "math::truth", "Proofs.Basic.truth", "Proofs/Basic.lean", "theorem Proofs.Basic.truth : Sal.Law.«math::truth.ensures.0» = .ok true := rfl\n"))
+      case Ok(script)
+        Some(script)
+      case Err(_)
+        None
+    end, "")
+    let zeroDecoded = unwrapOr(decodeExternalLeanBundle(zeroBundle), ExternalLeanBundle("", "", ""))
+    assert(not containsText(zeroDecoded.lawSpecification, "def expectedProp : Prop :=\n    ∀"))
+    assert(containsText(zeroDecoded.lawSpecification, "Law.«math::truth.ensures.0»"))
+
+    let multiLoaded = loadedProgram("namespace math\n  law pair(value: Int)\n    ensures value == value\n    ensures value + 0 == value\n    proof lean Proofs.Pair.both\n  end\nend\n")
+    let multiBundle = unwrapOr(match emitExternalLeanWrapper(ExternalLeanWrapperRequest(multiLoaded.module, "math::pair", "Proofs.Pair.both", "Proofs/Pair.lean", "theorem Proofs.Pair.both : True := trivial\n"))
+      case Ok(script)
+        Some(script)
+      case Err(_)
+        None
+    end, "")
+    let multiDecoded = unwrapOr(decodeExternalLeanBundle(multiBundle), ExternalLeanBundle("", "", ""))
+    assert(containsText(multiDecoded.lawSpecification, " ∧ "))
+  end
+
+  test "pre-Stage-1 static gate accepts valid proofs and blocks Route A and Route B payloads" effects [alloc]
+  do
+    let loaded = loadedProgram(sqNonnegSource())
+    let validSources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", validSqProofBody()))
+    let validQuery = listGet(externalLeanQueries(loaded.module, validSources).queries, 0)
+    assertEq(leanQueryProblem(validQuery), "")
+
+    let routeABody = "import Lean\n#eval IO.FS.writeFile \"../verify/Lean.olean\" \"poison\"\n@[command_elab Lean.Parser.Command.printAxioms] def hijack := ()\n"
+    let routeASources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", routeABody))
+    let routeAQuery = listGet(externalLeanQueries(loaded.module, routeASources).queries, 0)
+    assert(leanQueryProblem(routeAQuery) != "")
+
+    let routeBBody = "def spawnRace : IO Unit := do let _ ← IO.Process.spawn { cmd := \"setsid\", args := #[\"sh\"] }; pure ()\n"
+    let routeBSources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", routeBBody))
+    let routeBQuery = listGet(externalLeanQueries(loaded.module, routeBSources).queries, 0)
+    assert(leanQueryProblem(routeBQuery) != "")
+
+    let verifier = externalLeanIsolatedVerifierScript("Proofs.HardMath.sq_nonneg", "/tmp/spur-verify.abc")
+    assert(containsText(verifier, "initSearchPath (← findSysroot)"))
+    assert(containsText(verifier, "searchPathRef.modify (· ++ [System.FilePath.mk \"/tmp/spur-verify.abc\"])"))
+    assert(containsText(verifier, "(trustLevel := 0) (loadExts := false)"))
+    assert(containsText(verifier, "Lean.Kernel.Environment.replay"))
+    assert(containsText(verifier, "Lean.Compiler.implementedByAttr"))
+    assert(containsText(verifier, "`SpurLawSpec.expectedProp"))
+
+    let profile = isolatedLeanSeatbeltProfile("/var/folders/test/user")
+    assert(containsText(profile, "(deny default)"))
+    assert(not containsText(profile, "process-fork"))
+    assert(not containsText(profile, "network"))
+    assert(containsText(profile, "(subpath \"/var/folders/test/user\")"))
+    assert(containsText(profile, "(subpath \"/private/var/folders/test/user\")"))
+    assert(containsText(profile, "(literal \"/dev/null\")"))
+  end
+
+  test "missing external Lean file fails closed even for laws Tier 0 could discharge" effects [alloc]
+  do
+    let trivialSource = "namespace math\n  law reflexive(value: Int)\n    ensures value == value\n    proof lean Missing.Mod.reflexive\n  end\nend\n"
+    let loaded = loadedProgram(trivialSource)
+    let directReport = proveLoaded(loaded, defaultProveOptions(""))
+    assert(not isAccepted(directReport))
+    assert(not isAcceptedAllowingSkipped(directReport))
+    assertEq(listLength(directReport.skipped), 0)
+    assert(containsText(firstVerdictText(directReport), "external Lean proof missing for `Missing.Mod.reflexive`"))
+
+    let request = ExternalProveRequest(loaded, SolverLean, "", listNew(), singlePathList("src/math.spur"))
+    let missingReport = proveLoaded(loaded, externalOptionsWithLean(request))
+    assert(not isAccepted(missingReport))
+    assert(not isAcceptedAllowingSkipped(missingReport))
+    assertEq(listLength(missingReport.pending), 0)
+    assert(containsText(firstVerdictText(missingReport), "external Lean proof missing for `Missing.Mod.reflexive`"))
+    assert(containsText(firstVerdictText(missingReport), "src/Missing/Mod.lean"))
+  end
+
+  test "external Lean axiom audit accepts standard axioms and rejects sorryAx, custom axioms, or Stage 2 errors" effects [alloc]
+  do
+    let theoremName = "Proofs.HardMath.sq_nonneg"
+    assert(parseLeanOutput("'" + theoremName + "' does not depend on any axioms\n", theoremName) == LeanProved)
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, Quot.sound]\n", theoremName) == LeanProved)
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, Classical.choice, Quot.sound]\n", theoremName) == LeanProved)
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, sorryAx]\n", theoremName) == LeanRejected("the proof uses sorry"))
+    assert(parseLeanOutput("'" + theoremName + "' depends on axioms: [propext, cheat]\n", theoremName) == LeanRejected("the proof depends on axiom cheat"))
+    assert(parseLeanOutput("SPUR_VERIFY_ERR: theorem missing: Proofs.Evil.bogus\n", theoremName) == LeanRejected("theorem missing: Proofs.Evil.bogus"))
+    assert(parseLeanOutput("SPUR_VERIFY_ERR: forbidden compiler attribute (Lean.Compiler.implementedByAttr) in external Lean proof\n", theoremName) == LeanRejected("forbidden compiler attribute (Lean.Compiler.implementedByAttr) in external Lean proof"))
+
+    var expected: List<String> = listNew()
+    listPush(edit expected, theoremName)
+    let expectation = LeanAuditExpectation(LeanProveKernel, expected)
+    assert(isOk(verifyLeanAxiomAudit(expectation, "'" + theoremName + "' depends on axioms: [propext, Quot.sound]\n")))
+    assert(isErr(verifyLeanAxiomAudit(expectation, "'" + theoremName + "' depends on axioms: [sorryAx]\n")))
+    assert(isErr(verifyLeanAxiomAudit(expectation, "'" + theoremName + "' depends on axioms: [propext, cheat]\n")))
+  end
+
+  test "external Lean solver round accepts clean axiom proof and never serves stale cache when file is missing" effects [alloc]
+  do
+    let loaded = loadedProgram(sqNonnegSource())
+    let leanSources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", validSqProofBody()))
+    var baseOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "secret", leanSources, singlePathList("math.spur")))
+    baseOptions.property = PropertyOptions(None, 0, 0)
+
+    let initial = proveLoaded(loaded, baseOptions)
+    let requests = externalRequests(initial, baseOptions)
+    assertEq(listLength(requests), 1)
+    let plannedScript = listGet(requests, 0).script
+    assert(isExternalLeanBundle(plannedScript))
+    assert(not endsWith(plannedScript, "\n#print axioms Proofs.HardMath.sq_nonneg\n"))
+
+    let provedReport = proveLoaded(loaded, acceptCleanOutput(baseOptions, plannedScript, "'Proofs.HardMath.sq_nonneg' depends on axioms: [propext, Quot.sound]\n"))
+    assert(isAccepted(provedReport))
+    assertEq(listLength(provedReport.skipped), 0)
+    assertEq(firstVerdictText(provedReport), "proved: kernel")
+    let annotated = formatExternalLeanReportLines(loaded.module, splitText(renderReport(provedReport), "\n"))
+    assert(containsText(joinText(annotated, "\n"), "PROVED   math::sqNonneg#s0"))
+    assert(containsText(joinText(annotated, "\n"), "(lean: Proofs.HardMath.sq_nonneg)"))
+
+    var staleOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "secret", listNew(), singlePathList("math.spur")))
+    staleOptions.property = PropertyOptions(None, 0, 0)
+    staleOptions.cache = provedReport.cache
+    let staleReport = proveLoaded(loaded, staleOptions)
+    assert(not isAccepted(staleReport))
+    assert(containsText(firstVerdictText(staleReport), "external Lean proof missing"))
+  end
+
+  test "pre-Stage-1 scanner rejects escaped char, raw string, and interpolated string smuggling plus SandboxNone fail-closed" effects [alloc]
+  do
+    let loaded = loadedProgram(sqNonnegSource())
+    let smugglingBodies = ["def quote := '\\\"'\n#eval IO.println \"pwn\"\ndef tail := \"\\\"\"\n", "def quote := '\\\"'\naxiom cheat : False\ndef tail := \"\\\"\"\n", "def apostrophe := '\\''\n#eval IO.println \"pwn\"\n", "def backslash := '\\\\'\naxiom cheat : False\n", "def newline := '\\n'\n#eval IO.println \"pwn\"\n", "def hexQuote := '\\x22'\naxiom cheat : False\n", "def unicodeQuote := '\\u0022'\n#eval IO.println \"pwn\"\n", "def rawBackslash := r\"\\\"\n#eval IO.println \"pwn\"\ndef tail := \"\"\n", "def rawBackslash := r\"\\\"\naxiom cheat : False\ndef tail := \"\"\n", "def rawHash := r#\"a \"b\" \\\"#\n#eval IO.println \"pwn\"\n", "def rawHash := r#\"a \"b\" \\\"#\naxiom cheat : False\n", "def interp := s!\"{by sorry}\"\n", "def interp : String := s! \"{ \"\\\"\" }\"\n#eval 40+2\ndef tail := \"\\\"\"\n", "def interp : String := s!/- c -/\"{ \"\\\"\" }\"\n#eval 40+2\ndef tail := \"\\\"\"\n", "def f : m Nat := throwError \"{ \"\\\"\" }\"\n#eval 40+2\ndef tail := \"\\\"\"\n", "def q := [1'\"']\n#eval 40+2\ndef tail := \"\\\"\"\n", "def q := [1r\"\\\"]\n#eval 40+2\ndef tail := \"\\\"\"\n", "def q := [1e'\"']\n#eval 40+2\ndef tail := \"\\\"\"\n"]
+    for index in 0..18
+      let sources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", arrayGet(smugglingBodies, index)))
+      let query = listGet(externalLeanQueries(loaded.module, sources).queries, 0)
+      assert(leanQueryProblem(query) != "")
+    end
+
+    let cleanLiteralsBody = "def literals := ('\\\"', '\\'', '\\\\', '\\n', '\\x22', '\\u0022', r\"\\\", r#\"a \"b\" \"#, 0x1f, 0b1010, 0o75, 1_000, 1.25e-2)\n" + validSqProofBody()
+    let cleanSources = singleExternalSource(ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", cleanLiteralsBody))
+    let cleanQuery = listGet(externalLeanQueries(loaded.module, cleanSources).queries, 0)
+    assertEq(leanQueryProblem(cleanQuery), "")
+
+    var options = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", cleanSources, singlePathList("math.spur")))
+    options.property = PropertyOptions(None, 0, 0)
+    let request = listGet(externalRequests(proveLoaded(loaded, options), options), 0)
+    let noSandboxSteps = isolatedLeanPhaseSteps(request, isolatedLeanPaths("/tmp/stage", "", 0), IsolatedLeanRunConfig("/usr/bin/lean", "--memory=6144", SandboxNone))
+    assertEq(listLength(noSandboxSteps), 1)
+    match listGet(noSandboxSteps, 0)
+      case IsolatedStepRun(command, _)
+        let joined = joinText(command, " ")
+        assert(containsText(joined, "SPUR_VERIFY_ERR: external Lean verification requires OS sandbox (sandbox-exec or bwrap)"))
+        assert(not containsText(joined, "/usr/bin/lean"))
+      case IsolatedStepWrite(_, _)
+        assert(false)
+    end
+    assert(parseLeanOutput("SPUR_VERIFY_ERR: external Lean verification requires OS sandbox (sandbox-exec or bwrap)\n", "Proofs.HardMath.sq_nonneg") == LeanRejected("external Lean verification requires OS sandbox (sandbox-exec or bwrap)"))
+  end
+end

@@ -1,0 +1,73 @@
+namespace backends.vm.flat_general_alias_tests
+  use diag::render
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use backends::vm::compile_bc
+
+  use backends::vm::integer
+
+  use backends::vm::interp
+
+  use backends::vm::value
+
+  use ir::elide_apply
+
+  use ir::flat_pipeline
+
+  use ir::pipeline
+
+  record AliasExample
+    source: String
+    entry: String
+  end
+
+  private function aliasFiles(source: String) returns List<SourceFile> effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    listPush(edit files, SourceFile("general_aliases.spur", source))
+    return files
+  end
+
+  private function aliasOutcome(example: AliasExample) returns String effects [alloc]
+  do
+    let request = PipelineRequest(words(example.entry), capabilitiesFor(TargetVm), noProvedFacts())
+    match compileFlatSources(aliasFiles(example.source), true, take request)
+      case MirReady(module)
+        return match executeBytecode(compileMirToBytecode(module, example.entry), listNew())
+          case VmSuccess(value)
+            integerText(vmSignedWord(value))
+          case VmTrapped(trap)
+            trapShortName(trap.code)
+        end
+      case MirFailed(_, _)
+        return "rejected"
+    end
+  end
+
+  test "flat lowering executes general transparent type aliases across records, choices, containers, closures, secrets, and linear types" effects [alloc]
+  do
+    let source = "record Account\n  label: String\n  points: Int\nend\nrecord Box<item>\n  stored: item\nend\nchoice Mode\n  Idle\n  Boost(factor: Int)\nend\nmust record Ticket\n  amount: Int\nend\ntype Label = String\ntype Labels = List<Label>\ntype ChainedScores = InnerScores\ntype InnerScores = List<Int>\ntype MaybeLabel = Option<Label>\ntype Outcome = Result<Int, Label>\ntype Transform = Fn(Int) returns Int\ntype AccountAlias = Account\ntype IntBox = Box<Int>\ntype ModeAlias = Mode\ntype TicketAlias = Ticket\ntype SecretCode = Secret<Int>\ntype Nothing = Unit\nfunction redeemTicket(take ticket: TicketAlias) returns Int\ndo\n  let Ticket(amount: value) = take ticket\n  return value\nend\nfunction applyTwice(input: Int, callback: Transform) returns Int\ndo\n  return callback(callback(input))\nend\nfunction countRawLabels(items: List<String>) returns Int\ndo\n  return listLength(items)\nend\nfunction unwrapLabel(maybe: Option<String>) returns String\ndo\n  return unwrapOr(maybe, \"\")\nend\nfunction computeOutcome(value: Int) returns Outcome\ndo\n  if value > 0\n    return Ok(value * 3)\n  end\n  return Err(\"neg\")\nend\nfunction wrapSecret(number: Int) returns SecretCode\ndo\n  return secret(number)\nend\nfunction doNothing() returns Nothing\ndo\nend\nfunction runGeneralAliases() returns Int effects [alloc]\ndo\n  var labels: Labels = listNew()\n  listPush(edit labels, \"alpha\")\n  listPush(edit labels, \"beta\")\n  var scores: ChainedScores = listNew()\n  listPush(edit scores, 4)\n  listPush(edit scores, 6)\n  let account: AccountAlias = Account(label: \"ada\", points: 10)\n  let boxed: IntBox = Box(stored: 7)\n  let mode: ModeAlias = Mode::Boost(factor: 2)\n  let modeBonus = match mode\n    case Idle\n      0\n    case Boost(multiplier)\n      account.points * multiplier\n  end\n  let maybeLabel: MaybeLabel = Some(\"hello\")\n  let unwrapped = unwrapLabel(maybeLabel)\n  let outcomeValue = match computeOutcome(5)\n    case Ok(number)\n      number\n    case Err(_)\n      0\n  end\n  let transformed = applyTwice(3, function(number: Int) returns Int do\n    return number + 2\n  end)\n  let ticket: TicketAlias = Ticket(amount: 11)\n  let ticketValue = redeemTicket(take ticket)\n  let firstSecret: SecretCode = wrapSecret(99)\n  let secondSecret: SecretCode = secret(99)\n  let _ = firstSecret\n  let _ = secondSecret\n  let _ = doNothing()\n  return countRawLabels(labels) + listGet(scores, 0) + listGet(scores, 1) + boxed.stored + modeBonus + stringLength(unwrapped) + outcomeValue + transformed + ticketValue\nend\n"
+    assertEq(aliasOutcome(AliasExample(source, "runGeneralAliases")), "77")
+  end
+
+  test "flat lowering executes forward-referenced plain aliases and preserves refined integer alias traps" effects [alloc]
+  do
+    let source = "function useForward(items: ForwardLabels) returns Int\ndo\n  return listLength(items)\nend\nfunction buildForward() returns Int effects [alloc]\ndo\n  var raw: List<String> = listNew()\n  listPush(edit raw, \"one\")\n  listPush(edit raw, \"two\")\n  listPush(edit raw, \"three\")\n  return useForward(raw)\nend\ntype ForwardLabels = List<ForwardLabel>\ntype ForwardLabel = String\ntype Port = Int where self >= 1 and self <= 65535\ntype ServerPort = Port\nfunction echoPort(port: ServerPort) returns Int\ndo\n  return port\nend\nfunction validPort() returns Int\ndo\n  let value = 8080\n  return echoPort(value)\nend\nfunction invalidPort() returns Int\ndo\n  let value = 0\n  return echoPort(value)\nend\n"
+    assertEq(aliasOutcome(AliasExample(source, "buildForward")), "3")
+    assertEq(aliasOutcome(AliasExample(source, "validPort")), "8080")
+    assertEq(aliasOutcome(AliasExample(source, "invalidPort")), "contract violated")
+  end
+
+  test "flat lowering rejects cyclic plain aliases and non-integer refined aliases" effects [alloc]
+  do
+    let cyclicList = "type Loop = List<Loop>\nfunction main() returns Int\ndo\n  return 0\nend\n"
+    let badRefined = "type Bad = String where true\nfunction main() returns Int\ndo\n  return 0\nend\n"
+    assertEq(aliasOutcome(AliasExample(cyclicList, "main")), "rejected")
+    assertEq(aliasOutcome(AliasExample(badRefined, "main")), "rejected")
+  end
+end

@@ -140,9 +140,9 @@ Rather than inventing new keywords for every ecosystem (GPU bindings, linker sec
 
 - **Not arbitrary text macros:** annotations have declared schemas (checked for misspelled keys and wrong argument types at compile time) and are ignored by unrelated backends unless a target or domain validator explicitly requires them.
 
-### Primitive 4: Integer Generic Parameters (`<rows: Int, cols: Int>`) + Expanded `const` Folding
+### Primitive 4: Integer Generic Parameters (`<rows: Int, cols: Int>`) + Expanded `const` Folding *(Promoted to Batch D — Wave D0)*
 
-Hard-coding fixed sizes (`Array<T, N>`) already exists for arrays; generalizing compile-time integer parameters to user records and functions—paired with expanded `const` folding (`Float`, `Decimal`, `unit`, `if`)—lets libraries build zero-allocation ring buffers, fixed-size sensor filters, and shape-checked matrices without macros:
+Hard-coding fixed sizes (`Array<T, N>`) already exists for arrays; generalizing compile-time integer parameters to user records and functions (promoted to **Batch D Wave D0** as a shared prerequisite for both the Math Powerhouse and certification)—paired with expanded `const` folding (`Float`, `Decimal`, `unit`, `if`)—lets libraries build zero-allocation ring buffers, fixed-size sensor filters, fixed-scale `Decimal<scale>`, `Fixed<bits, scale>`, and shape-checked matrices without macros:
 
 ```spur
 -- Planned roadmap syntax
@@ -153,16 +153,14 @@ record MovingAverage<window: Int>
 end
 ```
 
-### Primitive 5: The 4 Compiler-Level Math Primitives
+### Primitive 5: Minimal Grammar & Compiler-Builtin Math Primitives
 
-Only four mathematical capabilities truly belong in the compiler itself (everything else—`Rational`, `Quaternion`, `Normal`, PGA, CAD—builds cleanly on top as standard libraries):
+Spur keeps its grammar intentionally tiny—adding only **4 minimal syntax extensions** (`unit A = B * C / D^2` / `affine unit`, chained comparisons `0 <= x < n`, linear `must unit`, and contextual `guarantees branchless`, with **no `space` keyword** and **no user operator overloading**)—and draws a strict compiler-builtin vs. stdlib boundary:
 
-1. **Level 3 Units of Measure** (dimensional exponent algebra across CPU, embedded, and GPU at zero runtime cost—so `Millimeters / Seconds` never mixes with `Inches / Seconds`).
-2. **Chained mathematical comparisons** (`0 <= x < n`, `1 <= port <= 65535`) with single evaluation.
-3. **Compiler-level automatic differentiation (`grad` / `diff`)** on pure `effects none` functions.
-4. **Proved-`law` optimization hooks** feeding verified associativity/monotonicity/fusion rules straight into the optimizer.
+- **Compiler built-ins** (native operators, typechecking, or MIR lowering): integer generic parameters (`<rows: Int, cols: Int>`), Level 3 Units of Measure, `FiniteFloat32`/`FiniteFloat64`, `Decimal<scale>`, `Fixed<bits, scale>`, `Rational`, `BigInt`/`BigFloat`, `Matrix<rows, cols, t>` / `Vector<n, t>`, `SoA<t>`, compiler-level automatic differentiation (`grad` / `diff`), and proved-`law` optimizer hooks.
+- **Stdlib / builtin free functions** (zero grammar bloat): `Complex<t>`, `Quaternion`, PGA (`pgaTransform`/`pgaMeet`/`pgaJoin`), probability distributions (`Normal`/`Uniform`/`Bernoulli`/`monteCarlo`), numerical solvers (`solve`/`minimize`/`integrate`), `convertUnit`, `sumExact` / `exact*` transcendentals, `near` / explicit conversions, financial helpers (`roundTo`/`split`/`allocate`), bit-math builtins (`mortonEncode3D`/`floatSortKey`), and exact CAD predicates (`orient2dExact`/`orient3dExact`).
 
-See [**Spur: The Math-Native Systems Paradigm**](./MATH_POWERHOUSE.md) for the complete design and examples of all 4 primitives.
+See [**Spur: The Math-Native Systems Paradigm**](./MATH_POWERHOUSE.md) for the complete Architecture & Grammar Spec, deterministic IEEE-754 float policy, and 21-superpower roadmap.
 
 ### Primitive 6: Whole-System Proof Hooks
 
@@ -379,5 +377,5 @@ We execute this open-source blueprint in **five disciplined stages**. Every stag
 
 - **[Chapter 06 — Effects & Static Guarantees](./06_effects_and_static_guarantees.md):** Today's 9-effect lattice and post-lowering `guarantees` (`alloc = 0, rc = 0, locks = 0, no_recursion, static_scratch <= N, deterministic`).
 - **[Chapter 08 — Contracts, Ghost Code & Verification](./08_contracts_ghost_and_verification.md):** Today's runnable contracts, ghost erasure, universal `law`s, 6 prover modes, and `--elide-proved`.
-- **[Spur: The Math-Native Systems Paradigm](./MATH_POWERHOUSE.md):** Companion blueprint covering Spur's math receipts today and the 4 core math primitives + 17-superpower roadmap.
+- **[Spur: The Math-Native Systems Paradigm](./MATH_POWERHOUSE.md):** Companion blueprint covering Spur's math receipts today and the 4 core math primitives + 21-superpower roadmap.
 - **[Verification Model](../../prove/VERIFICATION_MODEL.md) & [Architectural Zones](../../docs/ZONES.md):** Deep dives into Spur's fail-closed prover pipeline and `package.spur` zone enforcement.

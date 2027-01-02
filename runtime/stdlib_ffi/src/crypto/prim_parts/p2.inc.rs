@@ -9,6 +9,76 @@ pub extern "C" fn spur_std_crypto_secret_eq(a: i64, b: i64) -> i64 {
     }
 }
 
+/// The UTF-8 bytes of SPUR `Secret<String>` handle `handle` in a buffer zeroized on drop.
+fn secret_str_arg(handle: i64) -> Res<Zeroizing<Vec<u8>>> {
+    read_spur_str(handle)
+        .map(|text| Zeroizing::new(text.into_bytes()))
+        .ok_or(ERR_INVALID_ARG)
+}
+
+/// Constant-time equality of two 64-bit values using an opaque XOR barrier.
+#[must_use]
+fn ct_eq_u64(left: u64, right: u64) -> bool {
+    let diff = std::hint::black_box(left) ^ std::hint::black_box(right);
+    std::hint::black_box(diff) == 0
+}
+
+/// Constant-time equality of two 32-bit values using an opaque XOR barrier.
+#[must_use]
+fn ct_eq_u32(left: u32, right: u32) -> bool {
+    let diff = std::hint::black_box(left) ^ std::hint::black_box(right);
+    std::hint::black_box(diff) == 0
+}
+
+// @sace-calls secret_str_arg
+// @sace-calls ct_eq
+/// `1` if `Secret<String>` handles `left` and `right` hold equal UTF-8 bytes
+/// (constant time in the contents), else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn spur_std_crypto_secret_eq_string(left: i64, right: i64) -> i64 {
+    match (secret_str_arg(left), secret_str_arg(right)) {
+        (Ok(first), Ok(second)) => i64::from(ct_eq(&first, &second)),
+        _ => 0,
+    }
+}
+
+// @sace-calls secret_str_arg
+// @sace-calls deliver_secret
+/// Copies the UTF-8 bytes of `Secret<String>` handle `value` into a fresh scrub-on-release
+/// `Secret<Bytes>` through `out` without ever unwrapping the secret into public data.
+#[unsafe(no_mangle)]
+pub extern "C" fn spur_std_crypto_secret_string_as_bytes(value: i64, out: Option<&mut i64>) -> i32 {
+    ffi_helpers::deliver_secret(out, secret_str_arg(value))
+}
+
+// @sace-calls ct_eq_u64
+/// `1` if secret 64-bit signed integers `left` and `right` are equal (constant time), else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn spur_std_crypto_secret_eq_int(left: i64, right: i64) -> i64 {
+    i64::from(ct_eq_u64(left.cast_unsigned(), right.cast_unsigned()))
+}
+
+// @sace-calls ct_eq_u64
+/// `1` if secret 64-bit unsigned integers `left` and `right` are equal (constant time), else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn spur_std_crypto_secret_eq_u64(left: u64, right: u64) -> i64 {
+    i64::from(ct_eq_u64(left, right))
+}
+
+// @sace-calls ct_eq_u32
+/// `1` if secret 32-bit signed integers `left` and `right` are equal (constant time), else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn spur_std_crypto_secret_eq_i32(left: i32, right: i32) -> i64 {
+    i64::from(ct_eq_u32(left.cast_unsigned(), right.cast_unsigned()))
+}
+
+// @sace-calls ct_eq_u32
+/// `1` if secret 32-bit unsigned integers `left` and `right` are equal (constant time), else `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn spur_std_crypto_secret_eq_u32(left: u32, right: u32) -> i64 {
+    i64::from(ct_eq_u32(left, right))
+}
+
 // @sace-calls fill_random
 // @sace-calls insert
 // @sace-calls deliver_int

@@ -1,0 +1,157 @@
+namespace ir.fir_blocks
+  use types::mir
+
+  use types::fir
+
+  use types::span
+
+  use ir::mir_util
+
+  use ir::fir_types
+
+  use util::text
+
+  private function forNextAliasName(statements: MirSeq<MirStatement>, binderName: String) returns String effects [alloc]
+  do
+    var cursor = orderedMir(statements)
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          cursor = unbox(tail)
+          match unbox(head)
+            case MirContinue
+            case MirTrapIf(_, code, _)
+              if code != Contract
+                break
+              end
+            case MirLet(name, _, value)
+              if startsWith(name, "for_next")
+                match value.kind
+                  case MirExpressionWrapping(MirWrappingAdd, left, _)
+                    match unbox(left).kind
+                      case MirExpressionLocal(sourceName)
+                        if sourceName == binderName
+                          return name
+                        end
+                      else
+                    end
+                  else
+                end
+              end
+            case MirIf(_, _, _)
+            else
+              break
+          end
+      end
+    end
+    return ""
+  end
+
+  -- Extracts loop-head invariants from a `MirForRange` body. When the step check evaluates
+  -- invariants at `for_next = wrappingAdd(binder, 1)`, aliases `for_next` to `binder` so the
+  -- head invariant holds at the current index rather than shifted by one.
+  function forLoopInvariants(
+    edit context: FirContext,
+    binder: FirBinding,
+    statements: MirSeq<MirStatement>
+  ) returns FirSeq<FirExpression>
+    effects [alloc]
+  do
+    let aliasName = forNextAliasName(statements, binder.hint)
+    if aliasName == ""
+      return loopPromise(edit context, statements).invariants
+    end
+    let savedLocals = context.locals
+    let aliasBinding = FirBinding(binder.variableId, binder.valueType, aliasName)
+    context.locals = FirCons(own(aliasBinding), own(savedLocals))
+    let promise = loopPromise(edit context, statements)
+    context.locals = savedLocals
+    return promise.invariants
+  end
+
+  private function hasSiteId(items: List<UInt32>, target: UInt32) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  private function recordUniqueSite(edit collected: List<UInt32>, site: UInt32) effects [alloc]
+  do
+    if not hasSiteId(collected, site)
+      listPush(edit collected, site)
+    end
+  end
+
+  private function leadsToLoopNext(expression: FirExpression) returns Bool effects [alloc]
+  do
+    var cursor = expression
+    while true
+      match cursor
+        case FirExpressionPrimitive(FirPrimitiveLoopNext, _)
+          return true
+        case FirExpressionLet(_, _, body)
+          cursor = unbox(body)
+        case FirExpressionCheck(_, _, _, continuation)
+          cursor = unbox(continuation)
+        else
+          return false
+      end
+    end
+    return false
+  end
+
+  -- Collects `Contract` check sites sitting on tail paths leading directly to `FirPrimitiveLoopNext`
+  -- inside a single loop body (without descending into nested loops).
+  private function scanLoopClauseSites(expression: FirExpression, edit collected: List<UInt32>) effects [alloc]
+  do
+    var cursor = expression
+    while true
+      match cursor
+        case FirExpressionLet(_, _, body)
+          cursor = unbox(body)
+        case FirExpressionCheck(site, _, fault, continuation)
+          let next = unbox(continuation)
+          if fault == Contract and leadsToLoopNext(next)
+            recordUniqueSite(edit collected, site)
+          end
+          cursor = next
+        case FirExpressionIfThenElse(_, thenBranch, elseBranch)
+          scanLoopClauseSites(unbox(thenBranch), edit collected)
+          cursor = unbox(elseBranch)
+        case FirExpressionMatch(_, arms)
+          var armCursor = arms
+          while true
+            match armCursor
+              case FirNil
+                break
+              case FirCons(head, tail)
+                scanLoopClauseSites(unbox(head).body, edit collected)
+                armCursor = unbox(tail)
+            end
+          end
+          return
+        else
+          return
+      end
+    end
+  end
+
+  function collectLoopClauseSites(body: FirExpression) returns FirSeq<UInt32> effects [alloc]
+  do
+    var collected: List<UInt32> = listNew()
+    scanLoopClauseSites(body, edit collected)
+    var ordered: FirSeq<UInt32> = FirNil
+    var position = listLength(collected)
+    while position > 0
+      position = position - 1
+      ordered = FirCons(own(listGet(collected, position)), own(ordered))
+    end
+    return ordered
+  end
+end
