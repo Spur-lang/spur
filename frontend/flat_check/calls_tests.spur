@@ -272,4 +272,79 @@ namespace frontend.flat_check.calls_tests
     let functionAddressGhost = "ghost function ghostFn(x: Int64) returns Int64\ndo\n  return x\nend\nfunction bad() returns UInt64\ndo\n  return unsafe do\n    functionAddress(ghostFn)\n  end\nend\n"
     assertEq(messageAt(functionAddressGhost, 0), "`functionAddress` cannot take the address of a ghost function")
   end
+
+  test "frontend.flat_check.calls enforces unsafe on mmioAt and hw effect on device address builtins" effects [alloc]
+  do
+    let safeMmio = "function bad(address: UInt64) returns Option<Mmio<UInt32>> effects [hw]\ndo\n  return mmioAt<UInt32>(address)\nend\n"
+    assertEq(messageAt(safeMmio, 0), "unsafe function `mmioAt` can only be called inside an `unsafe do ... end` block or `unsafe function`")
+
+    let validMmio = "function good(address: UInt64) returns Option<Mmio<UInt32>> effects [hw]\ndo\n  return unsafe do\n    mmioAt<UInt32>(address)\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(validMmio).diagnostics), 0)
+
+    let missingHwInput = "function bad(address: UInt64) returns InputRegister<UInt32>\ndo\n  return unsafe do\n    deviceFromAddress<UInt32>(address)\n  end\nend\n"
+    assert(listLength(checkFlatSource(missingHwInput).diagnostics) >= 1)
+
+    let missingHwOutput = "function bad(address: UInt64)\ndo\n  var register = unsafe do\n    deviceOutputFromAddress<UInt32>(address)\n  end\n  releaseOutputRegister(take register)\nend\n"
+    assert(listLength(checkFlatSource(missingHwOutput).diagnostics) >= 1)
+
+    let validDevice = "function good(inputAddress: UInt64, outputAddress: UInt64) returns UInt32 effects [hw]\ndo\n  let input = unsafe do\n    deviceFromAddress<UInt32>(inputAddress)\n  end\n  var output = unsafe do\n    deviceOutputFromAddress<UInt32>(outputAddress)\n  end\n  let reading = readRegister(input)\n  writeRegister(edit output, reading)\n  releaseOutputRegister(take output)\n  return reading\nend\n"
+    assertEq(listLength(checkFlatSource(validDevice).diagnostics), 0)
+  end
+
+  test "frontend.flat_check.calls validates inlineAsm literals and clobber constraints" effects [alloc]
+  do
+    let validAsm = "function good() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"\")\n    inlineAsm(\"dmb ish\", \"~{memory},~{cc}\")\n    inlineAsm((\"nop\"), (\"~{x0-x1},~{v0.16b}\"))\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(validAsm).diagnostics), 0)
+
+    let dynamicTemplate = "function bad(text: String) effects [hw]\ndo\n  unsafe do\n    inlineAsm(text, \"\")\n  end\nend\n"
+    assertEq(messageAt(dynamicTemplate, 0), "inlineAsm template must be a string literal")
+
+    let interpolatedTemplate = "function bad(value: Int) effects [alloc, hw]\ndo\n  unsafe do\n    inlineAsm($\"nop {value}\", \"\")\n  end\nend\n"
+    assertEq(messageAt(interpolatedTemplate, 0), "inlineAsm template must be a string literal")
+
+    let dynamicConstraints = "function bad(clobbers: String) effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", clobbers)\n  end\nend\n"
+    assertEq(messageAt(dynamicConstraints, 0), "inlineAsm constraints must be a string literal")
+
+    let operandConstraint = "function bad() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"=r\")\n  end\nend\n"
+    assertEq(messageAt(operandConstraint, 0), "inlineAsm constraints must be empty or comma-separated clobbers (~{...})")
+
+    let missingBraces = "function bad() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"~memory\")\n  end\nend\n"
+    assertEq(messageAt(missingBraces, 0), "inlineAsm constraints must be empty or comma-separated clobbers (~{...})")
+
+    let emptyClobber = "function bad() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"~{}\")\n  end\nend\n"
+    assertEq(messageAt(emptyClobber, 0), "inlineAsm constraints must be empty or comma-separated clobbers (~{...})")
+  end
+
+  test "frontend.flat_check.calls enforces scalar constraints on wrapping, bit-count, and min/max builtins" effects [alloc]
+  do
+    let validScalars = "function good(signedValue: Int64, unsignedValue: UInt8, wideValue: UInt128, single: Float32, doubleValue: Float64) returns Float64\ndo\n  let sum = wrappingAdd(signedValue, 1 as Int64)\n  let diff = wrappingSub(unsignedValue, 1 as UInt8)\n  let product = wrappingMul(wideValue, 2 as UInt128)\n  let ones = popCount(sum) + leadingZeros(diff) + trailingZeros(product)\n  let smallInt = min(ones, 10)\n  let largeInt = max(smallInt, 0)\n  let smallSingle = min(single, 1.0 as Float32)\n  let largeDouble = max(doubleValue, 2.0)\n  return largeDouble + (smallSingle as Float64) + (largeInt as Float64)\nend\n"
+    assertEq(listLength(checkFlatSource(validScalars).diagnostics), 0)
+
+    let badWrappingString = "function bad() returns String\ndo\n  return wrappingAdd(\"hi\", \"lo\")\nend\n"
+    assertEq(messageAt(badWrappingString, 0), "`wrappingAdd` requires an integer value, got `String`")
+
+    let badWrappingFloat = "function bad() returns Float64\ndo\n  return wrappingSub(1.5, 2.5)\nend\n"
+    assertEq(messageAt(badWrappingFloat, 0), "`wrappingSub` requires an integer value, got `Float64`")
+
+    let badWrappingBool = "function bad() returns Bool\ndo\n  return wrappingMul(true, false)\nend\n"
+    assertEq(messageAt(badWrappingBool, 0), "`wrappingMul` requires an integer value, got `Bool`")
+
+    let badPopCount = "function bad() returns Int\ndo\n  return popCount(true)\nend\n"
+    assertEq(messageAt(badPopCount, 0), "`popCount` requires an integer value, got `Bool`")
+
+    let badLeadingZeros = "function bad() returns Int\ndo\n  return leadingZeros(1.5)\nend\n"
+    assertEq(messageAt(badLeadingZeros, 0), "`leadingZeros` requires an integer value, got `Float64`")
+
+    let badTrailingZeros = "function bad() returns Int\ndo\n  return trailingZeros(\"hi\")\nend\n"
+    assertEq(messageAt(badTrailingZeros, 0), "`trailingZeros` requires an integer value, got `String`")
+
+    let badMinimumRecord = "record Point\n  value: Int\nend\nfunction bad() returns Point\ndo\n  return min(Point(1), Point(2))\nend\n"
+    assertEq(messageAt(badMinimumRecord, 0), "`min` requires a numeric scalar value, got `Point`")
+
+    let badMaximumString = "function bad() returns String\ndo\n  return max(\"hi\", \"lo\")\nend\n"
+    assertEq(messageAt(badMaximumString, 0), "`max` requires a numeric scalar value, got `String`")
+
+    let badMinimumBool = "function bad() returns Bool\ndo\n  return min(true, false)\nend\n"
+    assertEq(messageAt(badMinimumBool, 0), "`min` requires a numeric scalar value, got `Bool`")
+  end
 end

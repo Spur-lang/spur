@@ -1,7 +1,15 @@
 namespace frontend.flat_check.calls_named
+  use util::text
+
   use frontend::flat::ast
 
+  use frontend::flat::kinds
+
+  use frontend::flat::spans
+
   use frontend::flat::tags
+
+  use frontend::flat::tokens
 
   use frontend::flat_check::body_names
 
@@ -280,8 +288,71 @@ namespace frontend.flat_check.calls_named
           reportBody(edit checker, id, message)
         end
       end
+      if builtinName == "inlineAsm"
+        checkInlineAsmArguments(edit checker, id)
+      end
     end
     return result
+  end
+
+  private function peeledInlineAsmLiteral(checker: BodyChecker, id: Int) returns Option<String> effects [alloc]
+  do
+    var current = id
+    while current != 0 and nodeTag(bodyNode(checker, current)) == tagGroup()
+      current = leftOf(bodyNode(checker, current))
+    end
+    let node = bodyNode(checker, current)
+    if nodeTag(node) != tagText()
+      return None
+    end
+    let source = listGet(checker.index.sources, checker.index.site.file)
+    return Some(literalText(source, placedAt(nodeOffset(node), 0) | kindString()))
+  end
+
+  private function isValidInlineAsmClobbers(constraints: String) returns Bool effects [alloc]
+  do
+    if constraints == ""
+      return true
+    end
+    let parts = splitText(constraints, ",")
+    for index in 0..listLength(parts)
+      let part = listGet(parts, index)
+      let length = stringLength(part)
+      if length <= 3 or not startsWith(part, "~{") or not endsWith(part, "}")
+        return false
+      end
+      for position in 2..length - 1
+        let byte = stringByteAt(part, position)
+        let allowed = byte >= 48 and byte <= 57 or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122 or byte == 95 or byte == 45 or byte == 46
+        if not allowed
+          return false
+        end
+      end
+    end
+    return true
+  end
+
+  private function checkInlineAsmArguments(edit checker: BodyChecker, id: Int) effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let list = rightOf(node)
+    let argumentStart = nodeExtra(node)
+    if childListLength(checker.index.tree, list) - argumentStart != 2
+      return
+    end
+    let templateNode = argumentValue(checker, childAt(checker.index.tree, list, argumentStart))
+    if not isSome(peeledInlineAsmLiteral(checker, templateNode))
+      reportBody(edit checker, templateNode, "inlineAsm template must be a string literal")
+    end
+    let constraintsNode = argumentValue(checker, childAt(checker.index.tree, list, argumentStart + 1))
+    match peeledInlineAsmLiteral(checker, constraintsNode)
+      case Some(constraintsText)
+        if not isValidInlineAsmClobbers(constraintsText)
+          reportBody(edit checker, constraintsNode, "inlineAsm constraints must be empty or comma-separated clobbers (~{...})")
+        end
+      case None
+        reportBody(edit checker, constraintsNode, "inlineAsm constraints must be a string literal")
+    end
   end
 
   private function checkFunctionAddressCall(edit checker: BodyChecker, id: Int) returns Int effects [alloc]

@@ -245,4 +245,47 @@ namespace frontend.flat_check.safety_fibers_tests
     text = text + "end\n"
     assertReports(text, "")
   end
+
+  private function checkWithSingleOrigin(filePath: String, source: String, origin: SourceOrigin) returns List<Diagnostic>
+    effects [alloc]
+  do
+    var files: List<SourceFile> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    listPush(edit files, SourceFile(filePath, source))
+    listPush(edit origins, origin)
+    return checkFlatSourcesWithOrigins(files, origins, false).diagnostics
+  end
+
+  test "A5: spoofed ChannelSender and ChannelReceiver records in user namespaces are rejected in select" effects [alloc]
+  do
+    let spoofPlain = "namespace evil\n  record ChannelSender<item>\n    handle: Int\n  end\n  record ChannelReceiver<item>\n    handle: Int\n  end\n  function forge(edit sender: ChannelSender<Int>, edit receiver: ChannelReceiver<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 1)\n      case recv(edit receiver) => _\n    end\n  end\nend\n"
+    let plainReports = checkWithSingleOrigin("app/evil.spur", spoofPlain, OriginUser)
+    assertEq(listLength(plainReports), 2)
+    assert(containsText(listGet(plainReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+    assert(containsText(listGet(plainReports, 1).message, "`recv` needs a `ChannelReceiver<t>`"))
+
+    let spoofMust = "namespace app\n  must record ChannelSender<item>\n    handle: Int\n  end\n  function forge(edit sender: ChannelSender<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 7)\n    end\n  end\nend\n"
+    let mustReports = checkWithSingleOrigin("app/main.spur", spoofMust, OriginUser)
+    assertEq(listLength(mustReports), 1)
+    assert(containsText(listGet(mustReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+
+    let spoofStdlib = "namespace stdlib.concurrent\n  must record ChannelSender<item>\n    handle: Int\n  end\n  function forge(edit sender: ChannelSender<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 7)\n    end\n  end\nend\n"
+    let spoofStdlibReports = checkWithSingleOrigin("app/spoof_stdlib.spur", spoofStdlib, OriginUser)
+    assertEq(listLength(spoofStdlibReports), 1)
+    assert(containsText(listGet(spoofStdlibReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+
+    let spoofTopLevel = "must record ChannelSender<item>\n  handle: Int\nend\nfunction forge(edit sender: ChannelSender<Int>) effects [concurrent]\ndo\n  select\n    case send(edit sender, 7)\n  end\nend\n"
+    let topLevelReports = checkWithSingleOrigin("app/top.spur", spoofTopLevel, OriginUser)
+    assertEq(listLength(topLevelReports), 1)
+    assert(containsText(listGet(topLevelReports, 0).message, "`send` needs a `ChannelSender<t>`"))
+
+    let realStdlibReports = checkWithSingleOrigin("stdlib/concurrent/types.spur", spoofStdlib, OriginStdlib)
+    assertEq(listLength(realStdlibReports), 0)
+
+    let parallelRunner = "namespace shell.symbol_parallel\n  private must record ChannelSender<item>\n    handle: Int\n  end\n  private function emit(edit sender: ChannelSender<Int>) effects [concurrent]\n  do\n    select\n      case send(edit sender, 7)\n    end\n  end\nend\n"
+    assertEq(listLength(checkWithSingleOrigin("shell/symbol_parallel.spur", parallelRunner, OriginCompilerInternal)), 0)
+
+    let parallelBodyRunner = "namespace shell.native_entry\n  private must record ChannelReceiver<item>\n    handle: Int\n  end\n  private function collect(edit receiver: ChannelReceiver<Int>) returns Int effects [concurrent]\n  do\n    select\n      case recv(edit receiver) => value\n        return value\n      case closed\n        return 0\n    end\n  end\nend\n"
+    assertEq(listLength(checkWithSingleOrigin("shell/native_parallel_bodies.spur", parallelBodyRunner, OriginCompilerInternal)), 0)
+  end
 end

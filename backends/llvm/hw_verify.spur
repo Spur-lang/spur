@@ -1,6 +1,8 @@
 namespace backends.llvm.hw_verify
   use types::mir
 
+  use kernels::effect
+
   use util::text
 
   use kernels::layout
@@ -10,6 +12,8 @@ namespace backends.llvm.hw_verify
   use ir::elide_apply
 
   use ir::flat_pipeline
+
+  use ir::hw_operations
 
   use ir::mir_util
 
@@ -40,6 +44,17 @@ namespace backends.llvm.hw_verify
         assert(false)
         MirModule(MirNil, MirNil, MirNil, MirNil, listNew())
     end
+  end
+
+  private function inlineAsmMirModule(name: String, constraints: String) returns MirModule effects [alloc]
+  do
+    let templateValue = mirExpressionOf(MirExpressionString("nop"), MirTypeString)
+    let constraintsValue = mirExpressionOf(MirExpressionString(constraints), MirTypeString)
+    let arguments = MirCons(own(templateValue), own(MirCons(own(constraintsValue), own(MirNil))))
+    let call = mirExpressionOf(MirExpressionRuntime(inlineAsmSymbol(), arguments, false), MirTypeUnit)
+    let body = MirCons(own(MirExpressionStatement(call)), own(MirNil))
+    let routine = MirFunction(name, MirNil, MirTypeUnit, effectSingle(EffectHardware), body, None, mirOriginUser())
+    return MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
   end
 
   function functionSlice(llvmText: String, marker: String) returns String effects [alloc]
@@ -194,7 +209,7 @@ namespace backends.llvm.hw_verify
     assert(containsText(functionSlice(sysv.llvmText, "contextHop("), "call void @__spur_ctx_switch(ptr "))
     let win64 = emitMirForTriple(module, "", "x86_64-pc-windows-msvc")
     assertEq(listLength(win64.errors), 0)
-    assert(containsText(functionSlice(win64.llvmText, "contextHop("), "call void @spur_runtime_ctx_switch(ptr "))
+    assert(containsText(functionSlice(win64.llvmText, "contextHop("), "call void @__spur_ctx_switch(ptr "))
     let mcu = emitMirForTriple(module, "", "thumbv7em-none-eabihf")
     assertEq(listLength(mcu.errors), 0)
     let mcuBody = functionSlice(mcu.llvmText, "contextHop(")
@@ -219,9 +234,13 @@ namespace backends.llvm.hw_verify
       case MirNil
         assert(false)
     end
-    let badConstraint = compileSourceToMir("namespace demo\nfunction badAsm() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"=r\")\n  end\nend\nend\n")
+    let badConstraintSource = "namespace demo\nfunction badAsm() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"=r\")\n  end\nend\nend\n"
+    assert(listLength(checkFlatSource(badConstraintSource).diagnostics) > 0)
+    let badClobberSource = "namespace demo\nfunction badClobber() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"~memory\")\n  end\nend\nend\n"
+    assert(listLength(checkFlatSource(badClobberSource).diagnostics) > 0)
+    let badConstraint = inlineAsmMirModule("badAsm", "=r")
     assert(listLength(emitMirForTriple(badConstraint, "", "x86_64-unknown-linux-gnu").errors) > 0)
-    let badClobber = compileSourceToMir("namespace demo\nfunction badClobber() effects [hw]\ndo\n  unsafe do\n    inlineAsm(\"nop\", \"~memory\")\n  end\nend\nend\n")
+    let badClobber = inlineAsmMirModule("badClobber", "~memory")
     assert(listLength(emitMirForTriple(badClobber, "", "x86_64-unknown-linux-gnu").errors) > 0)
   end
 

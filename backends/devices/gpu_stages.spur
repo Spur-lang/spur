@@ -1,6 +1,8 @@
 namespace backends.devices.gpu_stages
   use types::mir
 
+  use ir::device_operations
+
   use ir::gpu_mir
 
   use backends::devices::common
@@ -127,6 +129,191 @@ namespace backends.devices.gpu_stages
     writer.workgroupSlots = 0
   end
 
+  private record ComputeScan
+    functions: MirSeq<MirFunction>
+    visited: List<String>
+    offending: String
+  end
+
+  private function scanComputeExpressions(edit scan: ComputeScan, expressions: MirSeq<MirExpression>) effects [alloc]
+  do
+    var cursor = expressions
+    while scan.offending == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          scanComputeExpression(edit scan, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanComputeFields(edit scan: ComputeScan, fields: MirSeq<MirFieldInitializer>) effects [alloc]
+  do
+    var cursor = fields
+    while scan.offending == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          scanComputeExpression(edit scan, unbox(head).value)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanComputeArguments(edit scan: ComputeScan, arguments: MirSeq<MirArgument>) effects [alloc]
+  do
+    var cursor = arguments
+    while scan.offending == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              scanComputeExpression(edit scan, value)
+            case MirArgumentPlace(_)
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanComputeExpression(edit scan: ComputeScan, expression: MirExpression) effects [alloc]
+  do
+    if scan.offending != ""
+      return
+    end
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if isComputeOnlyGpuOperation(symbol)
+          scan.offending = gpuIntrinsicSourceName(symbol)
+        else
+          scanComputeExpressions(edit scan, arguments)
+        end
+      case MirExpressionCall(callee, arguments)
+        scanComputeArguments(edit scan, arguments)
+        scanComputeFunction(edit scan, callee)
+      case MirExpressionField(base, _)
+        scanComputeExpression(edit scan, unbox(base))
+      case MirExpressionUnary(_, operand)
+        scanComputeExpression(edit scan, unbox(operand))
+      case MirExpressionCast(operand)
+        scanComputeExpression(edit scan, unbox(operand))
+      case MirExpressionBitCount(_, operand)
+        scanComputeExpression(edit scan, unbox(operand))
+      case MirExpressionOwnNew(value)
+        scanComputeExpression(edit scan, unbox(value))
+      case MirExpressionUnbox(boxed, _)
+        scanComputeExpression(edit scan, unbox(boxed))
+      case MirExpressionDeepClone(value)
+        scanComputeExpression(edit scan, unbox(value))
+      case MirExpressionBinary(_, left, right)
+        scanComputeExpression(edit scan, unbox(left))
+        scanComputeExpression(edit scan, unbox(right))
+      case MirExpressionRotate(_, value, count)
+        scanComputeExpression(edit scan, unbox(value))
+        scanComputeExpression(edit scan, unbox(count))
+      case MirExpressionWrapping(_, left, right)
+        scanComputeExpression(edit scan, unbox(left))
+        scanComputeExpression(edit scan, unbox(right))
+      case MirExpressionArrayGet(array, index)
+        scanComputeExpression(edit scan, unbox(array))
+        scanComputeExpression(edit scan, unbox(index))
+      case MirExpressionArrayLiteral(elements)
+        scanComputeExpressions(edit scan, elements)
+      case MirExpressionFloatMath(_, arguments)
+        scanComputeExpressions(edit scan, arguments)
+      case MirExpressionView(_, arguments)
+        scanComputeExpressions(edit scan, arguments)
+      case MirExpressionRecord(_, fields)
+        scanComputeFields(edit scan, fields)
+      case MirExpressionVariant(_, _, fields)
+        scanComputeFields(edit scan, fields)
+      else
+    end
+  end
+
+  private function scanComputeStatements(edit scan: ComputeScan, statements: MirSeq<MirStatement>) effects [alloc]
+  do
+    var cursor = statements
+    while scan.offending == ""
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              scanComputeExpression(edit scan, value)
+            case MirAssign(_, value)
+              scanComputeExpression(edit scan, value)
+            case MirArraySet(_, index, value)
+              scanComputeExpression(edit scan, index)
+              scanComputeExpression(edit scan, value)
+            case MirIf(condition, thenBody, elseBody)
+              scanComputeExpression(edit scan, condition)
+              scanComputeStatements(edit scan, thenBody)
+              scanComputeStatements(edit scan, elseBody)
+            case MirWhile(condition, body)
+              scanComputeExpression(edit scan, condition)
+              scanComputeStatements(edit scan, body)
+            case MirForRange(_, _, rangeStart, rangeEnd, body)
+              scanComputeExpression(edit scan, rangeStart)
+              scanComputeExpression(edit scan, rangeEnd)
+              scanComputeStatements(edit scan, body)
+            case MirMatch(scrutinee, arms)
+              scanComputeExpression(edit scan, scrutinee)
+              var armCursor = arms
+              while scan.offending == ""
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    scanComputeStatements(edit scan, unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+            case MirReturn(value)
+              match value
+                case Some(inner)
+                  scanComputeExpression(edit scan, inner)
+                case None
+              end
+            case MirExpressionStatement(expression)
+              scanComputeExpression(edit scan, expression)
+            case MirTrapIf(condition, _, _)
+              scanComputeExpression(edit scan, condition)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function scanComputeFunction(edit scan: ComputeScan, functionName: String) effects [alloc]
+  do
+    if scan.offending != "" or listHas(scan.visited, functionName)
+      return
+    end
+    listPush(edit scan.visited, functionName)
+    var cursor = scan.functions
+    while true
+      match cursor
+        case MirNil
+          return
+        case MirCons(head, tail)
+          let item = unbox(head)
+          if item.name == functionName
+            scanComputeStatements(edit scan, item.body)
+            return
+          end
+          cursor = unbox(tail)
+      end
+    end
+  end
+
   function validateStageBuiltins(edit writer: DeviceWriter, shader: GpuShaderDescriptor) effects [alloc]
   do
     if shader.stage != GpuVertex
@@ -134,6 +321,21 @@ namespace backends.devices.gpu_stages
         let _ = deviceFailure(edit writer, "`gpuVertexIndex` is only valid in `gpu vertex` shaders")
       else if listHas(writer.shaderBuiltins, "instance_index")
         let _ = deviceFailure(edit writer, "`gpuInstanceIndex` is only valid in `gpu vertex` shaders")
+      end
+    end
+    if shader.stage == GpuVertex or shader.stage == GpuFragment
+      let computeBuiltins = ["local_invocation_id", "global_invocation_id", "workgroup_id", "num_workgroups", "local_invocation_index"]
+      let computeNames = ["localInvocationId", "globalInvocationId", "workgroupId", "numWorkgroups", "localInvocationIndex"]
+      for index in 0..5
+        if listHas(writer.shaderBuiltins, arrayGet(computeBuiltins, index))
+          let _ = deviceFailure(edit writer, "`" + arrayGet(computeNames, index) + "` is only valid in `gpu compute` shaders")
+          return
+        end
+      end
+      var scan = ComputeScan(writer.functions, listNew(), "")
+      scanComputeFunction(edit scan, shader.name)
+      if scan.offending != ""
+        let _ = deviceFailure(edit writer, "`" + scan.offending + "` is only valid in `gpu compute` shaders")
       end
     end
   end

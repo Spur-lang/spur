@@ -1,4 +1,8 @@
 namespace frontend.flat_check.stmt_fibers
+  use types::span
+
+  use util::text
+
   use frontend::flat::ast
 
   use frontend::flat::fiber_tags
@@ -30,6 +34,8 @@ namespace frontend.flat_check.stmt_fibers
   use frontend::flat_check::type_kinds
 
   use frontend::flat_check::type_operations
+
+  use frontend::flat_check::type_text
 
   use frontend::flat_check::types
 
@@ -247,6 +253,51 @@ namespace frontend.flat_check.stmt_fibers
     return "ChannelReceiver"
   end
 
+  private function declarationFilePath(index: FlatIndex, declarationIndex: Int) returns String
+  do
+    for file in 0..index.programFiles
+      let rows = listGet(index.files, file)
+      if declarationIndex >= rows.firstDeclaration and declarationIndex < rows.endDeclaration
+        return filePathOf(index, file)
+      end
+    end
+    return ""
+  end
+
+  private function isTrustedChannelNamespace(namespaceText: String) returns Bool
+  do
+    if namespaceText == "stdlib::concurrent" or namespaceText == "shell::symbol_parallel" or namespaceText == "shell::native_entry"
+      return true
+    end
+    return namespaceText == "tests" or startsWith(namespaceText, "tests::") or namespaceText == "frontend::flat_check" or startsWith(namespaceText, "frontend::flat_check::")
+  end
+
+  -- Only verified `stdlib::concurrent`, internal compiler parallel runners (`shell::symbol_parallel`,
+  -- `shell::native_entry`), and internal test fixtures qualify as runtime channels.
+  private function isTrustedChannelDeclaration(index: FlatIndex, declaration: Int, path: Int) returns Bool effects [alloc]
+  do
+    let row = listGet(index.declarations, declaration)
+    if not declarationHas(row, declarationMust())
+      return false
+    end
+    let parent = pathParent(index, path)
+    let origin = declarationOrigin(index, declaration)
+    if origin == OriginStdlib
+      return pathName(index.types, parent, "::") == "stdlib::concurrent"
+    end
+    if origin == OriginCompilerInternal
+      if parent == 0
+        return true
+      end
+      return isTrustedChannelNamespace(pathName(index.types, parent, "::"))
+    end
+    if listLength(index.fileOrigins) == 0 and parent == 0
+      let filePath = declarationFilePath(index, declaration)
+      return filePath == "" or filePath == "example.spur"
+    end
+    return false
+  end
+
   -- The type of the messages when `id` is the end of a channel with this name, or else 0.
   function channelElement(index: FlatIndex, id: Int, name: String) returns Int effects [alloc]
   do
@@ -260,6 +311,9 @@ namespace frontend.flat_check.stmt_fibers
       return 0
     end
     if symbolName(index, pathSymbol(index, declared.path)) != name
+      return 0
+    end
+    if not isTrustedChannelDeclaration(index, declared.declaration, declared.path)
       return 0
     end
     return listItem(index.types, row.second)
@@ -288,6 +342,9 @@ namespace frontend.flat_check.stmt_fibers
       return 0
     end
     if symbolName(index, pathSymbol(index, declared.path)) != "ChannelPair"
+      return 0
+    end
+    if not isTrustedChannelDeclaration(index, declared.declaration, declared.path)
       return 0
     end
     let fields = storedFields(index, listGet(index.declarations, declared.declaration))
