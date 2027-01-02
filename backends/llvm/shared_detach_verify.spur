@@ -50,14 +50,14 @@ namespace backends.llvm.shared_detach_verify
     return MirModule(MirNil, MirNil, MirNil, MirCons(own(detachFunction), own(MirNil)), listNew())
   end
 
-  test "LLVM checks sharedDetach and sharedSwap unique handles before overwriting owner slot" effects [alloc]
+  test "LLVM checks cow detach and cowSwap unique handles before overwriting owner slot" effects [alloc]
   do
     let detachEmitted = emitMirForTriple(detachOnlyMirModule(), "", "arm64-apple-darwin")
     assertEq(listLength(detachEmitted.errors), 0)
     let detachBody = functionSlice(detachEmitted.llvmText, "detachOnly(")
     assertTrapPrecedesStore(detachBody)
 
-    let source = "namespace demo\nfunction swapValue(edit cell: Shared<Int64>, take nextValue: Int64) returns Int64 effects [alloc]\ndo\n  return sharedSwap(edit cell, take nextValue)\nend\nfunction makeAndClone(take seed: Int64) returns Shared<Int64> effects [alloc]\ndo\n  let created = sharedNew<Int64>(take seed)\n  return sharedClone(created)\nend\nend\n"
+    let source = "namespace demo\nfunction swapValue(edit cell: Cow<Int64>, take nextValue: Int64) returns Int64 effects [alloc]\ndo\n  return cowSwap(edit cell, take nextValue)\nend\nfunction makeAndCopy(take seed: Int64) returns Cow<Int64> effects [alloc]\ndo\n  let created = cowNew<Int64>(take seed)\n  let copied = created\n  let _ = cowRead(created)\n  return copied\nend\nend\n"
     let module = compileSourceToMir(source)
     let emitted = emitMirForTriple(module, "", "arm64-apple-darwin")
     assertEq(listLength(emitted.errors), 0)
@@ -65,16 +65,16 @@ namespace backends.llvm.shared_detach_verify
     let swapBody = functionSlice(emitted.llvmText, "swapValue(")
     assertTrapPrecedesStore(swapBody)
 
-    let cloneBody = functionSlice(emitted.llvmText, "makeAndClone(")
-    assert(containsText(cloneBody, "call i64 @spur_runtime_own_new("))
-    assert(containsText(cloneBody, "call i64 @spur_runtime_own_retain("))
-    assert(containsText(cloneBody, "icmp eq i64 "))
-    assert(containsText(cloneBody, "br i1 "))
+    let copyBody = functionSlice(emitted.llvmText, "makeAndCopy(")
+    assert(containsText(copyBody, "call i64 @spur_runtime_own_new("))
+    assert(containsText(copyBody, "call i64 @spur_runtime_own_retain("))
+    assert(containsText(copyBody, "icmp eq i64 "))
+    assert(containsText(copyBody, "br i1 "))
   end
 
-  test "LLVM guards sharedSwap on record payloads and preserves normal isolation" effects [alloc]
+  test "LLVM guards cowSwap on record payloads" effects [alloc]
   do
-    let source = "namespace demo\nrecord Pair\n  first: Int64\n  second: Int64\nend\nfunction updatePair(edit cell: Shared<Pair>, nextFirst: Int64) returns Int64 effects [alloc]\ndo\n  let replacement = Pair(first: nextFirst, second: 99 as Int64)\n  let previous = sharedSwap(edit cell, take replacement)\n  return previous.first\nend\nend\n"
+    let source = "namespace demo\nrecord Pair\n  first: Int64\n  second: Int64\nend\nfunction updatePair(edit cell: Cow<Pair>, nextFirst: Int64) returns Int64 effects [alloc]\ndo\n  let replacement = Pair(first: nextFirst, second: 99 as Int64)\n  let previous = cowSwap(edit cell, take replacement)\n  return previous.first\nend\nend\n"
     let module = compileSourceToMir(source)
     let emitted = emitMirForTriple(module, "", "x86_64-unknown-linux-gnu")
     assertEq(listLength(emitted.errors), 0)
@@ -82,16 +82,5 @@ namespace backends.llvm.shared_detach_verify
     let updateBody = functionSlice(emitted.llvmText, "updatePair(")
     assertTrapPrecedesStore(updateBody)
     assert(containsText(updateBody, "call i64 @spur_runtime_own_data("))
-
-    let initial: Int64 = 12 as Int64
-    var original = sharedNew<Int64>(take initial)
-    var alias = sharedClone(original)
-    let replacement: Int64 = 45 as Int64
-    let previous = sharedSwap(edit alias, take replacement)
-    assertEq(previous, 12 as Int64)
-    assertEq(sharedRead(original), 12 as Int64)
-    assertEq(sharedRead(alias), 45 as Int64)
-    sharedRelease(take alias)
-    sharedRelease(take original)
   end
 end

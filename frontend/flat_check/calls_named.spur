@@ -67,7 +67,7 @@ namespace frontend.flat_check.calls_named
 
   -- Recursively verifies that a type and every inline component (record fields,
   -- choice variant payloads, Option/Result/Array/Secret inner types) is plain POD
-  -- without String/Bytes/Decimal, managed handles (including Shared), linear `must` values, or borrows.
+  -- without String/Bytes/Decimal, managed handles (including Cow), linear `must` values, or borrows.
   private function isUnsafePodType(edit index: FlatIndex, root: Int) returns Bool effects [alloc]
   do
     var walk = walkFrom(index.types, root)
@@ -85,7 +85,7 @@ namespace frontend.flat_check.calls_named
           let declared = declaredOf(index.types, current)
           if declared.kind == declaredRecord()
             let ownerRow = listGet(index.declarations, declared.declaration)
-            if pathParent(index, ownerRow.path) == 0 and frontend::flat_check::notes::declarationName(index, declared.declaration) == "Shared"
+            if pathParent(index, ownerRow.path) == 0 and frontend::flat_check::notes::declarationName(index, declared.declaration) == "Cow"
               return true
             end
           end
@@ -208,6 +208,9 @@ namespace frontend.flat_check.calls_named
       if specialName == "functionAddress"
         return checkFunctionAddressCall(edit checker, id)
       end
+      if specialName == "memoryAt"
+        return frontend::flat_check::calls_slices::checkMemoryAtCall(edit checker, id)
+      end
       if frontend::flat_check::flags_calls::isFlagsBuiltin(specialName)
         return frontend::flat_check::flags_calls::checkFlagsBuiltinCall(edit checker, id, specialName)
       end
@@ -233,7 +236,8 @@ namespace frontend.flat_check.calls_named
         let _ = unifyOrRestore(checker, TypePair(returned, use.expected), edit plan.bindings)
       end
     end
-    if isPhaseOneBuiltin and use.row == frontend::flat_check::builtins::phaseOneDeclaration(checker.index.builtins, frontend::flat_check::builtins::phaseOneSharedNew()) and plan.next < childListLength(checker.index.tree, plan.list)
+    let isCowNewCall = isPhaseOneBuiltin and (use.row == frontend::flat_check::builtins::phaseOneDeclaration(checker.index.builtins, frontend::flat_check::builtins::phaseOneSharedNew()) or frontend::flat_check::notes::symbolName(checker.index, pathSymbol(checker.index, listGet(checker.index.declarations, use.row).path)) == "cowNew")
+    if isCowNewCall and plan.next < childListLength(checker.index.tree, plan.list)
       if argumentMode(checker, childAt(checker.index.tree, plan.list, plan.next)) == 2
         plan.marks = plan.marks | planTakesFirst()
       end
@@ -249,14 +253,14 @@ namespace frontend.flat_check.calls_named
           reportBody(edit checker, id, message)
         end
       end
-      if builtinName == "sharedNew" and listLength(plan.bindings.values) > 0
+      if builtinName == "cowNew" and listLength(plan.bindings.values) > 0
         let element = plainType(checker, listGet(plan.bindings.values, 0))
         if frontend::flat_check::generics_linear::isLinearType(edit checker, element) or not hasFact(checker.index.types, element, factCopyable())
-          let message = "`sharedNew` requires a copyable non-`must` element type, got " + quotedType(checker, element)
+          let message = "`cowNew` requires a copyable non-`must` element type, got " + quotedType(checker, element)
           reportBody(edit checker, id, message)
         end
       end
-      if builtinName == "sharedRead" or builtinName == "sharedSwap"
+      if builtinName == "cowRead" or builtinName == "cowSwap"
         if frontend::flat_check::generics_linear::isLinearType(edit checker, result) or not hasFact(checker.index.types, result, factCopyable())
           let message = "`" + builtinName + "` requires a copyable non-`must` element type, got " + quotedType(checker, result)
           reportBody(edit checker, id, message)
@@ -284,13 +288,6 @@ namespace frontend.flat_check.calls_named
         let isScalar = element == typeBool() or element >= typeInt8() and element <= typeUInt64() or element == typeFloat32() or element == typeFloat64()
         if element != typeUnknown() and not isScalar
           let message = "`" + builtinName + "` requires a fixed-width hardware scalar element type (Bool, 8/16/32/64-bit Int/UInt, Float32, or Float64), got " + quotedType(checker, element)
-          reportBody(edit checker, id, message)
-        end
-      end
-      if (builtinName == "mmioAt" or builtinName == "mmioRead" or builtinName == "mmioWrite") and listLength(plan.bindings.values) > 0
-        let element = listGet(plan.bindings.values, 0)
-        if not frontend::flat_check::wellformed_types::isMmioScalarType(element)
-          let message = "`" + builtinName + "` requires a fixed-width integer register type (Int8..Int64 or UInt8..UInt64), got " + quotedType(checker, element)
           reportBody(edit checker, id, message)
         end
       end

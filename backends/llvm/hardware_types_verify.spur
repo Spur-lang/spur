@@ -88,9 +88,9 @@ namespace backends.llvm.hardware_types_verify
     assert(not containsText(body, "@spur_runtime_"))
   end
 
-  test "C1 LLVM lowers Mmio<T> to volatile loads/stores with natural alignment and embedded support" effects [alloc]
+  test "C1 LLVM lowers InputRegister and OutputRegister to volatile loads/stores with natural alignment and embedded support" effects [alloc]
   do
-    let source = "namespace demo.mmio\n  function accessRegisters(base32: UInt64, base8: UInt64, base64: UInt64) returns UInt64 effects [hw]\n  do\n    var total: UInt64 = 0 as UInt64\n    let maybe32 = unsafe do\n      mmioAt<UInt32>(base32)\n    end\n    match maybe32\n      case Some(reg32)\n        let value32 = mmioRead<UInt32>(reg32)\n        mmioWrite<UInt32>(reg32, value32 | 1 as UInt32)\n      case None\n    end\n    let maybe8 = unsafe do\n      mmioAt<UInt8>(base8)\n    end\n    match maybe8\n      case Some(reg8)\n        let value8 = mmioRead<UInt8>(reg8)\n        mmioWrite<UInt8>(reg8, value8 ^ 255 as UInt8)\n      case None\n    end\n    let maybe64 = unsafe do\n      mmioAt<UInt64>(base64)\n    end\n    match maybe64\n      case Some(reg64)\n        let value64 = mmioRead<UInt64>(reg64)\n        mmioWrite<UInt64>(reg64, value64)\n        total = total | value64\n      case None\n    end\n    return total\n  end\nend\n"
+    let source = "namespace demo.registers\n  function accessRegisters(base32: UInt64, base8: UInt64, base64: UInt64) returns UInt64 effects [hw]\n  do\n    var total: UInt64 = 0 as UInt64\n    let in32 = unsafe do\n      deviceFromAddress<UInt32>(base32)\n    end\n    var out32 = unsafe do\n      deviceOutputFromAddress<UInt32>(base32)\n    end\n    let value32 = readRegister(in32)\n    writeRegister(edit out32, value32 | 1 as UInt32)\n    releaseOutputRegister(take out32)\n    let in8 = unsafe do\n      deviceFromAddress<UInt8>(base8)\n    end\n    var out8 = unsafe do\n      deviceOutputFromAddress<UInt8>(base8)\n    end\n    let value8 = readRegister(in8)\n    writeRegister(edit out8, value8 ^ 255 as UInt8)\n    releaseOutputRegister(take out8)\n    let in64 = unsafe do\n      deviceFromAddress<UInt64>(base64)\n    end\n    var out64 = unsafe do\n      deviceOutputFromAddress<UInt64>(base64)\n    end\n    let value64 = readRegister(in64)\n    writeRegister(edit out64, value64)\n    releaseOutputRegister(take out64)\n    total = total | value64\n    return total\n  end\nend\n"
     let llvmText = emitLlvmHardwareText(source)
     let body = llvmBodySlice(llvmText, "accessRegisters(")
     assert(containsText(body, "inttoptr i64"))
@@ -110,16 +110,17 @@ namespace backends.llvm.hardware_types_verify
     assertEq(listLength(embeddedErrors), 0)
   end
 
-  test "C1 LLVM MMIO lowering rejects non-scalar element types fail-closed" effects [alloc]
+  test "C1 LLVM device register lowering rejects non-scalar element types fail-closed" effects [alloc]
   do
-    let addressLocal = mirExpressionOf(MirExpressionLocal("register"), MirTypeInteger(MirUInt64))
-    let badRead = mirExpressionOf(MirExpressionRuntime(mmioReadSymbol(), MirCons(own(addressLocal), own(MirNil)), false), MirTypeFloat32)
-    let parameters = MirCons(own(MirParameter("register", MirTypeInteger(MirUInt64), MirModeRead)), own(MirNil))
-    let routine = MirFunction("badMmioFloat", parameters, MirTypeFloat32, effectSingle(EffectHardware), MirCons(own(MirReturn(Some(badRead))), own(MirNil)), None, mirOriginUser())
+    let inputType = ir::device_operations::inputRegisterType(MirTypeString)
+    let registerLocal = mirExpressionOf(MirExpressionLocal("register"), inputType)
+    let badRead = mirExpressionOf(MirExpressionRuntime(ir::device_operations::deviceReadSymbol(), MirCons(own(registerLocal), own(MirNil)), false), MirTypeString)
+    let parameters = MirCons(own(MirParameter("register", inputType, MirModeRead)), own(MirNil))
+    let routine = MirFunction("badDeviceRead", parameters, MirTypeString, effectSingle(EffectHardware), MirCons(own(MirReturn(Some(badRead))), own(MirNil)), None, mirOriginUser())
     let module = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
     let emitted = emitMirModuleToLlvm(module)
     assert(listLength(emitted.errors) > 0)
-    assert(containsText(listGet(emitted.errors, 0), "fixed-width integer register type"))
+    assert(containsText(listGet(emitted.errors, 0), "fixed-width hardware scalar element type"))
   end
 
   test "C1 LLVM lowers typed flags to zero-cost bitwise instructions with masked complement" effects [alloc]

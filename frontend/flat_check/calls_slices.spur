@@ -41,8 +41,19 @@ namespace frontend.flat_check.calls_slices
 
   use frontend::flat_check::types
 
-  -- The builtins with rules of their own: slices that can be changed, arrays, and `assertEq`.
-  -- Whether an argument is a direct call of `asEditSlice` or `subSliceEdit`.
+  -- The builtins with rules of their own: call-only exclusive borrows (`asEditSlice`, `subSliceEdit`,
+  -- `memoryAt`), arrays, and `assertEq`.
+  private function isMemoryAtDeclaration(checker: BodyChecker, declaration: Int) returns Bool effects [alloc]
+  do
+    let phaseOneStart = checker.index.builtins.firstDeclaration + frontend::flat_check::builtin_names::builtinCount()
+    if declaration < phaseOneStart
+      return false
+    end
+    let row = listGet(checker.index.declarations, declaration)
+    return frontend::flat_check::table::pathParent(checker.index, row.path) == 0 and frontend::flat_check::notes::symbolName(checker.index, frontend::flat_check::table::pathSymbol(checker.index, row.path)) == "memoryAt"
+  end
+
+  -- Whether an argument is a direct call of `asEditSlice`, `subSliceEdit`, or `memoryAt`.
   function isExclusiveSlice(edit checker: BodyChecker, id: Int) returns Bool effects [alloc]
   do
     let node = bodyNode(checker, id)
@@ -50,7 +61,13 @@ namespace frontend.flat_check.calls_slices
       return false
     end
     let meaning = meaningOf(edit checker, leftOf(node), wantsAny())
-    return meaning.kind == meansBuiltin() and (meaning.row == builtinAsEditSlice() or meaning.row == builtinPartOfEditSlice())
+    if meaning.kind == meansBuiltin()
+      return meaning.row == builtinAsEditSlice() or meaning.row == builtinPartOfEditSlice()
+    end
+    if meaning.kind == meansFunction()
+      return isMemoryAtDeclaration(checker, meaning.row)
+    end
+    return false
   end
 
   function checkExclusiveSlice(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
@@ -60,13 +77,63 @@ namespace frontend.flat_check.calls_slices
     let target = targetOf(checker, meaning)
     setNodeTarget(edit checker, id, target)
     setNodeTarget(edit checker, callee, target)
-    let valueType = if meaning.row == builtinAsEditSlice()
+    let valueType = if meaning.kind == meansFunction()
+      checkMemoryAtCall(edit checker, id)
+    else if meaning.row == builtinAsEditSlice()
       checkEditedArray(edit checker, id)
     else
       checkEditedPart(edit checker, id)
     end
     setNodeType(edit checker, id, valueType)
     return valueType
+  end
+
+  -- Checks `memoryAt(edit memory, index)` and returns the borrowed `Memory` element type.
+  function checkMemoryAtCall(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
+  do
+    let node = bodyNode(checker, id)
+    let list = rightOf(node)
+    let start = nodeExtra(node)
+    let count = childListLength(checker.index.tree, list) - start
+    if count != 2
+      reportBody(edit checker, id, "`memoryAt` expects 2 argument(s), got " + integerText(count))
+      checkLooseArguments(edit checker, id)
+      return typeUnit()
+    end
+    let first = childAt(checker.index.tree, list, start)
+    if argumentMode(checker, first) != 1
+      reportBody(edit checker, first, "`memoryAt` expects `edit` for first argument")
+    end
+    let memoryNode = argumentValue(checker, first)
+    let memoryType = checkPlace(edit checker, memoryNode)
+    setNodeType(edit checker, first, memoryType)
+    let second = childAt(checker.index.tree, list, start + 1)
+    if argumentMode(checker, second) != 0
+      reportBody(edit checker, second, "`memoryAt` index argument expects `read` mode")
+    end
+    let indexValue = argumentValue(checker, second)
+    let indexType = checkExpression(edit checker, indexValue, typeInt64())
+    let plainIndex = plainType(checker, indexType)
+    if plainIndex != typeInt64() and plainIndex != typeInteger() and plainIndex != typeUnknown()
+      let message = "`memoryAt` index expects `Int64` or `Int`, got " + quotedType(checker, indexType)
+      reportBody(edit checker, second, message)
+    end
+    if second != indexValue
+      setNodeType(edit checker, second, indexType)
+    end
+    let base = plainType(checker, memoryType)
+    let declared = declaredOf(checker.index.types, base)
+    if declared.kind == frontend::flat_check::declared_kinds::declaredRecord() and frontend::flat_check::calls_methods::isMemoryRecord(checker, declared.declaration)
+      let typeRow = typeAt(checker.index.types, base)
+      if typeRow.second != 0
+        return listItem(checker.index.types, typeRow.second)
+      end
+    end
+    if base != typeUnknown()
+      let message = "`memoryAt` expects `Memory<item>`, got " + quotedType(checker, memoryType)
+      reportBody(edit checker, first, message)
+    end
+    return typeUnit()
   end
 
   function checkEditedPart(edit checker: BodyChecker, id: Int) returns Int effects [alloc]
