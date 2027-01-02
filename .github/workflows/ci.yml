@@ -27,6 +27,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_rust_shims: ${{ steps.filter.outputs.run_rust_shims }}
+      run_windows: ${{ steps.filter.outputs.run_windows }}
+      run_memory_model: ${{ steps.filter.outputs.run_memory_model }}
       run_ecosystem: ${{ steps.filter.outputs.run_ecosystem }}
     steps:
       - uses: actions/checkout@v5
@@ -39,7 +42,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            printf "run_macos=true\nrun_ecosystem=true\n" >> "$GITHUB_OUTPUT"; exit 0
+            printf "run_macos=true\nrun_rust_shims=true\nrun_windows=true\nrun_memory_model=true\nrun_ecosystem=true\n" >> "$GITHUB_OUTPUT"; exit 0
           fi
           bash tests/ci/detect_changes.sh
           run_eco=false
@@ -64,7 +67,6 @@ jobs:
       SPUR3_SEED_SHA256: ${{ vars.SPUR3_SEED_SHA256 || '7b926ad28df8283688951e103a2dc93c66dc2a5a79eddc5b99c761da5683ee24' }}
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - uses: actions/cache@v5
         with: { path: seed, key: "spur3-seed-${{ runner.os }}-${{ runner.arch }}-${{ env.SPUR3_SEED_SHA256 }}" }
       - run: bash tests/ci/ensure_seed.sh
@@ -78,6 +80,8 @@ jobs:
         with: { name: win-spur-ir, path: "${{ runner.temp }}/win-spur-ir/", retention-days: 1, if-no-files-found: error }
 
   rust-shims:
+    needs: changes
+    if: needs.changes.outputs.run_rust_shims == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -97,17 +101,29 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ matrix.crate }}-${{ hashFiles('runtime/stdlib_ffi/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ matrix.crate }}-
       - name: Install toolchain
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Build release staticlib archive
         run: bash build_archive.sh
+      - id: stdlib-ffi-archive-check
+        uses: actions/cache/restore@v5
+        with:
+          path: runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a
+          key: stdlib-ffi-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('runtime/stdlib_ffi/Cargo.toml', 'runtime/stdlib_ffi/Cargo.lock', 'runtime/stdlib_ffi/src/**', 'runtime/stdlib_ffi/build_archive.sh') }}
+          lookup-only: true
+      - name: Save prebuilt stdlib FFI archive cache
+        if: steps.stdlib-ffi-archive-check.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a
+          key: stdlib-ffi-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('runtime/stdlib_ffi/Cargo.toml', 'runtime/stdlib_ffi/Cargo.lock', 'runtime/stdlib_ffi/src/**', 'runtime/stdlib_ffi/build_archive.sh') }}
       - uses: actions/upload-artifact@v7
         with: { name: stdlib-ffi-linux-x86_64, path: runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a, retention-days: 1, if-no-files-found: error }
 
   formal-memory-model:
+    needs: changes
+    if: needs.changes.outputs.run_memory_model == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -124,6 +140,7 @@ jobs:
         run: bash tests/ci/run_memory_model.sh
 
   bootstrap-selfhost:
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -132,7 +149,7 @@ jobs:
       SPUR3_SEED_SHA256: ${{ vars.SPUR3_SEED_SHA256 || '7b926ad28df8283688951e103a2dc93c66dc2a5a79eddc5b99c761da5683ee24' }}
     steps:
       - uses: actions/checkout@v5
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - run: bash tests/ci/ensure_llvm_tools.sh
       - uses: actions/cache@v5
         with: { path: seed, key: "spur3-seed-${{ runner.os }}-${{ runner.arch }}-${{ env.SPUR3_SEED_SHA256 }}" }
       - uses: actions/cache/restore@v5
@@ -144,11 +161,12 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: .spur-obj-cache
-          key: obj-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-${{ github.sha }}
-          restore-keys: obj-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-
+          key: obj-cache-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-${{ github.sha }}
+          restore-keys: obj-cache-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-
       - run: bash tests/ci/ensure_seed.sh
       - name: Build converged stage-1 compiler (spur3) and run oracle smoke
         env:
+          SPUR_BOOTSTRAP_FAST: ${{ github.event_name == 'pull_request' && '1' || '0' }}
           SPUR_OBJ_CACHE_DIR: ${{ github.workspace }}/.spur-obj-cache
           SPUR_OBJ_CACHE_PRUNE: "1"
         run: bash tests/ci/run_bootstrap_stage1.sh
@@ -157,15 +175,17 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: .spur-obj-cache
-          key: obj-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-${{ github.sha }}
+          key: obj-cache-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-${{ github.sha }}
       - name: Emit sharded macOS arm64 compiler and runtime IR
+        if: needs.changes.outputs.run_macos == 'true'
         run: bash tests/ci/emit_macos_ir.sh
       - uses: actions/upload-artifact@v7
         with: { name: spur3-linux-x86_64, path: build/spur3, retention-days: 1, if-no-files-found: error }
       - uses: actions/upload-artifact@v7
-        with: { name: spur3-shards-linux-x86_64, path: build/spur3_shards/, retention-days: 1, if-no-files-found: error }
-      - uses: actions/upload-artifact@v7
-        with: { name: macos-spur-ir, path: "${{ runner.temp }}/macos-spur-ir/", retention-days: 1, if-no-files-found: error }
+        with: { name: spur3-shards-linux-x86_64, path: build/spur3_shards/, retention-days: 1, compression-level: 1, if-no-files-found: error }
+      - if: needs.changes.outputs.run_macos == 'true'
+        uses: actions/upload-artifact@v7
+        with: { name: macos-spur-ir, path: "${{ runner.temp }}/macos-spur-ir/", retention-days: 1, compression-level: 1, if-no-files-found: error }
 
   fixed-point:
     needs: bootstrap-selfhost
@@ -177,14 +197,15 @@ jobs:
         with: { name: spur3-linux-x86_64, path: build }
       - uses: actions/download-artifact@v8
         with: { name: spur3-shards-linux-x86_64, path: build/spur3_shards }
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - run: bash tests/ci/ensure_llvm_tools.sh
       - uses: actions/cache/restore@v5
         with:
           path: .spur-obj-cache
-          key: obj-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-${{ github.sha }}
-          restore-keys: obj-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-
+          key: obj-cache-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-${{ github.sha }}
+          restore-keys: obj-cache-${{ github.event_name == 'pull_request' && 'fast' || 'release' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/bootstrap/bootstrap.sh') }}-
       - name: Verify byte-identical fixed point (spur3 == spur4)
         env:
+          SPUR_BOOTSTRAP_FAST: ${{ github.event_name == 'pull_request' && '1' || '0' }}
           SPUR_OBJ_CACHE_DIR: ${{ github.workspace }}/.spur-obj-cache
           SPUR_OBJ_CACHE_PRUNE: "1"
         run: bash tests/ci/run_fixed_point.sh
@@ -204,7 +225,7 @@ jobs:
       - id: san_key
         run: |
           chmod +x build/spur3
-          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          bash tests/ci/ensure_llvm_tools.sh
           echo "key=$((sha256sum build/spur3; clang --version | head -n 1; echo 'SPUR_RUNTIME=runtime') | sha256sum | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v5
         with:
@@ -222,20 +243,29 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
         with: { name: spur3-linux-x86_64, path: build }
-      - run: chmod +x build/spur3 && sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - run: chmod +x build/spur3 && bash tests/ci/ensure_llvm_tools.sh
       - run: bash tests/ci/run_ratchets_and_parity.sh
       - run: bash tests/ci/check_size_gates.sh ./build/spur3
 
   package-release:
-    needs: [bootstrap-selfhost, rust-shims]
+    needs: [changes, bootstrap-selfhost, rust-shims]
+    if: always() && needs.bootstrap-selfhost.result == 'success' && (needs.rust-shims.result == 'success' || needs.rust-shims.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
         with: { name: spur3-linux-x86_64, path: build }
-      - uses: actions/download-artifact@v8
+      - name: Download prebuilt stdlib FFI archive
+        if: needs.rust-shims.result == 'success'
+        uses: actions/download-artifact@v8
         with: { name: stdlib-ffi-linux-x86_64, path: build }
+      - id: stdlib-ffi-cache
+        if: needs.rust-shims.result == 'skipped'
+        uses: actions/cache/restore@v5
+        with:
+          path: runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a
+          key: stdlib-ffi-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('runtime/stdlib_ffi/Cargo.toml', 'runtime/stdlib_ffi/Cargo.lock', 'runtime/stdlib_ffi/src/**', 'runtime/stdlib_ffi/build_archive.sh') }}
       - uses: actions/cache@v5
         with:
           path: |
@@ -247,9 +277,23 @@ jobs:
       - name: Pack a release with prebuilt FFI archive and smoke-test
         run: |
           chmod +x build/spur3
-          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          bash tests/ci/ensure_llvm_tools.sh
           rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+          if [[ ! -f build/libspur_stdlib_ffi.a ]]; then
+            if [[ -f runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a ]]; then
+              cp runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a build/libspur_stdlib_ffi.a
+            else
+              built=$(bash runtime/stdlib_ffi/build_archive.sh)
+              cp "$built" build/libspur_stdlib_ffi.a
+            fi
+          fi
           bash scripts/package_release.sh --bin build/spur3 --hosted build/libspur_stdlib_ffi.a --version 0.0.0-ci --out "$RUNNER_TEMP/dist" --smoke-test
+      - name: Save fallback-built stdlib FFI archive cache
+        if: needs.rust-shims.result == 'skipped' && steps.stdlib-ffi-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: runtime/stdlib_ffi/target/release/libspur_stdlib_ffi.a
+          key: stdlib-ffi-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('runtime/stdlib_ffi/Cargo.toml', 'runtime/stdlib_ffi/Cargo.lock', 'runtime/stdlib_ffi/src/**', 'runtime/stdlib_ffi/build_archive.sh') }}
 
   formal-lean:
     needs: bootstrap-selfhost
@@ -307,7 +351,7 @@ jobs:
         with: { name: spur3-linux-x86_64, path: build }
       - uses: actions/setup-node@v4
         with: { node-version: "24" }
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - run: bash tests/ci/ensure_llvm_tools.sh
       - run: bash tests/ci/run_conformance_ci.sh core
 
   conformance-c11:
@@ -318,7 +362,6 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
         with: { name: spur3-linux-x86_64, path: build }
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
       - run: bash tests/ci/run_conformance_ci.sh hosts
 
   diff-fuzz-and-perf:
@@ -331,7 +374,7 @@ jobs:
         with: { name: spur3-linux-x86_64, path: build }
       - uses: actions/setup-node@v4
         with: { node-version: "24" }
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - run: bash tests/ci/ensure_llvm_tools.sh
       - run: bash tests/ci/run_conformance_ci.sh fuzz-perf
 
   macos-verify:
@@ -343,8 +386,6 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
         with: { name: macos-spur-ir, path: "${{ runner.temp }}/macos-spur-ir" }
-      - uses: actions/setup-node@v4
-        with: { node-version: "24" }
       - id: macos-obj-cache
         uses: actions/cache/restore@v5
         with:
@@ -357,14 +398,15 @@ jobs:
           SPUR_OBJ_CACHE_PRUNE: "1"
         run: bash tests/ci/run_macos_verify.sh
       - name: Save pruned macOS shard object cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.macos-obj-cache.outputs.cache-hit != 'true'
+        if: steps.macos-obj-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: .spur-obj-cache
           key: obj-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/ci/run_macos_verify.sh') }}-${{ github.sha }}
 
   windows-check:
-    needs: c-runtime-and-style
+    needs: [changes, c-runtime-and-style]
+    if: needs.changes.outputs.run_windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -407,7 +449,7 @@ jobs:
       - id: eco
         run: |
           chmod +x build/spur3
-          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+          bash tests/ci/ensure_llvm_tools.sh
           mkdir -p "$RUNNER_TEMP/ecosystem"
           for r in spur-packages spur-gfx spur-ui spur-ai; do
             git clone --depth 1 "https://github.com/Spur-lang/${r}.git" "$RUNNER_TEMP/ecosystem/$r"

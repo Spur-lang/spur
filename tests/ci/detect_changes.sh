@@ -4,7 +4,12 @@ set -euo pipefail
 output_file="${GITHUB_OUTPUT:-/dev/stdout}"
 
 if [[ "${EVENT_NAME:-}" != "pull_request" ]]; then
-  echo "run_macos=true" >> "$output_file"
+  {
+    echo "run_macos=true"
+    echo "run_rust_shims=true"
+    echo "run_windows=true"
+    echo "run_memory_model=true"
+  } >> "$output_file"
   exit 0
 fi
 
@@ -56,27 +61,46 @@ echo "Changed files:"
 echo "$changed"
 
 if [[ -z "$changed" ]]; then
-  echo "run_macos=true" >> "$output_file"
+  {
+    echo "run_macos=true"
+    echo "run_rust_shims=true"
+    echo "run_windows=true"
+    echo "run_memory_model=true"
+  } >> "$output_file"
   exit 0
 fi
 
-# Skip macos-verify only on pure-docs / pure-proofs PRs
-# (still run when docs/patterns/*.spur changes since macos-verify checks them).
 run_macos=false
+run_rust_shims=false
+run_windows=false
+run_memory_model=false
 while IFS= read -r file; do
   [[ -z "$file" ]] && continue
   case "$file" in
-    docs/patterns/*.spur)
+    kernels/*|types/*|util/*|diag/*|frontend/*|pkg/*|ir/*|prove/*|backends/*|bindgen/*|lsp/*|docgen/*|repl/*|runtime/*|shell/*|stdlib/*|tests/parity/*|tests/bootstrap/*|tests/ci/*|examples/*|docs/patterns/*.spur|.github/workflows/ci.yml)
       run_macos=true
-      break
       ;;
-    docs/*|proofs/*|*.md|LICENSE)
+  esac
+  case "$file" in
+    runtime/stdlib_ffi/*|.github/workflows/ci.yml)
+      run_rust_shims=true
       ;;
-    *)
-      run_macos=true
-      break
+  esac
+  case "$file" in
+    runtime/spur/*windows*|runtime/spur/fiber_ctx.spur|runtime/stdlib_ffi/*|backends/llvm/*|website/install.ps1|packaging/*|tests/ci/*windows*|.github/workflows/ci.yml)
+      run_windows=true
+      ;;
+  esac
+  case "$file" in
+    proofs/*|tests/ci/run_memory_model.sh|tests/ci/install_lean.sh|tests/oracle/check_lean_strict.sh|.github/workflows/ci.yml)
+      run_memory_model=true
       ;;
   esac
 done <<< "$changed"
 
-echo "run_macos=${run_macos}" >> "$output_file"
+{
+  echo "run_macos=${run_macos}"
+  echo "run_rust_shims=${run_rust_shims}"
+  echo "run_windows=${run_windows}"
+  echo "run_memory_model=${run_memory_model}"
+} >> "$output_file"
