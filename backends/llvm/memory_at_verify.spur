@@ -15,6 +15,105 @@ namespace backends.llvm.memory_at_verify
 
   use backends::llvm::ir_emit
 
+  use backends::vm::integer
+
+  use backends::vm::vm_test_helpers
+
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fputc(byteValue: Int32, stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  record NativeCommandOutcome
+    exitCode: Int
+    outputText: String
+  end
+
+  private function nativeCString(text: String) returns UInt64 effects [ffi, hw]
+  do
+    let count = stringLength(text)
+    let address = malloc((count + 1) as UInt64)
+    assert(address != 0 as UInt64)
+    for index in 0..count
+      let byteValue = stringByteAt(text, index) as UInt8
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(address, index as UInt64), byteValue, Relaxed)
+      end
+    end
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(address, count as UInt64), 0 as UInt8, Relaxed)
+    end
+    return address
+  end
+
+  private function writeNativeFile(path: String, content: String) effects [ffi, hw]
+  do
+    let pathAddress = nativeCString(path)
+    let modeAddress = nativeCString("wb")
+    let stream = fopen(pathAddress, modeAddress)
+    free(pathAddress)
+    free(modeAddress)
+    assert(stream != 0 as UInt64)
+    for index in 0..stringLength(content)
+      let wrote = fputc(stringByteAt(content, index) as Int32, stream)
+      assert(wrote >= 0)
+    end
+    assertEq(fclose(stream), 0 as Int32)
+  end
+
+  private function runNativeCommand(command: String) returns NativeCommandOutcome effects [alloc, ffi, hw]
+  do
+    let commandAddress = nativeCString(command)
+    let modeAddress = nativeCString("r")
+    let stream = popen(commandAddress, modeAddress)
+    free(commandAddress)
+    free(modeAddress)
+    assert(stream != 0 as UInt64)
+    var buffer = bytesNew()
+    while true
+      let character = fgetc(stream)
+      if character < 0
+        break
+      end
+      bytesPush(edit buffer, character as UInt8)
+    end
+    let rawStatus = pclose(stream) as Int
+    let exitCode = rawStatus / 256 % 256
+    return NativeCommandOutcome(exitCode, bytesToString(buffer))
+  end
+
+  private function directContainerMutationsSource() returns String effects [alloc]
+  do
+    let listHelper = "function runListMutations() returns Int64 effects [alloc]\n" + "do\n" + "  match memoryAllocate<List<Int64>>(1 as Int64)\n" + "    case None\n" + "      return 1 as Int64\n" + "    case Some(allocated)\n" + "      var listMemory = take allocated\n" + "      var initialList: List<Int64> = listNew()\n" + "      listPush(edit initialList, 10 as Int64)\n" + "      memoryWrite(edit listMemory, 0 as Int64, take initialList)\n" + "      for step in 0..40\n" + "        listPush(memoryAt(edit listMemory, 0 as Int64), (step + 1) as Int64)\n" + "      end\n" + "      listSet(memoryAt(edit listMemory, 0 as Int64), 0 as Int64, 99 as Int64)\n" + "      let takenList = memoryTake(edit listMemory, 0 as Int64)\n" + "      let listCount = listLength(takenList) as Int64\n" + "      let firstItem = listGet(takenList, 0 as Int64)\n" + "      let lastItem = listGet(takenList, 40 as Int64)\n" + "      memoryFree(take listMemory)\n" + "      if listCount != 41 or firstItem != 99 or lastItem != 40\n" + "        return 10 as Int64\n" + "      end\n" + "      return listCount\n" + "  end\n" + "end\n"
+    let bytesHelper = "function runBytesMutations() returns Int64 effects [alloc]\n" + "do\n" + "  match memoryAllocate<Bytes>(1 as Int64)\n" + "    case None\n" + "      return 2 as Int64\n" + "    case Some(allocated)\n" + "      var bytesMemory = take allocated\n" + "      var initialBytes = bytesNew()\n" + "      bytesPush(edit initialBytes, 65 as UInt8)\n" + "      memoryWrite(edit bytesMemory, 0 as Int64, take initialBytes)\n" + "      bytesPush(memoryAt(edit bytesMemory, 0 as Int64), 66 as UInt8)\n" + "      let takenBytes = memoryTake(edit bytesMemory, 0 as Int64)\n" + "      let bytesCount = bytesLength(takenBytes) as Int64\n" + "      let secondByte = bytesGet(takenBytes, 1 as Int64) as Int64\n" + "      memoryFree(take bytesMemory)\n" + "      if bytesCount != 2 or secondByte != 66\n" + "        return 11 as Int64\n" + "      end\n" + "      return 0 as Int64\n" + "  end\n" + "end\n"
+    let mapHelper = "function runMapMutations() returns Int64 effects [alloc]\n" + "do\n" + "  match memoryAllocate<Map<Int64, Int64>>(1 as Int64)\n" + "    case None\n" + "      return 3 as Int64\n" + "    case Some(allocated)\n" + "      var mapMemory = take allocated\n" + "      var initialMap: Map<Int64, Int64> = mapNew()\n" + "      mapSet(edit initialMap, 1 as Int64, 10 as Int64)\n" + "      memoryWrite(edit mapMemory, 0 as Int64, take initialMap)\n" + "      mapSet(memoryAt(edit mapMemory, 0 as Int64), 7 as Int64, 123 as Int64)\n" + "      let takenMap = memoryTake(edit mapMemory, 0 as Int64)\n" + "      let mappedValue = mapGet(takenMap, 7 as Int64)\n" + "      memoryFree(take mapMemory)\n" + "      if mappedValue != 123\n" + "        return 12 as Int64\n" + "      end\n" + "      return 0 as Int64\n" + "  end\n" + "end\n"
+    let queueHelper = "function runQueueMutations() returns Int64 effects [alloc]\n" + "do\n" + "  match memoryAllocate<Queue<Int64>>(1 as Int64)\n" + "    case None\n" + "      return 4 as Int64\n" + "    case Some(allocated)\n" + "      var queueMemory = take allocated\n" + "      var initialQueue: Queue<Int64> = queueNew()\n" + "      queuePush(edit initialQueue, 5 as Int64)\n" + "      memoryWrite(edit queueMemory, 0 as Int64, take initialQueue)\n" + "      queuePush(memoryAt(edit queueMemory, 0 as Int64), 55 as Int64)\n" + "      let takenQueue = memoryTake(edit queueMemory, 0 as Int64)\n" + "      let queueCount = queueLength(takenQueue) as Int64\n" + "      memoryFree(take queueMemory)\n" + "      if queueCount != 2\n" + "        return 13 as Int64\n" + "      end\n" + "      return 0 as Int64\n" + "  end\n" + "end\n"
+    let entryHelper = "function directMutations() returns Int64 effects [alloc]\n" + "do\n" + "  let listResult = runListMutations()\n" + "  if listResult != 41\n" + "    return listResult\n" + "  end\n" + "  let bytesResult = runBytesMutations()\n" + "  if bytesResult != 0\n" + "    return bytesResult\n" + "  end\n" + "  let mapResult = runMapMutations()\n" + "  if mapResult != 0\n" + "    return mapResult\n" + "  end\n" + "  let queueResult = runQueueMutations()\n" + "  if queueResult != 0\n" + "    return queueResult\n" + "  end\n" + "  return listResult\n" + "end\n"
+    return listHelper + bytesHelper + mapHelper + queueHelper + entryHelper
+  end
+
+  private function relocatingCowRuntimeStub() returns String effects [alloc]
+  do
+    let headers = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\nstatic int64_t g_trap = 0;\nint64_t spur_runtime_has_arith_error(void) { return g_trap; }\nint64_t spur_runtime_take_arith_error(void) { int64_t code = g_trap; g_trap = 0; return code; }\nint64_t spur_runtime_set_trap(int64_t code) { g_trap = code; return code; }\nvoid spur_runtime_reset_runtime(void) { g_trap = 0; }\nvoid spur_runtime_set_hooks(int64_t handle, void *retain, void *drop) { (void)handle; (void)retain; (void)drop; }\n"
+    let lists = "typedef struct { int64_t items[64]; int64_t length; int live; } MockList;\nstatic MockList g_lists[256];\nstatic int64_t g_next_list = 1;\nint64_t spur_runtime_list_new(void) { int64_t id = g_next_list++; g_lists[id].length = 0; g_lists[id].live = 1; return id; }\nint64_t spur_runtime_list_cow(int64_t handle) { if (handle <= 0 || !g_lists[handle].live) exit(91); int64_t next = g_next_list++; g_lists[next] = g_lists[handle]; g_lists[handle].live = 0; return next; }\nint64_t spur_runtime_list_push(int64_t handle, int64_t value) { if (handle <= 0 || !g_lists[handle].live) exit(92); MockList *slot = &g_lists[handle]; slot->items[slot->length++] = value; return slot->length; }\nint64_t spur_runtime_list_push_unique(int64_t handle, int64_t value) { return spur_runtime_list_push(handle, value); }\nint64_t spur_runtime_list_set(int64_t handle, int64_t index, int64_t value) { if (handle <= 0 || !g_lists[handle].live) exit(93); g_lists[handle].items[index] = value; return 1; }\nint64_t spur_runtime_list_get(int64_t handle, int64_t index) { if (handle <= 0 || !g_lists[handle].live) exit(94); return g_lists[handle].items[index]; }\nint64_t spur_runtime_list_len(int64_t handle) { if (handle <= 0 || !g_lists[handle].live) exit(95); return g_lists[handle].length; }\nint64_t spur_runtime_list_drop(int64_t handle) { if (handle > 0) g_lists[handle].live = 0; return 0; }\nint64_t spur_runtime_list_retain(int64_t handle) { return handle; }\n"
+    let bytesStub = "typedef struct { uint8_t data[64]; int64_t length; int live; } MockBytes;\nstatic MockBytes g_bytes[64];\nstatic int64_t g_next_bytes = 1;\nint64_t spur_runtime_bytes_new(void) { int64_t id = g_next_bytes++; g_bytes[id].length = 0; g_bytes[id].live = 1; return id; }\nint64_t spur_runtime_bytes_cow(int64_t handle) { if (handle <= 0 || !g_bytes[handle].live) exit(96); int64_t next = g_next_bytes++; g_bytes[next] = g_bytes[handle]; g_bytes[handle].live = 0; return next; }\nint64_t spur_runtime_bytes_push(int64_t handle, int64_t value) { if (handle <= 0 || !g_bytes[handle].live) exit(97); MockBytes *slot = &g_bytes[handle]; slot->data[slot->length++] = (uint8_t)value; return slot->length; }\nint64_t spur_runtime_bytes_len(int64_t handle) { if (handle <= 0 || !g_bytes[handle].live) exit(98); return g_bytes[handle].length; }\nint64_t spur_runtime_bytes_get(int64_t handle, int64_t index) { if (handle <= 0 || !g_bytes[handle].live) exit(99); return g_bytes[handle].data[index]; }\nint64_t spur_runtime_bytes_drop(int64_t handle) { if (handle > 0) g_bytes[handle].live = 0; return 0; }\n"
+    let mapStub = "typedef struct { int64_t keys[16]; int64_t values[16]; int64_t count; int live; } MockMap;\nstatic MockMap g_maps[64];\nstatic int64_t g_next_map = 1;\nint64_t spur_runtime_map_new(void) { int64_t id = g_next_map++; g_maps[id].count = 0; g_maps[id].live = 1; return id; }\nint64_t spur_runtime_map_cow(int64_t handle) { if (handle <= 0 || !g_maps[handle].live) exit(101); int64_t next = g_next_map++; g_maps[next] = g_maps[handle]; g_maps[handle].live = 0; return next; }\nint64_t spur_runtime_map_set(int64_t handle, int64_t key, int64_t value) { if (handle <= 0 || !g_maps[handle].live) exit(102); MockMap *slot = &g_maps[handle]; slot->keys[slot->count] = key; slot->values[slot->count] = value; slot->count++; return slot->count; }\nint64_t spur_runtime_map_get(int64_t handle, int64_t key) { if (handle <= 0 || !g_maps[handle].live) exit(103); MockMap *slot = &g_maps[handle]; for (int64_t position = 0; position < slot->count; position++) { if (slot->keys[position] == key) return slot->values[position]; } exit(104); }\nint64_t spur_runtime_map_drop(int64_t handle) { if (handle > 0) g_maps[handle].live = 0; return 0; }\n"
+    let queueStub = "typedef struct { int64_t items[16]; int64_t length; int live; } MockQueue;\nstatic MockQueue g_queues[64];\nstatic int64_t g_next_queue = 1;\nint64_t spur_runtime_queue_new(void) { int64_t id = g_next_queue++; g_queues[id].length = 0; g_queues[id].live = 1; return id; }\nint64_t spur_runtime_queue_cow(int64_t handle) { if (handle <= 0 || !g_queues[handle].live) exit(105); int64_t next = g_next_queue++; g_queues[next] = g_queues[handle]; g_queues[handle].live = 0; return next; }\nint64_t spur_runtime_queue_push(int64_t handle, int64_t value) { if (handle <= 0 || !g_queues[handle].live) exit(106); MockQueue *slot = &g_queues[handle]; slot->items[slot->length++] = value; return slot->length; }\nint64_t spur_runtime_queue_len(int64_t handle) { if (handle <= 0 || !g_queues[handle].live) exit(107); return g_queues[handle].length; }\nint64_t spur_runtime_queue_drop(int64_t handle) { if (handle > 0) g_queues[handle].live = 0; return 0; }\n"
+    let shared = "void spur_runtime_drop_value(void *address) { (void)address; }\nvoid spur_runtime_retain_value(void *address) { (void)address; }\nint64_t spur_runtime_handle_release(int64_t handle, int64_t kind) { (void)handle; (void)kind; return 0; }\nint64_t spur_runtime_map_retain(int64_t handle) { return handle; }\nint64_t spur_runtime_bytes_retain(int64_t handle) { return handle; }\nint64_t spur_runtime_queue_retain(int64_t handle) { return handle; }\n"
+    return headers + lists + bytesStub + mapStub + queueStub + shared
+  end
+
   private function lowerMemoryAtSource(source: String) returns MirModule effects [alloc]
   do
     var checked = checkFlatSource(source)
@@ -113,5 +212,48 @@ namespace backends.llvm.memory_at_verify
     assert(not containsText(pairBody, "zeroinitializer, ptr %spur"))
     assert(containsText(stringBody, "store i64 zeroinitializer, ptr %spur"))
     assert(containsText(secretBody, "store i64 zeroinitializer, ptr %spur"))
+  end
+
+  test "LLVM direct CoW mutations through memoryAt write detached handles back into the slot" effects [alloc]
+  do
+    let source = directContainerMutationsSource()
+    let module = lowerMemoryAtSource(source)
+    let emitted = emitMirForTriple(module, "directMutations", "aarch64-apple-darwin")
+    assertEq(listLength(emitted.errors), 0)
+    assert(containsText(emitted.llvmText, "@spur_runtime_list_cow(i64 "))
+    assert(containsText(emitted.llvmText, "@spur_runtime_bytes_cow(i64 "))
+    assert(containsText(emitted.llvmText, "@spur_runtime_map_cow(i64 "))
+    assert(containsText(emitted.llvmText, "@spur_runtime_queue_cow(i64 "))
+    assert(not containsText(emitted.llvmText, "at_writeback"))
+  end
+
+  test "LLVM native execution mutates List (40x listPush -> length 41), listSet, bytesPush, mapSet, and queuePush via memoryAt" effects [alloc, ffi, hw]
+  do
+    let source = directContainerMutationsSource()
+    match runSourceOnVm(source, "directMutations", listNew())
+      case RunSuccess(value)
+        assertEq(vmSignedWord(value), 41)
+      else
+        assert(false)
+    end
+    let module = lowerMemoryAtSource(source)
+    let emitted = backends::llvm::ir_emit::emitLlvmShards(module, "directMutations", backends::llvm::ir_emit::LlvmOutput("", 1, true, false))
+    assertEq(listLength(emitted.errors), 0)
+    let workDirectory = "/tmp/spur_memory_at_native_test"
+    let prepared = runNativeCommand("mkdir -p " + workDirectory)
+    assertEq(prepared.exitCode, 0)
+    let llvmPath = workDirectory + "/direct_mutations.ll"
+    let stubPath = workDirectory + "/cow_stub.c"
+    let binaryPath = workDirectory + "/direct_mutations_bin"
+    writeNativeFile(llvmPath, emitted.llvmText)
+    writeNativeFile(stubPath, relocatingCowRuntimeStub())
+    let compiled = runNativeCommand("clang -O2 -Wno-override-module -x ir " + llvmPath + " -x c " + stubPath + " -o " + binaryPath + " 2>&1")
+    if compiled.exitCode != 0
+      assertEq(compiled.outputText, "")
+    end
+    assertEq(compiled.exitCode, 0)
+    let executed = runNativeCommand(binaryPath)
+    assertEq(executed.exitCode, 41)
+    let _ = runNativeCommand("rm -rf " + workDirectory)
   end
 end
