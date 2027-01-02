@@ -1,4 +1,6 @@
 namespace frontend.flat_check.phase2c2_patterns_tests
+  use util::text
+
   use frontend::flat::ast
 
   use frontend::flat::parse_declarations
@@ -126,13 +128,13 @@ namespace frontend.flat_check.phase2c2_patterns_tests
     let nestedSafeFailure = "must record Ticket\n  code: Int\nend\nfunction unpackSafe(take value: Option<Result<Ticket, Int>>) returns Int\ndo\n  if let Some(Ok(ticket)) = value\n    let Ticket(code) = take ticket\n    return code\n  end\n  return 0\nend\n"
     assertEq(listLength(checkFlatSource(nestedSafeFailure).diagnostics), 0)
 
-    let nestedPayloadRefutable = "must record Ticket\n  code: Int\nend\nchoice Envelope\n  Empty\n  Pair(tag: Int, ticket: Ticket)\nend\nfunction unpackTagged(take value: Envelope) returns Int\ndo\n  if let Pair(1, item) = value\n    let Ticket(code) = take item\n    return code\n  end\n  return 0\nend\n"
+    let nestedPayloadRefutable = "must record Ticket\n  code: Int\nend\nmust choice Envelope\n  Empty\n  Pair(tag: Int, ticket: Ticket)\nend\nfunction unpackTagged(take value: Envelope) returns Int\ndo\n  if let Pair(1, item) = value\n    let Ticket(code) = take item\n    return code\n  end\n  return 0\nend\n"
     assert(hasDiagnostic(nestedPayloadRefutable, "discards linear `must` value"))
   end
 
   test "frontend.flat_check.phase2c2 checks const visibility, default signatures, and Fn-type contracts" effects [alloc]
   do
-    let validConstAndDefaults = "namespace config\n  public const LIMIT: Int = 64\n  private const SECRET_LIMIT = 128\n  public function addStep(base: Int, step: Int = 1) returns Int\n  do\n    return base + step + SECRET_LIMIT\n  end\nend\nfunction useConfig() returns Int\ndo\n  return config::addStep(config::LIMIT)\nend\n"
+    let validConstAndDefaults = "namespace config\n  const LIMIT: Int = 64\n  private const SECRET_LIMIT = 128\n  function addStep(base: Int, step: Int = 1) returns Int\n  do\n    return base + step + SECRET_LIMIT\n  end\nend\nfunction useConfig() returns Int\ndo\n  return config::addStep(config::LIMIT)\nend\n"
     assertEq(listLength(checkFlatSource(validConstAndDefaults).diagnostics), 0)
 
     let assignConst = "const LIMIT: Int = 64\nfunction mutate() returns Int\ndo\n  LIMIT = 10\n  return LIMIT\nend\n"
@@ -165,5 +167,36 @@ namespace frontend.flat_check.phase2c2_patterns_tests
     let firstParameter = childAt(index.tree, leftOf(nodeAt(index.tree, functionNode)), 0)
     assertEq(symbolName(index, functionTypeParameterName(index.tree, firstParameter)), "input")
     assertEq(nodeTag(nodeAt(index.tree, functionTypeParameterTypeNode(index.tree, firstParameter))), tagTypeName())
+  end
+
+  test "frontend.flat_check.phase2c2 enforces else catch-all and bans bare case _" effects [alloc]
+  do
+    let elseCatchAll = "function classify(number: Int) returns Int\ndo\n  return match number\n    case 0\n      10\n    else\n      number\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(elseCatchAll).diagnostics), 0)
+
+    let subpatternWildcards = "choice Pair\n  Both(left: Int, right: Int)\n  Empty\nend\nrecord Point\n  horizontal: Int\n  vertical: Int\nend\nfunction inspect(option: Option<Int>, pair: Pair, point: Point) returns Int\ndo\n  let Point(horizontal, vertical: _) = point\n  let first = match option\n    case Some(_)\n      1\n    case None\n      0\n  end\n  let second = match pair\n    case Both(_, 0)\n      2\n    else\n      3\n  end\n  return horizontal + first + second\nend\n"
+    assertEq(listLength(checkFlatSource(subpatternWildcards).diagnostics), 0)
+
+    let guardedWildcard = "function guarded(number: Int) returns Int\ndo\n  return match number\n    case _ if number > 10\n      1\n    else\n      0\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(guardedWildcard).diagnostics), 0)
+
+    let guardedMissingElse = "function incompleteGuard(number: Int) returns Int\ndo\n  return match number\n    case _ if number > 10\n      1\n  end\nend\n"
+    assert(hasDiagnostic(guardedMissingElse, "non-exhaustive `match` on `Int`: missing wildcard `else` arm"))
+
+    let bareWildcard = "function badMatch(number: Int) returns Int\ndo\n  return match number\n    case 0\n      1\n    case _\n      2\n  end\nend\n"
+    let bareDiagnostics = checkFlatSource(bareWildcard).diagnostics
+    assertEq(listLength(bareDiagnostics), 1)
+    let bareError = listGet(bareDiagnostics, 0)
+    assertEq(bareError.code as Int, 2001)
+    assert(containsText(bareError.message, "bare `case _` is not allowed in `match`"))
+    assertEq(bareError.hint, Some("use `else` for the catch-all arm in `match` instead of `case _`"))
+
+    let orBareWildcard = "function badOrWildcard(number: Int) returns Int\ndo\n  return match number\n    case 0 | _\n      1\n  end\nend\n"
+    let orDiagnostics = checkFlatSource(orBareWildcard).diagnostics
+    assertEq(listLength(orDiagnostics), 1)
+    let orError = listGet(orDiagnostics, 0)
+    assertEq(orError.code as Int, 2001)
+    assert(containsText(orError.message, "bare `case _` is not allowed in `match`"))
+    assertEq(orError.hint, Some("use `else` for the catch-all arm in `match` instead of `case _`"))
   end
 end

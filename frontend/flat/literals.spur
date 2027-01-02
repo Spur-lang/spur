@@ -57,6 +57,28 @@ namespace frontend.flat.literals
     return cursor
   end
 
+  -- Whether underscores in `range` appear strictly between digits (never leading, trailing, or doubled).
+  function hasValidUnderscores(source: String, range: ByteRange) returns Bool
+  do
+    let start = range.startOffset
+    let finish = range.endOffset
+    if start >= finish
+      return false
+    end
+    if stringByteAt(source, start) == 95 or stringByteAt(source, finish - 1) == 95
+      return false
+    end
+    var previousWasUnderscore = false
+    for cursor in start..finish
+      let isUnderscore = stringByteAt(source, cursor) == 95
+      if isUnderscore and previousWasUnderscore
+        return false
+      end
+      previousWasUnderscore = isUnderscore
+    end
+    return true
+  end
+
   -- A number at its first digit. `0..10` ends before the dots, and `2.x` before the dot.
   function scanNumber(source: String, start: Int) returns LiteralScan effects [alloc]
   do
@@ -65,9 +87,18 @@ namespace frontend.flat.literals
       return scanPrefixed(source, start, radix)
     end
     let whole = digitsEnd(source, start)
+    var underscoresValid = hasValidUnderscores(source, ByteRange(start, whole))
     var finish = whole
-    if byteAt(source, finish) == 46 and isDigitFor(RadixDecimal, byteAt(source, finish + 1))
-      finish = digitsEnd(source, finish + 1)
+    if byteAt(source, finish) == 46
+      let afterDot = byteAt(source, finish + 1)
+      if isDigitFor(RadixDecimal, afterDot)
+        let fractionStart = finish + 1
+        finish = digitsEnd(source, fractionStart)
+        underscoresValid = underscoresValid and hasValidUnderscores(source, ByteRange(fractionStart, finish))
+      else if afterDot == 95 and (isDigitFor(RadixDecimal, byteAt(source, finish + 2)) or byteAt(source, finish + 2) == 95)
+        finish = digitsEnd(source, finish + 1)
+        underscoresValid = false
+      end
     end
     if byteAt(source, finish) == 101 or byteAt(source, finish) == 69
       let sign = byteAt(source, finish + 1)
@@ -76,12 +107,34 @@ namespace frontend.flat.literals
       else
         finish + 1
       end
-      if not isDigitFor(RadixDecimal, byteAt(source, exponent))
+      let firstExponent = byteAt(source, exponent)
+      if firstExponent == 95
+        finish = digitsEnd(source, exponent)
+        underscoresValid = false
+      else if not isDigitFor(RadixDecimal, firstExponent)
         let written = stringSlice(source, start, exponent)
         let message = "invalid float literal `" + written + "`: expected exponent digits"
         return brokenLiteral(kindFloat(), LiteralFailure(1101, message, ByteRange(start, exponent)))
+      else
+        finish = digitsEnd(source, exponent)
+        underscoresValid = underscoresValid and hasValidUnderscores(source, ByteRange(exponent, finish))
       end
-      finish = digitsEnd(source, exponent)
+    end
+    if not underscoresValid
+      let isFloat = finish > whole
+      let kind = if isFloat
+        kindFloat()
+      else
+        kindInteger()
+      end
+      let label = if isFloat
+        "float"
+      else
+        "integer"
+      end
+      let written = stringSlice(source, start, finish)
+      let message = "invalid " + label + " literal `" + written + "`: underscores must appear strictly between digits"
+      return brokenLiteral(kind, LiteralFailure(1101, message, ByteRange(start, finish)))
     end
     if finish > whole
       let digits = numberText(source, ByteRange(start, finish))
@@ -114,7 +167,9 @@ namespace frontend.flat.literals
       finish = finish + 1
     end
     let range = ByteRange(start, finish)
-    if isSome(integerMagnitude(source, range))
+    let digitRange = ByteRange(start + 2, finish)
+    let underscoresValid = hasValidUnderscores(source, digitRange)
+    if underscoresValid and isValid and isSome(integerMagnitude(source, range))
       return soundLiteral(kindInteger(), finish)
     end
     let label = if radix == RadixBinary
@@ -128,6 +183,9 @@ namespace frontend.flat.literals
     end
     if not isValid
       return brokenLiteral(kindInteger(), LiteralFailure(1101, "invalid " + described, range))
+    end
+    if not underscoresValid
+      return brokenLiteral(kindInteger(), LiteralFailure(1101, "invalid " + described + ": underscores must appear strictly between digits", range))
     end
     return brokenLiteral(kindInteger(), LiteralFailure(1102, described + " overflows 128-bit integer literal range", range))
   end

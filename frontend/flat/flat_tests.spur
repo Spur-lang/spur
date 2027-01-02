@@ -9,6 +9,8 @@ namespace frontend.flat.flat_tests
 
   use frontend::flat::interner
 
+  use frontend::flat::kinds
+
   use frontend::flat::parse_declarations
 
   use frontend::flat::parser
@@ -46,7 +48,7 @@ namespace frontend.flat.flat_tests
   test "frontend.flat.parser reads statements and patterns" effects [alloc]
   do
     var parser = newParser()
-    let lines = ["let a: Int = 1\n  var b = 2\n  b = b + a\n  list[0].field = 3", "let Pair(left: Inner(deep: _), right, other: name) = take whole", "if a\n    1\n  else if b\n    2\n  else\n    3\n  end", "while a < 9\n    invariant a >= 0\n    invariant b\n    decreases 9 - a\n    a = a + 1\n  end", "for i in 0..10\n    invariant i >= 0\n    continue\n  end\n  for item in items\n    break\n  end", "match a\n    case _\n      1\n    case -5\n      2\n    case true\n      3\n    case x::Some(value, _)\n      return\n    else\n      defer close(edit file)\n  end", "invariant = 1\n  decreases(2)\n  default(3)\n  target(c)\n  var.x = 4\n  defer = 5\n  defer defer f()", "(if a\n    1\n  else\n    2\n  end)\n  (match a\n    else\n      1\n  end)", "return\n  return a\n  return if a\n    b\n  else\n    c\n  end"]
+    let lines = ["let a: Int = 1\n  var b = 2\n  b = b + a\n  list[0].field = 3", "let Pair(left: Inner(deep: _), right, other: name) = take whole", "if a\n    1\n  else if b\n    2\n  else\n    3\n  end", "while a < 9\n    invariant a >= 0\n    invariant b\n    decreases 9 - a\n    a = a + 1\n  end", "for i in 0..10\n    invariant i >= 0\n    continue\n  end\n  for item in items\n    break\n  end", "match a\n    case 0\n      1\n    case -5\n      2\n    case true\n      3\n    case x::Some(value, _)\n      return\n    else\n      defer close(edit file)\n  end", "invariant = 1\n  decreases(2)\n  default(3)\n  target(c)\n  var.x = 4\n  defer = 5\n  defer defer f()", "(if a\n    1\n  else\n    2\n  end)\n  (match a\n    else\n      1\n  end)", "return\n  return a\n  return if a\n    b\n  else\n    c\n  end"]
     for index in 0..9
       assertEq(firstError(edit parser, inBody(arrayGet(lines, index))), "")
     end
@@ -180,5 +182,73 @@ namespace frontend.flat.flat_tests
       let field = nodeAt(tree, childAt(tree, fields, index))
       assert(not hasFlag(field, flagPrivate()) and not hasFlag(field, flagGhost()))
     end
+  end
+
+  private function parseFirstMessage(source: String) returns String effects [alloc]
+  do
+    var parser = newParser()
+    let _ = parseFile(edit parser, source, 41)
+    if listLength(parser.diagnostics) == 0
+      return ""
+    end
+    return listGet(parser.diagnostics, 0).message
+  end
+
+  test "frontend.flat.parser W2.1 A8 drops public and rejects private test and law" effects [alloc]
+  do
+    assertEq(parseFirstMessage("public function demo() returns Int\ndo\n  return 1\nend\n"), "declarations are public by default; remove `public`")
+    assertEq(parseFirstMessage("public record Box\n  value: Int\nend\n"), "declarations are public by default; remove `public`")
+    assertEq(parseFirstMessage("public use a::b\n"), "declarations are public by default; remove `public`")
+    assertEq(parseFirstMessage("private test \"hidden\"\ndo\nend\n"), "`test` declarations cannot be marked `private`")
+    assertEq(parseFirstMessage("private law hiddenLaw(value: Int)\n  ensures value == value\nend\n"), "`law` declarations cannot be marked `private`")
+    assertEq(parseFirstMessage("private\ntest \"newline\"\ndo\nend\n"), "`test` declarations cannot be marked `private`")
+    assertEq(parseFirstMessage("private\nlaw newlineLaw(value: Int)\n  ensures value == value\nend\n"), "`law` declarations cannot be marked `private`")
+    assertEq(parseFirstMessage("function usePublicName() returns Int\ndo\n  let public = 7\n  return public\nend\n"), "")
+  end
+
+  test "frontend.flat.parser W2.1 A10 enforces ASCII uppercase names on record, choice, unit, type" effects [alloc]
+  do
+    assertEq(parseFirstMessage("record lowerBox\n  value: Int\nend\n"), "record name `lowerBox` must start with an uppercase letter")
+    assertEq(parseFirstMessage("record _HiddenBox\n  value: Int\nend\n"), "record name `_HiddenBox` must start with an uppercase letter")
+    assertEq(parseFirstMessage("choice lowerKind\n  Item\nend\n"), "choice name `lowerKind` must start with an uppercase letter")
+    assertEq(parseFirstMessage("choice _HiddenKind\n  Item\nend\n"), "choice name `_HiddenKind` must start with an uppercase letter")
+    assertEq(parseFirstMessage("unit meters: Int\n"), "unit name `meters` must start with an uppercase letter")
+    assertEq(parseFirstMessage("unit _Meters: Int\n"), "unit name `_Meters` must start with an uppercase letter")
+    assertEq(parseFirstMessage("type low = Int\n"), "type alias name `low` must start with an uppercase letter")
+    assertEq(parseFirstMessage("type _Low = Int\n"), "type alias name `_Low` must start with an uppercase letter")
+    assertEq(parseFirstMessage("record Upper\n  value: Int\nend\nchoice Kind\n  Item\nend\nunit Meters: Int\ntype Port = Int where self > 0\n"), "")
+  end
+
+  test "frontend.flat.parser W2.1 A11 demotes mut to contextual hint word (34 keywords)" effects [alloc]
+  do
+    assertEq(kindContinue(), 34)
+    let contextualSource = "record MutableField\n  mut: Int\nend\nfunction mut(mut: Int) returns Int\ndo\n  let mut = mut + 1\n  var count = mut\n  return count\nend\nfunction mutTyped() returns Int\ndo\n  let mut: Int = 5\n  var mut: Int = mut + 1\n  return mut\nend\n"
+    assertEq(parseFirstMessage(contextualSource), "")
+    var hintParser = newParser()
+    let _ = parseFile(edit hintParser, "function bad()\ndo\n  let mut count = 1\nend\n", 42)
+    assertEq(listLength(hintParser.diagnostics), 1)
+    assertEq(listGet(hintParser.diagnostics, 0).message, "use `var` instead of `let mut` for mutable bindings")
+    assertEq(listGet(hintParser.diagnostics, 0).hint, Some("SPUR uses `var`, not `let mut`"))
+  end
+
+  test "frontend.flat.parser W2.1 A17 take path hint, A22 must choice, and A34 nine effects" effects [alloc]
+  do
+    let takeMessage = parseFirstMessage("function bad()\ndo\n  let Pair(first) = take whole.inner\nend\n")
+    assert(containsText(takeMessage, "cannot `take` a field path of `whole`"))
+    assert(not containsText(takeMessage, ".."))
+
+    var choiceParser = newParser()
+    let choiceSyntax = parseFile(edit choiceParser, "must choice TicketBox\n  One(value: Int)\n  Empty\nend\nprivate must choice HiddenBox\n  Done\nend\n", 43)
+    assertEq(listLength(choiceParser.diagnostics), 0)
+    assertEq(childListLength(choiceParser.tree, choiceSyntax.items), 2)
+    let firstChoice = nodeAt(choiceParser.tree, childAt(choiceParser.tree, choiceSyntax.items, 0))
+    let secondChoice = nodeAt(choiceParser.tree, childAt(choiceParser.tree, choiceSyntax.items, 1))
+    assertEq(nodeTag(firstChoice), tagChoice())
+    assert(hasFlag(firstChoice, flagMust()) and not hasFlag(firstChoice, flagPrivate()))
+    assertEq(nodeTag(secondChoice), tagChoice())
+    assert(hasFlag(secondChoice, flagMust()) and hasFlag(secondChoice, flagPrivate()))
+
+    let effectMessage = parseFirstMessage("function bad() effects [bogus]\ndo\nend\n")
+    assertEq(effectMessage, "unknown effect `bogus` (allowed effects: alloc, io, log, net, hw, ffi, concurrent, fs, proc)")
   end
 end

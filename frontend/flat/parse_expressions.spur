@@ -19,6 +19,11 @@ namespace frontend.flat.parse_expressions
 
   use frontend::flat::words
 
+  record PrecedenceLimit
+    least: Int
+    stopAtTypeClose: Bool
+  end
+
   -- Operators, postfix forms and call arguments.
   -- One expression, one nesting level deep; 0 after an error.
   function parseExpression(edit parser: FlatParser) returns Int effects [alloc]
@@ -26,14 +31,64 @@ namespace frontend.flat.parse_expressions
     if not enterDepth(edit parser)
       return 0
     end
-    let node = parseAbove(edit parser, 1)
+    let node = parseAbove(edit parser, PrecedenceLimit(1, false))
     leaveDepth(edit parser)
     return node
   end
 
+  -- Contract condition inside a `Fn` type; stops before a closing `>` / `>>` when inside `<...>`.
+  function parseClauseCondition(edit parser: FlatParser, stopAtTypeClose: Bool) returns Int effects [alloc]
+  do
+    if not enterDepth(edit parser)
+      return 0
+    end
+    let savedParenDepth = parser.parenDepth
+    if stopAtTypeClose
+      parser.parenDepth = 0
+    end
+    let node = parseAbove(edit parser, PrecedenceLimit(1, stopAtTypeClose))
+    parser.parenDepth = savedParenDepth
+    leaveDepth(edit parser)
+    return node
+  end
+
+  -- Whether `token` on the same line can begin a unary or primary expression.
+  function canStartExpression(token: Int) returns Bool
+  do
+    let kind = rawKind(token)
+    if kind >= kindIdentifier() and kind <= kindInterpolatedString()
+      return true
+    end
+    if kind == kindMinus() or kind == kindNot() or kind == kindTilde() or kind == kindTry()
+      return true
+    end
+    if kind == kindLeftParen() or kind == kindLeftBracket()
+      return true
+    end
+    return kind == kindTrue() or kind == kindFalse() or kind == kindIf() or kind == kindMatch() or kind == kindFunction() or kind == kindOld()
+  end
+
+  function isTypeArgumentCloser(edit parser: FlatParser, token: Int) returns Bool
+  do
+    let kind = tokenKind(token)
+    if kind != kindGreater() and kind != kindShiftRight()
+      return false
+    end
+    let following = tokenAhead(edit parser, 1)
+    if not canStartExpression(following)
+      return true
+    end
+    let width = if kind == kindShiftRight()
+      2
+    else
+      1
+    end
+    return rawKind(following) == kindLeftParen() and tokenOffset(following) == tokenOffset(token) + width
+  end
+
   -- Binding power + 1 of the operator at the cursor, or 0. It may start the next line, except for
   -- `-` and `implies` outside brackets.
-  function operatorPower(parser: FlatParser) returns Int
+  function operatorPower(edit parser: FlatParser, stopAtTypeClose: Bool) returns Int
   do
     let token = parser.current
     let kind = tokenKind(token)
@@ -47,25 +102,28 @@ namespace frontend.flat.parse_expressions
     if token & newlineBit() != 0 and parser.parenDepth == 0 and (kind == kindMinus() or kind == kindIdentifier())
       return 0
     end
+    if stopAtTypeClose and isTypeArgumentCloser(edit parser, token)
+      return 0
+    end
     return power
   end
 
-  -- Precedence climbing: operands joined by operators of at least the `least` power.
-  function parseAbove(edit parser: FlatParser, least: Int) returns Int effects [alloc]
+  -- Precedence climbing: operands joined by operators of at least `limit.least` power.
+  function parseAbove(edit parser: FlatParser, limit: PrecedenceLimit) returns Int effects [alloc]
   do
     var left = parseUnary(edit parser)
     while true
-      let power = operatorPower(parser)
-      if power == 0 or power < least
+      let power = operatorPower(edit parser, limit.stopAtTypeClose)
+      if power == 0 or power < limit.least
         break
       end
-      left = parseBinary(edit parser, left, power)
+      left = parseBinary(edit parser, left, PrecedenceLimit(power, limit.stopAtTypeClose))
     end
     return left
   end
 
   -- Behind the operand `left`, whose height is in `parser.height`, at an operator.
-  function parseBinary(edit parser: FlatParser, left: Int, power: Int) returns Int effects [alloc]
+  function parseBinary(edit parser: FlatParser, left: Int, limit: PrecedenceLimit) returns Int effects [alloc]
   do
     let leftHeight = parser.height
     let operator = parser.current
@@ -76,16 +134,16 @@ namespace frontend.flat.parse_expressions
     end
     skipNewlines(edit parser)
     let least = if kind == kindIdentifier()
-      power
+      limit.least
     else
-      wrappingAdd(power, 1)
+      wrappingAdd(limit.least, 1)
     end
-    let right = parseAbove(edit parser, least)
+    let right = parseAbove(edit parser, PrecedenceLimit(least, limit.stopAtTypeClose))
     leaveDepth(edit parser)
     let height = wrappingAdd(max(leftHeight, parser.height), 1)
     parser.height = height
     if wrappingAdd(parser.depth, height) > maximumDepth()
-      let hasOperator = operatorPower(parser) != 0
+      let hasOperator = operatorPower(edit parser, limit.stopAtTypeClose) != 0
       failOperatorHeight(edit parser, hasOperator)
     end
     return addNode(edit parser.tree, headAt(tagBinary(), tokenOffset(operator)) | kind << 8, linked(left, right))
@@ -195,7 +253,7 @@ namespace frontend.flat.parse_expressions
     return addNode(edit parser.tree, headAt(tagIndex(), offset), linked(base, index))
   end
 
-  -- Only `(callee)(..)`, `f(..)(..)` and a closure are called by a bare `(`.
+  -- Only `(callee)(..)`, `f(..)(..)`, `a[i](..)` and a closure are called by a bare `(`.
   function isCallable(edit parser: FlatParser, base: Int) returns Bool
   do
     let position = parser.position
@@ -203,7 +261,8 @@ namespace frontend.flat.parse_expressions
     if not isBroken and tokenKind(listGet(parser.lexer.tape, position - 1)) == kindRightParen()
       return true
     end
-    return nodeTag(nodeAt(parser.tree, base)) == tagLambda()
+    let tag = nodeTag(nodeAt(parser.tree, base))
+    return tag == tagLambda() or tag == tagIndex()
   end
 
   -- `.field` or `.method(..)`; a method call keeps the field access as its callee.

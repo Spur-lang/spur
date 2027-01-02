@@ -3,8 +3,6 @@ namespace frontend.flat.parse_types
 
   use frontend::flat::kinds
 
-  use frontend::flat::parse_contracts
-
   use frontend::flat::parse_expressions
 
   use frontend::flat::parse_failures
@@ -23,6 +21,11 @@ namespace frontend.flat.parse_types
   -- One type, one nesting level deep; 0 after an error.
   function parseType(edit parser: FlatParser) returns Int effects [alloc]
   do
+    return parseTypeInContext(edit parser, false)
+  end
+
+  function parseTypeInContext(edit parser: FlatParser, inTypeArguments: Bool) returns Int effects [alloc]
+  do
     if not enterDepth(edit parser)
       return 0
     end
@@ -30,7 +33,7 @@ namespace frontend.flat.parse_types
     var node = 0
     if rawKind(token) == kindIdentifier()
       step(edit parser)
-      node = parseNamedType(edit parser, token)
+      node = parseNamedType(edit parser, token, inTypeArguments)
     else
       failExpected(edit parser, "type name")
     end
@@ -38,8 +41,8 @@ namespace frontend.flat.parse_types
     return node
   end
 
-  -- `Name`, `a::Name`, `Name<T, U>`, `Array<T, N>` or `Fn(T) returns U`, behind its first name.
-  function parseNamedType(edit parser: FlatParser, token: Int) returns Int effects [alloc]
+  -- `Name`, `a::Name`, `Name<T, U>`, `Array<T, N>` or `Fn(T) [returns U]`, behind its first name.
+  function parseNamedType(edit parser: FlatParser, token: Int, inTypeArguments: Bool) returns Int effects [alloc]
   do
     let head = headAt(tagTypeName(), tokenOffset(token))
     var name = tokenPayload(token)
@@ -52,7 +55,7 @@ namespace frontend.flat.parse_types
       following = rawKind(parser.current)
     end
     if following == kindLeftParen() and (name == wordFunctionType() or name == wordFunctionOnceType())
-      return parseFunctionType(edit parser, token)
+      return parseFunctionType(edit parser, token, inTypeArguments)
     end
     if following == kindLess() and name == wordArray()
       return parseArrayType(edit parser, head)
@@ -80,7 +83,7 @@ namespace frontend.flat.parse_types
     step(edit parser)
     var more = true
     while more
-      let argument = parseType(edit parser)
+      let argument = parseTypeInContext(edit parser, true)
       holdChild(edit parser, argument)
       more = eatKind(edit parser, kindComma())
     end
@@ -116,7 +119,7 @@ namespace frontend.flat.parse_types
   function parseArrayType(edit parser: FlatParser, head: Int) returns Int effects [alloc]
   do
     step(edit parser)
-    let element = parseType(edit parser)
+    let element = parseTypeInContext(edit parser, true)
     if not eatKind(edit parser, kindComma())
       consumeTypeClose(edit parser)
       let mark = parser.pendingCount
@@ -148,7 +151,7 @@ namespace frontend.flat.parse_types
   end
 
   -- After `Fn` or `FnOnce`, at the `(`.
-  function parseFunctionType(edit parser: FlatParser, token: Int) returns Int effects [alloc]
+  function parseFunctionType(edit parser: FlatParser, token: Int, inTypeArguments: Bool) returns Int effects [alloc]
   do
     let isOnce = tokenPayload(token) == wordFunctionOnceType()
     step(edit parser)
@@ -162,11 +165,11 @@ namespace frontend.flat.parse_types
     end
     let parameters = closeList(edit parser, mark)
     requireKind(edit parser, kindRightParen(), "`)` to close the function type parameters")
-    if not eatKind(edit parser, kindReturns())
-      failFunctionType(edit parser, isOnce)
-      return 0
+    let returnType = if eatKind(edit parser, kindReturns())
+      parseTypeInContext(edit parser, inTypeArguments)
+    else
+      addNode(edit parser.tree, headAt(tagTypeName(), tokenOffset(token)), linked(0, wordInteger() + 16))
     end
-    let returnType = parseType(edit parser)
     let effectSet = parseEffects(edit parser)
     var head = headAt(tagTypeFunction(), tokenOffset(token)) | effectSet << 16
     if isOnce
@@ -178,11 +181,24 @@ namespace frontend.flat.parse_types
     end
     let contractMark = parser.pendingCount
     while rawKind(parser.current) == kindRequires() or rawKind(parser.current) == kindEnsures()
-      let clause = parseClause(edit parser)
+      let clause = parseFunctionClause(edit parser, inTypeArguments)
       holdChild(edit parser, clause)
     end
     let contracts = closeList(edit parser, contractMark)
     return addNode(edit parser.tree, headAt(tagTypeFunctionContract(), tokenOffset(token)), linked(functionNode, contracts))
+  end
+
+  function parseFunctionClause(edit parser: FlatParser, inTypeArguments: Bool) returns Int effects [alloc]
+  do
+    let token = parser.current
+    let tag = if tokenKind(token) == kindEnsures()
+      tagEnsures()
+    else
+      tagRequires()
+    end
+    step(edit parser)
+    let condition = parseClauseCondition(edit parser, inTypeArguments)
+    return addNode(edit parser.tree, headAt(tag, tokenOffset(token)), linked(condition, 0))
   end
 
   -- The type itself, or a `TypeMode` around it when it has a non-`read` mode or a parameter name.
@@ -236,6 +252,21 @@ namespace frontend.flat.parse_types
     return rawKind(parser.current) != kindRightParen()
   end
 
+  function effectBitOf(parser: FlatParser, symbol: Int) returns Int effects [alloc]
+  do
+    if symbol >= wordAllocate() and symbol <= wordConcurrent()
+      return 1 << (symbol - wordAllocate() & 63)
+    end
+    let effectName = nameText(parser, symbol)
+    if effectName == "fs"
+      return 128
+    end
+    if effectName == "proc"
+      return 256
+    end
+    return 0
+  end
+
   -- `effects none` or `effects [alloc, io]` as a bit set; nothing means none.
   function parseEffects(edit parser: FlatParser) returns Int effects [alloc]
   do
@@ -246,20 +277,24 @@ namespace frontend.flat.parse_types
       failExpected(edit parser, "`[` or `none`")
       return 0
     end
+    if rawKind(parser.current) == kindRightBracket()
+      failAt(edit parser, 2010, "empty `effects []` clause is not allowed; use `effects none` or omit the `effects` clause")
+      step(edit parser)
+      return 0
+    end
     var set = 0
-    var more = rawKind(parser.current) != kindRightBracket()
+    var more = true
     while more
       let symbol = requireName(edit parser, "effect name")
-      if symbol >= wordAllocate() and symbol <= wordConcurrent()
-        set = set | 1 << (symbol - wordAllocate() & 63)
-      else if symbol != 0
-        let effectName = nameText(parser, symbol)
-        if effectName == "fs"
-          set = set | 128
-        else if effectName == "proc"
-          set = set | 256
-        else
+      if symbol != 0
+        let bit = effectBitOf(parser, symbol)
+        if bit == 0
           failEffect(edit parser)
+        else if set & bit != 0
+          let duplicateName = nameText(parser, symbol)
+          failPrevious(edit parser, 2010, "duplicate effect `" + duplicateName + "` in `effects` clause")
+        else
+          set = set | bit
         end
       end
       more = symbol != 0 and eatKind(edit parser, kindComma())

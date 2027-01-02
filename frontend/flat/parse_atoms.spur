@@ -166,6 +166,65 @@ namespace frontend.flat.parse_atoms
   record ArgumentNesting
     angles: Int
     parens: Int
+    inContract: Bool
+    contractDepth: Int
+  end
+
+  -- Advances lookahead inside a `Fn` contract clause; returns 1 on closing `>(`, -1 on mismatch, 0 to continue.
+  function stepContractLookahead(edit nesting: ArgumentNesting, token: Int, following: Int) returns Int
+  do
+    let kind = rawKind(token)
+    if token & newlineBit() != 0 or kind == kindEndOfFile()
+      return -1
+    end
+    if kind == kindLeftParen() or kind == kindLeftBracket()
+      nesting.contractDepth = nesting.contractDepth + 1
+      return 0
+    end
+    if kind == kindRightParen()
+      if nesting.contractDepth > 0
+        nesting.contractDepth = nesting.contractDepth - 1
+        return 0
+      end
+      if nesting.parens > 0
+        nesting.parens = nesting.parens - 1
+        nesting.inContract = false
+        return 0
+      end
+      return -1
+    end
+    if kind == kindRightBracket()
+      if nesting.contractDepth > 0
+        nesting.contractDepth = nesting.contractDepth - 1
+        return 0
+      end
+      return -1
+    end
+    if nesting.contractDepth > 0
+      return 0
+    end
+    if kind == kindComma()
+      nesting.inContract = false
+      return 0
+    end
+    if kind == kindGreater() or kind == kindShiftRight()
+      let width = closerWidth(kind)
+      let touchesParen = rawKind(following) == kindLeftParen() and tokenOffset(following) == tokenOffset(token) + width
+      if touchesParen or not canStartExpression(following)
+        nesting.angles = nesting.angles - width
+        nesting.inContract = false
+        if nesting.angles < 0
+          return -1
+        end
+        if nesting.angles == 0
+          if touchesParen
+            return 1
+          end
+          return -1
+        end
+      end
+    end
+    return 0
   end
 
   -- True at `<T, U>(` when the `<` touches the name before it and the closing `>` touches the `(`.
@@ -175,12 +234,21 @@ namespace frontend.flat.parse_atoms
     if not hasMark(parser.current)
       return false
     end
-    var nesting = ArgumentNesting(1, 0)
+    var nesting = ArgumentNesting(1, 0, false, 0)
     var previous = parser.current
     for distance in 1..257
       let token = tokenAhead(edit parser, distance)
       let kind = rawKind(token)
-      if kind == kindLess()
+      if nesting.inContract
+        let following = tokenAhead(edit parser, distance + 1)
+        let outcome = stepContractLookahead(edit nesting, token, following)
+        if outcome != 0
+          return outcome > 0
+        end
+      else if kind == kindRequires() or kind == kindEnsures()
+        nesting.inContract = true
+        nesting.contractDepth = 0
+      else if kind == kindLess()
         nesting.angles = nesting.angles + 1
       else if kind == kindGreater() or kind == kindShiftRight()
         nesting.angles = nesting.angles - closerWidth(kind)
