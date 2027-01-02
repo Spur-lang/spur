@@ -1,0 +1,366 @@
+namespace prove.ghost_analysis
+  use types::fir
+
+  use prove::ghost_catalog
+
+  private function registerBinding(edit types: Map<Int, FirType>, binding: FirBinding) effects [alloc]
+  do
+    mapSet(edit types, binding.variableId as Int, binding.valueType)
+  end
+
+  private function registerBindings(edit types: Map<Int, FirType>, bindings: FirSeq<FirBinding>) effects [alloc]
+  do
+    var cursor = bindings
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          registerBinding(edit types, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function registerSequenceTypes(edit types: Map<Int, FirType>, items: FirSeq<FirExpression>) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          registerExpressionTypes(edit types, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function registerExpressionTypes(edit types: Map<Int, FirType>, expression: FirExpression) effects [alloc]
+  do
+    match expression
+      case FirExpressionLet(bindings, value, body)
+        registerBindings(edit types, bindings)
+        registerExpressionTypes(edit types, unbox(value))
+        registerExpressionTypes(edit types, unbox(body))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        registerExpressionTypes(edit types, unbox(condition))
+        registerExpressionTypes(edit types, unbox(thenBranch))
+        registerExpressionTypes(edit types, unbox(elseBranch))
+      case FirExpressionMatch(scrutinee, arms)
+        registerExpressionTypes(edit types, unbox(scrutinee))
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              let arm = unbox(head)
+              match arm.pattern
+                case FirPatternVariant(_, _, patternBindings)
+                  var bindingCursor = patternBindings
+                  while true
+                    match bindingCursor
+                      case FirNil
+                        break
+                      case FirCons(bindingHead, bindingTail)
+                        registerBinding(edit types, unbox(bindingHead).binding)
+                        bindingCursor = unbox(bindingTail)
+                    end
+                  end
+                else
+              end
+              registerExpressionTypes(edit types, arm.body)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionCall(_, items)
+        registerSequenceTypes(edit types, items)
+      case FirExpressionRequires(_, _, items)
+        registerSequenceTypes(edit types, items)
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              registerExpressionTypes(edit types, unbox(head).value)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionField(base, _)
+        registerExpressionTypes(edit types, unbox(base))
+      case FirExpressionWith(base, _, value)
+        registerExpressionTypes(edit types, unbox(base))
+        registerExpressionTypes(edit types, unbox(value))
+      case FirExpressionTuple(items)
+        registerSequenceTypes(edit types, items)
+      case FirExpressionArray(items)
+        registerSequenceTypes(edit types, items)
+      case FirExpressionPrimitive(_, items)
+        registerSequenceTypes(edit types, items)
+      case FirExpressionCheck(_, condition, _, continuation)
+        registerExpressionTypes(edit types, unbox(condition))
+        registerExpressionTypes(edit types, unbox(continuation))
+      case FirExpressionForRange(loopVariable, start, finish, invariants, _, state, initialState, body)
+        registerBinding(edit types, loopVariable)
+        registerBindings(edit types, state)
+        registerExpressionTypes(edit types, unbox(start))
+        registerExpressionTypes(edit types, unbox(finish))
+        registerSequenceTypes(edit types, invariants)
+        registerSequenceTypes(edit types, initialState)
+        registerExpressionTypes(edit types, unbox(body))
+      case FirExpressionWhile(condition, invariants, _, decreases, body, state, initialState)
+        registerBindings(edit types, state)
+        registerExpressionTypes(edit types, unbox(condition))
+        registerSequenceTypes(edit types, invariants)
+        match decreases
+          case Some(measure)
+            registerExpressionTypes(edit types, unbox(measure))
+          case None
+        end
+        registerSequenceTypes(edit types, initialState)
+        registerExpressionTypes(edit types, unbox(body))
+      case FirExpressionForall(boundVariable, lower, upper, body)
+        registerBinding(edit types, boundVariable)
+        registerExpressionTypes(edit types, unbox(lower))
+        registerExpressionTypes(edit types, unbox(upper))
+        registerExpressionTypes(edit types, unbox(body))
+      case FirExpressionExists(boundVariable, lower, upper, body)
+        registerBinding(edit types, boundVariable)
+        registerExpressionTypes(edit types, unbox(lower))
+        registerExpressionTypes(edit types, unbox(upper))
+        registerExpressionTypes(edit types, unbox(body))
+      case FirExpressionReturn(value)
+        registerExpressionTypes(edit types, unbox(value))
+      else
+    end
+  end
+
+  function populateFunctionTypes(concrete: FirFunction) returns Map<Int, FirType> effects [alloc]
+  do
+    var types: Map<Int, FirType> = mapNew()
+    var parameterCursor = concrete.parameters
+    while true
+      match parameterCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          registerBinding(edit types, unbox(head).binding)
+          parameterCursor = unbox(tail)
+      end
+    end
+    var requiresCursor = concrete.requiresClauses
+    while true
+      match requiresCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          registerBindings(edit types, clause.parameters)
+          registerExpressionTypes(edit types, clause.body)
+          requiresCursor = unbox(tail)
+      end
+    end
+    var ensuresCursor = concrete.ensuresClauses
+    while true
+      match ensuresCursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let clause = unbox(head)
+          registerBindings(edit types, clause.parameters)
+          registerExpressionTypes(edit types, clause.body)
+          ensuresCursor = unbox(tail)
+      end
+    end
+    registerExpressionTypes(edit types, concrete.body)
+    return types
+  end
+
+  function collectSequenceVariables(items: FirSeq<FirExpression>, edit target: List<Int>) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          collectFreeVariables(unbox(head), edit target)
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  function collectFreeVariables(expression: FirExpression, edit target: List<Int>) effects [alloc]
+  do
+    match expression
+      case FirExpressionVariable(variableId)
+        let key = variableId as Int
+        if not hasIntegerItem(target, key)
+          listPush(edit target, key)
+        end
+      case FirExpressionLet(_, value, body)
+        collectFreeVariables(unbox(value), edit target)
+        collectFreeVariables(unbox(body), edit target)
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        collectFreeVariables(unbox(condition), edit target)
+        collectFreeVariables(unbox(thenBranch), edit target)
+        collectFreeVariables(unbox(elseBranch), edit target)
+      case FirExpressionMatch(scrutinee, arms)
+        collectFreeVariables(unbox(scrutinee), edit target)
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              collectFreeVariables(unbox(head).body, edit target)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionCall(_, items)
+        collectSequenceVariables(items, edit target)
+      case FirExpressionRequires(_, _, items)
+        collectSequenceVariables(items, edit target)
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              collectFreeVariables(unbox(head).value, edit target)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionField(base, _)
+        collectFreeVariables(unbox(base), edit target)
+      case FirExpressionWith(base, _, value)
+        collectFreeVariables(unbox(base), edit target)
+        collectFreeVariables(unbox(value), edit target)
+      case FirExpressionTuple(items)
+        collectSequenceVariables(items, edit target)
+      case FirExpressionArray(items)
+        collectSequenceVariables(items, edit target)
+      case FirExpressionPrimitive(_, items)
+        collectSequenceVariables(items, edit target)
+      case FirExpressionCheck(_, condition, _, continuation)
+        collectFreeVariables(unbox(condition), edit target)
+        collectFreeVariables(unbox(continuation), edit target)
+      case FirExpressionForRange(_, start, finish, invariants, _, _, initialState, body)
+        collectFreeVariables(unbox(start), edit target)
+        collectFreeVariables(unbox(finish), edit target)
+        collectSequenceVariables(invariants, edit target)
+        collectSequenceVariables(initialState, edit target)
+        collectFreeVariables(unbox(body), edit target)
+      case FirExpressionWhile(condition, invariants, _, decreases, body, _, initialState)
+        collectFreeVariables(unbox(condition), edit target)
+        collectSequenceVariables(invariants, edit target)
+        match decreases
+          case Some(measure)
+            collectFreeVariables(unbox(measure), edit target)
+          case None
+        end
+        collectSequenceVariables(initialState, edit target)
+        collectFreeVariables(unbox(body), edit target)
+      case FirExpressionForall(_, lower, upper, body)
+        collectFreeVariables(unbox(lower), edit target)
+        collectFreeVariables(unbox(upper), edit target)
+        collectFreeVariables(unbox(body), edit target)
+      case FirExpressionExists(_, lower, upper, body)
+        collectFreeVariables(unbox(lower), edit target)
+        collectFreeVariables(unbox(upper), edit target)
+        collectFreeVariables(unbox(body), edit target)
+      case FirExpressionReturn(value)
+        collectFreeVariables(unbox(value), edit target)
+      else
+    end
+  end
+
+  private function sequenceUsesGhost(state: IsolationState, items: FirSeq<FirExpression>) returns Bool effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          if expressionUsesGhost(state, unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function expressionUsesGhost(state: IsolationState, expression: FirExpression) returns Bool effects [alloc]
+  do
+    return match expression
+      case FirExpressionField(base, field)
+        let owner = inferRecordName(state, unbox(base))
+        isGhostField(state.catalog, owner, field) or expressionUsesGhost(state, unbox(base))
+      case FirExpressionCall(callee, items)
+        isGhostFunction(state.catalog, callee) or sequenceUsesGhost(state, items)
+      case FirExpressionLet(_, value, body)
+        expressionUsesGhost(state, unbox(value)) or expressionUsesGhost(state, unbox(body))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        expressionUsesGhost(state, unbox(condition)) or expressionUsesGhost(state, unbox(thenBranch)) or expressionUsesGhost(state, unbox(elseBranch))
+      case FirExpressionMatch(scrutinee, arms)
+        if expressionUsesGhost(state, unbox(scrutinee))
+          true
+        else
+          var cursor = arms
+          while true
+            match cursor
+              case FirNil
+                return false
+              case FirCons(head, tail)
+                if expressionUsesGhost(state, unbox(head).body)
+                  return true
+                end
+                cursor = unbox(tail)
+            end
+          end
+          false
+        end
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              return false
+            case FirCons(head, tail)
+              if expressionUsesGhost(state, unbox(head).value)
+                return true
+              end
+              cursor = unbox(tail)
+          end
+        end
+        false
+      case FirExpressionWith(base, field, value)
+        let owner = inferRecordName(state, unbox(base))
+        isGhostField(state.catalog, owner, field) or expressionUsesGhost(state, unbox(base)) or expressionUsesGhost(state, unbox(value))
+      case FirExpressionRequires(_, _, items)
+        sequenceUsesGhost(state, items)
+      case FirExpressionTuple(items)
+        sequenceUsesGhost(state, items)
+      case FirExpressionArray(items)
+        sequenceUsesGhost(state, items)
+      case FirExpressionPrimitive(_, items)
+        sequenceUsesGhost(state, items)
+      case FirExpressionCheck(_, condition, _, continuation)
+        expressionUsesGhost(state, unbox(condition)) or expressionUsesGhost(state, unbox(continuation))
+      case FirExpressionForall(_, lower, upper, body)
+        expressionUsesGhost(state, unbox(lower)) or expressionUsesGhost(state, unbox(upper)) or expressionUsesGhost(state, unbox(body))
+      case FirExpressionExists(_, lower, upper, body)
+        expressionUsesGhost(state, unbox(lower)) or expressionUsesGhost(state, unbox(upper)) or expressionUsesGhost(state, unbox(body))
+      case FirExpressionReturn(value)
+        expressionUsesGhost(state, unbox(value))
+      else
+        false
+    end
+  end
+end

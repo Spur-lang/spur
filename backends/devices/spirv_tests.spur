@@ -23,6 +23,15 @@ namespace backends.devices.spirv_tests
 
   use backends::devices::spirv_emit
 
+  private function assertValidSpirv(binary: Bytes) effects [alloc]
+  do
+    match spirvValidateBinary(binary)
+      case Err(reason)
+        assertEq(reason, "")
+      case Ok(_)
+    end
+  end
+
   private function lowerShaderSource(source: String) returns Result<Bytes, String> effects [alloc]
   do
     var checked = checkFlatSource("namespace demo\n" + source + "end\n")
@@ -129,11 +138,7 @@ namespace backends.devices.spirv_tests
       case Err(reason)
         assertEq(reason, "")
       case Ok(storageBinary)
-        match spirvValidateBinary(storageBinary)
-          case Err(reason)
-            assertEq(reason, "")
-          case Ok(_)
-        end
+        assertValidSpirv(storageBinary)
         assert(spirvContainsOpcode(storageBinary, 80))
     end
   end
@@ -148,22 +153,12 @@ namespace backends.devices.spirv_tests
     assertEq(listLength(lowered.errors), 0)
     let shaders = extractGpuShaders(checked.index, lowered.module)
     let uncheckedModule = ir::gpu_fault_strip::stripGpuModuleFaults(lowered.module)
-    let advancedConfig = SpirvConfig(
-      enablePushConstants: true,
-      pushConstantByteSize: 64,
-      enableBindlessDescriptors: true,
-      enableInt64Atomics: true,
-      workgroupSlotCount: 128,
-    )
+    let advancedConfig = SpirvConfig(true, 64, true, true, 128)
     match emitSpirvConfigured(uncheckedModule, shaders, advancedConfig)
       case Err(reason)
         assertEq(reason, "")
       case Ok(binary)
-        match spirvValidateBinary(binary)
-          case Err(reason)
-            assertEq(reason, "")
-          case Ok(_)
-        end
+        assertValidSpirv(binary)
         assert(not spirvContainsOpcode(binary, 68))
         assert(spirvContainsOpcodeWithFirst(binary, 17, 11))
         assert(spirvContainsOpcodeWithFirst(binary, 17, 12))
@@ -174,11 +169,7 @@ namespace backends.devices.spirv_tests
       case Err(reason)
         assertEq(reason, "")
       case Ok(uncheckedBinary)
-        match spirvValidateBinary(uncheckedBinary)
-          case Err(reason)
-            assertEq(reason, "")
-          case Ok(_)
-        end
+        assertValidSpirv(uncheckedBinary)
         assert(not spirvContainsOpcode(uncheckedBinary, 68))
         assert(not spirvContainsOpcode(uncheckedBinary, 230))
     end
@@ -189,15 +180,7 @@ namespace backends.devices.spirv_tests
     let loopZero = mirExpressionOf(MirExpressionInteger(0), MirTypeInteger(MirInt32))
     let loopBody: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(ballotValue)), own(MirNil))
     let statements: MirSeq<MirStatement> = MirCons(own(MirForRange("step", MirTypeInteger(MirInt32), loopZero, loopLimit, loopBody)), own(MirCons(own(MirReturn(Some(subgroupValue))), own(MirNil))))
-    let subgroupFunction = MirFunction(
-      name: "waveReduce",
-      parameters: MirNil,
-      returnType: MirTypeFloat32,
-      effectMask: effectNone(),
-      body: statements,
-      span: None,
-      origin: mirOriginUser(),
-    )
+    let subgroupFunction = MirFunction("waveReduce", MirNil, MirTypeFloat32, effectNone(), statements, None, mirOriginUser())
     let syntheticModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(subgroupFunction), own(MirNil)), listNew())
     match emitSpirvBinary(syntheticModule)
       case Err(reason)
@@ -411,11 +394,7 @@ namespace backends.devices.spirv_tests
       case Err(reason)
         assertEq(reason, "")
       case Ok(checkedBinary)
-        match spirvValidateBinary(checkedBinary)
-          case Err(reason)
-            assertEq(reason, "")
-          case Ok(_)
-        end
+        assertValidSpirv(checkedBinary)
         assert(spirvContainsOpcode(checkedBinary, 230))
         assert(spirvContainsOpcode(checkedBinary, 68))
         assert(spirvContainsDebugName(checkedBinary, "spur_fault"))
@@ -424,14 +403,40 @@ namespace backends.devices.spirv_tests
       case Err(reason)
         assertEq(reason, "")
       case Ok(uncheckedBinary)
-        match spirvValidateBinary(uncheckedBinary)
-          case Err(reason)
-            assertEq(reason, "")
-          case Ok(_)
-        end
+        assertValidSpirv(uncheckedBinary)
         assert(not spirvContainsOpcode(uncheckedBinary, 230))
         assert(not spirvContainsOpcode(uncheckedBinary, 68))
         assert(not spirvContainsDebugName(uncheckedBinary, "spur_fault"))
+    end
+  end
+
+  test "H3 C: emitSpirvShaders and emitSpirvUnchecked reject compute-only intrinsics in non-compute stages" effects [alloc]
+  do
+    let source = "namespace demo\ngpu compute(workgroup = (8, 1, 1)) function barrierKernel()\ndo\n  workgroupBarrier()\nend\nend\n"
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let lowered = lowerFlatCheckedProgram(edit checked, take LowerRequest(listNew(), capabilitiesFor(TargetSpirv), ExecutableMir))
+    assertEq(listLength(lowered.errors), 0)
+    var fragmentShaders: MirSeq<GpuShaderDescriptor> = MirNil
+    match extractGpuShaders(checked.index, lowered.module)
+      case MirCons(head, _)
+        var descriptor = unbox(head)
+        descriptor.stage = GpuFragment
+        fragmentShaders = MirCons(own(descriptor), own(MirNil))
+      case MirNil
+        assert(false)
+    end
+    match emitSpirvShaders(lowered.module, fragmentShaders)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(util::text::containsText(reason, "workgroupBarrier"))
+    end
+    match emitSpirvUnchecked(lowered.module, fragmentShaders)
+      case Ok(_)
+        assert(false)
+      case Err(reason)
+        assert(util::text::containsText(reason, "workgroupBarrier"))
     end
   end
 end

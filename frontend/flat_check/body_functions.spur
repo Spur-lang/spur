@@ -11,6 +11,8 @@ namespace frontend.flat_check.body_functions
 
   use frontend::flat_check::declared_kinds
 
+  use frontend::flat_check::expr_access
+
   use frontend::flat_check::expr_special
 
   use frontend::flat_check::imports
@@ -26,6 +28,10 @@ namespace frontend.flat_check.body_functions
   use frontend::flat_check::stmt_core
 
   use frontend::flat_check::table
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::types
 
   function checkDeclaredBody(edit checker: BodyChecker, file: Int, declaration: Int) effects [alloc]
   do
@@ -103,6 +109,7 @@ namespace frontend.flat_check.body_functions
       let name = declarationName(checker.index, checker.index.site.declaration)
       reportBody(edit checker, row.node, "ghost function `" + name + "` must be pure (no effects)")
     end
+    checker.inGhostContext = isGhost
     frontend::flat_check::calls_matching::checkDefaultParameters(edit checker, row)
     checker.hasReturned = false
     pushDeclarationParameters(edit checker, row)
@@ -110,10 +117,10 @@ namespace frontend.flat_check.body_functions
     let piece = partOf(checker.index.tree, parts, 3)
     checkContracts(edit checker, piece)
     if declarationHas(row, declarationExtern())
+      checker.inGhostContext = false
       return
     end
     checker.inUnsafeBlock = isUnsafe
-    checker.inGhostContext = isGhost
     let part = partOf(checker.index.tree, parts, 4)
     checkFunctionBody(edit checker, row, part)
     let overrides = partOf(checker.index.tree, parts, 5)
@@ -162,27 +169,77 @@ namespace frontend.flat_check.body_functions
     return false
   end
 
+  private function parameterTypeByName(checker: BodyChecker, row: DeclarationRow, symbol: Int) returns Int
+  do
+    for position in row.firstMember..row.firstMember + row.memberCount
+      let parameter = listGet(checker.index.parameters, position)
+      if parameter.symbol == symbol
+        return parameter.valueType
+      end
+    end
+    return 0
+  end
+
+  private function ghostMethodCallee(edit checker: BodyChecker, row: DeclarationRow, calleeId: Int) returns Int effects [alloc]
+  do
+    let calleeNode = bodyNode(checker, calleeId)
+    let receiverId = leftOf(calleeNode)
+    let methodSymbol = rightOf(calleeNode)
+    var receiverType = nodeTypeOf(checker, receiverId)
+    if receiverType == 0
+      let receiverNode = bodyNode(checker, receiverId)
+      if nodeTag(receiverNode) == tagName() and not hasFlag(receiverNode, flagQualified())
+        receiverType = parameterTypeByName(checker, row, rightOf(receiverNode))
+      end
+    end
+    var typePath = 0
+    if receiverType != 0
+      let base = plainType(checker, receiverType)
+      let declared = declaredOf(checker.index.types, base)
+      if declared.kind == declaredRecord()
+        let field = fieldOf(checker, base, methodSymbol)
+        if field != 0
+          let signature = fieldType(edit checker, base, field)
+          if kindOf(checker.index.types, plainType(checker, signature)) == kindFunctionType()
+            return 0
+          end
+        end
+      end
+      typePath = declared.path
+    end
+    return frontend::flat_check::calls_methods::methodFunction(checker, typePath, methodSymbol)
+  end
+
   private function ghostCalleeAt(edit checker: BodyChecker, row: DeclarationRow, id: Int) returns Int effects [alloc]
   do
     let node = bodyNode(checker, id)
-    let tag = nodeTag(node)
-    if tag == tagName()
-      if not hasFlag(node, flagQualified()) and isParameterName(checker, row, rightOf(node))
+    if nodeTag(node) != tagCall()
+      return 0
+    end
+    let recorded = nodeTargetOf(checker, id)
+    if recorded > 0 and recorded < checker.index.builtins.firstDeclaration
+      let targetRow = listGet(checker.index.declarations, recorded)
+      if declarationKind(targetRow) == declaredFunction()
+        return recorded
+      end
+      return 0
+    end
+    let calleeId = leftOf(node)
+    let calleeNode = bodyNode(checker, calleeId)
+    let calleeTag = nodeTag(calleeNode)
+    if calleeTag == tagName()
+      if not hasFlag(calleeNode, flagQualified()) and isParameterName(checker, row, rightOf(calleeNode))
         return 0
       end
-      let request = NameRequest(rightOf(node), hasFlag(node, flagQualified()), id, wantsValue())
+      let request = NameRequest(rightOf(calleeNode), hasFlag(calleeNode, flagQualified()), calleeId, wantsValue())
       let meaning = resolveNameSilent(edit checker.index, request)
       if meaning.kind == meansFunction()
         return meaning.row
       end
       return 0
     end
-    if tag == tagFieldAccess()
-      let local = memberEntry(checker.index, checker.index.site.namespacePath, rightOf(node)).functionRow
-      if local != 0
-        return local
-      end
-      return memberEntry(checker.index, 0, rightOf(node)).functionRow
+    if calleeTag == tagFieldAccess()
+      return ghostMethodCallee(edit checker, row, calleeId)
     end
     return 0
   end
@@ -204,17 +261,11 @@ namespace frontend.flat_check.body_functions
         continue
       end
       let fileIndex = listGet(checker.index.importScopes.rows, row.scope).file
-      let contracts = partOf(checker.index.tree, rightOf(functionNode), 3)
-      let contractCount = childListLength(checker.index.tree, contracts)
-      let firstBodyNode = if contractCount > 0
-        childAt(checker.index.tree, contracts, contractCount - 1) + 1
-      else
-        listGet(checker.index.files, fileIndex).firstNode
-      end
+      let firstFileNode = listGet(checker.index.files, fileIndex).firstNode
       let startOffset = nodeOffset(functionNode)
       checker.index.site = CheckSite(fileIndex, current, row.scope, declarationNamespace(checker.index, row), row.typeParameters)
       var scan = row.node - 1
-      while scan >= firstBodyNode and nodeOffset(bodyNode(checker, scan)) >= startOffset
+      while scan >= firstFileNode and nodeOffset(bodyNode(checker, scan)) >= startOffset
         let callee = ghostCalleeAt(edit checker, row, scan)
         if callee == origin
           checker.index.site = savedSite

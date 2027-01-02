@@ -47,8 +47,12 @@ namespace frontend.flat_check.phase1_rules_tests
   do
     let lambdaInUnsafe = "unsafe function lowLevel(value: Int) returns Int\ndo\n  return value\nend\nfunction leak() returns Fn(Int) returns Int\ndo\n  return unsafe do\n    function(value: Int) returns Int do\n      return lowLevel(value)\n    end\n  end\nend\n"
     assert(hasDiagnostic(lambdaInUnsafe, "unsafe function `lowLevel` can only be called inside an `unsafe do ... end` block"))
-    let lambdaInGhost = "record Buffer\n  size: Int\n  ghost model: Int\nend\nghost function leak(buffer: Buffer) returns Fn() returns Int\ndo\n  return function() returns Int do\n    return buffer.model\n  end\nend\n"
-    assert(hasDiagnostic(lambdaInGhost, "ghost field `model` of record `Buffer` cannot be read in runtime code"))
+    let lambdaInGhost = "record Buffer\n  size: Int\n  ghost model: Int\nend\nghost function helper(value: Int) returns Int\ndo\n  return value\nend\nghost function okClosure(buffer: Buffer) returns Int\ndo\n  let reader = function(offset: Int) returns Int do\n    return helper(buffer.model + offset)\n  end\n  return reader(1)\nend\nghost function okDefault(first: Int, second: Int = helper(1)) returns Int\ndo\n  return first + second\nend\n"
+    assertEq(listLength(checkFlatSource(lambdaInGhost).diagnostics), 0)
+    let unsafeInGhostClosure = "ghost function badClosure(value: Int) returns Int\ndo\n  let runner = function() returns Int do\n    return unsafe do\n      value\n    end\n  end\n  return runner()\nend\n"
+    assert(hasDiagnostic(unsafeInGhostClosure, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
+    let unsafeInGhostDefault = "ghost function badDefault(value: Int = unsafe do\n  1\nend) returns Int\ndo\n  return value\nend\n"
+    assert(hasDiagnostic(unsafeInGhostDefault, "`unsafe do ... end` is not allowed in specifications, contracts, or ghost code"))
     let unsafeValue = "unsafe function lowLevel(value: Int) returns Int\ndo\n  return value\nend\nfunction leak() returns Fn(Int) returns Int\ndo\n  return unsafe do\n    lowLevel\n  end\nend\n"
     assert(hasDiagnostic(unsafeValue, "unsafe function `lowLevel` cannot be used as a function value"))
     let ufcsUnsafe = "namespace kernel\n  record Handle\n    value: Int\n  end\n  unsafe function poke(handle: Handle) returns Int\n  do\n    return handle.value\n  end\n  function caller(handle: Handle) returns Int\n  do\n    return handle.poke()\n  end\nend\n"
@@ -97,6 +101,32 @@ namespace frontend.flat_check.phase1_rules_tests
     assert(hasDiagnostic(callsImpure, "ghost function cannot call impure or foreign function `impureHelper`"))
     let badLoop = "ghost function spinLoop(value: Int) returns Int\ndo\n  var current = value\n  while current > 0\n    current = current - 1\n  end\n  return current\nend\n"
     assert(hasDiagnostic(badLoop, "while loop in ghost function must declare a `decreases` clause for termination"))
+    let sameNameField = "record Counter\n  count: Int\nend\nghost function count(counter: Counter) returns Int\ndo\n  return counter.count\nend\n"
+    assertEq(listLength(checkFlatSource(sameNameField).diagnostics), 0)
+    let sameNameClosureField = "record Hook\n  count: Fn() returns Int\nend\nghost function count(hook: Hook) returns Int\ndo\n  return hook.count()\nend\n"
+    assertEq(listLength(checkFlatSource(sameNameClosureField).diagnostics), 0)
+    let otherNamespaceMethod = "namespace other\n  record Item\n    value: Int\n  end\n  ghost function count(item: Item) returns Int\n  do\n    return item.value\n  end\nend\nnamespace demo\n  ghost function count(item: other::Item) returns Int\n  do\n    return item.count()\n  end\nend\n"
+    assertEq(listLength(checkFlatSource(otherNamespaceMethod).diagnostics), 0)
+    let crossNamespaceMutual = "namespace other\n  record Node\n    value: Int\n  end\n  ghost function odd(node: Node) returns Int\n  do\n    return third::even(node)\n  end\nend\nnamespace third\n  ghost function even(node: other::Node) returns Int\n  do\n    return node.odd()\n  end\nend\n"
+    assert(hasDiagnostic(crossNamespaceMutual, "recursive ghost function `other::odd` must declare a `decreases` clause for termination"))
+    let requiresMutual = "ghost function reqFirst(value: Int) returns Bool\n  requires reqSecond(value)\ndo\n  return true\nend\nghost function reqSecond(value: Int) returns Bool\n  requires reqFirst(value)\ndo\n  return true\nend\n"
+    assert(hasDiagnostic(requiresMutual, "recursive ghost function `reqFirst` must declare a `decreases` clause for termination"))
+  end
+
+  test "frontend.flat_check.phase1 erased ghost regions cannot consume runtime linear values and while decreases checks secrets" effects [alloc]
+  do
+    let ghostOwnTake = "must record Token\n  id: Int\nend\nghost function eat(take token: Token) returns Int\ndo\n  let Token(id) = take token\n  return id\nend\n"
+    assertEq(listLength(checkFlatSource(ghostOwnTake).diagnostics), 0)
+    let leakInitializer = "must record Token\n  id: Int\nend\nrecord Box\n  value: Int\n  ghost seen: Int\nend\nfunction consume(take token: Token) returns Int\ndo\n  let Token(id) = take token\n  return id\nend\nfunction leak(take token: Token) returns Box\ndo\n  return Box(value: 1, seen: consume(take token))\nend\n"
+    assert(hasDiagnostic(leakInitializer, "cannot consume runtime linear value `token` inside erased ghost code"))
+    let leakAssign = "must record Token\n  id: Int\nend\nrecord Box\n  value: Int\n  ghost seen: Int\nend\nfunction consume(take token: Token) returns Int\ndo\n  let Token(id) = take token\n  return id\nend\nfunction leak(take token: Token) returns Box\ndo\n  var boxed = Box(value: 1, seen: 0)\n  boxed.seen = consume(take token)\n  return boxed\nend\n"
+    assert(hasDiagnostic(leakAssign, "cannot consume runtime linear value `token` inside erased ghost code"))
+    let leakGhostCall = "must record Token\n  id: Int\nend\nrecord Box\n  value: Int\n  ghost seen: Int\nend\nghost function eat(take token: Token) returns Int\ndo\n  let Token(id) = take token\n  return id\nend\nfunction leak(take token: Token) returns Box\ndo\n  return Box(value: 1, seen: eat(take token))\nend\n"
+    assert(hasDiagnostic(leakGhostCall, "cannot consume runtime linear value `token` inside erased ghost code"))
+    let leakDirectField = "must record Token\n  id: Int\nend\nrecord Holder\n  value: Int\n  ghost held: Token\nend\nfunction leak(take token: Token) returns Holder\ndo\n  return Holder(value: 1, held: take token)\nend\n"
+    assert(hasDiagnostic(leakDirectField, "cannot consume runtime linear value `token` inside erased ghost code"))
+    let secretWhileDecreases = "function badLoop(flag: Bool, secretMeasure: Secret<Int>) returns Int\ndo\n  while flag\n    decreases secretMeasure\n    break\n  end\n  return 0\nend\n"
+    assert(hasDiagnostic(secretWhileDecreases, "information-flow violation: cannot branch on secret type"))
   end
 
   test "frontend.flat_check.phase1 ghost fields, choices, and runtime mutation are isolated" effects [alloc]

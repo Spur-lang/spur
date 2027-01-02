@@ -349,4 +349,64 @@ namespace frontend.flat_check.gpu_check_tests
     let validComputeChecked = checkFlatSource(validComputeWithHelpers)
     assertEq(listLength(validComputeChecked.diagnostics), 0)
   end
+
+  test "H3 B1: rejects unsafe do blocks and unsafe helper calls from GPU shaders" effects [alloc]
+  do
+    let directUnsafeBlock = "gpu compute(workgroup = (64, 1, 1)) function badBlock()\ndo\n  unsafe do\n    let value = 1 as UInt32\n  end\nend\n"
+    let directChecked = checkFlatSource(directUnsafeBlock)
+    assert(listLength(directChecked.diagnostics) >= 1)
+    assert(containsText(listGet(directChecked.diagnostics, 0).message, "unsafe do ... end"))
+
+    let helperUnsafeBlock = "function sneakyHelper() returns UInt32\ndo\n  return unsafe do\n    1 as UInt32\n  end\nend\ngpu fragment function badFragment() returns Vec4f\ndo\n  return vec4fSplat(sneakyHelper() as Float32)\nend\n"
+    let helperBlockChecked = checkFlatSource(helperUnsafeBlock)
+    assert(listLength(helperBlockChecked.diagnostics) >= 1)
+    assert(containsText(listGet(helperBlockChecked.diagnostics, 0).message, "unsafe do ... end"))
+
+    let unsafeHelperCall = "unsafe function rawHelper() returns UInt32\ndo\n  return 7 as UInt32\nend\nfunction wrapRaw() returns UInt32\ndo\n  unsafe do\n    return rawHelper()\n  end\nend\ngpu vertex function badVertex() returns Vec4f\ndo\n  return vec4fSplat(wrapRaw() as Float32)\nend\n"
+    let unsafeHelperChecked = checkFlatSource(unsafeHelperCall)
+    assert(listLength(unsafeHelperChecked.diagnostics) >= 2)
+    assert(containsText(listGet(unsafeHelperChecked.diagnostics, 0).message, "unsafe"))
+    assert(containsText(listGet(unsafeHelperChecked.diagnostics, 1).message, "unsafe"))
+  end
+
+  test "H3 B2: checks IIFE closures, method receivers, and omitted defaults in GPU recursion and uniformity" effects [alloc]
+  do
+    let vertexIife = "gpu vertex function badIifeVertex() returns Vec4f\ndo\n  let lane = (function() returns UInt32\n  do\n    return localInvocationIndex()\n  end)()\n  return vec4fSplat(lane as Float32)\nend\n"
+    let vertexIifeChecked = checkFlatSource(vertexIife)
+    assert(listLength(vertexIifeChecked.diagnostics) >= 1)
+    assert(containsText(listGet(vertexIifeChecked.diagnostics, 0).message, "localInvocationIndex"))
+
+    let fragmentIife = "gpu fragment function badIifeFragment() returns Vec4f\ndo\n  let lane = (function() returns UInt32\n  do\n    return localInvocationIndex()\n  end)()\n  return vec4fSplat(lane as Float32)\nend\n"
+    let fragmentIifeChecked = checkFlatSource(fragmentIife)
+    assert(listLength(fragmentIifeChecked.diagnostics) >= 1)
+    assert(containsText(listGet(fragmentIifeChecked.diagnostics, 0).message, "localInvocationIndex"))
+
+    let omittedDefaultStage = "function helper(lane: UInt32 = localInvocationIndex()) returns UInt32\ndo\n  return lane\nend\ngpu fragment function badDefaultFragment() returns Vec4f\ndo\n  return vec4fSplat(helper() as Float32)\nend\n"
+    let omittedStageChecked = checkFlatSource(omittedDefaultStage)
+    assertEq(listLength(omittedStageChecked.diagnostics), 1)
+    assert(containsText(listGet(omittedStageChecked.diagnostics, 0).message, "localInvocationIndex"))
+
+    let explicitDefaultStage = "function helper(lane: UInt32 = localInvocationIndex()) returns UInt32\ndo\n  return lane\nend\ngpu fragment function goodExplicitFragment() returns Vec4f\ndo\n  return vec4fSplat(helper(0 as UInt32) as Float32)\nend\n"
+    let explicitStageChecked = checkFlatSource(explicitDefaultStage)
+    assertEq(listLength(explicitStageChecked.diagnostics), 0)
+
+    let omittedDefaultUniformity = "function lane(value: UInt32 = localInvocationIndex()) returns UInt32\ndo\n  return value\nend\ngpu compute(workgroup = (64, 1, 1)) function badUniformity()\ndo\n  if lane() == (0 as UInt32)\n    workgroupBarrier()\n  end\nend\n"
+    let omittedUniformityChecked = checkFlatSource(omittedDefaultUniformity)
+    assertEq(listLength(omittedUniformityChecked.diagnostics), 1)
+    assert(containsText(listGet(omittedUniformityChecked.diagnostics, 0).message, "workgroupBarrier"))
+
+    let explicitDefaultUniformity = "function lane(value: UInt32 = localInvocationIndex()) returns UInt32\ndo\n  return value\nend\ngpu compute(workgroup = (64, 1, 1)) function goodUniformity()\ndo\n  if lane(0 as UInt32) == (0 as UInt32)\n    workgroupBarrier()\n  end\nend\n"
+    let explicitUniformityChecked = checkFlatSource(explicitDefaultUniformity)
+    assertEq(listLength(explicitUniformityChecked.diagnostics), 0)
+
+    let receiverStage = "record Counter\n  lane: UInt32\nend\nfunction makeCounter(lane: UInt32) returns Counter\ndo\n  return Counter(lane)\nend\nfunction readLane(counter: Counter) returns UInt32\ndo\n  return counter.lane\nend\ngpu fragment function badReceiverFragment() returns Vec4f\ndo\n  return vec4fSplat(makeCounter(localInvocationIndex()).readLane() as Float32)\nend\n"
+    let receiverStageChecked = checkFlatSource(receiverStage)
+    assertEq(listLength(receiverStageChecked.diagnostics), 1)
+    assert(containsText(listGet(receiverStageChecked.diagnostics, 0).message, "localInvocationIndex"))
+
+    let iifeUniformity = "gpu compute(workgroup = (64, 1, 1)) function badIifeUniformity()\ndo\n  if (function() returns UInt32\n  do\n    return localInvocationIndex()\n  end)() == (0 as UInt32)\n    workgroupBarrier()\n  end\nend\n"
+    let iifeUniformityChecked = checkFlatSource(iifeUniformity)
+    assertEq(listLength(iifeUniformityChecked.diagnostics), 1)
+    assert(containsText(listGet(iifeUniformityChecked.diagnostics, 0).message, "workgroupBarrier"))
+  end
 end

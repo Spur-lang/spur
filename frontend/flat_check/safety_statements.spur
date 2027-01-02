@@ -134,6 +134,12 @@ namespace frontend.flat_check.safety_statements
     let isTake = hasFlag(row, flagTake())
     let sourceSlot = rootSlot(walk, value)
     let isForeign = isForeignMemory(walk, value) or isTake and sourceSlot != 0 and slotHas(walk, sourceSlot, bitForeignMemory())
+    let wasGhost = walk.flow.inGhost
+    let savedFloor = walk.flow.ghostFloor
+    if not wasGhost and hasFlag(row, flagGhost())
+      walk.flow.inGhost = true
+      walk.flow.ghostFloor = walk.slotCount
+    end
     if isTake
       if sourceSlot != 0 and rootOf(walk, value) == value
         checkStorage(edit walk, StorageChange(sourceSlot, node, "move (`take`)"))
@@ -142,6 +148,8 @@ namespace frontend.flat_check.safety_statements
     else
       visitCopied(edit walk, value)
     end
+    walk.flow.inGhost = wasGhost
+    walk.flow.ghostFloor = savedFloor
     let written = declaredType(edit walk, node)
     var valueType = written
     if written != 0
@@ -200,6 +208,31 @@ namespace frontend.flat_check.safety_statements
     end
   end
 
+  private function isGhostFieldPlace(walk: SafetyWalk, place: Int) returns Bool
+  do
+    var current = place
+    while nodeTag(nodeOf(walk, current)) == tagFieldAccess()
+      let placeNode = nodeOf(walk, current)
+      var field = targetOf(walk, current)
+      if field <= 0
+        let owner = shapeOf(walk.index, typeOf(walk, leftOf(placeNode)))
+        let declared = declaredOf(walk.index.types, owner)
+        if declared.kind == frontend::flat_check::declared_kinds::declaredRecord()
+          let run = frontend::flat_check::program::storedFields(walk.index, listGet(walk.index.declarations, declared.declaration))
+          field = frontend::flat_check::resolve_values::findField(walk.index, run, rightOf(placeNode))
+        end
+      end
+      if field > 0
+        let fieldNode = listGet(walk.index.fields, field).node
+        if fieldNode != 0 and hasFlag(nodeOf(walk, fieldNode), flagGhost())
+          return true
+        end
+      end
+      current = leftOf(placeNode)
+    end
+    return false
+  end
+
   -- An assignment is reported at its place.
   function visitAssign(edit walk: SafetyWalk, node: Int) effects [alloc]
   do
@@ -211,7 +244,15 @@ namespace frontend.flat_check.safety_statements
     end
     checkAssignTarget(edit walk, place, place)
     visitPlace(edit walk, place)
+    let wasGhost = walk.flow.inGhost
+    let savedFloor = walk.flow.ghostFloor
+    if not wasGhost and isGhostFieldPlace(walk, place)
+      walk.flow.inGhost = true
+      walk.flow.ghostFloor = walk.slotCount
+    end
     visit(edit walk, value)
+    walk.flow.inGhost = wasGhost
+    walk.flow.ghostFloor = savedFloor
     let pair = SecretPair(place, typeOf(walk, value), typeOf(walk, place))
     checkDowngrade(edit walk, pair)
     let slot = rootSlot(walk, place)
@@ -263,7 +304,10 @@ namespace frontend.flat_check.safety_statements
     end
     if value != 0
       checkEscape(edit walk, value, "is returned")
-      visitReturned(edit walk, value)
+      let returnedSlot = localOf(walk, nodeOf(walk, value))
+      if returnedSlot == 0 or not checkGhostConsume(edit walk, returnedSlot, node)
+        visitReturned(edit walk, value)
+      end
       let pair = SecretPair(node, typeOf(walk, value), walk.flow.returnType)
       checkDowngrade(edit walk, pair)
       if walk.flow.hasTaint
@@ -312,6 +356,10 @@ namespace frontend.flat_check.safety_statements
       checkDecision(edit walk, decided, clause)
     end
     visit(edit walk, measure)
+    if measure != 0
+      let measured = typeOf(walk, measure)
+      checkDecision(edit walk, measured, measure)
+    end
     walk.flow.inContract = inContract
   end
 

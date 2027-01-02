@@ -43,8 +43,7 @@ namespace frontend.flat_check.gpu_uniformity
     end
     if tag == tagArray()
       var combined = uniformValue()
-      let count = childListLength(walk.index.tree, leftOf(node))
-      for position in 0..count
+      for position in 0..childListLength(walk.index.tree, leftOf(node))
         let itemId = childAt(walk.index.tree, leftOf(node), position)
         combined = joinUniformity(combined, checkExpressionUniformity(edit walk, itemId, edit run))
       end
@@ -62,6 +61,12 @@ namespace frontend.flat_check.gpu_uniformity
     if tag == tagUnsafeBlock()
       return checkBranchValueUniformity(edit walk, rightOf(node), edit run)
     end
+    if tag == tagLambda()
+      let saved = enterLambdaEvaluationScope(edit run.state)
+      let lambdaBody = partOf(walk.index.tree, leftOf(node), 2)
+      let bodyStatus = checkBranchValueUniformity(edit walk, lambdaBody, edit run)
+      return finishLambdaEvaluationScope(edit run.state, saved, bodyStatus)
+    end
     return uniformValue()
   end
 
@@ -74,8 +79,7 @@ namespace frontend.flat_check.gpu_uniformity
     let _ = checkBlockValueUniformity(edit walk, defaultBody, edit run)
     var combinedReturn = joinUniformity(run.state.returnValueStatus, run.state.returnedNonUniform)
     var mutatedLocals = run.state.locals
-    let overrideCount = childListLength(walk.index.tree, overrides)
-    for position in 0..overrideCount
+    for position in 0..childListLength(walk.index.tree, overrides)
       let overrideBody = rightOf(nodeOf(walk, childAt(walk.index.tree, overrides, position)))
       run.state.locals = cloneUniformityLocals(savedLocals)
       enterBranchFlow(edit run.state, uniformValue())
@@ -146,8 +150,17 @@ namespace frontend.flat_check.gpu_uniformity
     var argumentValues: List<UniformityValue> = listNew()
     var argumentNodes: List<Int> = listNew()
     var combined = uniformValue()
-    let totalArguments = childListLength(walk.index.tree, rightOf(node))
-    for position in nodeExtra(node)..totalArguments
+    let calleeExpressionId = leftOf(node)
+    if isGpuMethodCall(walk, callNodeId, declaration)
+      let receiverId = leftOf(nodeOf(walk, calleeExpressionId))
+      let receiverStatus = checkExpressionUniformity(edit walk, receiverId, edit run)
+      listPush(edit argumentValues, receiverStatus)
+      listPush(edit argumentNodes, receiverId)
+      combined = joinUniformity(combined, receiverStatus)
+    else if shouldEvaluateGpuCallee(walk, callNodeId, declaration)
+      combined = joinUniformity(combined, checkExpressionUniformity(edit walk, calleeExpressionId, edit run))
+    end
+    for position in nodeExtra(node)..childListLength(walk.index.tree, rightOf(node))
       let argumentValueId = argumentValueNode(walk, childAt(walk.index.tree, rightOf(node), position))
       let valueStatus = checkExpressionUniformity(edit walk, argumentValueId, edit run)
       listPush(edit argumentValues, valueStatus)
@@ -178,7 +191,20 @@ namespace frontend.flat_check.gpu_uniformity
           case None
             summarizeHelper(edit walk, declaration, edit run.worklist)
         end
-        let ordered = reorderGpuCallArguments(walk, GpuCallReorderInput(calleeRow, callNodeId, FormalCallArguments(argumentValues, argumentNodes)))
+        var ordered = reorderGpuCallArguments(walk, GpuCallReorderInput(calleeRow, callNodeId, FormalCallArguments(argumentValues, argumentNodes)))
+        let savedScope = enterDefaultEvaluationScope(edit run.state, walk, calleeRow)
+        listPush(edit run.worklist.activeDeclarations, declaration)
+        for slot in 0..calleeRow.memberCount
+          if listGet(ordered.argumentNodes, slot) == 0
+            let defaultNode = gpuParameterDefaultNode(walk, calleeRow, slot)
+            if defaultNode != 0
+              listSet(edit ordered.argumentValues, slot, checkExpressionUniformity(edit walk, defaultNode, edit run))
+              listSet(edit ordered.argumentNodes, slot, defaultNode)
+            end
+          end
+        end
+        popActiveDeclaration(edit run.worklist)
+        restoreDefaultEvaluationScope(edit run.state, savedScope)
         return applyHelperSummary(edit walk, edit run, HelperCallContext(summary, ordered.argumentValues, ordered.argumentNodes))
       end
     end
@@ -262,11 +288,10 @@ namespace frontend.flat_check.gpu_uniformity
     let snapshot = snapshotBranchFlow(run.state)
     let branchFlow = divergentFlowWithLabel(nodeId, snapshot.outerFlow, labeledReason("divergent `match` scrutinee tainted by ", scrutineeStatus))
     let arms = rightOf(node)
-    let armCount = childListLength(walk.index.tree, arms)
     var joinedReturned = uniformValue()
     var joinedLoopExited = uniformValue()
     var joinedValue = branchFlow
-    for index in 0..armCount
+    for index in 0..childListLength(walk.index.tree, arms)
       let arm = nodeOf(walk, childAt(walk.index.tree, arms, index))
       let patternId = leftOf(arm)
       enterBranchFlow(edit run.state, branchFlow)
@@ -409,8 +434,7 @@ namespace frontend.flat_check.gpu_uniformity
     let namespacePath = pathParent(walk.index, row.path)
     var run = UniformityRun(newRootUniformityState(locals, namespacePath, listNew()), newUniformityWorklist())
     let _ = checkBlockValueUniformity(edit walk, defaultBody, edit run)
-    let overrideCount = childListLength(walk.index.tree, overrides)
-    for position in 0..overrideCount
+    for position in 0..childListLength(walk.index.tree, overrides)
       let changed = rightOf(nodeOf(walk, childAt(walk.index.tree, overrides, position)))
       var overrideRun = UniformityRun(newRootUniformityState(cloneUniformityLocals(locals), namespacePath, run.state.reportedBarriers), run.worklist)
       let _ = checkBlockValueUniformity(edit walk, changed, edit overrideRun)

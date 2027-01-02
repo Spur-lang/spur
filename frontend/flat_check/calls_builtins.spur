@@ -39,6 +39,8 @@ namespace frontend.flat_check.calls_builtins
 
   use frontend::flat_check::types
 
+  use frontend::flat_check::units_rules
+
   -- Calls of builtin functions by name. `use.row` is a `BuiltinId`.
   function checkBuiltinCall(edit checker: BodyChecker, id: Int, use: CallUse) returns Int effects [alloc]
   do
@@ -79,6 +81,9 @@ namespace frontend.flat_check.calls_builtins
           end
         end
       end
+    end
+    if builtin == builtinSecret()
+      return checkSecretCall(edit checker, edit plan, use.expected)
     end
     checkArguments(edit checker, edit plan)
     let returned = finishCall(edit checker, plan)
@@ -144,6 +149,34 @@ namespace frontend.flat_check.calls_builtins
       bindType(edit plan.bindings, childAt(tree, plan.typeParameters, 1), expected.second)
     end
     return true
+  end
+
+  -- `secret(value)`: hints the argument from an expected `Secret<T>` without pre-binding `item`,
+  -- so nested `secret(secret(value))` still unifies cleanly and flattens idempotently.
+  function checkSecretCall(edit checker: BodyChecker, edit plan: CallPlan, expected: Int) returns Int effects [alloc]
+  do
+    let count = childListLength(checker.index.tree, plan.list)
+    if plan.next >= count
+      return finishCall(edit checker, plan)
+    end
+    let first = childAt(checker.index.tree, plan.list, plan.next)
+    let wanted = nextParameter(checker, edit plan)
+    let instance = substituteType(edit checker.index.types, wanted.valueType, plan.bindings)
+    var hint = argumentHint(checker, plan, instance)
+    if hint == 0 and expected != 0
+      let plainExpected = plainType(checker, expected)
+      if kindOf(checker.index.types, plainExpected) == kindSecretType()
+        hint = typeAt(checker.index.types, plainExpected).first
+      end
+    end
+    let actual = checkPassed(edit checker, first, PassedAs(wanted, hint))
+    let crossing = Crossing(argumentValue(checker, first), first, instance)
+    checkCrossing(edit checker, crossing)
+    matchArgument(edit checker, edit plan, ArgumentMatch(PlacedArgument(first, wanted), instance, actual))
+    plan.next = plan.next + 1
+    plan.ordinal = plan.ordinal + 1
+    checkArguments(edit checker, edit plan)
+    return finishCall(edit checker, plan)
   end
 
   -- `unwrapOr(option, fallback)`, which works on results as well.

@@ -1,0 +1,376 @@
+namespace prove.ghost_catalog
+  use types::fir
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::table
+
+  use frontend::flat_check::type_text
+
+  use ir::mir_util
+
+  record GhostFieldEntry
+    recordName: String
+    monomorphizedPrefix: String
+    fieldName: String
+  end
+
+  record GhostFunctionEntry
+    functionName: String
+    monomorphizedPrefix: String
+  end
+
+  record GhostCatalog
+    fields: List<GhostFieldEntry>
+    functions: List<GhostFunctionEntry>
+  end
+
+  record IsolationState
+    catalog: GhostCatalog
+    records: FirSeq<FirRecordDeclaration>
+    functions: MirNameIndex<FirFunction>
+    variableTypes: Map<Int, FirType>
+    nextVariableId: UInt32
+  end
+
+  function ghostRegionSuffix() returns String
+  do
+    return "$ghost_region"
+  end
+
+  function ghostEnsuresSuffix() returns String
+  do
+    return "$ghost_ensures"
+  end
+
+  function isGhostRegionHint(hint: String) returns Bool
+  do
+    return endsWith(hint, ghostRegionSuffix())
+  end
+
+  function isGhostRegionBindings(bindings: FirSeq<FirBinding>) returns Bool effects [alloc]
+  do
+    var cursor = bindings
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          if isGhostRegionHint(unbox(head).hint)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function isGhostEnsuresClause(clause: FirClause) returns Bool effects [alloc]
+  do
+    return match clause.body
+      case FirExpressionLet(bindings, _, _)
+        var cursor = bindings
+        while true
+          match cursor
+            case FirNil
+              return false
+            case FirCons(head, tail)
+              if endsWith(unbox(head).hint, ghostEnsuresSuffix())
+                return true
+              end
+              cursor = unbox(tail)
+          end
+        end
+        false
+      else
+        false
+    end
+  end
+
+  function collectGhostCatalog(index: FlatIndex) returns GhostCatalog effects [alloc]
+  do
+    var fields: List<GhostFieldEntry> = listNew()
+    var functions: List<GhostFunctionEntry> = listNew()
+    let limit = index.builtins.firstDeclaration
+    for declaration in 1..limit
+      let row = listGet(index.declarations, declaration)
+      if row.node == 0 or row.path == 0
+        continue
+      end
+      let kind = declarationKind(row)
+      if kind == declaredRecord()
+        let recordName = pathName(index.types, row.path, "::")
+        let prefix = "__spur_m_" + ir::mono_layout::encodedName(recordName) + "_L"
+        for fieldOffset in 0..row.memberCount
+          let fieldRow = listGet(index.fields, row.firstMember + fieldOffset)
+          if fieldRow.node != 0 and hasFlag(nodeAt(index.tree, fieldRow.node), flagGhost())
+            let fieldName = symbolText(index.types.names, fieldRow.symbol)
+            listPush(edit fields, GhostFieldEntry(recordName, prefix, fieldName))
+          end
+        end
+      else if kind == declaredFunction()
+        if hasFlag(nodeAt(index.tree, row.node), flagGhost())
+          let functionName = pathName(index.types, row.path, "::")
+          let prefix = "__spur_m_" + ir::mono_layout::encodedName(functionName) + "_L"
+          listPush(edit functions, GhostFunctionEntry(functionName, prefix))
+        end
+      end
+    end
+    return GhostCatalog(fields, functions)
+  end
+
+  function isGhostCatalogEmpty(catalog: GhostCatalog) returns Bool
+  do
+    return listLength(catalog.fields) == 0 and listLength(catalog.functions) == 0
+  end
+
+  function isGhostField(catalog: GhostCatalog, recordName: String, fieldName: String) returns Bool
+  do
+    if recordName == ""
+      return false
+    end
+    for index in 0..listLength(catalog.fields)
+      let entry = listGet(catalog.fields, index)
+      if entry.fieldName == fieldName and (entry.recordName == recordName or startsWith(recordName, entry.monomorphizedPrefix))
+        return true
+      end
+    end
+    return false
+  end
+
+  function isGhostFunction(catalog: GhostCatalog, functionName: String) returns Bool
+  do
+    if functionName == ""
+      return false
+    end
+    for index in 0..listLength(catalog.functions)
+      let entry = listGet(catalog.functions, index)
+      if entry.functionName == functionName or startsWith(functionName, entry.monomorphizedPrefix)
+        return true
+      end
+    end
+    return false
+  end
+
+  function recordFieldType(records: FirSeq<FirRecordDeclaration>, recordName: String, fieldName: String) returns FirType
+    effects [alloc]
+  do
+    var cursor = records
+    while true
+      match cursor
+        case FirNil
+          return FirTypeUnit
+        case FirCons(head, tail)
+          let declaration = unbox(head)
+          if declaration.name == recordName
+            var fieldCursor = declaration.fields
+            while true
+              match fieldCursor
+                case FirNil
+                  return FirTypeUnit
+                case FirCons(fieldHead, fieldTail)
+                  let entry = unbox(fieldHead)
+                  if entry.name == fieldName
+                    return entry.valueType
+                  end
+                  fieldCursor = unbox(fieldTail)
+              end
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return FirTypeUnit
+  end
+
+  function functionReturnType(functions: MirNameIndex<FirFunction>, callee: String) returns FirType effects [alloc]
+  do
+    return match indexedName(functions, callee)
+      case Some(concrete)
+        concrete.returnType
+      case None
+        FirTypeUnit
+    end
+  end
+
+  function inferRecordName(state: IsolationState, expression: FirExpression) returns String effects [alloc]
+  do
+    return match expression
+      case FirExpressionVariable(variableId)
+        let key = variableId as Int
+        if mapHas(state.variableTypes, key)
+          match mapGet(state.variableTypes, key)
+            case FirTypeRecord(name)
+              name
+            else
+              ""
+          end
+        else
+          ""
+        end
+      case FirExpressionConstructor(FirTypeRecord(name), _, _)
+        name
+      case FirExpressionWith(base, _, _)
+        inferRecordName(state, unbox(base))
+      case FirExpressionField(base, field)
+        let owner = inferRecordName(state, unbox(base))
+        if owner == ""
+          ""
+        else
+          match recordFieldType(state.records, owner, field)
+            case FirTypeRecord(name)
+              name
+            else
+              ""
+          end
+        end
+      case FirExpressionLet(_, _, body)
+        inferRecordName(state, unbox(body))
+      case FirExpressionCheck(_, _, _, continuation)
+        inferRecordName(state, unbox(continuation))
+      else
+        ""
+    end
+  end
+
+  function hasIntegerItem(items: List<Int>, target: Int) returns Bool
+  do
+    for index in 0..listLength(items)
+      if listGet(items, index) == target
+        return true
+      end
+    end
+    return false
+  end
+
+  function appendUniqueIntegers(edit target: List<Int>, incoming: List<Int>) effects [alloc]
+  do
+    for index in 0..listLength(incoming)
+      let item = listGet(incoming, index)
+      if not hasIntegerItem(target, item)
+        listPush(edit target, item)
+      end
+    end
+  end
+
+  function hasAnyBindingId(bindings: FirSeq<FirBinding>, items: List<Int>) returns Bool effects [alloc]
+  do
+    var cursor = bindings
+    while true
+      match cursor
+        case FirNil
+          return false
+        case FirCons(head, tail)
+          if hasIntegerItem(items, unbox(head).variableId as Int)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function withoutBindingIds(items: List<Int>, bindings: FirSeq<FirBinding>) returns List<Int> effects [alloc]
+  do
+    var kept: List<Int> = listNew()
+    for index in 0..listLength(items)
+      let item = listGet(items, index)
+      var bound = false
+      var cursor = bindings
+      while true
+        match cursor
+          case FirNil
+            break
+          case FirCons(head, tail)
+            if unbox(head).variableId as Int == item
+              bound = true
+              break
+            end
+            cursor = unbox(tail)
+        end
+      end
+      if not bound
+        listPush(edit kept, item)
+      end
+    end
+    return kept
+  end
+
+  function markGhostBindings(bindings: FirSeq<FirBinding>) returns FirSeq<FirBinding> effects [alloc]
+  do
+    var cursor = bindings
+    var reverse: FirSeq<FirBinding> = FirNil
+    while true
+      match cursor
+        case FirNil
+          break
+        case FirCons(head, tail)
+          let binding = unbox(head)
+          let hint = if isGhostRegionHint(binding.hint)
+            binding.hint
+          else
+            binding.hint + ghostRegionSuffix()
+          end
+          reverse = FirCons(own(FirBinding(binding.variableId, binding.valueType, hint)), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return ir::fir_types::orderedFir(reverse)
+  end
+
+  function wrapGhostExpression(
+    edit state: IsolationState,
+    expression: FirExpression,
+    valueType: FirType
+  ) returns FirExpression
+    effects [alloc]
+  do
+    match expression
+      case FirExpressionVariable(_)
+        return expression
+      case FirExpressionLiteral(_)
+        return expression
+      case FirExpressionDefault(_)
+        return expression
+      case FirExpressionLet(bindings, _, _)
+        if isGhostRegionBindings(bindings)
+          return expression
+        end
+      else
+    end
+    let freshId = state.nextVariableId
+    state.nextVariableId = freshId + 1 as UInt32
+    let binding = FirBinding(freshId, valueType, "ghost" + ghostRegionSuffix())
+    return FirExpressionLet(FirCons(own(binding), own(FirNil)), own(expression), own(FirExpressionVariable(freshId)))
+  end
+
+  function wrapGhostEnsures(edit state: IsolationState, expression: FirExpression) returns FirExpression effects [alloc]
+  do
+    match expression
+      case FirExpressionLet(bindings, _, _)
+        var cursor = bindings
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              if endsWith(unbox(head).hint, ghostEnsuresSuffix())
+                return expression
+              end
+              cursor = unbox(tail)
+          end
+        end
+      else
+    end
+    let freshId = state.nextVariableId
+    state.nextVariableId = freshId + 1 as UInt32
+    let binding = FirBinding(freshId, FirTypeBool, "ghost" + ghostEnsuresSuffix())
+    return FirExpressionLet(FirCons(own(binding), own(FirNil)), own(expression), own(FirExpressionVariable(freshId)))
+  end
+end
