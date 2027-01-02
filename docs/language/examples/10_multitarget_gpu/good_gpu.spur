@@ -1,0 +1,67 @@
+namespace examples.gpu_demo
+  -- Portable host<->device layout: verified identically across std140, std430, and Metal.
+  gpu_layout record FrameParams
+    tint: Vec4f
+    gain: Float32
+    count: UInt32
+    pad0: UInt32
+    pad1: UInt32
+  end
+
+  -- Compute shader using Uniform, StorageRead, and StorageReadWrite.
+  gpu compute(workgroup = (64, 1, 1)) function tintBuffer(params: Uniform<FrameParams>, input: StorageRead<Vec4f>, edit output: StorageReadWrite<Vec4f>)
+  do
+    let globalId = vec3uGet(globalInvocationId(), 0)
+    let config = uniformRead(params)
+    if globalId < config.count
+      let sample = storageReadAt(input, globalId)
+      let scaled = vec4fMul(sample, vec4fSplat(config.gain))
+      storageWriteAt(edit output, globalId, vec4fAdd(scaled, config.tint))
+    end
+  end
+
+  -- Compute shader using Workgroup shared memory and a statically proved uniform `workgroupBarrier()`.
+  -- Because `localInvocationIndex()` is statically proved `< 64`, `--elide-proved` eliminates
+  -- the workgroup bounds checks on `scratch`.
+  gpu compute(workgroup = (64, 1, 1)) function shareWorkgroup(
+    input: StorageRead<Float32>,
+    edit output: StorageReadWrite<Float32>,
+    edit scratch: Workgroup<Float32>
+  )
+  do
+    let lane = localInvocationIndex()
+    let globalId = vec3uGet(globalInvocationId(), 0)
+    let sample = storageReadAt(input, globalId)
+    workgroupWriteAt(edit scratch, lane, sample)
+    workgroupBarrier()
+    let shared = workgroupReadAt(scratch, lane)
+    storageWriteAt(edit output, globalId, shared * 2.0)
+  end
+
+  -- Vertex shader using `gpuVertexIndex()` and uniform transform data.
+  gpu vertex function quadVertex(params: Uniform<FrameParams>, position: Vec3f, uv: Vec2f) returns Vec4f
+  do
+    let vertexId = gpuVertexIndex()
+    let config = uniformRead(params)
+    let bias = vertexId as Float32 * 0.0 + vec2fGet(uv, 0) * 0.0
+    let lifted = vec4fNew(vec3fGet(position, 0), vec3fGet(position, 1), vec3fGet(position, 2), 1.0)
+    return vec4fAdd(vec4fMul(lifted, config.tint), vec4fSplat(bias))
+  end
+
+  -- Fragment shader sampling a typed `Texture2d` with a `Sampler`.
+  gpu fragment function texturedFragment(albedo: Texture2d, linearSampler: Sampler, uv: Vec2f) returns Vec4f
+  do
+    return textureSample(albedo, linearSampler, uv)
+  end
+
+  -- Compile-time shader embedding verified inside `test` (tests are excluded from `spur emit`).
+  test "compile-time GPU shader embedding produces valid WGSL and MSL" effects [alloc]
+  do
+    let wgsl = gpuShaderWgsl(shareWorkgroup)
+    assert(stringLength(wgsl) > 64)
+
+    let msl = gpuShaderMslPair(quadVertex, texturedFragment)
+    assert(stringLength(msl) > 64)
+    assert(stringEquals(stringSlice(msl, 0, 23), "#include <metal_stdlib>"))
+  end
+end

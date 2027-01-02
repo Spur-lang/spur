@@ -1,0 +1,178 @@
+-- Chapter 09 runnable example: structured concurrency with `scope`, `spawn`,
+-- `select` (`recv`, `send`, `after`, `cancelled`, `closed`), nested scopes,
+-- value-snapshot reads, `take` moves, and `stdlib::concurrent` channels.
+-- Check and run with `--stdlib=stdlib`:
+--   spur check --stdlib=stdlib docs/language/examples/09_concurrency/good_concurrency.spur
+--   spur test --stdlib=stdlib docs/language/examples/09_concurrency/good_concurrency.spur
+--   spur test --simulate --seed 42 --stdlib=stdlib docs/language/examples/09_concurrency/good_concurrency.spur
+namespace examples.concurrency
+  use stdlib::concurrent
+
+  function sumList(values: List<Int>) returns Int
+  do
+    var total = 0
+    for index in 0..listLength(values)
+      total = total + listGet(values, index)
+    end
+    return total
+  end
+
+  -- Helper accepting an enclosing `Scope` by `edit` borrow (never copied or stored).
+  function launchSend(edit group: Scope, take tx: ChannelSender<Int>, value: Int)
+    effects [concurrent]
+  do
+    spawn(edit group, take tx) do
+      var sender = take tx
+      select
+        case send(edit sender, value)
+      end
+      closeSender(take sender)
+    end
+  end
+
+  test "scope, spawn, nested scopes, select arms, and stdlib::concurrent channels"
+    effects [alloc, concurrent]
+  do
+    -- 1. Direct `stdlib::concurrent` buffered channel (`channelNew<Int>`, `sendInt`, `receiveInt`)
+    let directPair = channelNew<Int>(2)
+    let ChannelPair(sender: directTx, receiver: directRx) = take directPair
+    var directTx = take directTx
+    var directRx = take directRx
+    assertEq(sendInt(edit directTx, 10), Ok())
+    assertEq(sendInt(edit directTx, 25), Ok())
+    assertEq(receiveInt(edit directRx), Ok(10))
+    assertEq(receiveInt(edit directRx), Ok(25))
+    closeSender(take directTx)
+    assertEq(receiveInt(edit directRx), Err(ChannelError::ChannelClosed))
+    closeReceiver(take directRx)
+
+    -- 2. `scope` & `spawn`: O(1) read-only snapshot (`shared`) + `take` move (`batch`)
+    var shared: List<Int> = listNew()
+    listPush(edit shared, 2)
+    listPush(edit shared, 3)
+    listPush(edit shared, 5)
+
+    var batch: List<Int> = listNew()
+    listPush(edit batch, 10)
+    listPush(edit batch, 20)
+
+    let workPair = channelNew<Int>(2)
+    let ChannelPair(sender: workTx, receiver: workRx) = take workPair
+    var workTx = take workTx
+    var workRx = take workRx
+
+    var workerSum = 0
+    scope sprint do
+      var snapshotTx = senderClone(edit workTx)
+      spawn(edit sprint, take snapshotTx) do
+        var sender = take snapshotTx
+        -- Reads `shared` via O(1) CoW snapshot without `take` or locks.
+        let snapshotTotal = sumList(shared)
+        select
+          case send(edit sender, snapshotTotal)
+        end
+        closeSender(take sender)
+      end
+
+      spawn(edit sprint, take workTx, take batch) do
+        var sender = take workTx
+        -- Canonical Option 5A style: zero-copy `var local = take batch` to mutate.
+        var local = take batch
+        listPush(edit local, 30)
+        let movedTotal = sumList(local)
+        select
+          case send(edit sender, movedTotal)
+        end
+        closeSender(take sender)
+      end
+
+      var open = true
+      while open
+        select
+          case recv(edit workRx) => partial
+            workerSum = workerSum + partial
+          case closed
+            open = false
+        end
+      end
+    end
+    closeReceiver(take workRx)
+    assertEq(workerSum, 70)
+    assertEq(listLength(shared), 3)
+
+    -- 3. Nested scopes & passing `edit outer: Scope` into a helper
+    let nestedPair = channelNew<Int>(2)
+    let ChannelPair(sender: nestedTx, receiver: nestedRx) = take nestedPair
+    var nestedTx = take nestedTx
+    var nestedRx = take nestedRx
+
+    var nestedTotal = 0
+    scope outer do
+      var helperTx = senderClone(edit nestedTx)
+      launchSend(edit outer, take helperTx, 42)
+
+      scope inner do
+        spawn(edit inner, take nestedTx) do
+          -- Inner fiber may spawn into enclosing `outer` (which outlives `inner`).
+          spawn(edit outer, take nestedTx) do
+            var sender = take nestedTx
+            select
+              case send(edit sender, 8)
+            end
+            closeSender(take sender)
+          end
+        end
+      end
+
+      for _ in 0..2
+        select
+          case recv(edit nestedRx) => value
+            nestedTotal = nestedTotal + value
+        end
+      end
+    end
+    closeReceiver(take nestedRx)
+    assertEq(nestedTotal, 50)
+
+    -- 4. `select` `case after(ms)` timeout and `case closed`
+    let timerPair = channelNew<Int>(0)
+    let ChannelPair(sender: idleTx, receiver: idleRx) = take timerPair
+    var idleTx = take idleTx
+    var idleRx = take idleRx
+
+    var timedOut = false
+    select
+      case recv(edit idleRx) => _
+        timedOut = false
+      case after(5)
+        timedOut = true
+    end
+    assert(timedOut)
+
+    closeSender(take idleTx)
+    var sawClosed = false
+    select
+      case recv(edit idleRx) => _
+        sawClosed = false
+      case closed
+        sawClosed = true
+    end
+    assert(sawClosed)
+    closeReceiver(take idleRx)
+
+    -- 5. `select` `case cancelled` when the enclosing scope is cancelled
+    var sawCancelled = false
+    scope cancelGroup do
+      scopeCancel(edit cancelGroup)
+      assert(fiberIsCancelled())
+      select
+        case after(1000)
+          sawCancelled = false
+        case cancelled
+          sawCancelled = true
+      end
+    end
+    assert(sawCancelled)
+    assert(not fiberIsCancelled())
+  end
+end

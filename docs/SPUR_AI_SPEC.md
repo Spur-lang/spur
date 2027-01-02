@@ -1,6 +1,6 @@
 # SPUR AI Reference Specification (`SPUR_AI_SPEC.md`)
 
-Single-shot syntax, type, pitfall, and verification reference grounded 100% in Stage 1 `spur` (`frontend/flat/`, `frontend/flat_check/`, `diag/json.spur`). For exact stdlib signatures, grep [`SPUR_STDLIB_INDEX.md`](./SPUR_STDLIB_INDEX.md).
+Single-shot syntax, type, pitfall, and verification reference grounded 100% in Stage 1 `spur` (`frontend/flat/`, `frontend/flat_check/`, `diag/json.spur`). For narrative chapters, runnable `examples/`, and companion blueprints (`MATH_POWERHOUSE.md`, `CERTIFICATION_VISION.md`), see [`language/README.md`](./language/README.md). For full formal specs, see [`spec/GRAMMAR.md`](./spec/GRAMMAR.md), [`spec/SEMANTICS.md`](./spec/SEMANTICS.md), [`spec/PROVER_GUIDE.md`](./spec/PROVER_GUIDE.md), and [`spec/MIR_ABI.md`](./spec/MIR_ABI.md). For stdlib signatures, grep [`SPUR_STDLIB_INDEX.md`](./SPUR_STDLIB_INDEX.md).
 
 ---
 
@@ -8,13 +8,13 @@ Single-shot syntax, type, pitfall, and verification reference grounded 100% in S
 
 - **Comments:** `--` to end of line only. **No `//`, no `/* */`, no `#`.**
 - **Blocks & Terminators:** `do ... end` blocks and newline statement terminators. **Hard lex errors:** `{`, `}`, `;` (except fixed-array repeat `[val; N]`), `->`, `&&`, `||`, `!`, `===`, `!==`, unary `&`.
-- **Literals:** `42`, `1_000`, `0xFF`, `0b1010`, `3.14`, `1e-5`, `"text"` (single-line; `\n \t \r \" \\`), `$"val={x}"`, `true`, `false`, `[a, b]`, `[0; 4]`.
+- **Literals:** `42`, `1_000`, `0xFF`, `0b1010`, `3.14`, `1e-5`, `"text"` (single-line; `\n \t \r \" \\`), `$"val={x}"` (single-line; `{{`/`}}` for literal braces), `true`, `false`, `[a, b]`, `[0; 4]`.
 - **35 Reserved Keywords:**
   - Declarations: `unit`, `record`, `must`, `choice`, `function`, `returns`, `extern`
   - Effects & Contracts: `effects`, `none`, `requires`, `ensures`, `old`
   - Control & Bindings: `do`, `end`, `let`, `mut` *(reserved only to reject `let mut`)*, `if`, `else`, `match`, `case`, `while`, `for`, `break`, `continue`, `return`, `try`
   - Modes & Ops: `read`, `edit`, `take`, `true`, `false`, `and`, `or`, `not`, `as`
-- **Contextual Keywords:** `namespace`, `use`, `public`, `private`, `type`, `where`, `const`, `var`, `in`, `defer`, `implies`, `invariant`, `decreases`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `default`, `target`, `forall`, `exists`, `unsafe`, `ghost`, `export`, `compact`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`, `scope`, `spawn`, `select`, `recv`, `send`, `after`, `cancelled`, `closed`.
+- **Contextual Keywords:** `namespace`, `use`, `public`, `private`, `type`, `where`, `const`, `flags`, `var`, `in`, `defer`, `implies`, `invariant`, `decreases`, `guarantees`, `test`, `law`, `proof`, `auto`, `lean`, `tested`, `default`, `target`, `forall`, `exists`, `unsafe`, `ghost`, `export`, `compact`, `c_layout`, `gpu_layout`, `align`, `global`, `thread_local`, `gpu`, `compute`, `workgroup`, `vertex`, `fragment`, `scope`, `spawn`, `select`, `recv`, `send`, `after`, `cancelled`, `closed`.
 - **Precedence (high → low):** postfix (`a[i]`, `a.f`, `f(x)`, `x as T`, `10 Cents`) > prefix (`-`, `not`, `~`, `try`) > `* / %` > `+ -` > `<< >>` > `&` > `^` > `|` > `== != < <= > >=` > `and` > `or` > `implies` (right-assoc).
 
 ---
@@ -23,59 +23,87 @@ Single-shot syntax, type, pitfall, and verification reference grounded 100% in S
 
 ```ebnf
 File       ::= { Namespace | Use | Decl }
-Namespace  ::= "namespace" Ident { "." Ident } { Use | Decl } "end"
-Use        ::= "use" Path [ "::" Ident | "::" "(" Ident { "," Ident } ")" ]
+Namespace  ::= "namespace" Ident { "." Ident } { Namespace | Use | Decl } "end"
+Use        ::= "use" Path [ "as" Ident ]   -- Path uses `::` (`.` also accepted today)
 Decl       ::= [ "public" | "private" ]
-               ( Const | UnitDecl | TypeAlias | Record | Choice | Function | ExternFn | Test | Law )
+               ( Const | UnitDecl | TypeAlias | Flags | Record | Choice | Function | ExternFn | GlobalVar | Test | Law )
 
 Const      ::= "const" Ident [ ":" Type ] "=" Expr
-UnitDecl   ::= "unit" Ident ":" Type
-TypeAlias  ::= "type" Ident [ TypeParams ] "=" Type [ "where" Expr ]   -- `self` in `where`
+UnitDecl   ::= "unit" Ident ":" Type                                   -- UpperIdent convention
+TypeAlias  ::= "type" UpperIdent "=" IntType [ "where" Expr ]          -- integer base today (no `<t>`); `self` in `where`
+Flags      ::= "flags" UpperIdent [ ":" ( "UInt8" | "UInt16" | "UInt32" | "UInt64" ) ]
+               { Ident "=" BitmaskExpr } "end"                         -- defaults to `UInt32`; auto `empty` & `all`
 TypeParams ::= "<" LowerIdent { "," LowerIdent } ">"                   -- MUST be lowercase!
 
 Record     ::= [ "must" ] [ "compact" | "c_layout" | "gpu_layout" ] [ "align" "(" Int ")" ]
-               "record" UpperIdent [ TypeParams ] { [ "private" ] Ident ":" Type | "invariant" Expr } "end"
-Choice     ::= "choice" UpperIdent [ TypeParams ] { UpperIdent [ "(" ParamField { "," ParamField } ")" ] } "end"
+               "record" UpperIdent [ TypeParams ] { [ "private" ] [ "ghost" ] Ident ":" Type | "invariant" Expr } "end"
+Choice     ::= [ "ghost" ] "choice" UpperIdent [ TypeParams ] { UpperIdent [ "(" ParamField { "," ParamField } ")" ] } "end"
+ParamField ::= Ident ":" Type
 
-Function   ::= [ "gpu" Stage | "export" String ] [ "unsafe" ] "function" Ident [ TypeParams ]
+Function   ::= ( [ "export" String ] [ "unsafe" ] | "gpu" Stage | "ghost" ) "function" Ident [ TypeParams ]
                "(" [ Param { "," Param } ] ")" [ "returns" Type ] [ Effects ] { Contract }
-               ( "do" { Stmt } "end" | TargetDispatch )
+               ( "do" { Stmt } "end" | TargetDispatch )                -- omit `<t>` to infer lowercase type params left-to-right
+ExternFn   ::= [ "unsafe" ] "extern" [ String ] "function" Ident "(" [ Param { "," Param } ] ")" [ "returns" Type ] [ Effects ]
+GlobalVar  ::= ( "global" | "thread_local" ) "var" Ident ":" Type "=" ConstExpr
 Stage      ::= "compute" "(" "workgroup" "=" "(" Int "," Int "," Int ")" ")" | "vertex" | "fragment"
 Param      ::= [ "read" | "edit" | "take" ] Ident ":" Type [ "=" Expr ]
+FnType     ::= ( "Fn" | "FnOnce" ) "(" [ FnParam { "," FnParam } ] ")" "returns" Type [ Effects ] { "requires" Expr | "ensures" Expr }
+FnParam    ::= [ "read" | "edit" | "take" ] [ Ident ":" ] Type
+Closure    ::= "function" "(" [ Param { "," Param } ] ")" [ "returns" Type ] [ Effects ] "do" { Stmt } "end"
+Call       ::= Callee [ "<" Type { "," Type } ">" ] "(" [ Arg { "," Arg } ] ")"   -- `<` touches callee; `>` touches `(`
+Arg        ::= [ "read" | "edit" | "take" ] Expr                       -- positional (may precede named args on function calls)
+             | Ident ":" [ "read" | "edit" | "take" ] Expr             -- named (`save(user: edit alice)` canonical)
+             | Ident ":"                                               -- trailing-colon punning (`connect(host:, port:)`)
 Effects    ::= "effects" ( "none" | "[" Effect { "," Effect } "]" )
-Effect     ::= "alloc" | "io" | "log" | "net" | "hw" | "ffi" | "concurrent"
-Contract   ::= ( "requires" | "ensures" | "decreases" ) Expr
-TargetDispatch ::= "default" { Stmt } { "target" "(" Ident ")" { Stmt } } "end"
+Effect     ::= "alloc" | "io" | "log" | "net" | "hw" | "ffi" | "concurrent" | "fs" | "proc"
+Contract   ::= ( "requires" | "ensures" | "decreases" ) Expr | Guarantees
+Guarantees ::= "guarantees" Guarantee { "," Guarantee }
+Guarantee  ::= "alloc" "=" "0" | "rc" "=" "0" | "locks" "=" "0"
+             | "no_recursion" | "static_scratch" "<=" Int | "deterministic"
+TargetDispatch ::= "default" { Stmt } { "target" "(" Ident ")" { Stmt } } "end"   -- 15 names: native, darwin, linux, windows, ios, android, wasm, wasi, c, c11, embedded, wgsl, glsl, spirv, msl
 
-Stmt       ::= "let" Pattern [ ":" Type ] "=" [ "take" ] Expr
-             | "var" Ident [ ":" Type ] "=" Expr
-             | Place "=" Expr | "return" [ Expr ] | "break" | "continue" | "defer" Expr
+Stmt       ::= "let" Ident [ ":" Type ] "=" [ "take" ] Expr
+             | "let" RecordPat "=" [ "take" ] Expr
+             | "var" Ident [ ":" Type ] "=" [ "take" ] Expr
+             | Place "=" Expr | "return" [ Expr ] | "break" | "continue" | "defer" Stmt
+             | "unsafe" "do" { Stmt } "end"                            -- statement, expression, or `defer unsafe do ... end`
              | "if" ( "let" Pattern "=" Expr | Expr ) { Stmt } { "else" "if" ... } [ "else" { Stmt } ] "end"
-             | "match" Expr { "case" Pattern [ "if" Expr ] { Stmt } } "end"
-             | "while" Expr { "invariant" Expr | "decreases" Expr } { Stmt } "end"
-             | "for" Ident "in" Expr ".." Expr { Stmt } "end"
+             | "match" Expr { "case" Pattern [ "if" Expr ] { Stmt } } [ "else" { Stmt } ] "end"
+             | "while" Expr { "invariant" Expr } [ "decreases" Expr ] { Stmt } "end"
+             | "for" Ident "in" ( Expr ".." Expr | Expr ) { "invariant" Expr } { Stmt } "end"
              | "scope" Ident "do" { Stmt } "end"
-             | "spawn" "(" "edit" Ident { "," [ "take" ] Ident } ")" "do" { Stmt } "end"
+             | "spawn" "(" "edit" Ident { "," "take" Ident } ")" "do" { Stmt } "end"
              | "select" { "case" ( "recv" "(" "edit" Expr ")" [ "=>" Ident ]
-                                 | "send" "(" "edit" Expr "," Expr ")"
+                                 | "send" "(" "edit" Expr "," [ "take" ] Expr ")"
                                  | "after" "(" Expr ")" | "cancelled" | "closed" ) { Stmt } } "end"
              | Expr
 Pattern    ::= "_" | Ident | Lit | Int ".." Int | Int "..=" Int
-             | UpperIdent [ "(" [ Ident [ ":" Pattern ] { "," ... } ] ")" ] | Pattern "|" Pattern
+             | UpperIdent [ "(" [ Pattern { "," Pattern } ] ")" ] | Pattern "|" Pattern
+RecordPat  ::= UpperIdent "(" [ Ident [ ":" ( Ident | RecordPat ) ] { "," ... } ] ")"
 
 Test       ::= "test" String [ Effects ] "do" { Stmt } "end"
-Law        ::= "law" Ident "(" [ Param { "," Param } ] ")" { "requires" Expr } { "ensures" Expr } "end"
+Law        ::= "law" Ident "(" [ Param { "," Param } ] ")"
+               { "requires" Expr | "let" Ident [ ":" Type ] "=" Expr | "ensures" Expr }
+               [ "proof" ( "auto" | "lean" LeanPath | "tested" ) ] "end"  -- at least one `ensures`; `proof` defaults to `auto`
 ```
 
 ---
 
 ## 3. Built-in Types & Modes Quick Card
 
-- **Scalars:** `Int` (64-bit signed, trapping arithmetic), `Int8..128`, `UInt8..128`, `Float16/32/64`, `Decimal` (`decimalFromScaled`, `decimalAdd`, `decimalSub`, `decimalMul`, `decimalEquals`, `decimalMantissa`, `decimalScale`), `Bool`, `String`, `Bytes`, `StrSlice`, `Unit`.
-- **Containers & Value Semantics (O(1) CoW snapshots, no GC):** `Option<item>` (`Some`/`None`), `Result<value, error>` (`Ok`/`Err`), `List<item>`, `Map<key, value>`, `Set<item>`, `Queue<item>`, `Array<item, N>`, `Slice<item>`, `Own<item>` (`own`/`unbox`), `Shared<item>`, `Pool<item>`, `Id<item>`, `Secret<item>`, `Memory<item>`.
-- **GPU & SIMD:** `Vec2f/3f/4f/2h/4h/2i/3i/4i/8i/16u8/2u/3u/4u`, `Mat2f/3f/4f`, `Uniform<item>`, `StorageRead<item>`, `StorageReadWrite<item>`, `Workgroup<item>`.
-- **Parameter Modes:** `read` (default, immutable), `edit` (exclusive in-place mutation; disjoint field paths allowed), `take` (moves ownership; required for linear `must` records). **`edit` and `take` must appear at BOTH signature and call site.**
-- **Result Discharge:** Every `Result` must be consumed via `try expr`, `match`, `if let`, `unwrapOr`, or `ignoreResult(r)`. **`ignoreResult` is forbidden when the `Ok` payload contains a linear `must` type.**
+- **Scalars & Bitmasks:** `Int` (`= Int64`, trapping arithmetic), `Int8..128`, `UInt8..128`, `Float` (`= Float64`), `Float32`, `Float64`, `Decimal` (`+`, `-`, `*`, unary `-`, comparisons; `/` and `%` disallowed; `decimalFromScaled`, `decimalFromInt`, `decimalAdd`, `decimalSub`, `decimalMul`, `decimalEquals`, `decimalLessThan`, `decimalMantissa`, `decimalScale`), `Bool`, `String`, `Bytes`, `StrSlice`, `Char` (`charFromCodePoint`, `charToCodePoint`; opaque), `Unit`, and `flags` (`Flags::member`, `empty`/`all`, `| & ^ ~ == !=`, `flagsContains`, `flagsNot`, `flagsRaw`, `flagsFromRaw<T>`, `flagsFromRawTruncate<T>`). Records and choice variants support both positional (`Point(1, 2)`) and named/punned (`Point(x: 1, y:)`) construction.
+- **Containers & Value Semantics (O(1) CoW snapshots, no GC):** `Option<item>` (`Some`/`None`), `Result<value, error>` (`Ok`/`Err`), CoW containers (`List<item>`, `Map<key, value>`, `Set<item>`, `Queue<item>`, `Pool<item>`, `Bytes`), `Id<item>`, `Array<item, N>`, `Slice<item>`, `Own<item>` (`own`/`unbox`; deep-clones on copy with `effects [alloc]`), `Shared<item>`, `Secret<item>`, `Memory<item>`, `EmptySlot<item>`.
+- **Functions, Generics & Closures:** Omit `<t>` on a `function` to infer bare lowercase type parameters in order of appearance, or declare `<a, b>` explicitly; instantiate explicitly at call sites with `f<T>(x)`. Function calls support trailing defaults, positional-before-named (`connect("example.com", timeout: 30)`), named (`save(user: edit alice)`), and punned (`connect(host:, port:)`) arguments. Closures (`function(...) [returns T] [effects ...] do ... end`) capture outer locals as immutable value snapshots (`Fn`), or become linear one-shot `FnOnce` upon any `take` capture of an outer local (even copyable) or capturing a linear `must` value. `Fn`/`FnOnce` types support `requires`/`ensures` behavioral-subtyping contracts (require explicit `returns Type` today).
+- **Effects & Static Guarantees:** Pure by default (`effects none`); 9 canonical effects (`alloc`, `io`, `log`, `net`, `hw`, `ffi`, `concurrent`, `fs`, `proc`), sorted alphabetically in `spur fmt` (`alloc, concurrent, ffi, fs, hw, io, log, net, proc`). Callers must declare a superset of callee effects; callback effects must be a subset of the `Fn` parameter's declared effects; `package.spur` sandboxes third-party dependency effects (`use pkg::name "^0.1.0" effects [...]`). Functions may also attach post-lowering whole-call-graph `guarantees` clauses (`alloc = 0`, `rc = 0`, `locks = 0`, `no_recursion`, `static_scratch <= N`, `deterministic`), checked fail-closed by `spur check` on lowered MIR.
+- **`Secret<T>` Information-Flow Security:** `secret(v)` wraps values one-way with **zero unwrap escape hatch** (pure for scalars/plain value records; requires `effects [alloc]` for `secret(String)`, `secret(Bytes)`, and generic `secret(t)`). Secrets cannot decide control flow (`if`/`while`/`match`/`0..secret`), be compared (`==`/`<`/`assertEq`), index arrays/lists, or flow into any of the **7 secret-sink effects** (`io`, `log`, `net`, `hw`, `ffi`, `fs`, `proc`; `alloc` and `concurrent` are non-sinks). Matching public outer tags (`Option<Secret<T>>`, `Result<Secret<T>, E>`) and reading public sibling record fields stay allowed. Use `Secret<Bytes>` + `stdlib::crypto::secretEq` for constant-time comparison. Direct/nested `Secret<T>` is rejected on `export`, non-crypto `extern`, `global var`, `thread_local var`, `gpu_layout`/GPU, WASM host exports, and `Set`/`Map` keys.
+- **Contracts, Ghost Code & Verification:** Functions accept `requires` / `ensures` (with `result` and `old(...)` pre-state snapshots) and `decreases`; records accept `invariant` predicates; `while` loops accept `invariant` and `decreases` (`for` invariants parse/check today, lowering queued). Specification-only `ghost` functions, `ghost` choices, and `ghost` record fields are typechecked and completely erased before runtime codegen. Universal properties use `law name(...) ... [proof auto|lean <Name>|tested] end` (external `proof lean` lookup queued); `forall`/`exists` quantifiers parse/check today with lowering queued. Discharge obligations via `spur prove --solver tier0|auto|z3|bitwuzla|cross|lean`; certified proved checks are elided by `--elide-proved` (default-on in `--release`).
+- **Structured Concurrency (`effects [concurrent]`):** Stackful M:N fibers with zero `async`/`await` coloring and zero `Send`/`Sync` traits via `scope s do ... end`, `spawn(edit s, take x) do ... end` (mandatory `take` on every argument after `edit s`; unmentioned outer locals are O(1) CoW read snapshots), and `select` (`recv`, `send`, `after`, `cancelled`, `closed`). `Scope` is a compiler built-in (passed only as `edit s: Scope`); `ChannelSender<item>`, `ChannelReceiver<item>`, and `ChannelPair<item>` are linear `must record`s in `stdlib::concurrent` (import with `--stdlib=stdlib`). Supported on LLVM Native, VM (plus deterministic `spur test --simulate --seed N`), and WASM (JSPI); unsupported on WASI/C11/Embedded/GPU.
+- **Multi-Target & Bare-Metal:** Zero-`#ifdef` `default` / `target(<name>)` dispatch over the 15 canonical identifiers (`native`, `darwin`, `linux`, `windows`, `ios`, `android`, `wasm`, `wasi`, `c`, `c11`→`c`, `embedded`, `wgsl`, `glsl`, `spirv`, `msl`; precedence OS > backend > `default`) plus compile-time-folded `targetOs()`. Bare-metal presets (`cortex-m4`, `riscv32`, `riscv64`) auto-enable `--freestanding` + `--no-runtime` (`effects none`/`[hw]`, zero heap, static 8 KiB stack cap); freestanding C11 supports `spur emit c --freestanding [--fault=abort|flag] [--abi=native|c] [--header]`.
+- **GPU & SIMD:** `Float16` *(opaque 2-byte GPU-only layout record; not a CPU scalar primitive)*, `Vec2f/3f/4f/2h/4h/2i/3i/4i/8i/16u8/2u/3u/4u`, `Mat2f/3f/4f`, `Uniform<item>`, `StorageRead<item>`, `StorageReadWrite<item>`, `Workgroup<item>`, `Texture2d`, `Sampler`. Stages: `gpu compute(workgroup = (X, Y, Z))` (`X*Y*Z <= 1024`, returns `Unit`), `gpu vertex` (`gpuVertexIndex`/`gpuInstanceIndex`), `gpu fragment` (`textureSample`; use `textureSampleLevel` in vertex/compute). All GPU stages require `effects none`, disallow recursion, enforce cross-ABI `gpu_layout` (`std140`/`std430`/Metal) and static barrier uniformity (`workgroupBarrier`/`storageBarrier`), support compile-time embedding (`gpuShaderWgsl`/`gpuShaderMsl`/`gpuShaderSpirvHex` + `*Pair`), and emit `wgsl`, `msl`, `spirv`, and WebGL2 ESSL 3.00 `glsl` (vertex/fragment only) with `--elide-proved` bounds elision.
+- **FFI & `unsafe` Boundary:** Low-level operations (34 `unsafe` builtins: raw `Memory` bridges, `ptrRead`/`ptrWrite`, atomics/`memoryFence`, `InputRegister<T>` & `must OutputRegister<T>` via `deviceFromAddress`/`deviceOutputFromAddress`, LLVM-only clobber-only `inlineAsm`, `switchStack`/`initFiberStack`, `functionAddress`/`callFnPtr0..9`, `unsafeAssume`; plus `unsafe function`, `unsafe extern`, and `global var`/`thread_local var`) require `unsafe do ... end` (statement, expression, or `defer unsafe do ... end`) or `unsafe function`, orthogonal to `effects [ffi]`/`[hw]`. Closures inside `unsafe do ... end` reset `inUnsafeBlock = false`; `unsafe function` cannot be passed as a bare `Fn` value. User `extern ["c_sym"]` requires `effects [ffi]` and C-ABI types (non-generic); `export "c_sym"` is scalar-only today (`edit` scalar → `T *` in `spur emit c-header`); both reject `Secret<T>`. Declarative `package.spur` (`[unsafe]` `default = "forbid"`, `allow = [...]`) + `spur check --audit --write-lock` pin whole-namespace SHA-256 digests under `spur.lock` `[unsafe_hashes]`; `spur bindgen` emits macro-free `c_layout record` + `extern` bindings from C headers.
+- **Ambient Builtins & First-Class Testing:** 147 numbered core builtins + Phase-1 ambient utilities are always in scope with zero imports: `Option`/`Result` combinators (`isSome`/`isNone`/`isOk`/`isErr`/`unwrapOr`/`okOr`/`withContext`/`ignoreResult`), `String`/`Bytes`/`Slice`/`Array` (`intToString`, `bytesUtf8CodepointCount`, `asStrSlice`, `asSlice`/`asEditSlice`), CoW collections (`List` including `listPop`/`listTruncate`, `Map`, `Set`, `Queue`, `Pool`), math/bits (`wrappingAdd`/`Sub`/`Mul`, `rotateLeft`/`Right`, `min`/`max`, `popCount`/`leadingZeros`/`trailingZeros`, `f32*`/`f64*`, `float32/64ToBits`/`FromBits`, `hash`), `assert`/`assertEq`, `unreachable()` (traps `Contract` `4` today, queued for `Assert` `6`), `targetOs()`, and `printInt`/`printText` (`effects [io]`, return `Int` and trap on VM today; fixes queued). Dot methods (`.length()`, `.get(i)`, `.contains(k)`, `.unwrapOr(...)`) are strictly read-only; mutations/drops require explicit `edit`/`take` free functions. Physical `*RefCount`/`sharedIsUnique` queries are restricted to `runtime`/`backends`/`tests`. `test` blocks are pure (`effects none`) by default; `spur test` defaults to `--native` (parallel isolated processes) and runs matching `law`s automatically (exhaustive up to `--exhaustive-limit 1024` on `Unit`/`Bool`/`UInt8`/`Int8`, boundary/hinted/random + shrinking + `.spur-cache/regressions/` cache on wider domains; `--prop-cases`, `--prop-seed`, `--no-prop-cache`); pass `--vm` for VM execution, `--simulate [--seed N]` (deterministic fiber scheduling + virtual clock), `--replay`, or `--fuzz`.
+- **Parameter Modes:** `read` (default, immutable), `edit` (exclusive in-place mutation; disjoint field paths allowed), `take` (moves ownership; required for linear `must` records). **`edit` and `take` must appear at BOTH signature and call site** (every `take` parameter unconditionally requires call-site `take`; the 5 `traitKeepsTemporary` builtins—`own`, `unbox`, `secret`, `okOr`, `withContext`—declare a `read` first parameter that also accepts an optional `take` and preserves temporary linear/`Result` values).
+- **Result Discharge & `try` Propagation:** Every `Result` must be consumed via `try expr`, `match`, `if let`, `unwrapOr`, or `ignoreResult(r)` (**`ignoreResult` is forbidden when *either* the `Ok` or `Err` payload contains a linear `must` type**). The prefix `try expr` operator works on both `Result<T, E>` (propagating `Err(e)` when the enclosing function returns `Result<_, E>` with the same `E`) and `Option<T>` (propagating `None` when the enclosing function returns `Option<_>`), and is forbidden inside `defer`.
 
 ---
 
@@ -94,23 +122,25 @@ Law        ::= "law" Ident "(" [ Param { "," Param } ] ")" { "requires" Expr } {
 | 9 | Ignoring `Result` (Go/Py/Rust) | `let _ = save()` or `save()` | `let v = try save()` or `ignoreResult(save())` | Unhandled `Result` fails check; `ignoreResult` bans `must` payloads |
 | 10 | Null / exceptions / unwrap (TS/Py/Rust) | `return null` / `x.unwrap()` / `throw` | `Option<T>`, `Result<T, E>`, `match`, `unwrapOr` | No `null`, no exceptions, no `.unwrap()` |
 | 11 | Hidden IO & `async` coloring (TS/Py/Rust) | `async fn fetch() { print(x) }` | `function fetch() effects [io, net]` + `scope`/`spawn`/`select` | Pure by default; undeclared effect fails check; stackful fibers |
-| 12 | Leaking/comparing `Secret<T>` (All) | `if a == b` / `printText(secret)` | Never branch/compare on `Secret<T>` or pass to `io`/`log`/`net`/`hw`/`ffi` | Compile-time info-flow error; zeroized on drop |
+| 12 | Leaking/comparing `Secret<T>` (All) | `if a == b` / `printText(secret)` | Never branch/compare/index on `Secret<T>` or pass to the 7 sinks (`io`/`log`/`net`/`hw`/`ffi`/`fs`/`proc`); no unwrap hatch; use `Secret<Bytes>` + `stdlib::crypto::secretEq` | Compile-time info-flow error; volatile zeroize-on-drop |
 | 13 | Float money & raw unit ints (All) | `0.1 + 0.2` / `cents + basis` | `Decimal` (`decimalFromScaled`) & `unit Cents: Int` (`100 Cents`) | Nominal units forbid mixing; `Decimal` avoids binary float drift |
 | 14 | `impl` / traits / `#ifdef` (Rust/C/TS) | `impl Foo { fn m(&self) }` / `#[cfg(...)]` | Free functions in `namespace a.b`; `default ... target(native) ... end` | No classes, methods, traits, or preprocessor macros |
-| 15 | Long param lists & abbreviations (C/Go) | `function f(a: Int, b: Int, c: Int)` | Group into typed `record`; full descriptive identifiers | `shell/native_style_tests.spur` (<= 3 params, no 3 same-primitive, full names) |
+| 15 | Long param lists & abbreviations (C/Go) | `function f(a: Int, b: Int, c: Int)` | Group into typed `record`; full descriptive identifiers | Repo CI style gate (`shell/native_style_tests.spur` via `bash tests/ci/run_style_check.sh`, not a `spur check` compiler error): <= 3 params, no 3 same-primitive, full names |
 
 ---
 
-## 5. `spur3 check --json` Self-Healing Loop
+## 5. `spur check --json` Self-Healing Loop
 
-- **Command:** `spur3 check --json --no-hints [--stdlib=stdlib] <files...>`
+*In a local repo checkout without installed `spur`, substitute `./build/spur3`.*
+
+- **Command:** `spur check --json --no-hints [--stdlib=stdlib] <files...>`
 - **Exit 0 (clean):** stdout prints `[]`.
-- **Exit 1 (errors):** stderr prints one compact JSON object per line (exact schema in `diag/json.spur::renderDiagnosticJson`):
+- **Exit 1 (errors):** stderr prints one compact JSON object per line (exact schema in `diag/json.spur::renderDiagnosticJson`; *note:* post-lowering `guarantees` failures currently print plain text on stderr—JSONL alignment is queued in Batch A):
   ```json
   {"code":2001,"col":10,"endOffset":142,"file":"app.spur","hint":"add `effects [io]` to function signature","line":8,"message":"...","secondary":null,"severity":"error","startOffset":131,"suggestion":"add `effects [io]` to function signature","symbol":"app::main"}
   ```
 - **4-Step Agent Verification Loop:**
-  1. **Check:** `spur3 check --json --no-hints [--stdlib=stdlib] <files>` — parse stderr JSONL (`file`, `line`, `col`, `message`, `hint`/`suggestion`).
+  1. **Check:** `spur check --json --no-hints [--stdlib=stdlib] <files>` — parse stderr JSONL (`file`, `line`, `col`, `message`, `hint`/`suggestion`).
   2. **Lookup:** grep [`docs/SPUR_STDLIB_INDEX.md`](./SPUR_STDLIB_INDEX.md) / `docs/stdlib_index/` (`rg 'stdlib\.json::' docs/stdlib_index/`) for exact parameter modes (`read`/`edit`/`take`), return types, and `effects [...]`; verify syntax against §2/§4 above.
   3. **Patch & Re-check:** apply minimal edit and loop step 1 until stdout is `[]` (exit `0`).
-  4. **Format, Test & Style-Gate:** run `spur3 fmt --check <files>`, `spur3 test --native [--stdlib=stdlib] <files>`, `bash tests/ci/run_style_check.sh ./build/spur3` (and `spur3 prove --solver auto <files>` for contracted kernels).
+  4. **Format, Test & Style-Gate:** run `spur fmt --check <files>`, `spur test [--stdlib=stdlib] <files>` (`--native` is default—when running standalone files outside a repo checkout containing `./runtime`, pass `--vm` or set `SPUR_RUNTIME=/path/to/spur/runtime`; `--vm` also enables `--simulate`/`--replay`/`--fuzz`), `bash tests/ci/run_style_check.sh ./build/spur3` (and `spur prove --solver <mode> <files>` for contracted kernels; all 6 `--solver` modes are `tier0|auto|z3|bitwuzla|cross|lean`).
