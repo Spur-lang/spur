@@ -1,0 +1,426 @@
+namespace backends.llvm.calls
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::emit_expr
+
+  use backends::llvm::views
+
+  choice CAbiTargetKind
+    CAbiSysVAmd64
+    CAbiAapcs64
+    CAbiWin64
+    CAbiOther
+  end
+
+  record CAbiRegisterBudget
+    target: CAbiTargetKind
+    integerRemaining: Int
+    sseRemaining: Int
+  end
+
+  record TrampolineState
+    formals: List<String>
+    arguments: List<String>
+    budget: CAbiRegisterBudget
+  end
+
+  record ForeignArgumentState
+    parts: List<String>
+    budget: CAbiRegisterBudget
+  end
+
+  function createCAbiBudget(triple: String) returns CAbiRegisterBudget
+  do
+    if startsWith(triple, "x86_64") and isWindowsTriple(triple)
+      return CAbiRegisterBudget(CAbiWin64, 4, 4)
+    else if startsWith(triple, "arm64") or startsWith(triple, "aarch64")
+      return CAbiRegisterBudget(CAbiAapcs64, 8, 8)
+    else if triple == "" or startsWith(triple, "x86_64") and not isWindowsTriple(triple)
+      return CAbiRegisterBudget(CAbiSysVAmd64, 6, 8)
+    end
+    return CAbiRegisterBudget(CAbiOther, 0, 0)
+  end
+
+  private function consumeRegisterSlot(edit budget: CAbiRegisterBudget, isFloat: Bool)
+  do
+    if budget.target == CAbiWin64
+      budget.integerRemaining = max(0, budget.integerRemaining - 1)
+      budget.sseRemaining = max(0, budget.sseRemaining - 1)
+    else if isFloat
+      budget.sseRemaining = max(0, budget.sseRemaining - 1)
+    else
+      budget.integerRemaining = max(0, budget.integerRemaining - 1)
+    end
+  end
+
+  function consumeIndirectReturnBudget(edit budget: CAbiRegisterBudget)
+  do
+    if budget.target == CAbiSysVAmd64 or budget.target == CAbiWin64
+      consumeRegisterSlot(edit budget, false)
+    end
+  end
+
+  private function consumeWideIntegerRegister(edit budget: CAbiRegisterBudget)
+  do
+    match budget.target
+      case CAbiSysVAmd64
+        if budget.integerRemaining >= 2
+          budget.integerRemaining = budget.integerRemaining - 2
+        end
+      case CAbiAapcs64
+        let usable = budget.integerRemaining - budget.integerRemaining % 2
+        budget.integerRemaining = max(0, usable - 2)
+      case CAbiWin64
+        consumeRegisterSlot(edit budget, false)
+      case CAbiOther
+    end
+  end
+
+  function consumeScalarRegister(edit budget: CAbiRegisterBudget, valueType: MirType) effects [alloc]
+  do
+    match unwrapForeignType(valueType)
+      case MirTypeFloat32
+        consumeRegisterSlot(edit budget, true)
+      case MirTypeFloat64
+        consumeRegisterSlot(edit budget, true)
+      case MirTypeInteger(width)
+        if width == MirInt128 or width == MirUInt128
+          consumeWideIntegerRegister(edit budget)
+        else
+          consumeRegisterSlot(edit budget, false)
+        end
+      case MirTypeSlice(_)
+        consumeRegisterSlot(edit budget, false)
+        consumeRegisterSlot(edit budget, false)
+      case MirTypeStringSlice
+        consumeRegisterSlot(edit budget, false)
+        consumeRegisterSlot(edit budget, false)
+      case MirTypeContainer(name, _)
+        if name == "Memory"
+          consumeRegisterSlot(edit budget, false)
+          consumeRegisterSlot(edit budget, false)
+        else
+          consumeRegisterSlot(edit budget, ir::simd_operations::simdLlvmType(name) != "")
+        end
+      else
+        consumeRegisterSlot(edit budget, false)
+    end
+  end
+
+  private function isSsePiece(piece: String) returns Bool
+  do
+    return piece == "float" or piece == "double" or piece == "<2 x float>"
+  end
+
+  function classifyForeignParameterWithBudget(
+    module: LlvmIndex,
+    valueType: MirType,
+    edit budget: CAbiRegisterBudget
+  ) returns CAbiPassKind
+    effects [alloc]
+  do
+    let layout = aggregateLayout(module, valueType)
+    let pieces = directTargetTypes(module.triple, layout, false)
+    if layout.sizeBytes == 0
+      return CAbiDirect(pieces)
+    end
+    if listLength(pieces) == 0
+      if budget.target == CAbiSysVAmd64
+        return CAbiByValue(layout.structSpelling, max(layout.alignment, 8))
+      end
+      consumeRegisterSlot(edit budget, false)
+      return CAbiIndirect(layout.structSpelling, layout.alignment)
+    end
+    if budget.target == CAbiSysVAmd64
+      var neededIntegers = 0
+      var neededSse = 0
+      for index in 0..listLength(pieces)
+        if isSsePiece(listGet(pieces, index))
+          neededSse = neededSse + 1
+        else
+          neededIntegers = neededIntegers + 1
+        end
+      end
+      if neededIntegers <= budget.integerRemaining and neededSse <= budget.sseRemaining
+        budget.integerRemaining = budget.integerRemaining - neededIntegers
+        budget.sseRemaining = budget.sseRemaining - neededSse
+        return CAbiDirect(pieces)
+      end
+      return CAbiByValue(layout.structSpelling, max(layout.alignment, 8))
+    end
+    if budget.target == CAbiWin64
+      consumeRegisterSlot(edit budget, false)
+    end
+    return CAbiDirect(pieces)
+  end
+
+  function emitBudgetedAggregateArgument(edit builder: LlvmBuilder, value: LlvmValue, edit state: ForeignArgumentState)
+    effects [alloc]
+  do
+    let layout = aggregateLayout(builder.module, value.valueType)
+    if layout.sizeBytes == 0
+      listPush(edit state.parts, passedValue(edit builder, value))
+      return
+    end
+    match classifyForeignParameterWithBudget(builder.module, value.valueType, edit state.budget)
+      case CAbiByValue(structSpelling, alignment)
+        let slot = allocateAlignedSlot(edit builder, structSpelling, alignment)
+        storeValue(edit builder, slot, value)
+        listPush(edit state.parts, "ptr byval(" + structSpelling + ") align " + integerText(alignment) + " " + slot)
+      case CAbiIndirect(structSpelling, alignment)
+        let slot = allocateAlignedSlot(edit builder, structSpelling, alignment)
+        storeValue(edit builder, slot, value)
+        listPush(edit state.parts, "ptr " + slot)
+      case CAbiDirect(llvmTypes)
+        let slot = allocateCoercedSlot(edit builder, layout, llvmTypes)
+        storeValue(edit builder, slot, value)
+        listPush(edit state.parts, listGet(llvmTypes, 0) + " " + registerValue(edit builder, "load " + listGet(llvmTypes, 0) + ", ptr " + slot + ", align 1"))
+        if listLength(llvmTypes) == 2
+          let secondPointer = registerValue(edit builder, "getelementptr i8, ptr " + slot + ", i64 8")
+          listPush(edit state.parts, listGet(llvmTypes, 1) + " " + registerValue(edit builder, "load " + listGet(llvmTypes, 1) + ", ptr " + secondPointer + ", align 1"))
+        end
+    end
+  end
+
+  function appendTrampolineParameter(edit trampoline: LlvmBuilder, edit state: TrampolineState, parameter: MirParameter)
+    effects [alloc]
+  do
+    let module = trampoline.module
+    let valueType = parameter.valueType
+    if parameter.mode == MirModeEdit or valueType == MirTypeUnit or not isForeignAggregate(valueType)
+      let register = freshRegister(edit trampoline)
+      var formal = "ptr"
+      var passed = "ptr " + register
+      if parameter.mode == MirModeEdit
+        consumeRegisterSlot(edit state.budget, false)
+      else if valueType == MirTypeUnit
+        consumeRegisterSlot(edit state.budget, false)
+        formal = "i8"
+        passed = "i8 0"
+      else
+        consumeScalarRegister(edit state.budget, valueType)
+        let base = passedType(module, valueType)
+        formal = cAbiParameterType(base, valueType)
+        passed = base + " " + register
+      end
+      listPush(edit state.formals, formal + " " + register)
+      listPush(edit state.arguments, passed)
+      return
+    end
+    let layout = aggregateLayout(module, valueType)
+    var address = ""
+    match classifyForeignParameterWithBudget(module, valueType, edit state.budget)
+      case CAbiByValue(structSpelling, alignment)
+        address = freshRegister(edit trampoline)
+        listPush(edit state.formals, "ptr byval(" + structSpelling + ") align " + integerText(alignment) + " " + address)
+      case CAbiIndirect(_, _)
+        address = freshRegister(edit trampoline)
+        listPush(edit state.formals, "ptr " + address)
+      case CAbiDirect(llvmTypes)
+        address = allocateCoercedSlot(edit trampoline, layout, llvmTypes)
+        for pieceIndex in 0..listLength(llvmTypes)
+          let pieceType = listGet(llvmTypes, pieceIndex)
+          let pieceRegister = freshRegister(edit trampoline)
+          listPush(edit state.formals, pieceType + " " + pieceRegister)
+          var target = address
+          if pieceIndex == 1
+            target = registerValue(edit trampoline, "getelementptr i8, ptr " + address + ", i64 8")
+          end
+          instruction(edit trampoline, "store " + pieceType + " " + pieceRegister + ", ptr " + target + ", align 1")
+        end
+    end
+    if parameter.mode == MirModeRead
+      listPush(edit state.arguments, "ptr " + address)
+    else
+      listPush(edit state.arguments, layout.structSpelling + " " + registerValue(edit trampoline, "load " + layout.structSpelling + ", ptr " + address + ", align " + integerText(layout.alignment)))
+    end
+  end
+
+  private function chooseText(usePlain: Bool, plain: String, decorated: String) returns String
+  do
+    if usePlain
+      return plain
+    end
+    return decorated
+  end
+
+  private function budgetedForeignParameterTypesCore(module: LlvmIndex, external: MirExtern, bare: Bool) returns String
+    effects [alloc]
+  do
+    let symbol = resolvedForeignName(module, external.name)
+    let variadicTwoFixed = not bare and (symbol == "fcntl" or symbol == "open")
+    let expandView = not startsWith(symbol, "native")
+    let useAggregateAbi = not startsWith(symbol, "spur_fn_")
+    var budget = createCAbiBudget(module.triple)
+    var parts: List<String> = listNew()
+    if useAggregateAbi and isNone(foreignStatus(module, external.returnType)) and isForeignAggregate(external.returnType)
+      match classifyForeignReturn(module, external.returnType)
+        case CAbiIndirectReturn(structSpelling, alignment)
+          consumeIndirectReturnBudget(edit budget)
+          listPush(edit parts, chooseText(bare, "ptr", "ptr sret(" + structSpelling + ") align " + integerText(alignment)))
+        case CAbiDirectReturn(_, _)
+      end
+    end
+    var cursor = external.parameters
+    var fixedCount = 0
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if variadicTwoFixed and fixedCount == 2
+            listPush(edit parts, "...")
+            break
+          end
+          let parameter = unbox(head)
+          if parameter.mode == MirModeEdit
+            consumeRegisterSlot(edit budget, false)
+            listPush(edit parts, "ptr")
+          else if expandView and foreignView(parameter.valueType)
+            consumeRegisterSlot(edit budget, false)
+            consumeRegisterSlot(edit budget, false)
+            listPush(edit parts, "ptr")
+            listPush(edit parts, "i64")
+          else if useAggregateAbi and isForeignAggregate(parameter.valueType)
+            match classifyForeignParameterWithBudget(module, parameter.valueType, edit budget)
+              case CAbiDirect(llvmTypes)
+                for index in 0..listLength(llvmTypes)
+                  listPush(edit parts, listGet(llvmTypes, index))
+                end
+              case CAbiByValue(structSpelling, alignment)
+                listPush(edit parts, chooseText(bare, "ptr", "ptr byval(" + structSpelling + ") align " + integerText(alignment)))
+              case CAbiIndirect(_, _)
+                listPush(edit parts, "ptr")
+            end
+          else
+            consumeScalarRegister(edit budget, parameter.valueType)
+            let base = passedType(module, parameter.valueType)
+            listPush(edit parts, chooseText(bare, base, cAbiParameterType(base, parameter.valueType)))
+          end
+          fixedCount = fixedCount + 1
+          cursor = unbox(tail)
+      end
+    end
+    match foreignStatus(module, external.returnType)
+      case Some(status)
+        if status.hasOutput
+          listPush(edit parts, "ptr")
+        end
+      case None
+    end
+    return "(" + joinText(parts, ", ") + ")"
+  end
+
+  function budgetedForeignDeclaration(module: LlvmIndex, external: MirExtern) returns String effects [alloc]
+  do
+    let rawSymbol = resolvedForeignName(module, external.name)
+    let linkage = chooseText(rawSymbol == "__start_spur_literals" or rawSymbol == "__stop_spur_literals", "extern_weak ", "")
+    let symbol = darwinForeignSymbol(module.triple, rawSymbol)
+    return "declare " + linkage + foreignReturnType(module, external.returnType) + " @" + symbol + budgetedForeignParameterTypesCore(module, external, false)
+  end
+
+  function emitBudgetedForeignCall(
+    edit builder: LlvmBuilder,
+    external: MirExtern,
+    arguments: MirSeq<MirArgument>
+  ) returns String
+    effects [alloc]
+  do
+    let rawSymbol = resolvedForeignName(builder.module, external.name)
+    let symbol = llvmCallee(builder.module, external.name)
+    let expandView = not startsWith(symbol, "native")
+    let useAggregateAbi = not startsWith(symbol, "spur_fn_")
+    var state = ForeignArgumentState(listNew(), createCAbiBudget(builder.module.triple))
+    if useAggregateAbi and isNone(foreignStatus(builder.module, external.returnType)) and isForeignAggregate(external.returnType)
+      match classifyForeignReturn(builder.module, external.returnType)
+        case CAbiIndirectReturn(_, _)
+          consumeIndirectReturnBudget(edit state.budget)
+        case CAbiDirectReturn(_, _)
+      end
+    end
+    var parameters = external.parameters
+    var cursor = arguments
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var mode = MirModeRead
+          var expectedType = MirTypeUnit
+          match parameters
+            case MirCons(first, rest)
+              mode = unbox(first).mode
+              expectedType = unbox(first).valueType
+              parameters = unbox(rest)
+            case MirNil
+          end
+          match unbox(head)
+            case MirArgumentPlace(place)
+              consumeRegisterSlot(edit state.budget, false)
+              listPush(edit state.parts, "ptr " + placeAddress(edit builder, place).operand)
+            case MirArgumentValue(expression)
+              if expandView and foreignView(expectedType)
+                consumeRegisterSlot(edit state.budget, false)
+                consumeRegisterSlot(edit state.budget, false)
+                let view = expressionValue(edit builder, expression)
+                let partsView = sliceParts(edit builder, view)
+                listPush(edit state.parts, "ptr " + partsView.address)
+                listPush(edit state.parts, "i64 " + partsView.length)
+              else
+                let value = if mode == MirModeTake
+                  ownedExpression(edit builder, expression)
+                else
+                  readValue(edit builder, expression)
+                end
+                if useAggregateAbi and isForeignAggregate(expectedType)
+                  emitBudgetedAggregateArgument(edit builder, value, edit state)
+                else
+                  consumeScalarRegister(edit state.budget, value.valueType)
+                  listPush(edit state.parts, cAbiPassedValue(edit builder, value, true))
+                end
+              end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let bareParameters = if isSome(indexedName(builder.module.multiExterns, rawSymbol))
+      budgetedForeignParameterTypesCore(builder.module, external, true)
+    else
+      ""
+    end
+    match foreignStatus(builder.module, external.returnType)
+      case Some(status)
+        return emitForeignStatus(edit builder, ForeignInvocation(symbol, state.parts, bareParameters), status)
+      case None
+    end
+    let joined = symbol + "(" + joinText(state.parts, ", ") + ")"
+    var result = ""
+    if rawSymbol == "fcntl" or rawSymbol == "open"
+      let callType = foreignReturnType(builder.module, external.returnType) + " " + budgetedForeignParameterTypesCore(builder.module, external, false)
+      result = emitInvocation(edit builder, callType, joined)
+    else if external.returnType == MirTypeUnit
+      let _ = emitInvocation(edit builder, withBareParameters("void", bareParameters), joined)
+    else if useAggregateAbi and isForeignAggregate(external.returnType)
+      result = emitForeignAggregateCall(edit builder, ForeignInvocation(symbol, state.parts, bareParameters), external.returnType)
+    else if bareParameters != ""
+      let callType = withBareParameters(cAbiExtendAttribute(external.returnType) + passedType(builder.module, external.returnType), bareParameters)
+      result = emitInvocation(edit builder, callType, joined)
+    else
+      result = cAbiPassingCall(edit builder, external.returnType, joined)
+    end
+    if not builder.trapFreeRuntime
+      checkSticky(edit builder)
+    end
+    return result
+  end
+end

@@ -38,46 +38,49 @@ namespace shell.native_entry
   -- Reads the user's secret cache key, making one when there is none.
   extern function nativeCacheKey(path: StrSlice) returns Int effects [ffi]
 
-  -- An empty text when the variable isn't set.
   private function environmentText(name: String) returns String effects [alloc, ffi]
   do
     let handle = nativeEnvironment(asStrSlice(name))
-    if handle == 0
-      return ""
+    return if handle == 0
+      ""
+    else
+      nativeText(handle)
     end
-    return nativeText(handle)
   end
 
-  -- The programs to start, and exactly which versions they are.
   record SolverHost
     leanProgram: String
     toolchain: ToolchainIdentity
   end
 
-  -- The first line that `program --version` prints. Empty when it can't run.
-  private function programVersion(program: String) returns String effects [alloc, ffi]
+  private function runSingleCommand(command: HostCommand, megabytes: Int) returns HostResult effects [alloc, ffi]
   do
     var commands: List<HostCommand> = listNew()
-    listPush(edit commands, HostCommand(words(program + " --version"), "", "", 60))
-    let result = listGet(runHostCommands(commands, 0), 0)
-    if result.exitCode != Some(0) or result.timedOut
-      return ""
-    end
-    return listGet(splitText(result.output.standardOutput, "\n"), 0)
+    listPush(edit commands, command)
+    return listGet(runHostCommands(commands, megabytes), 0)
   end
 
-  -- Changes whenever this program is built or installed again; zero when missing.
+  private function programVersion(program: String) returns String effects [alloc, ffi]
+  do
+    let result = runSingleCommand(HostCommand(words(program + " --version"), "", "", 60), 0)
+    return if result.exitCode != Some(0) or result.timedOut
+      ""
+    else
+      listGet(splitText(result.output.standardOutput, "\n"), 0)
+    end
+  end
+
   private function compilerStamp(executablePath: String) returns Int effects [ffi]
   do
     let running = "/proc/self/exe"
     let stamp = nativeFileStamp(asStrSlice(running))
-    if stamp != 0
-      return stamp
+    return if stamp != 0
+      stamp
+    else
+      nativeFileStamp(asStrSlice(executablePath))
     end
-    return nativeFileStamp(asStrSlice(executablePath))
   end
 
-  -- Lean comes from `$SPUR_LEAN`, `PATH`, or `~/.elan/bin/lean`. Raise `prover` when verdicts change.
   private function solverHost() returns SolverHost effects [alloc, ffi]
   do
     var candidates: List<String> = listNew()
@@ -98,17 +101,14 @@ namespace shell.native_entry
         end
       end
     end
-    let prover = "spur3-prover-v7"
-    return SolverHost(program, ToolchainIdentity(prover, programVersion("z3"), version))
+    return SolverHost(program, ToolchainIdentity("spur3-prover-v8", programVersion("z3"), version))
   end
 
-  -- Where proofs are kept between runs. An empty secret keeps none.
   record ProofStore
     path: String
     secret: String
   end
 
-  -- The key stays in the home folder so nobody can forge a shared `--cache-dir`.
   private function proofStore(command: ShellCommand) returns ProofStore effects [alloc, ffi]
   do
     let home = environmentText("HOME")
@@ -126,10 +126,11 @@ namespace shell.native_entry
     end
     let keyPath = joinPath(own, "proofs.key")
     let handle = nativeCacheKey(asStrSlice(keyPath))
-    if handle == 0
-      return ProofStore("", "")
+    return if handle == 0
+      ProofStore("", "")
+    else
+      ProofStore(joinPath(folder, "proofs.cache"), nativeText(handle))
     end
-    return ProofStore(joinPath(folder, "proofs.cache"), nativeText(handle))
   end
 
   private function loadProofCache(store: ProofStore) returns ProofCache effects [alloc, ffi]
@@ -138,13 +139,13 @@ namespace shell.native_entry
       return newProofCache("")
     end
     let handle = nativeCacheRead(asStrSlice(store.path))
-    if handle == 0
-      return newProofCache(store.secret)
+    return if handle == 0
+      newProofCache(store.secret)
+    else
+      deserializeCache(nativeText(handle), store.secret)
     end
-    return deserializeCache(nativeText(handle), store.secret)
   end
 
-  -- Adds the entries of `learned` to those of `cache`. For a key in both, `learned` wins.
   private function mergeProofs(edit cache: ProofCache, learned: ProofCache) effects [alloc]
   do
     for index in 0..listLength(learned.entries)
@@ -152,33 +153,6 @@ namespace shell.native_entry
     end
   end
 
-  -- Waits up to about five seconds for the right to replace the cache. A folder can only be made
-  -- once, so its maker holds the lock. One that is minutes old belongs to a killed process.
-  private function lockProofs(store: ProofStore) returns Bool effects [alloc, ffi]
-  do
-    let retry = "round=$((round + 1)); [ $round -lt 100 ] && [ -w \"$1\" ] || exit 1; "
-    let recover = "find \"$2\" -prune -mmin +1 -exec rmdir {} ';' 2>/dev/null; sleep 0.05; "
-    let script = "mkdir -p \"$1\" || exit 1; round=0; until mkdir \"$2\" 2>/dev/null; do " + retry + recover + "done"
-    var command = words("sh -c")
-    listPush(edit command, script)
-    listPush(edit command, "sh")
-    listPush(edit command, parentFolder(store.path))
-    listPush(edit command, store.path + ".lock")
-    var commands: List<HostCommand> = listNew()
-    listPush(edit commands, HostCommand(command, "", "", 30))
-    return listGet(runHostCommands(commands, 0), 0).exitCode == Some(0)
-  end
-
-  private function unlockProofs(store: ProofStore) effects [alloc, ffi]
-  do
-    var command = words("rmdir")
-    listPush(edit command, store.path + ".lock")
-    var commands: List<HostCommand> = listNew()
-    listPush(edit commands, HostCommand(command, "", "", 30))
-    let _ = runHostCommands(commands, 0)
-  end
-
-  -- Adds learned proofs to the disk cache using a lock folder; replaces atomically.
   private function saveProofs(store: ProofStore, learned: ProofCache) effects [alloc, ffi]
   do
     if store.secret == "" or listLength(learned.entries) == 0
@@ -188,17 +162,44 @@ namespace shell.native_entry
     if handle != 0 and nativeText(handle) == serializeCache(learned)
       return
     end
-    let isLocked = lockProofs(store)
+    let lockPath = store.path + ".lock"
+    let isLocked = runSingleCommand(HostCommand(proofCacheLockCommand(parentFolder(store.path), lockPath), "", "", 30), 0).exitCode == Some(0)
     var merged = loadProofCache(store)
     mergeProofs(edit merged, learned)
     let content = serializeCache(merged)
     let _ = nativeCachePublish(asStrSlice(store.path), asStrSlice(content))
     if isLocked
-      unlockProofs(store)
+      var unlock = words("rmdir")
+      listPush(edit unlock, lockPath)
+      let _ = runSingleCommand(HostCommand(unlock, "", "", 30), 0)
     end
   end
 
-  -- Runs one round of requests in `plan.folder`; `None` if a script cannot be written.
+  private function runIsolatedExternalLean(request: ExternalSolverRequest, plan: SolverPass, index: Int) returns HostResult
+    effects [alloc, ffi]
+  do
+    let paths = isolatedLeanPaths(plan.folder, index)
+    let timeout = solverRequestTimeout(plan, request.timeoutSeconds)
+    let steps = isolatedLeanExecutionSteps(request, paths, plan.leanProgram)
+    var latest = HostResult(Some(1), false, ProcessStreams("", "invalid external Lean verification bundle"))
+    for stepIndex in 0..listLength(steps)
+      match listGet(steps, stepIndex)
+        case IsolatedStepWrite(path, content)
+          if nativeWriteFile(asStrSlice(path), asStrSlice(content)) == 0
+            latest = HostResult(Some(1), false, ProcessStreams("", "cannot write " + path))
+            break
+          end
+        case IsolatedStepRun(command, megabytes)
+          latest = runSingleCommand(HostCommand(command, "", "", timeout), megabytes)
+          if latest.timedOut or latest.exitCode != Some(0)
+            break
+          end
+      end
+    end
+    let _ = runSingleCommand(HostCommand(isolatedLeanCleanupCommand(paths.rootFolder), "", "", 30), 0)
+    return latest
+  end
+
   private function askSolvers(
     requests: List<ExternalSolverRequest>,
     plan: SolverPass
@@ -209,6 +210,9 @@ namespace shell.native_entry
     var megabytes = 512
     for index in 0..listLength(requests)
       let request = listGet(requests, index)
+      if isIsolatedLeanRequest(request)
+        continue
+      end
       let path = joinPath(plan.folder, request.fileName)
       if nativeWriteFile(asStrSlice(path), asStrSlice(request.script)) == 0
         return None
@@ -220,11 +224,22 @@ namespace shell.native_entry
       end
       listPush(edit commands, HostCommand(command, plan.folder, "", solverRequestTimeout(plan, request.timeoutSeconds)))
     end
-    let results = runBatchedSolverCommands(commands, plan.workerJobs, megabytes)
+    let results = if listLength(commands) > 0
+      runBatchedSolverCommands(commands, plan.workerJobs, megabytes)
+    else
+      listNew()
+    end
     var responses: List<ExternalSolverResponse> = listNew()
-    for index in 0..listLength(results)
-      let result = listGet(results, index)
-      listPush(edit responses, ExternalSolverResponse(listGet(requests, index).script, result.exitCode, result.timedOut, result.output))
+    var normalCursor = 0
+    for index in 0..listLength(requests)
+      let request = listGet(requests, index)
+      let result = if isIsolatedLeanRequest(request)
+        runIsolatedExternalLean(request, plan, index)
+      else
+        normalCursor = normalCursor + 1
+        listGet(results, normalCursor - 1)
+      end
+      listPush(edit responses, ExternalSolverResponse(request.script, result.exitCode, result.timedOut, result.output))
     end
     return Some(responses)
   end
@@ -331,37 +346,33 @@ namespace shell.native_entry
     options.proofDependenciesHash = dependenciesHash
     let settled = settledReport(source, options, plan)
     let _ = nativeScratchClose()
-    match settled
+    let report = match settled
       case None
         return shellLine("cannot write to " + folder, 1)
-      case Some(report)
-        saveProofs(store, report.cache)
-        if command.writesProofs and prove::report::isAcceptedWithOptions(report, command.allowSkipped)
-          match updatedProofsFile(loadedProofs, report, dependenciesHash)
-            case Ok(rendered)
-              match nativeWriteUpdatedProofs(command, rendered)
-                case Some(failure)
-                  return failure
-                case None
-              end
-            case Err(message)
-              return shellLine("cannot write proofs: " + message, 2)
-          end
-        end
-        match nativeExportAndPublishFacts(command, prepared, report)
-          case Some(failure)
-            return failure
-          case None
-        end
-        var outcome = proveOutcome(report, prepared.sources, command)
-        if not command.outputJson and command.targetName == ""
-          outcome.outputLines = formatExternalLeanReportLines(source.module, outcome.outputLines)
-        end
-        return outcome
+      case Some(found)
+        found
     end
+    saveProofs(store, report.cache)
+    if command.writesProofs and prove::report::isAcceptedWithOptions(report, command.allowSkipped)
+      let rendered = match updatedProofsFile(loadedProofs, report, dependenciesHash)
+        case Ok(text)
+          text
+        case Err(message)
+          return shellLine("cannot write proofs: " + message, 2)
+      end
+      match nativeWriteUpdatedProofs(command, rendered)
+        case Some(failure)
+          return failure
+        case None
+      end
+    end
+    var outcome = proveOutcome(report, prepared.sources, command)
+    if not command.outputJson and command.targetName == ""
+      outcome.outputLines = formatExternalLeanReportLines(source.module, outcome.outputLines)
+    end
+    return unwrapOr(nativeExportAndPublishFacts(command, prepared, report), outcome)
   end
 
-  -- Loads explicit `--proofs PATH` or implicit `spur.proofs` from disk into `files`.
   function nativeLoadProofs(command: ShellCommand, edit files: List<SourceFile>) returns Int effects [alloc, ffi]
   do
     let proofsPath = if command.proofsPath != ""
@@ -382,7 +393,6 @@ namespace shell.native_entry
     return 0
   end
 
-  -- In-process `prove` with `--write-proofs` disk persistence; escalates to Lean for `proof lean`.
   function nativeProveDirect(command: ShellCommand, files: List<SourceFile>) returns ShellOutcome effects [alloc, ffi]
   do
     if command.solverName == ""
@@ -396,18 +406,12 @@ namespace shell.native_entry
     end
     let result = proveCommandWithProofs(command, files)
     if command.writesProofs and result.outcome.exitCode == 0 and result.proofsText != ""
-      match nativeWriteUpdatedProofs(command, result.proofsText)
-        case Some(failure)
-          return failure
-        case None
+      let writeFailure = nativeWriteUpdatedProofs(command, result.proofsText)
+      if isSome(writeFailure)
+        return unwrapOr(writeFailure, result.outcome)
       end
     end
-    match nativePublishProvedFacts(command.emitFactsPath, result.factsText)
-      case Some(failure)
-        return failure
-      case None
-    end
-    return result.outcome
+    return unwrapOr(nativePublishProvedFacts(command.emitFactsPath, result.factsText), result.outcome)
   end
 
   -- `prove` with a solver from outside this process.

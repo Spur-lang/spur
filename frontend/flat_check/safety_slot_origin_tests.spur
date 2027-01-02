@@ -69,4 +69,61 @@ namespace frontend.flat_check.safety_slot_origin_tests
     let reallocWhileLent = "function badRealloc(edit first: Memory<Int64>) returns Bool effects [alloc]\ndo\n  let slot = slotLend(edit first, 0 as Int64)\n  let resized = memoryReallocate(edit first, 8 as Int64)\n  slotReturn(take slot, edit first)\n  return resized\nend\n"
     assert(hasSafetyMessage(reallocWhileLent, "while lent `EmptySlot` `slot` is still live"))
   end
+
+  private function hasCheckMessage(source: String, fragment: String) returns Bool effects [alloc]
+  do
+    let diagnostics = frontend::flat_check::driver::checkFlatSource(source).diagnostics
+    for position in 0..listLength(diagnostics)
+      if containsText(listGet(diagnostics, position).message, fragment)
+        return true
+      end
+    end
+    return false
+  end
+
+  test "frontend.flat_check.safety_slot_origin blocks EmptySlot escape through records, options, returns, generics, and closures" effects [alloc]
+  do
+    let wrapRecord = "must record SlotWrap\n  slot: EmptySlot<Int64>\n  tag: Int64\nend\nfunction badWrap(take firstMemory: Memory<Int64>, edit second: Memory<Int64>) effects [alloc]\ndo\n  var first = take firstMemory\n  let wrapped = SlotWrap(slotLend(edit first, 0 as Int64), 1 as Int64)\n  memoryFree(take first)\n  let SlotWrap(slot, _) = take wrapped\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasCheckMessage(wrapRecord, "cannot hold non-escaping `EmptySlot`"))
+
+    let wrapChoice = "must choice SlotBox\n  Hold(slot: EmptySlot<Int64>)\nend\n"
+    assert(hasCheckMessage(wrapChoice, "cannot hold non-escaping `EmptySlot`"))
+
+    let wrapOption = "function badOption(take firstMemory: Memory<Int64>, edit second: Memory<Int64>) effects [alloc]\ndo\n  var first = take firstMemory\n  let wrapped = Some(slotLend(edit first, 0 as Int64))\n  memoryFree(take first)\n  match wrapped\n    case Some(slot)\n      slotReturn(take slot, edit second)\n    case None\n  end\nend\n"
+    assert(hasCheckMessage(wrapOption, "cannot store non-escaping `EmptySlot`"))
+
+    let wrapResult = "function badResult(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let wrapped: Result<EmptySlot<Int64>, Int64> = Ok(slotLend(edit first, 0 as Int64))\n  match wrapped\n    case Ok(slot)\n      slotReturn(take slot, edit second)\n    case Err(_)\n  end\nend\n"
+    assert(hasCheckMessage(wrapResult, "cannot store non-escaping `EmptySlot`"))
+
+    let returnDirect = "function pass(take slot: EmptySlot<Int64>) returns EmptySlot<Int64>\ndo\n  return slot\nend\nfunction badReturn(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = pass(take slotLend(edit first, 0 as Int64))\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasCheckMessage(returnDirect, "cannot return non-escaping `EmptySlot`"))
+
+    let returnGeneric = "function passGeneric<item>(take value: item) returns item\ndo\n  return value\nend\nfunction badGenericReturn(take firstMemory: Memory<Int64>, edit second: Memory<Int64>) effects [alloc]\ndo\n  var first = take firstMemory\n  let slot = passGeneric(take slotLend(edit first, 0 as Int64))\n  memoryFree(take first)\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasCheckMessage(returnGeneric, "cannot return or wrap non-escaping `EmptySlot`"))
+
+    let wrapOwn = "function badOwn(edit first: Memory<Int64>, edit second: Memory<Int64>) effects [alloc]\ndo\n  let boxed = own(slotLend(edit first, 0 as Int64))\n  let slot = unbox(take boxed)\n  slotReturn(take slot, edit second)\nend\n"
+    assert(hasCheckMessage(wrapOwn, "cannot return or wrap non-escaping `EmptySlot`"))
+
+    let captureClosure = "function badClosure(take firstMemory: Memory<Int64>, edit second: Memory<Int64>) effects [alloc]\ndo\n  var first = take firstMemory\n  let slot = slotLend(edit first, 0 as Int64)\n  let deferReturn = function(edit target: Memory<Int64>) do\n    slotReturn(take slot, edit target)\n  end\n  memoryFree(take first)\n  deferReturn(edit second)\nend\n"
+    assert(hasSafetyMessage(captureClosure, "closure cannot capture non-escaping `EmptySlot` `slot`"))
+  end
+
+  test "frontend.flat_check.safety_slot_origin tracks live branch-local reassignment origins" effects [alloc]
+  do
+    let expected = "cannot return `EmptySlot` to a different `Memory` than the one it was lent from"
+    let branchReassignMismatch = "function badBranchLocalReassign(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = if flag\n    var temp = slotLend(edit first, 0 as Int64)\n    slotReturn(take temp, edit first)\n    temp = slotLend(edit second, 0 as Int64)\n    temp\n  else\n    slotLend(edit first, 0 as Int64)\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasSafetyMessage(branchReassignMismatch, expected))
+
+    let branchReassignDivergeMismatch = "function badBranchLocalOnly(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = if flag\n    var temp = slotLend(edit first, 0 as Int64)\n    slotReturn(take temp, edit first)\n    temp = slotLend(edit second, 0 as Int64)\n    temp\n  else\n    return\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasSafetyMessage(branchReassignDivergeMismatch, expected))
+
+    let branchReassignValid = "function goodBranchLocalReassign(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = if flag\n    var temp = slotLend(edit first, 0 as Int64)\n    slotReturn(take temp, edit first)\n    temp = slotLend(edit second, 0 as Int64)\n    temp\n  else\n    slotLend(edit second, 1 as Int64)\n  end\n  slotReturn(take slot, edit second)\nend\n"
+    assertEq(listLength(safetyReports(branchReassignValid)), 0)
+
+    let unsafeReassignMismatch = "function badUnsafeReassign(edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = unsafe do\n    var temp = slotLend(edit first, 0 as Int64)\n    slotReturn(take temp, edit first)\n    temp = slotLend(edit second, 0 as Int64)\n    temp\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasCheckMessage(unsafeReassignMismatch, expected))
+
+    let matchReassignMismatch = "function badMatchReassign(flag: Bool, edit first: Memory<Int64>, edit second: Memory<Int64>)\ndo\n  let slot = match flag\n    case true\n      var temp = slotLend(edit first, 0 as Int64)\n      slotReturn(take temp, edit first)\n      temp = slotLend(edit second, 0 as Int64)\n      temp\n    case false\n      slotLend(edit first, 0 as Int64)\n  end\n  slotReturn(take slot, edit first)\nend\n"
+    assert(hasCheckMessage(matchReassignMismatch, expected))
+  end
 end

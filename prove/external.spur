@@ -7,6 +7,8 @@ namespace prove.external
 
   use prove::solver
 
+  use prove::lean
+
   use prove::queries
 
   use prove::stages
@@ -286,5 +288,146 @@ namespace prove.external
       return 2
     end
     return 1
+  end
+
+  -- Isolated temp directory layout for two-stage `.olean` + kernel replay verification.
+  record IsolatedLeanPaths
+    rootFolder: String
+    specificationFolder: String
+    userFolder: String
+    verifyFolder: String
+    specificationLeanPath: String
+    specificationOleanPath: String
+    userLeanPath: String
+    userOleanPath: String
+    verifySpecificationLeanPath: String
+    verifySpecificationOleanPath: String
+    verifyUserOleanPath: String
+    verifyScriptPath: String
+  end
+
+  -- One step of the isolated external Lean pipeline: write a file or run a process.
+  choice IsolatedLeanStep
+    IsolatedStepWrite(path: String, content: String)
+    IsolatedStepRun(command: List<String>, megabytes: Int)
+  end
+
+  private record IsolatedLeanCompileInput
+    leanProgram: String
+    leanPath: String
+    rootFolder: String
+    outputOleanPath: String
+    inputLeanPath: String
+    memoryFlag: String
+  end
+
+  function isolatedLeanPaths(baseFolder: String, index: Int) returns IsolatedLeanPaths effects [alloc]
+  do
+    let root = baseFolder + "/ext-lean-" + integerText(index)
+    let specificationFolder = root + "/spec"
+    let userFolder = root + "/user"
+    let verifyFolder = root + "/verify"
+    return IsolatedLeanPaths(root, specificationFolder, userFolder, verifyFolder, specificationFolder + "/SpurLawSpec.lean", specificationFolder + "/SpurLawSpec.olean", userFolder + "/SpurUserProof.lean", userFolder + "/SpurUserProof.olean", verifyFolder + "/SpurLawSpec.lean", verifyFolder + "/SpurLawSpec.olean", verifyFolder + "/SpurUserProof.olean", verifyFolder + "/SpurVerify.lean")
+  end
+
+  function isIsolatedLeanRequest(request: ExternalSolverRequest) returns Bool
+  do
+    return request.tool == ToolLean and isExternalLeanBundle(request.script)
+  end
+
+  function isolatedLeanCleanupCommand(rootFolder: String) returns List<String> effects [alloc]
+  do
+    var command = words("rm -rf")
+    listPush(edit command, rootFolder)
+    return command
+  end
+
+  function proofCacheLockCommand(parentPath: String, lockPath: String) returns List<String> effects [alloc]
+  do
+    var command = words("sh -c")
+    listPush(edit command, "mkdir -p \"$1\" || exit 1; round=0; until mkdir \"$2\" 2>/dev/null; do round=$((round + 1)); [ $round -lt 100 ] && [ -w \"$1\" ] || exit 1; find \"$2\" -prune -mmin +1 -exec rmdir {} ';' 2>/dev/null; sleep 0.05; done")
+    listPush(edit command, "sh")
+    listPush(edit command, parentPath)
+    listPush(edit command, lockPath)
+    return command
+  end
+
+  private function isolatedLeanCompileCommand(input: IsolatedLeanCompileInput) returns List<String> effects [alloc]
+  do
+    var command: List<String> = listNew()
+    if input.leanPath != ""
+      listPush(edit command, "env")
+      listPush(edit command, "LEAN_PATH=" + input.leanPath)
+    end
+    listPush(edit command, input.leanProgram)
+    if input.memoryFlag != ""
+      listPush(edit command, input.memoryFlag)
+    end
+    listPush(edit command, "-R")
+    listPush(edit command, input.rootFolder)
+    listPush(edit command, "-o")
+    listPush(edit command, input.outputOleanPath)
+    listPush(edit command, input.inputLeanPath)
+    return command
+  end
+
+  private function isolatedLeanMemoryFlag(command: List<String>) returns String
+  do
+    for index in 0..listLength(command)
+      let item = listGet(command, index)
+      if startsWith(item, "--memory=")
+        return item
+      end
+    end
+    return ""
+  end
+
+  -- Ordered two-stage isolated execution plan:
+  --   Stage 0: compile trusted `SpurLawSpec.lean` -> `spec/SpurLawSpec.olean`
+  --   Stage 1: compile untrusted `SpurUserProof.lean` -> `user/SpurUserProof.olean`
+  --   Stage 2: AFTER Stage 1 exits, compile fresh `verify/SpurLawSpec.olean`, copy ONLY
+  --            `user/SpurUserProof.olean`, write `verify/SpurVerify.lean`, and kernel-replay.
+  function isolatedLeanExecutionSteps(
+    request: ExternalSolverRequest,
+    paths: IsolatedLeanPaths,
+    leanProgram: String
+  ) returns List<IsolatedLeanStep>
+    effects [alloc]
+  do
+    let bundle = match decodeExternalLeanBundle(request.script)
+      case Some(decoded)
+        decoded
+      case None
+        return listNew()
+    end
+    let memoryFlag = isolatedLeanMemoryFlag(request.command)
+    var steps: List<IsolatedLeanStep> = listNew()
+    var makeFolders = words("mkdir -p")
+    listPush(edit makeFolders, paths.specificationFolder)
+    listPush(edit makeFolders, paths.userFolder)
+    listPush(edit makeFolders, paths.verifyFolder)
+    listPush(edit steps, IsolatedStepRun(makeFolders, 0))
+    listPush(edit steps, IsolatedStepWrite(paths.specificationLeanPath, bundle.lawSpecification))
+    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(IsolatedLeanCompileInput(leanProgram, "", paths.specificationFolder, paths.specificationOleanPath, paths.specificationLeanPath, memoryFlag)), 1536))
+    listPush(edit steps, IsolatedStepWrite(paths.userLeanPath, bundle.userProofSource))
+    let stage1Path = paths.specificationFolder + ":" + paths.userFolder
+    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(IsolatedLeanCompileInput(leanProgram, stage1Path, paths.userFolder, paths.userOleanPath, paths.userLeanPath, memoryFlag)), 1536))
+    listPush(edit steps, IsolatedStepWrite(paths.verifySpecificationLeanPath, bundle.lawSpecification))
+    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(IsolatedLeanCompileInput(leanProgram, "", paths.verifyFolder, paths.verifySpecificationOleanPath, paths.verifySpecificationLeanPath, memoryFlag)), 1536))
+    var copyProof = words("cp")
+    listPush(edit copyProof, paths.userOleanPath)
+    listPush(edit copyProof, paths.verifyUserOleanPath)
+    listPush(edit steps, IsolatedStepRun(copyProof, 0))
+    listPush(edit steps, IsolatedStepWrite(paths.verifyScriptPath, externalLeanVerifierScript(bundle.theoremName)))
+    var verifyCommand = words("env")
+    listPush(edit verifyCommand, "LEAN_PATH=" + paths.verifyFolder)
+    listPush(edit verifyCommand, leanProgram)
+    if memoryFlag != ""
+      listPush(edit verifyCommand, memoryFlag)
+    end
+    listPush(edit verifyCommand, "--run")
+    listPush(edit verifyCommand, paths.verifyScriptPath)
+    listPush(edit steps, IsolatedStepRun(verifyCommand, 1536))
+    return steps
   end
 end

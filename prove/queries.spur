@@ -341,9 +341,9 @@ namespace prove.queries
     return None
   end
 
-  -- Builds Lean 4 type-checked verification queries for every `proof lean <TheoremName>`
-  -- law in `moduleValue`. Missing `.lean` files or unstatable laws are recorded
-  -- explicitly so verification always fails closed.
+  -- Builds isolated two-stage Lean 4 kernel verification queries for every
+  -- `proof lean <TheoremName>` law in `moduleValue`. Missing `.lean` files or
+  -- unstatable laws are recorded explicitly so verification always fails closed.
   function externalLeanQueries(
     moduleValue: FirModule,
     externalSources: List<ExternalLeanSource>
@@ -389,5 +389,48 @@ namespace prove.queries
       end
     end
     return ExternalLeanQuerySet(queries, missing, problems)
+  end
+
+  private function leanNameExpression(theoremName: String) returns String effects [alloc]
+  do
+    let segments = splitText(theoremName, ".")
+    var expression = "Name.anonymous"
+    for index in 0..listLength(segments)
+      var segment = listGet(segments, index)
+      if startsWith(segment, "«") and endsWith(segment, "»")
+        segment = stringSlice(segment, stringLength("«"), stringLength(segment) - stringLength("»"))
+      end
+      let escaped = joinText(splitText(joinText(splitText(segment, "\\"), "\\\\"), "\""), "\\\"")
+      expression = "(Name.str " + expression + " \"" + escaped + "\")"
+    end
+    return expression
+  end
+
+  -- 100% compiler-generated Stage 2 Lean 4 kernel verifier (`loadExts := false`,
+  -- `trustLevel := 0`, `Lean.Kernel.Environment.replay`, kernel `addDecl`, axiom closure).
+  function externalLeanVerifierScript(theoremName: String) returns String effects [alloc]
+  do
+    var text = "import Lean\nopen Lean\ndef allowedAxioms : List Name := [`propext, `Classical.choice, `Quot.sound]\ndef forbiddenExts : List Name := [`Lean.Compiler.implementedByAttr, `Lean.Compiler.externAttr, `Lean.Compiler.CSimp.ext]\n"
+    text = text + "def isAllowedImport (m : Name) : Bool := m == `SpurLawSpec || m.getRoot == `Init || m.getRoot == `Std || m.getRoot == `Lean\ndef pushUsed (e : Expr) (s : List Name) : List Name := e.getUsedConstants.foldl (fun a c => c :: a) s\n"
+    text = text + "def loadUserData : IO (Except String (Array Import × Std.HashMap Name ConstantInfo)) := do\n  let env ← importModules #[{ module := `SpurUserProof }] {} (trustLevel := 0) (loadExts := false)\n"
+    text = text + "  let some idx := env.getModuleIdx? `SpurUserProof | return .error \"failed to load SpurUserProof module\"\n  let md := env.header.moduleData[idx.toNat]!\n"
+    text = text + "  if !md.imports.any (fun imp => imp.module == `SpurLawSpec) then return .error \"external Lean proof must import SpurLawSpec\"\n  for imp in md.imports do\n    if !isAllowedImport imp.module then return .error s!\"forbidden import in external Lean proof: {imp.module}\"\n"
+    text = text + "  for (extName, entries) in md.entries do\n    if entries.size > 0 && forbiddenExts.contains extName then return .error s!\"forbidden compiler attribute ({extName}) in external Lean proof\"\n"
+    text = text + "  let mut consts : Std.HashMap Name ConstantInfo := {}\n  for i in [:md.constNames.size] do\n    let n := md.constNames[i]!\n    let ci := md.constants[i]!\n    if ci.isUnsafe then return .error s!\"forbidden unsafe declaration: {n}\"\n    consts := consts.insert n ci\n  return .ok (md.imports, consts)\n"
+    text = text + "partial def collectDeps (kenv : Kernel.Environment) (roots : Array Name) : Array Name × Array Name := Id.run do\n  let mut visited : NameSet := {}\n  let mut axioms : Array Name := #[]\n  let mut badUnsafe : Array Name := #[]\n  let mut stack := roots.toList\n"
+    text = text + "  while !stack.isEmpty do\n    match stack with\n    | [] => break\n    | n :: rest =>\n      stack := rest\n      if !visited.contains n then\n        visited := visited.insert n\n        match kenv.find? n with\n"
+    text = text + "        | none => axioms := axioms.push n\n        | some ci =>\n          if ci.isUnsafe then badUnsafe := badUnsafe.push n\n          match ci with\n          | .axiomInfo _ => axioms := axioms.push n\n"
+    text = text + "          | .opaqueInfo info => stack := pushUsed info.value (pushUsed info.type stack)\n          | .thmInfo info => stack := pushUsed info.value (pushUsed info.type stack)\n          | .defnInfo info => stack := pushUsed info.value (pushUsed info.type stack)\n"
+    text = text + "          | .quotInfo _ => pure ()\n          | .inductInfo info => stack := info.ctors.foldl (fun a c => c :: a) (pushUsed info.type stack)\n          | .ctorInfo info => stack := pushUsed info.type stack\n          | .recInfo info => stack := pushUsed info.type stack\n  return (axioms, badUnsafe)\n"
+    text = text + "def main : IO UInt32 := do\n  let thmName : Name := " + leanNameExpression(theoremName) + "\n  initSearchPath (← findSysroot)\n  let (imports, newConsts) ← match (← loadUserData) with\n    | .error m => IO.eprintln s!\"SPUR_VERIFY_ERR: {m}\"; return 1\n    | .ok d => pure d\n"
+    text = text + "  let baseEnv ← importModules imports {} (trustLevel := 0) (loadExts := false)\n  for (n, _) in newConsts do\n    if (baseEnv.find? n).isSome then\n      IO.eprintln s!\"SPUR_VERIFY_ERR: proof redefines existing declaration: {n}\"\n      return 1\n"
+    text = text + "  let kenv ← try Lean.Kernel.Environment.replay newConsts baseEnv.toKernelEnv catch e =>\n    IO.eprintln s!\"SPUR_VERIFY_ERR: kernel replay rejected proof: {e}\"\n    return 1\n  let some ci := kenv.find? thmName | do IO.eprintln s!\"SPUR_VERIFY_ERR: theorem missing: {thmName}\"; return 1\n"
+    text = text + "  match ci with\n  | .thmInfo _ | .defnInfo _ => pure ()\n  | _ => IO.eprintln s!\"SPUR_VERIFY_ERR: declaration is not a theorem or definition: {thmName}\"; return 1\n  if !ci.levelParams.isEmpty then\n    IO.eprintln s!\"SPUR_VERIFY_ERR: theorem has universe parameters: {thmName}\"\n    return 1\n"
+    text = text + "  let some _ := kenv.find? `SpurLawSpec.expectedProp | do IO.eprintln \"SPUR_VERIFY_ERR: internal error: missing SpurLawSpec.expectedProp\"; return 1\n  let checkDecl := Declaration.thmDecl { name := `_SpurVerify.check, levelParams := [], type := mkConst `SpurLawSpec.expectedProp [], value := mkConst thmName [] }\n"
+    text = text + "  match kenv.addDecl {} checkDecl with\n  | .error _ => IO.eprintln s!\"SPUR_VERIFY_ERR: type mismatch: kernel rejected `{thmName}` against expected law proposition\"; return 1\n  | .ok kenvChecked =>\n"
+    text = text + "    let (axioms, badUnsafe) := collectDeps kenvChecked #[`_SpurVerify.check]\n    if !badUnsafe.isEmpty then\n      IO.eprintln s!\"SPUR_VERIFY_ERR: forbidden unsafe declaration: {badUnsafe.toList}\"\n      return 1\n"
+    text = text + "    let mut bad : Array Name := #[]\n    for ax in axioms do\n      if !allowedAxioms.contains ax then bad := bad.push ax\n    if !bad.isEmpty then\n      IO.eprintln s!\"SPUR_VERIFY_ERR: forbidden axioms: {bad.toList}\"\n      return 1\n"
+    text = text + "    if axioms.isEmpty then IO.println s!\"'{thmName}' does not depend on any axioms\" else IO.println s!\"'{thmName}' depends on axioms: [{String.intercalate \", \" (axioms.toList.map toString)}]\"\n    return 0\n"
+    return text
   end
 end

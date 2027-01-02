@@ -242,10 +242,9 @@ namespace backends.formal.lean
     end
   end
 
-  -- Inputs for generating a self-contained Lean 4 verification wrapper that
-  -- embeds the Spur module's generated definitions, includes an external `.lean`
-  -- proof file, and type-checks `@_root_.<theoremName>` against the law's exact
-  -- Lean proposition.
+  -- Inputs for generating an isolated two-stage Lean 4 verification bundle
+  -- (trusted `SpurLawSpec.lean` compiled separately from untrusted user proof
+  -- `SpurUserProof.lean`, then kernel-replayed in a separate trusted process).
   record ExternalLeanWrapperRequest
     moduleValue: FirModule
     lawName: String
@@ -254,38 +253,27 @@ namespace backends.formal.lean
     externalBody: String
   end
 
+  -- Separate Lean 4 source files for Stage 0/2 (`SpurLawSpec.lean`) and
+  -- Stage 1 (`SpurUserProof.lean`).
+  record ExternalLeanArtifacts
+    lawSpecification: String
+    userProofSource: String
+  end
+
   private function sanitizeCommentLine(text: String) returns String effects [alloc]
   do
     let noCarriage = joinText(splitText(text, "\r"), "")
     return joinText(splitText(noCarriage, "\n"), " ")
   end
 
-  -- Removes leading whole-module `import Lean|Init|Std` lines because the Spur
-  -- prelude already starts with `import Lean` (which covers `Init` and `Std`).
-  -- Replacing each stripped line with a comment preserves line numbers.
-  function stripLeadingLeanImports(body: String) returns String effects [alloc]
+  function externalLeanBundleHeader() returns String
   do
-    let normalized = joinText(splitText(body, "\r"), "")
-    let lines = splitText(normalized, "\n")
-    var output: List<String> = listNew()
-    var inHeader = true
-    for index in 0..listLength(lines)
-      let line = listGet(lines, index)
-      let trimmed = trimHorizontal(line)
-      if inHeader
-        if trimmed == "" or startsWith(trimmed, "--")
-          listPush(edit output, line)
-        else if trimmed == "import Lean" or trimmed == "import Init" or trimmed == "import Std"
-          listPush(edit output, "-- (prelude provides " + trimmed + ")")
-        else
-          inHeader = false
-          listPush(edit output, line)
-        end
-      else
-        listPush(edit output, line)
-      end
-    end
-    return joinText(output, "\n")
+    return "-- SPUR_ISOLATED_EXTERNAL_LEAN_V1\n"
+  end
+
+  private function encodeExternalLeanSection(label: String, body: String) returns String effects [alloc]
+  do
+    return "-- " + label + ": " + integerText(stringLength(body)) + "\n" + body + "\n"
   end
 
   private function findNormalLaw(laws: FirSeq<FirLaw>, lawName: String) returns Option<FirLaw> effects [alloc]
@@ -361,12 +349,10 @@ namespace backends.formal.lean
     end
   end
 
-  -- Builds a Lean 4 verification wrapper script for `proof lean <theoremName>`.
-  -- The wrapper starts with `leanPrelude()` verbatim (so `prove::lean` audits
-  -- the entire external file), defines the Spur module and law clauses under
-  -- `namespace Sal`, inlines the external `.lean` proof, and type-checks
-  -- `example : <expectedProp> := @_root_.<theoremName>` in a fresh section.
-  function emitExternalLeanWrapper(request: ExternalLeanWrapperRequest) returns Result<String, String> effects [alloc]
+  -- Builds separate Stage 0/2 (`SpurLawSpec.lean`) and Stage 1 (`SpurUserProof.lean`)
+  -- sources for isolated two-stage Lean 4 kernel verification.
+  function emitExternalLeanArtifacts(request: ExternalLeanWrapperRequest) returns Result<ExternalLeanArtifacts, String>
+    effects [alloc]
   do
     let normal = normalizeWithLoops(request.moduleValue)
     let law = match findNormalLaw(normal.module.laws, request.lawName)
@@ -384,11 +370,22 @@ namespace backends.formal.lean
     document.state.errors = listNew()
     defineExternalModuleFunctions(edit document, ordered.groups)
     let expectedProposition = try externalLawProposition(edit document, law)
-    let header = leanPrelude() + "\nnamespace Sal\nopen SpurRuntime Machine\n\n" + types + document.definitions + "end Sal\n\n"
-    let originComment = "-- External Lean proof loaded from " + sanitizeCommentLine(request.externalPath) + "\n"
-    let preparedBody = stripLeadingLeanImports(request.externalBody) + "\n\n"
-    let checkSection = "section SpurExternalCheck\nopen _root_.Sal _root_.SpurRuntime _root_.SpurRuntime.Machine\n\nexample :\n    " + expectedProposition + " :=\n  @_root_." + request.theoremName + "\nend SpurExternalCheck\n"
-    return Ok(header + originComment + preparedBody + checkSection)
+    let specificationHeader = leanPrelude() + "\nnamespace Sal\nopen SpurRuntime Machine\n\n" + types + document.definitions + "end Sal\n\n"
+    let expectedBlock = "namespace SpurLawSpec\nopen _root_.Sal _root_.SpurRuntime _root_.SpurRuntime.Machine\n\ndef expectedProp : Prop :=\n    " + expectedProposition + "\nend SpurLawSpec\n"
+    let normalizedBody = joinText(splitText(request.externalBody, "\r"), "")
+    let userProof = "import SpurLawSpec\n-- External Lean proof loaded from " + sanitizeCommentLine(request.externalPath) + "\n" + normalizedBody + "\n"
+    return Ok(ExternalLeanArtifacts(specificationHeader + expectedBlock, userProof))
+  end
+
+  -- Encodes the isolated two-stage Lean 4 verification bundle with length-prefixed
+  -- framing so arbitrary user `.lean` content can never forge section boundaries.
+  function emitExternalLeanWrapper(request: ExternalLeanWrapperRequest) returns Result<String, String> effects [alloc]
+  do
+    let artifacts = try emitExternalLeanArtifacts(request)
+    let theoremSection = encodeExternalLeanSection("theorem", request.theoremName)
+    let specificationSection = encodeExternalLeanSection("specification", artifacts.lawSpecification)
+    let userSection = encodeExternalLeanSection("user", artifacts.userProofSource)
+    return Ok(externalLeanBundleHeader() + theoremSection + specificationSection + userSection)
   end
 
   -- `moduleValue` as one Lean 4 file: a self-contained prelude, the definitions, then one

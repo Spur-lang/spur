@@ -118,17 +118,22 @@ namespace frontend.flat_check.mvs_views
       return
     end
     var targetPlace = change.node
-    if targetPlace != 0 and nodeTag(nodeOf(walk, targetPlace)) == tagArgument()
-      targetPlace = argumentValue(walk, targetPlace)
-    end
-    if targetPlace != 0 and isMemoryAtCall(walk, targetPlace)
-      targetPlace = memoryAtReceiver(walk, targetPlace)
-    end
-    if targetPlace != 0 and nodeTag(nodeOf(walk, targetPlace)) != tagFieldAccess()
-      targetPlace = 0
+    if targetPlace != 0
+      if nodeTag(nodeOf(walk, targetPlace)) == tagArgument()
+        targetPlace = argumentValue(walk, targetPlace)
+      end
+      if isMemoryAtCall(walk, targetPlace)
+        targetPlace = memoryAtReceiver(walk, targetPlace)
+      end
+      if nodeTag(nodeOf(walk, targetPlace)) != tagFieldAccess()
+        targetPlace = 0
+      end
     end
     for position in 0..walk.borrows.count
       let row = listGet(walk.borrows.items, position)
+      if row >> 33 == 0
+        continue
+      end
       if row >> 1 & 16383 == change.slot and placePathsOverlap(walk, PlacePair(change.slot, targetPlace, rowPlace(walk, row)))
         if row & 1 == 0 or change.action != "mutate (`edit`)" and change.action != "mutate" and not slotHas(walk, row >> 33, bitMoved())
           reportBorrowed(edit walk, change, row >> 33)
@@ -145,7 +150,7 @@ namespace frontend.flat_check.mvs_views
     let start = "cannot " + change.action + " `" + name + "` while "
     if slotHas(walk, view, bitView())
       reportSafety(edit walk, Note(change.node, start + "slice `" + viewName + "` borrows it", "finish using the slice (end its block) before changing `" + name + "`"))
-    else if isEmptySlotType(walk, slotAt(walk, view).valueType)
+    else if frontend::flat_check::mvs_slots::isEmptySlotType(walk, slotAt(walk, view).valueType)
       reportSafety(edit walk, Note(change.node, start + "lent `EmptySlot` `" + viewName + "` is still live", "return `" + viewName + "` with `slotReturn` before changing `" + name + "`"))
     else
       reportSafety(edit walk, Note(change.node, start + "closure `" + viewName + "` captures it", "end the closure's block before changing `" + name + "`"))
@@ -189,12 +194,9 @@ namespace frontend.flat_check.mvs_views
       let site = CallSite(node, callTarget(edit walk, node))
       let source = firstOperand(walk, site)
       let builtin = site.target.builtin
-      if source == 0
-        return
-      end
-      if builtin == builtinAsSlice() or builtin == builtinAsEditSlice() or builtin == builtinAsStringSlice()
+      if source != 0 and (builtin == builtinAsSlice() or builtin == builtinAsEditSlice() or builtin == builtinAsStringSlice())
         placeOrigins(walk, ViewOrigin(rootSlot(walk, source), source), edit origins)
-      else if builtin == builtinPartOfSlice() or builtin == builtinPartOfEditSlice() or builtin == builtinPartOfStringSlice()
+      else if source != 0 and (builtin == builtinPartOfSlice() or builtin == builtinPartOfEditSlice() or builtin == builtinPartOfStringSlice())
         viewOrigins(edit walk, source, edit origins)
       end
     end
@@ -253,10 +255,13 @@ namespace frontend.flat_check.mvs_views
     end
   end
 
-  -- The value of a branch must not point into the locals of that branch.
   function checkBranchView(edit walk: SafetyWalk, tail: Int) effects [alloc]
   do
     let id = typeOf(walk, tail)
+    if frontend::flat_check::mvs_slots::isEmptySlotType(walk, id)
+      frontend::flat_check::mvs_slots::stageBranchSlotOrigins(edit walk, tail)
+      return
+    end
     if not isViewType(walk, id)
       return
     end
@@ -265,186 +270,14 @@ namespace frontend.flat_check.mvs_views
     for position in 0..listLength(origins)
       let origin = listGet(origins, position).slot
       if origin == 0 or slotAt(walk, origin).depth >= walk.depth - 1
-        let name = if origin == 0
-          "temporary array"
-        else
-          slotName(walk, origin)
+        var name = "temporary array"
+        if origin != 0
+          name = slotName(walk, origin)
         end
         let message = "branch result `" + typeText(walk, id) + "` borrows `" + name + "`, which does not outlive the branch"
         reportSafety(edit walk, Note(tail, message, "declare `" + name + "` before the `if` / `match` expression"))
         return
       end
     end
-  end
-
-  private function isPhaseOneName(walk: SafetyWalk, targetRow: Int, expected: String) returns Bool effects [alloc]
-  do
-    return targetRow >= walk.index.builtins.firstDeclaration + frontend::flat_check::builtin_names::builtinCount() and frontend::flat_check::table::pathParent(walk.index, listGet(walk.index.declarations, targetRow).path) == 0 and declarationName(walk.index, targetRow) == expected
-  end
-
-  function isEmptySlotType(walk: SafetyWalk, id: Int) returns Bool effects [alloc]
-  do
-    let shape = shapeOf(walk.index, id)
-    return kindOf(walk.index.types, shape) == kindNamedType() and declaredOf(walk.index.types, shape).kind == frontend::flat_check::declared_kinds::declaredRecord() and isPhaseOneName(walk, declaredOf(walk.index.types, shape).declaration, "EmptySlot")
-  end
-
-  private function slotCallArgument(walk: SafetyWalk, site: CallSite, formalPosition: Int) returns Int
-  do
-    for position in 0..argumentCount(walk, site.node)
-      if frontend::flat_check::safety_call_args::resolvedFormalPosition(walk, site, position) == formalPosition
-        return argumentValue(walk, argumentAt(walk, site.node, position))
-      end
-    end
-    return 0
-  end
-
-  private function slotOriginsInBlock(edit walk: SafetyWalk, block: Int, edit origins: List<ViewOrigin>) effects [alloc]
-  do
-    var current = tailOf(walk, block)
-    var limit = childListLength(walk.index.tree, block) - 1
-    while current != 0 and limit > 0
-      let row = nodeOf(walk, current)
-      if nodeTag(row) != tagName() or hasFlag(row, flagQualified())
-        break
-      end
-      var found = 0
-      while limit > 0 and found == 0
-        limit = limit - 1
-        let statement = nodeOf(walk, childAt(walk.index.tree, block, limit))
-        if (nodeTag(statement) == tagLet() or nodeTag(statement) == tagVariable()) and leftOf(statement) == rightOf(row)
-          found = boundValue(walk, statement)
-        end
-      end
-      if found == 0
-        break
-      end
-      current = found
-    end
-    if current != 0 and not endsHere(walk, current)
-      slotOrigins(edit walk, current, edit origins)
-    end
-  end
-
-  private function slotOrigins(edit walk: SafetyWalk, node: Int, edit origins: List<ViewOrigin>) effects [alloc]
-  do
-    let row = nodeOf(walk, node)
-    let tag = nodeTag(row)
-    if tag == tagName() and not hasFlag(row, flagQualified())
-      let localSlot = listGet(walk.innermost, rightOf(row))
-      var found = false
-      for position in 0..walk.borrows.count
-        let borrow = listGet(walk.borrows.items, position)
-        if borrow >> 33 == localSlot and borrow & 1 != 0
-          addOriginOnce(walk, edit origins, ViewOrigin(borrow >> 1 & 16383, rowPlace(walk, borrow)))
-          found = true
-        end
-      end
-      if not found
-        addOriginOnce(walk, edit origins, ViewOrigin(0, 0))
-      end
-    else if tag == tagGroup() or tag == tagUnitWrap() or tag == tagArgument()
-      slotOrigins(edit walk, leftOf(row), edit origins)
-    else if tag == tagUnsafeBlock()
-      slotOriginsInBlock(edit walk, rightOf(row), edit origins)
-    else if tag == tagIf() or tag == tagMatch() or tag == tagIfLet()
-      for position in 0..branchCount(walk, node)
-        let body = branchBody(walk, node, position)
-        slotOriginsInBlock(edit walk, body, edit origins)
-      end
-    else if tag == tagCall() and isPhaseOneName(walk, targetOf(walk, node), "slotLend")
-      let site = CallSite(node, callTarget(edit walk, node))
-      let source = slotCallArgument(walk, site, 0)
-      addOriginOnce(walk, edit origins, ViewOrigin(rootSlot(walk, source), source))
-    else
-      addOriginOnce(walk, edit origins, ViewOrigin(0, 0))
-    end
-  end
-
-  function noteEmptySlot(edit walk: SafetyWalk, bound: BoundValue) effects [alloc]
-  do
-    var origins: List<ViewOrigin> = listNew()
-    slotOrigins(edit walk, bound.value, edit origins)
-    var hasExisting = false
-    if bound.isAssignment
-      let clearOld = slotAt(walk, bound.slot).depth == walk.depth
-      var writePosition = 0
-      for position in 0..walk.borrows.count
-        let borrow = listGet(walk.borrows.items, position)
-        let matches = borrow >> 33 == bound.slot and borrow & 1 != 0
-        hasExisting = hasExisting or matches and not clearOld
-        if not (matches and clearOld)
-          listSet(edit walk.borrows.items, writePosition, borrow)
-          writePosition = writePosition + 1
-        end
-      end
-      walk.borrows.count = writePosition
-    end
-    if listLength(origins) == 0 or listLength(origins) == 1 and listGet(origins, 0).slot == 0 and not hasExisting
-      return
-    end
-    for position in 0..listLength(origins)
-      let origin = listGet(origins, position)
-      if origin.slot != 0 and slotAt(walk, origin.slot).depth > slotAt(walk, bound.slot).depth
-        let lentName = slotName(walk, bound.slot)
-        let ownerName = slotName(walk, origin.slot)
-        reportSafety(edit walk, Note(bound.node, "lent `EmptySlot` `" + lentName + "` cannot outlive its owning `Memory` `" + ownerName + "`", "declare `" + ownerName + "` before `" + lentName + "`"))
-      else
-        let row = borrowPlaceRow(walk, bound.slot, origin) | 1
-        addBorrow(edit walk, row)
-      end
-    end
-  end
-
-  function checkSlotOriginCall(edit walk: SafetyWalk, site: CallSite) effects [alloc]
-  do
-    let targetRow = targetOf(walk, site.node)
-    let catalog = walk.index.builtins
-    if targetRow < catalog.firstDeclaration + frontend::flat_check::builtin_names::builtinCount()
-      return
-    end
-    let isSwap = targetRow == frontend::flat_check::builtins::phaseOneDeclaration(catalog, frontend::flat_check::builtins::phaseOneMemorySwap())
-    if isSwap or targetRow == frontend::flat_check::builtins::phaseOneDeclaration(catalog, frontend::flat_check::builtins::phaseOneMemoryReallocate())
-      let memoryNode = slotCallArgument(walk, site, 0)
-      let memorySlot = rootSlot(walk, memoryNode)
-      if memorySlot != 0
-        let action = if isSwap
-          "swap"
-        else
-          "reallocate"
-        end
-        checkStorage(edit walk, StorageChange(memorySlot, memoryNode, action))
-      end
-      return
-    end
-    if not isPhaseOneName(walk, targetRow, "slotReturn")
-      return
-    end
-    let slotNode = slotCallArgument(walk, site, 0)
-    let memoryNode = slotCallArgument(walk, site, 1)
-    let targetSlot = rootSlot(walk, memoryNode)
-    if slotNode == 0 or targetSlot == 0
-      return
-    end
-    var origins: List<ViewOrigin> = listNew()
-    slotOrigins(edit walk, slotNode, edit origins)
-    let originCount = listLength(origins)
-    if originCount == 0 or originCount == 1 and listGet(origins, 0).slot == 0
-      return
-    end
-    let targetLabel = placeText(walk, memoryNode)
-    let recorded = listGet(origins, 0)
-    if originCount == 1 and recorded.slot == targetSlot and placePathsOverlap(walk, PlacePair(targetSlot, recorded.place, memoryNode))
-      return
-    end
-    if originCount == 1
-      let ownerLabel = if recorded.place != 0
-        placeText(walk, recorded.place)
-      else
-        slotName(walk, recorded.slot)
-      end
-      reportSafety(edit walk, Note(site.node, "cannot return `EmptySlot` to a different `Memory` than the one it was lent from: lent from `" + ownerLabel + "`, returned to `" + targetLabel + "`", "return the slot to `" + ownerLabel + "` with `slotReturn(take ..., edit " + ownerLabel + ")`"))
-      return
-    end
-    reportSafety(edit walk, Note(site.node, "cannot return `EmptySlot` to a different `Memory` than the one it was lent from: slot origin is ambiguous across branches when returning to `" + targetLabel + "`", "return each lent `EmptySlot` to its owning `Memory` before branches merge"))
   end
 end

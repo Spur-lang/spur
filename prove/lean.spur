@@ -202,17 +202,98 @@ namespace prove.lean
     return ""
   end
 
-  function leanQueryProblem(query: SolverQuery) returns String effects [alloc]
-  do
-    if not isTheoremName(auditedTheorem(query))
-      return "no theorem to audit"
-    end
-    return leanScriptProblem(query.script)
+  -- Decoded payload of an isolated two-stage external Lean 4 verification bundle.
+  record ExternalLeanBundle
+    theoremName: String
+    lawSpecification: String
+    userProofSource: String
   end
 
-  -- The script with the audit appended.
+  function isExternalLeanBundle(script: String) returns Bool
+  do
+    return startsWith(script, externalLeanBundleHeader())
+  end
+
+  private function readBundleSection(script: String, edit cursor: Int, label: String) returns Option<String> effects [alloc]
+  do
+    let prefix = "-- " + label + ": "
+    if not matchAt(script, cursor, prefix)
+      return None
+    end
+    let size = stringLength(script)
+    let digitsStart = cursor + stringLength(prefix)
+    var lineEnd = digitsStart
+    var bodyLength = 0
+    while lineEnd < size and stringByteAt(script, lineEnd) != 10
+      let byte = stringByteAt(script, lineEnd)
+      if byte < 48 or byte > 57 or bodyLength > 100000000
+        return None
+      end
+      bodyLength = bodyLength * 10 + (byte - 48)
+      lineEnd = lineEnd + 1
+    end
+    let bodyStart = lineEnd + 1
+    let bodyEnd = bodyStart + bodyLength
+    if lineEnd == digitsStart or bodyEnd >= size or stringByteAt(script, bodyEnd) != 10
+      return None
+    end
+    cursor = bodyEnd + 1
+    return Some(stringSlice(script, bodyStart, bodyEnd))
+  end
+
+  function decodeExternalLeanBundle(script: String) returns Option<ExternalLeanBundle> effects [alloc]
+  do
+    let header = externalLeanBundleHeader()
+    if not startsWith(script, header)
+      return None
+    end
+    var cursor = stringLength(header)
+    let labels = ["theorem", "specification", "user"]
+    var sections: List<String> = listNew()
+    for index in 0..3
+      match readBundleSection(script, edit cursor, arrayGet(labels, index))
+        case Some(value)
+          listPush(edit sections, value)
+        case None
+          return None
+      end
+    end
+    if cursor != stringLength(script)
+      return None
+    end
+    return Some(ExternalLeanBundle(listGet(sections, 0), listGet(sections, 1), listGet(sections, 2)))
+  end
+
+  function leanQueryProblem(query: SolverQuery) returns String effects [alloc]
+  do
+    let theorem = auditedTheorem(query)
+    if not isTheoremName(theorem)
+      return "no theorem to audit"
+    end
+    if not isExternalLeanBundle(query.script)
+      return leanScriptProblem(query.script)
+    end
+    return match decodeExternalLeanBundle(query.script)
+      case None
+        "malformed external Lean verification bundle"
+      case Some(bundle)
+        if bundle.theoremName != theorem
+          "external Lean bundle theorem name mismatch"
+        else if not startsWith(bundle.lawSpecification, leanPrelude())
+          "external Lean specification missing trusted prelude"
+        else
+          ""
+        end
+    end
+  end
+
+  -- The script with the audit appended. External Lean bundles carry their own
+  -- two-stage isolated kernel verifier and never append `#print axioms`.
   function auditedScript(query: SolverQuery) returns String effects [alloc]
   do
+    if isExternalLeanBundle(query.script)
+      return query.script
+    end
     return query.script + "\n#print axioms " + auditedTheorem(query) + "\n"
   end
 
@@ -271,6 +352,9 @@ namespace prove.lean
     var problem = ""
     for index in 0..listLength(lines)
       let line = listGet(lines, index)
+      if startsWith(line, "SPUR_VERIFY_ERR: ")
+        return LeanRejected(stringSlice(line, 17, stringLength(line)))
+      end
       if isErrorLine(line)
         return LeanRejected("Lean reports an error: " + line)
       end

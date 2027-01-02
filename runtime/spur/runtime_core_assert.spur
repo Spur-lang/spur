@@ -1,0 +1,299 @@
+namespace runtime.spur.runtime_core_assert
+  -- Pure-SPUR assertion failure detail buffer and cold-path value formatting.
+  -- Zero traps (`@spur_runtime_has_arith_error`, `@spur_runtime_set_trap`), zero `spur_literals`.
+
+  extern function runtime_core_assert_detail_buffer() returns UInt64 effects [ffi]
+
+  extern function runtime_core_view_string(handle: UInt64, inlineSlot: UInt64, lengthOutput: UInt64) returns UInt64 effects [ffi]
+
+  private record DetailWriter
+    detail: UInt64
+    cursor: UInt64
+  end
+
+  private function appendDetailByte(edit writer: DetailWriter, octet: UInt8) effects [hw]
+  do
+    if writer.cursor < 255 as UInt64
+      unsafe do
+        ptrWrite<UInt8>(wrappingAdd(writer.detail, wrappingAdd(16 as UInt64, writer.cursor)), octet)
+      end
+      writer.cursor = wrappingAdd(writer.cursor, 1 as UInt64)
+    end
+  end
+
+  private function appendPackedBytes(edit writer: DetailWriter, packed: UInt64, count: UInt64) effects [hw]
+  do
+    var remaining = packed
+    var index: UInt64 = 0 as UInt64
+    while index < count
+      appendDetailByte(edit writer, (remaining & 255 as UInt64) as UInt8)
+      remaining = remaining >> 8 as UInt64
+      index = wrappingAdd(index, 1 as UInt64)
+    end
+  end
+
+  private function hexDigitByte(nibble: UInt64) returns UInt8
+  do
+    let masked = nibble & 15 as UInt64
+    let offset = if masked < 10 as UInt64
+      wrappingAdd(48 as UInt64, masked)
+    else
+      wrappingAdd(87 as UInt64, masked)
+    end
+    return (offset & 255 as UInt64) as UInt8
+  end
+
+  private function appendUnsignedText(edit writer: DetailWriter, value: UInt64) effects [hw]
+  do
+    unsafe do
+      let scratch = wrappingAdd(writer.detail, 280 as UInt64)
+      var magnitude = value
+      var count: UInt64 = 0 as UInt64
+      while true
+        let quotient = magnitude / 10 as UInt64
+        let remainder = wrappingSub(magnitude, wrappingMul(quotient, 10 as UInt64))
+        ptrWrite<UInt8>(wrappingAdd(scratch, count), (wrappingAdd(48 as UInt64, remainder) & 255 as UInt64) as UInt8)
+        count = wrappingAdd(count, 1 as UInt64)
+        magnitude = quotient
+        if magnitude == 0 as UInt64
+          break
+        end
+      end
+      while count > 0 as UInt64
+        count = wrappingSub(count, 1 as UInt64)
+        appendDetailByte(edit writer, ptrRead<UInt8>(wrappingAdd(scratch, count)))
+      end
+    end
+  end
+
+  private function appendEscapedText(edit writer: DetailWriter, handle: UInt64) effects [ffi, hw]
+  do
+    unsafe do
+      let source = runtime_core_view_string(handle, wrappingAdd(writer.detail, 8 as UInt64), writer.detail)
+      let count = ptrRead<UInt64>(writer.detail)
+      appendDetailByte(edit writer, 34 as UInt8)
+      var index: UInt64 = 0 as UInt64
+      while index < count and source != 0 as UInt64 and writer.cursor < 254 as UInt64
+        let octet = ptrRead<UInt8>(wrappingAdd(source, index))
+        if octet == 34 as UInt8 or octet == 92 as UInt8 or octet == 10 as UInt8 or octet == 13 as UInt8 or octet == 9 as UInt8
+          appendDetailByte(edit writer, 92 as UInt8)
+          let escaped = if octet == 10 as UInt8
+            110 as UInt8
+          else if octet == 13 as UInt8
+            114 as UInt8
+          else if octet == 9 as UInt8
+            116 as UInt8
+          else
+            octet
+          end
+          appendDetailByte(edit writer, escaped)
+        else if octet < 32 as UInt8 or octet == 127 as UInt8
+          let rawByte = octet as UInt64
+          appendPackedBytes(edit writer, 30812 as UInt64, 2 as UInt64)
+          appendDetailByte(edit writer, hexDigitByte(rawByte >> 4 as UInt64))
+          appendDetailByte(edit writer, hexDigitByte(rawByte & 15 as UInt64))
+        else
+          appendDetailByte(edit writer, octet)
+        end
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+      appendDetailByte(edit writer, 34 as UInt8)
+    end
+  end
+
+  private function appendDigitRange(edit writer: DetailWriter, startIndex: UInt64, stopIndex: UInt64) effects [hw]
+  do
+    unsafe do
+      let digits = wrappingAdd(writer.detail, 280 as UInt64)
+      var index = startIndex
+      while index < stopIndex
+        appendDetailByte(edit writer, (wrappingAdd(48 as UInt64, ptrRead<UInt8>(wrappingAdd(digits, index)) as UInt64) & 255 as UInt64) as UInt8)
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+    end
+  end
+
+  private function emitFloatDigits(edit writer: DetailWriter, count: UInt64, biasedExponent: UInt64) effects [hw]
+  do
+    if biasedExponent >= 1000 as UInt64 and biasedExponent < 1017 as UInt64
+      let integerDigits = wrappingSub(biasedExponent, 999 as UInt64)
+      appendDigitRange(edit writer, 0 as UInt64, min(integerDigits, count))
+      var padding = count
+      while padding < integerDigits
+        appendDetailByte(edit writer, 48 as UInt8)
+        padding = wrappingAdd(padding, 1 as UInt64)
+      end
+      appendDetailByte(edit writer, 46 as UInt8)
+      if count > integerDigits
+        appendDigitRange(edit writer, integerDigits, count)
+      else
+        appendDetailByte(edit writer, 48 as UInt8)
+      end
+    else if biasedExponent >= 996 as UInt64 and biasedExponent < 1000 as UInt64
+      appendPackedBytes(edit writer, 11824 as UInt64, 2 as UInt64)
+      var leadingZeros = wrappingSub(999 as UInt64, biasedExponent)
+      while leadingZeros > 0 as UInt64
+        appendDetailByte(edit writer, 48 as UInt8)
+        leadingZeros = wrappingSub(leadingZeros, 1 as UInt64)
+      end
+      appendDigitRange(edit writer, 0 as UInt64, count)
+    else
+      appendDigitRange(edit writer, 0 as UInt64, 1 as UInt64)
+      if count > 1 as UInt64
+        appendDetailByte(edit writer, 46 as UInt8)
+        appendDigitRange(edit writer, 1 as UInt64, count)
+      end
+      appendDetailByte(edit writer, 101 as UInt8)
+      if biasedExponent < 1000 as UInt64
+        appendDetailByte(edit writer, 45 as UInt8)
+        appendUnsignedText(edit writer, wrappingSub(1000 as UInt64, biasedExponent))
+      else
+        appendDetailByte(edit writer, 43 as UInt8)
+        appendUnsignedText(edit writer, wrappingSub(biasedExponent, 1000 as UInt64))
+      end
+    end
+  end
+
+  private function appendFloatText(edit writer: DetailWriter, bits: UInt64) effects [hw]
+  do
+    unsafe do
+      let negative = bits & 9223372036854775808 as UInt64 != 0 as UInt64
+      let exponentBits = bits >> 52 as UInt64 & 2047 as UInt64
+      let fractionBits = bits & 4503599627370495 as UInt64
+      if exponentBits == 2047 as UInt64 and fractionBits != 0 as UInt64
+        appendPackedBytes(edit writer, 5136718 as UInt64, 3 as UInt64)
+        return
+      end
+      if negative
+        appendDetailByte(edit writer, 45 as UInt8)
+      end
+      if exponentBits == 2047 as UInt64
+        appendPackedBytes(edit writer, 8751735898823355977 as UInt64, 8 as UInt64)
+        return
+      end
+      if exponentBits == 0 as UInt64 and fractionBits == 0 as UInt64
+        appendPackedBytes(edit writer, 3157552 as UInt64, 3 as UInt64)
+        return
+      end
+      let scratch = wrappingAdd(writer.detail, 272 as UInt64)
+      ptrWrite<UInt64>(scratch, bits & 9223372036854775807 as UInt64)
+      var scaled = ptrRead<Float64>(scratch)
+      var biasedExponent: UInt64 = 1000 as UInt64
+      while scaled >= 1.0e16
+        scaled = scaled / 1.0e16
+        biasedExponent = wrappingAdd(biasedExponent, 16 as UInt64)
+      end
+      while scaled >= 10.0
+        scaled = scaled / 10.0
+        biasedExponent = wrappingAdd(biasedExponent, 1 as UInt64)
+      end
+      while scaled < 1.0e-16
+        scaled = scaled * 1.0e16
+        biasedExponent = wrappingSub(biasedExponent, 16 as UInt64)
+      end
+      while scaled < 1.0
+        scaled = scaled * 10.0
+        biasedExponent = wrappingSub(biasedExponent, 1 as UInt64)
+      end
+      let digits = wrappingAdd(writer.detail, 280 as UInt64)
+      var index: UInt64 = 0 as UInt64
+      while index < 17 as UInt64
+        var digit: UInt64 = 0 as UInt64
+        while scaled >= 1.0 and digit < 9 as UInt64
+          scaled = scaled - 1.0
+          digit = wrappingAdd(digit, 1 as UInt64)
+        end
+        ptrWrite<UInt8>(wrappingAdd(digits, index), (digit & 15 as UInt64) as UInt8)
+        scaled = scaled * 10.0
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+      if scaled >= 5.0
+        var back: UInt64 = 17 as UInt64
+        while back > 0 as UInt64
+          back = wrappingSub(back, 1 as UInt64)
+          let nextDigit = wrappingAdd(ptrRead<UInt8>(wrappingAdd(digits, back)) as UInt64, 1 as UInt64)
+          if nextDigit < 10 as UInt64
+            ptrWrite<UInt8>(wrappingAdd(digits, back), (nextDigit & 15 as UInt64) as UInt8)
+            break
+          end
+          ptrWrite<UInt8>(wrappingAdd(digits, back), 0 as UInt8)
+          if back == 0 as UInt64
+            ptrWrite<UInt8>(digits, 1 as UInt8)
+            biasedExponent = wrappingAdd(biasedExponent, 1 as UInt64)
+          end
+        end
+      end
+      var count: UInt64 = 17 as UInt64
+      while count > 1 as UInt64 and ptrRead<UInt8>(wrappingAdd(digits, wrappingSub(count, 1 as UInt64))) == 0 as UInt8
+        count = wrappingSub(count, 1 as UInt64)
+      end
+      emitFloatDigits(edit writer, count, biasedExponent)
+    end
+  end
+
+  private function appendEqualValue(edit writer: DetailWriter, valueKind: UInt64, bits: UInt64) effects [ffi, hw]
+  do
+    if valueKind == 1 as UInt64
+      if bits & 9223372036854775808 as UInt64 != 0 as UInt64
+        appendDetailByte(edit writer, 45 as UInt8)
+        appendUnsignedText(edit writer, wrappingSub(0 as UInt64, bits))
+      else
+        appendUnsignedText(edit writer, bits)
+      end
+    else if valueKind == 2 as UInt64
+      appendUnsignedText(edit writer, bits)
+    else if valueKind == 3 as UInt64
+      if bits != 0 as UInt64
+        appendPackedBytes(edit writer, 1702195828 as UInt64, 4 as UInt64)
+      else
+        appendPackedBytes(edit writer, 435728179558 as UInt64, 5 as UInt64)
+      end
+    else if valueKind == 4 as UInt64
+      appendFloatText(edit writer, bits)
+    else if valueKind == 5 as UInt64
+      appendEscapedText(edit writer, bits)
+    end
+  end
+
+  private function beginAssertDetail(handle: UInt64) returns DetailWriter effects [ffi, hw]
+  do
+    unsafe do
+      let detail = runtime_core_assert_detail_buffer()
+      if detail == 0 as UInt64
+        return DetailWriter(0 as UInt64, 0 as UInt64)
+      end
+      let source = runtime_core_view_string(handle, wrappingAdd(detail, 8 as UInt64), detail)
+      let count = min(ptrRead<UInt64>(detail), 255 as UInt64)
+      var index: UInt64 = 0 as UInt64
+      while index < count and source != 0 as UInt64
+        ptrWrite<UInt8>(wrappingAdd(detail, wrappingAdd(16 as UInt64, index)), ptrRead<UInt8>(wrappingAdd(source, index)))
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+      return DetailWriter(detail, index)
+    end
+  end
+
+  private function finishAssertDetail(writer: DetailWriter) effects [hw]
+  do
+    unsafe do
+      ptrWrite<UInt64>(writer.detail, writer.cursor)
+      ptrWrite<UInt8>(wrappingAdd(writer.detail, wrappingAdd(16 as UInt64, writer.cursor)), 0 as UInt8)
+    end
+  end
+
+  export "runtime_core_record_assert_eq" function recordAssertEqual(locationHandle: UInt64, valueKind: UInt64, leftBits: UInt64, rightBits: UInt64)
+    effects [ffi, hw]
+  do
+    var writer = beginAssertDetail(locationHandle)
+    if writer.detail == 0 as UInt64
+      return
+    end
+    appendPackedBytes(edit writer, 2322296540999985184 as UInt64, 8 as UInt64)
+    appendEqualValue(edit writer, valueKind, leftBits)
+    appendPackedBytes(edit writer, 4212106344858263596 as UInt64, 8 as UInt64)
+    appendDetailByte(edit writer, 32 as UInt8)
+    appendEqualValue(edit writer, valueKind, rightBits)
+    appendDetailByte(edit writer, 41 as UInt8)
+    finishAssertDetail(writer)
+  end
+end

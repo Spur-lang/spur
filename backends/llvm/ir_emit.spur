@@ -123,7 +123,7 @@ namespace backends.llvm.ir_emit
               let _ = llvmError(edit builder, "extern `" + symbol + "` cannot cross foreign FFI boundary with Secret<T>")
             end
             if not startsWith(symbol, "spur_runtime_")
-              var declaration = backends::llvm::calls::foreignDeclaration(builder.module, external)
+              var declaration = backends::llvm::calls::budgetedForeignDeclaration(builder.module, external)
               if isSome(ir::mir_util::indexedName(builder.module.multiExterns, symbol))
                 declaration = "declare ptr @" + symbol + "(...)"
               end
@@ -142,8 +142,7 @@ namespace backends.llvm.ir_emit
   private function emitExportTrampoline(module: LlvmIndex, item: MirFunction, exportName: String) returns String effects [alloc]
   do
     var trampoline = indexedBuilder(module, "")
-    var formals: List<String> = listNew()
-    var arguments: List<String> = listNew()
+    var state = backends::llvm::calls::TrampolineState(listNew(), listNew(), backends::llvm::calls::createCAbiBudget(module.triple))
     let passedReturn = passedType(module, item.returnType)
     var returnHeader = backends::llvm::calls::cAbiExtendAttribute(item.returnType) + passedReturn
     var indirectSlot = ""
@@ -151,9 +150,10 @@ namespace backends.llvm.ir_emit
     if backends::llvm::calls::isForeignAggregate(item.returnType)
       match backends::llvm::calls::classifyForeignReturn(module, item.returnType)
         case backends::llvm::calls::CAbiIndirectReturn(structSpelling, alignment)
+          backends::llvm::calls::consumeIndirectReturnBudget(edit state.budget)
           returnHeader = "void"
           indirectSlot = freshRegister(edit trampoline)
-          listPush(edit formals, "ptr sret(" + structSpelling + ") align " + integerText(alignment) + " " + indirectSlot)
+          listPush(edit state.formals, "ptr sret(" + structSpelling + ") align " + integerText(alignment) + " " + indirectSlot)
         case backends::llvm::calls::CAbiDirectReturn(llvmSpelling, pieceTypes)
           returnHeader = llvmSpelling
           directPieces = pieceTypes
@@ -165,55 +165,11 @@ namespace backends.llvm.ir_emit
         case MirNil
           break
         case MirCons(head, tail)
-          let parameter = unbox(head)
-          let valueType = parameter.valueType
-          if parameter.mode == MirModeEdit or valueType == MirTypeUnit or not backends::llvm::calls::isForeignAggregate(valueType)
-            let register = freshRegister(edit trampoline)
-            var formal = "ptr"
-            var passed = "ptr " + register
-            if parameter.mode != MirModeEdit and valueType == MirTypeUnit
-              formal = "i8"
-              passed = "i8 0"
-            else if parameter.mode != MirModeEdit
-              let base = passedType(module, valueType)
-              formal = backends::llvm::calls::cAbiParameterType(base, valueType)
-              passed = base + " " + register
-            end
-            listPush(edit formals, formal + " " + register)
-            listPush(edit arguments, passed)
-          else
-            let layout = backends::llvm::calls::aggregateLayout(module, valueType)
-            var address = ""
-            match backends::llvm::calls::classifyForeignParameter(module, valueType)
-              case backends::llvm::calls::CAbiByValue(structSpelling, alignment)
-                address = freshRegister(edit trampoline)
-                listPush(edit formals, "ptr byval(" + structSpelling + ") align " + integerText(alignment) + " " + address)
-              case backends::llvm::calls::CAbiIndirect(_, _)
-                address = freshRegister(edit trampoline)
-                listPush(edit formals, "ptr " + address)
-              case backends::llvm::calls::CAbiDirect(llvmTypes)
-                address = backends::llvm::calls::allocateCoercedSlot(edit trampoline, layout, llvmTypes)
-                for pieceIndex in 0..listLength(llvmTypes)
-                  let pieceType = listGet(llvmTypes, pieceIndex)
-                  let pieceRegister = freshRegister(edit trampoline)
-                  listPush(edit formals, pieceType + " " + pieceRegister)
-                  var target = address
-                  if pieceIndex == 1
-                    target = registerValue(edit trampoline, "getelementptr i8, ptr " + address + ", i64 8")
-                  end
-                  instruction(edit trampoline, "store " + pieceType + " " + pieceRegister + ", ptr " + target + ", align 1")
-                end
-            end
-            if parameter.mode == MirModeRead
-              listPush(edit arguments, "ptr " + address)
-            else
-              listPush(edit arguments, layout.structSpelling + " " + registerValue(edit trampoline, "load " + layout.structSpelling + ", ptr " + address + ", align " + integerText(layout.alignment)))
-            end
-          end
+          backends::llvm::calls::appendTrampolineParameter(edit trampoline, edit state, unbox(head))
           cursor = unbox(tail)
       end
     end
-    let callText = "@spur_fn_" + llvmName(item.name) + "(" + joinText(arguments, ", ") + ")"
+    let callText = "@spur_fn_" + llvmName(item.name) + "(" + joinText(state.arguments, ", ") + ")"
     if item.returnType == MirTypeUnit
       instruction(edit trampoline, "call void " + callText)
       instruction(edit trampoline, "ret void")
@@ -233,7 +189,7 @@ namespace backends.llvm.ir_emit
     if item.origin == types::span::OriginRuntimeAbi
       linkage = "weak_odr "
     end
-    return "define " + linkage + returnHeader + " @" + exportName + "(" + joinText(formals, ", ") + ") #0 {\nentry:\n" + bytesToString(trampoline.slots) + bytesToString(trampoline.body) + "}\n\n"
+    return "define " + linkage + returnHeader + " @" + exportName + "(" + joinText(state.formals, ", ") + ") #0 {\nentry:\n" + bytesToString(trampoline.slots) + bytesToString(trampoline.body) + "}\n\n"
   end
 
   private function indexSplitExports(edit lookup: LlvmIndex, externs: MirSeq<MirExtern>) effects [alloc]

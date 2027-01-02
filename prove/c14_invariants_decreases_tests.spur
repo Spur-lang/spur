@@ -1,15 +1,31 @@
 namespace prove.c14_invariants_decreases_tests
   use types::fir
 
+  use types::mir
+
+  use types::span
+
   use util::text
+
+  use backends::caps
 
   use backends::formal::lean
 
   use backends::vm::integer
 
+  use frontend::flat_check::driver
+
+  use ir::check_lower
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
   use ir::pipeline
 
   use prove::driver
+
+  use prove::release_elision
 
   use prove::report
 
@@ -167,5 +183,132 @@ namespace prove.c14_invariants_decreases_tests
       else
         assert(false)
     end
+  end
+
+  private function countStatementTraps(body: MirSeq<MirStatement>, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, code, _)
+              if code == targetCode
+                total = total + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countStatementTraps(thenBody, targetCode) + countStatementTraps(elseBody, targetCode)
+            case MirWhile(_, inner)
+              total = total + countStatementTraps(inner, targetCode)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countStatementTraps(inner, targetCode)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countRoutineTraps(moduleValue: MirModule, targetName: String, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == targetName
+            return countStatementTraps(routine.body, targetCode)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return 0
+  end
+
+  test "C14 P0-1: match guard for-loop invariant is refuted and never elides live DivZero trap" effects [alloc]
+  do
+    let source = "namespace demo\n  function matchGuardDivide(limit: Int) returns Int\n    requires limit >= 0 and limit <= 100\n  do\n    var total = 0\n    for item in 0..limit\n      invariant (match total\n        case matched if matched == item\n          true\n        else\n          false\n      end)\n      let quotient = 10 / (total - item + 1)\n      if item == -500 or quotient < -100\n        total = 7\n      end\n    end\n    return total\n  end\nend\n"
+    let report = proveSourceReport(source)
+    assert(not isAccepted(report))
+    assert(reportCounts(report).refuted >= 1)
+
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetWasm)
+    let entries = words("demo::matchGuardDivide")
+    let lowerRequest = LowerRequest(listClone(entries), target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let checked = match lowerCheckedForElision(lowered.module, target)
+      case Ok(expanded)
+        expanded
+      case Err(_)
+        assert(false)
+        lowered.module
+    end
+    let beforeDivZero = countRoutineTraps(checked, "demo::matchGuardDivide", DivZero)
+    assert(beforeDivZero > 0)
+    let elideRequest = ReleaseElisionRequest(entries, target, checked)
+    let elided = elideReleaseModule(edit program, take elideRequest)
+    assertEq(countRoutineTraps(elided, "demo::matchGuardDivide", DivZero), beforeDivZero)
+  end
+
+  test "C14 P2: inclusive 0..=limit unifies invariant step semantics and handles T::MAX exit cleanly" effects [alloc]
+  do
+    let countSource = "namespace demo\n  function countInclusive(limit: Int) returns Int\n    requires limit >= 0 and limit <= 100\n    ensures result == limit + 1\n  do\n    var total = 0\n    for item in 0..=limit\n      invariant total == item\n      total = total + 1\n    end\n    return total\n  end\nend\n"
+    let countReport = proveSourceReport(countSource)
+    assert(isAccepted(countReport))
+    assert(reportCounts(countReport).tier0 >= 3)
+
+    let upperBoundSource = "namespace demo\n  function countToByteMax(start: UInt8) returns Int\n    requires start >= 250 as UInt8\n    ensures result == 256 - (start as Int)\n  do\n    var total = 0\n    for byte in start..=255 as UInt8\n      invariant total == (byte as Int) - (start as Int)\n      total = total + 1\n    end\n    return total\n  end\nend\n"
+    let upperBoundReport = proveSourceReport(upperBoundSource)
+    assert(isAccepted(upperBoundReport))
+    assert(reportCounts(upperBoundReport).tier0 >= 3)
+  end
+
+  test "C14 P1-1: mutual recursion and indirect fn-value recursion enforce decreases obligations" effects [alloc]
+  do
+    let nonDecreasingMutual = "namespace app\n  function ping(count: Int) returns Int\n    requires count >= 0\n    decreases count\n  do\n    if count <= 0\n      return 0\n    end\n    return pong(count)\n  end\n  function pong(count: Int) returns Int\n    requires count >= 0\n    decreases count\n  do\n    if count <= 0\n      return 0\n    end\n    return ping(count)\n  end\nend\n"
+    let nonDecreasingLoaded = loadProofModule(nonDecreasingMutual)
+    assertEq(joinText(nonDecreasingLoaded.errors, "; "), "")
+    assert(hasDecreasesOriginSite(nonDecreasingLoaded.module, "app::ping", "decreases:step"))
+    assert(hasDecreasesOriginSite(nonDecreasingLoaded.module, "app::pong", "decreases:step"))
+    let nonDecreasingReport = proveLoaded(nonDecreasingLoaded, defaultProveOptions(""))
+    assert(not isAccepted(nonDecreasingReport))
+    assert(reportCounts(nonDecreasingReport).refuted >= 2)
+
+    let zeroMutual = "namespace app\n  function pingZero(count: Int) returns Int\n    requires count >= 0\n    decreases 0\n  do\n    if count <= 0\n      return 0\n    end\n    return pongZero(count)\n  end\n  function pongZero(count: Int) returns Int\n    requires count >= 0\n    decreases 0\n  do\n    if count <= 0\n      return 0\n    end\n    return pingZero(count)\n  end\nend\n"
+    let zeroMutualReport = proveSourceReport(zeroMutual)
+    assert(not isAccepted(zeroMutualReport))
+    assert(reportCounts(zeroMutualReport).refuted >= 2)
+
+    let validMutual = "namespace app\n  function pingValid(count: Int) returns Int\n    requires count >= 0\n    decreases count\n    ensures result == 0\n  do\n    if count <= 0\n      return 0\n    end\n    return pongValid(count - 1)\n  end\n  function pongValid(count: Int) returns Int\n    requires count >= 0\n    decreases count\n    ensures result == 0\n  do\n    if count <= 0\n      return 0\n    end\n    return pingValid(count - 1)\n  end\nend\n"
+    let validLoaded = loadProofModule(validMutual)
+    assertEq(joinText(validLoaded.errors, "; "), "")
+    assert(hasDecreasesOriginSite(validLoaded.module, "app::pingValid", "decreases:nonneg"))
+    assert(hasDecreasesOriginSite(validLoaded.module, "app::pingValid", "decreases:step"))
+    assert(hasDecreasesOriginSite(validLoaded.module, "app::pongValid", "decreases:nonneg"))
+    assert(hasDecreasesOriginSite(validLoaded.module, "app::pongValid", "decreases:step"))
+    let validMutualReport = proveLoaded(validLoaded, defaultProveOptions(""))
+    assert(isAccepted(validMutualReport))
+
+    let missingCalleeDecreases = "namespace app\n  function pingChecked(count: Int) returns Int\n    requires count >= 0\n    decreases count\n  do\n    if count <= 0\n      return 0\n    end\n    return pongUnchecked(count - 1)\n  end\n  function pongUnchecked(count: Int) returns Int\n    requires count >= 0\n  do\n    if count <= 0\n      return 0\n    end\n    return pingChecked(count)\n  end\nend\n"
+    let missingReport = proveSourceReport(missingCalleeDecreases)
+    assert(not isAccepted(missingReport))
+    assert(reportCounts(missingReport).refuted >= 1)
+
+    let indirectLoop = "namespace app\n  function spin(count: Int) returns Int\n    decreases 0\n  do\n    let recur = spin\n    return recur(count)\n  end\nend\n"
+    let indirectLoaded = loadProofModule(indirectLoop)
+    assertEq(joinText(indirectLoaded.errors, "; "), "")
+    assert(hasDecreasesOriginSite(indirectLoaded.module, "app::spin", "decreases:indirect"))
+    let indirectReport = proveLoaded(indirectLoaded, defaultProveOptions(""))
+    assert(not isAccepted(indirectReport))
+    assert(reportCounts(indirectReport).refuted >= 1)
   end
 end

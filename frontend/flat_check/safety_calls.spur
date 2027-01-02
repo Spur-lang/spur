@@ -76,6 +76,7 @@ namespace frontend.flat_check.safety_calls
       end
       visitFunctionCall(edit walk, site, before)
     end
+    frontend::flat_check::mvs_slots::checkEmptySlotCallEscape(edit walk, site)
   end
 
   -- Without `alloc`, a boxed value can be moved into a call but not copied into it.
@@ -121,7 +122,7 @@ namespace frontend.flat_check.safety_calls
       frontend::flat_check::mvs_memory_at::checkMemoryAtAccesses(edit walk, site, 0)
     end
     checkMemoryOriginCall(edit walk, site)
-    checkSlotOriginCall(edit walk, site)
+    frontend::flat_check::mvs_slots::checkSlotOriginCall(edit walk, site)
     if builtin != 0
       checkBuiltinCall(edit walk, site)
     end
@@ -132,15 +133,13 @@ namespace frontend.flat_check.safety_calls
   do
     let builtin = site.target.builtin
     let first = typeOf(walk, firstOperand(walk, site))
-    let shift = if site.target.receiver != 0
-      0
-    else
-      1
+    var shift = 1
+    if site.target.receiver != 0
+      shift = 0
     end
-    let second = if argumentCount(walk, site.node) > shift
-      typeOf(walk, argumentValue(walk, argumentAt(walk, site.node, shift)))
-    else
-      0
+    var second = 0
+    if argumentCount(walk, site.node) > shift
+      second = typeOf(walk, argumentValue(walk, argumentAt(walk, site.node, shift)))
     end
     if builtinHas(walk.index.builtins, builtin, traitDropsLinear())
       checkDrops(edit walk, DroppingCall(site.node, builtin, first, second))
@@ -165,6 +164,7 @@ namespace frontend.flat_check.safety_calls
     let mode = argumentMode(walk, argument)
     let parameter = frontend::flat_check::safety_call_args::resolvedTargetParameter(walk, site, position)
     let formalPosition = frontend::flat_check::safety_call_args::resolvedFormalPosition(walk, site, position)
+    frontend::flat_check::mvs_slots::checkEmptySlotLambdaCapture(edit walk, value)
     checkPassedClosure(edit walk, site, PassedArgument(argument, parameter))
     if mode == 2 and formalPosition == 0 and isCowNewCall(walk, site.node)
       takeSharedValue(edit walk, value, argument)
@@ -284,6 +284,7 @@ namespace frontend.flat_check.safety_calls
   function visitClosureCall(edit walk: SafetyWalk, site: CallSite, before: Int) effects [alloc]
   do
     let callee = leftOf(nodeOf(walk, site.node))
+    frontend::flat_check::mvs_slots::checkEmptySlotLambdaCapture(edit walk, callee)
     let slot = localOf(walk, nodeOf(walk, callee))
     let isOnce = slot != 0 and rowIsOnce(shapeRow(walk, slotAt(walk, slot).valueType))
     var leading = 0
@@ -324,10 +325,9 @@ namespace frontend.flat_check.safety_calls
   do
     let receiver = site.target.receiver
     let row = listGet(walk.index.declarations, site.target.row)
-    let mode = if row.memberCount == 0
-      0
-    else
-      listGet(walk.index.parameters, row.firstMember).mode
+    var mode = 0
+    if row.memberCount != 0
+      mode = listGet(walk.index.parameters, row.firstMember).mode
     end
     if localOf(walk, nodeOf(walk, receiver)) == 0
       visit(edit walk, receiver)
@@ -360,18 +360,17 @@ namespace frontend.flat_check.safety_calls
   function useReceiver(edit walk: SafetyWalk, site: CallSite, mode: Int) returns Bool effects [alloc]
   do
     let receiver = site.target.receiver
-    if mode == 2
+    if mode == 1 or mode == 2
       let name = calleeName(walk, site)
       let written = symbolName(walk.index, rightOf(nodeOf(walk, leftOf(nodeOf(walk, site.node)))))
-      let message = "method `" + written + "` consumes its receiver; write `" + name + "(take ...)` explicitly"
-      reportSafety(edit walk, Note(site.node, message, "explicitly transfer ownership with `" + name + "(take ...)`"))
-      return false
-    end
-    if mode == 1
-      let name = calleeName(walk, site)
-      let written = symbolName(walk.index, rightOf(nodeOf(walk, leftOf(nodeOf(walk, site.node)))))
-      let message = "method `" + written + "` mutates its receiver; write `" + name + "(edit ...)` explicitly"
-      reportSafety(edit walk, Note(site.node, message, "explicitly pass mutable ownership with `" + name + "(edit ...)`"))
+      var verb = "mutates"
+      var keyword = "edit"
+      if mode == 2
+        verb = "consumes"
+        keyword = "take"
+      end
+      let message = "method `" + written + "` " + verb + " its receiver; write `" + name + "(" + keyword + " ...)` explicitly"
+      reportSafety(edit walk, Note(site.node, message, "explicitly pass ownership with `" + name + "(" + keyword + " ...)`"))
       return false
     end
     if localOf(walk, nodeOf(walk, receiver)) != 0
@@ -400,11 +399,7 @@ namespace frontend.flat_check.safety_calls
     else
       0
     end
-    if field == 0
-      return false
-    end
-    let fieldNode = listGet(walk.index.fields, field).node
-    return fieldNode != 0 and hasFlag(nodeOf(walk, fieldNode), flagGhost())
+    return field > 0 and listGet(walk.index.fields, field).node != 0 and hasFlag(nodeOf(walk, listGet(walk.index.fields, field).node), flagGhost())
   end
 
   -- The arguments of a constructor become fields, so each one is moved or copied by itself.
@@ -420,6 +415,8 @@ namespace frontend.flat_check.safety_calls
         walk.flow.inGhost = true
         walk.flow.ghostFloor = walk.slotCount
       end
+      frontend::flat_check::mvs_slots::checkEmptySlotEscape(edit walk, value, "cannot store non-escaping `EmptySlot` in a record, choice, `Option`, or `Result`")
+      frontend::flat_check::mvs_slots::checkEmptySlotLambdaCapture(edit walk, value)
       checkEscape(edit walk, value, "is stored in a record, choice or container")
       if argumentMode(walk, argument) == 2
         visitTaken(edit walk, value, argument)

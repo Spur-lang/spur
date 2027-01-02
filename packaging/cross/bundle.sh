@@ -17,7 +17,7 @@ runtime_group_modules() {
     local mode=$1 group=$2
     case "$group" in
         abi) echo "slab_abi glue_abi fiber_abi containers_abi fiber_ctx_abi channel_abi scope_abi reactor_abi values_abi slots_abi" ;;
-        runtime_core) echo "runtime_core_arena runtime_core_bridges runtime_core_counts runtime_core_format runtime_core_handles runtime_core_io runtime_core_lifecycle runtime_core_own runtime_core_reclaim runtime_core_release runtime_core_share runtime_core_slab runtime_core_state runtime_core_storage runtime_core_strings" ;;
+        runtime_core) echo "runtime_core_arena runtime_core_assert runtime_core_bridges runtime_core_counts runtime_core_format runtime_core_handles runtime_core_io runtime_core_lifecycle runtime_core_own runtime_core_reclaim runtime_core_release runtime_core_share runtime_core_slab runtime_core_state runtime_core_storage runtime_core_strings" ;;
         runtime_collections) echo "runtime_collections_helpers runtime_collections_list runtime_collections_list_slots runtime_collections_map runtime_collections_map_index runtime_collections_ordered runtime_collections_str" ;;
         runtime_values) echo "runtime_values_dec runtime_values_queue" ;;
         runtime_os)

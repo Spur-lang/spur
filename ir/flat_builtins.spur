@@ -43,18 +43,13 @@ namespace ir.flat_builtins
     let builtinName = symbolText(state.index.types.names, builtinBase() + builtin)
     match lowerMemoryOrAssume(MemoryBuiltinCall(builtinName, use.operands, output, state.request.mode == ProofMir))
       case Some(lowered)
-        if state.request.mode == ExecutableMir
-          match lowered.kind
-            case MirExpressionRuntime(symbol, arguments, _)
-              appendFlat(edit state, memoryBoundsGuardsWithOrigin(symbol, arguments, use.node))
-            else
-          end
-          return lowered
-        end
         match lowered.kind
           case MirExpressionRuntime(symbol, arguments, checked)
-            let tagged = ir::memory_slice_operations::taggedMemorySymbol(symbol, use.node)
-            return MirExpression(MirExpressionRuntime(tagged, arguments, checked), lowered.valueType)
+            if state.request.mode == ExecutableMir
+              appendFlat(edit state, memoryBoundsGuardsWithOrigin(symbol, arguments, use.node))
+              return lowered
+            end
+            return MirExpression(MirExpressionRuntime(ir::memory_slice_operations::taggedMemorySymbol(symbol, use.node), arguments, checked), lowered.valueType)
           else
             return lowered
         end
@@ -101,24 +96,17 @@ namespace ir.flat_builtins
       return MirExpression(intrinsicKind(state, use), output)
     end
     if builtin == builtinMapNew() or builtin == builtinSetNew()
-      let isStringKey = match output
-        case MirTypeContainer(_, arguments)
-          match arguments
-            case MirCons(head, _)
-              unbox(head) == MirTypeString
-            case MirNil
-              false
+      match output
+        case MirTypeContainer(_, MirCons(head, _))
+          if unbox(head) == MirTypeString
+            let stringRuntime = if builtin == builtinMapNew()
+              "spur_runtime_map_new_str"
+            else
+              "spur_runtime_set_new_str"
+            end
+            return MirExpression(MirExpressionRuntime(stringRuntime, use.operands, false), output)
           end
         else
-          false
-      end
-      if isStringKey
-        let stringRuntime = if builtin == builtinMapNew()
-          "spur_runtime_map_new_str"
-        else
-          "spur_runtime_set_new_str"
-        end
-        return MirExpression(MirExpressionRuntime(stringRuntime, use.operands, false), output)
       end
     end
     let name = builtinRuntimeSymbol(state.index.builtins, builtin)
@@ -128,32 +116,108 @@ namespace ir.flat_builtins
     return MirExpression(MirExpressionRuntime(name, use.operands, builtinIsCheckedRuntime(state.index.builtins, builtin)), output)
   end
 
-  private function concatAssertText(left: MirExpression, right: MirExpression) returns MirExpression effects [alloc]
+  private function declarationReachedFromGuarantees(state: FlatState, targetDeclaration: Int) returns Bool effects [alloc]
   do
-    return MirExpression(MirExpressionBinary(MirOperatorAdd, own(left), own(right)), MirTypeString)
+    let total = listLength(state.index.declarations)
+    let limit = if state.index.builtins.firstDeclaration > 0 and state.index.builtins.firstDeclaration <= total
+      state.index.builtins.firstDeclaration
+    else
+      total
+    end
+    if targetDeclaration <= 0 or targetDeclaration >= limit or not ir::flat_guarantees::indexHasGuarantees(state.index)
+      return false
+    end
+    if ir::flat_guarantees::declarationHasGuarantees(state.index, listGet(state.index.declarations, targetDeclaration))
+      return true
+    end
+    var visited = ir::guarantees::filledList(limit, false)
+    var queue: List<Int> = listNew()
+    let functionKind = frontend::flat_check::declared_kinds::declaredFunction()
+    for declaration in 1..limit
+      let row = listGet(state.index.declarations, declaration)
+      if declarationKind(row) == functionKind and ir::flat_guarantees::declarationHasGuarantees(state.index, row)
+        listSet(edit visited, declaration, true)
+        listPush(edit queue, declaration)
+      end
+    end
+    var cursor = 0
+    while cursor < listLength(queue)
+      let current = listGet(queue, cursor)
+      cursor = cursor + 1
+      let row = listGet(state.index.declarations, current)
+      if row.node <= 0
+        continue
+      end
+      let firstNode = listGet(state.index.files, listGet(state.index.importScopes.rows, row.scope).file).firstNode
+      var nodeId = row.node - 1
+      while nodeId >= firstNode
+        let tag = frontend::flat::ast::nodeTag(frontend::flat::ast::nodeAt(state.index.tree, nodeId))
+        if tag >= frontend::flat::tags::tagNamespace() and tag <= frontend::flat::tags::tagTest() or tag == frontend::flat::tags::tagGlobal() or tag == frontend::flat::ast::tagConst() or tag == frontend::flat::ast::tagFlags()
+          break
+        end
+        let callee = if nodeId < listLength(state.facts.nodeTargets)
+          flatTarget(state, nodeId)
+        else
+          0
+        end
+        if callee == targetDeclaration
+          return true
+        end
+        if callee > 0 and callee < limit and not listGet(visited, callee)
+          let calleeRow = listGet(state.index.declarations, callee)
+          if declarationKind(calleeRow) == functionKind and not declarationHas(calleeRow, declarationExtern())
+            listSet(edit visited, callee, true)
+            listPush(edit queue, callee)
+          end
+        end
+        nodeId = nodeId - 1
+      end
+    end
+    return false
   end
 
-  private function formatAssertValue(edit state: FlatState, value: MirExpression) returns MirExpression effects [alloc]
+  private function assertEqualKind(valueType: MirType) returns Int
   do
-    if value.valueType == MirTypeString
-      let quote = MirExpression(MirExpressionString("\""), MirTypeString)
-      return concatAssertText(concatAssertText(quote, value), quote)
+    if valueType == MirTypeBool
+      return 3
     end
-    return ir::flat_format::formatInterpolatedValue(edit state, value)
+    if valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+      return 4
+    end
+    if valueType == MirTypeString
+      return 5
+    end
+    return match valueType
+      case MirTypeInteger(width)
+        if width == MirInt8 or width == MirInt16 or width == MirInt32 or width == MirInt64
+          1
+        else if width == MirUInt8 or width == MirUInt16 or width == MirUInt32 or width == MirUInt64
+          2
+        else
+          0
+        end
+      else
+        0
+    end
+  end
+
+  private function assertEqualOperand(value: MirExpression) returns MirExpression effects [alloc]
+  do
+    if value.valueType == MirTypeFloat32
+      return MirExpression(MirExpressionCast(own(value)), MirTypeFloat64)
+    end
+    return value
   end
 
   private function lowerAssertion(edit state: FlatState, use: BuiltinUse, output: MirType) returns MirExpression effects [alloc]
   do
     let first = argumentAt(use.operands, 0)
     let isEquality = use.builtin == builtinAssertEq()
-    let detail = if isEquality
-      "assertEq"
-    else
-      "assert"
-    end
     var predicate = first
+    var equalKind = 0
     if isEquality
       let second = argumentAt(use.operands, 1)
+      equalKind = assertEqualKind(first.valueType)
       predicate = if structuralType(first.valueType)
         structuralResult(edit state, Equality, StructuralPair(first, second))
       else
@@ -161,35 +225,35 @@ namespace ir.flat_builtins
       end
     end
     let span = flatSpan(edit state, use.node)
-    let site = TrapSite(state.instance.name, span, Assert, detail)
-    let skipDetail = state.request.mode != ExecutableMir or state.request.target.id != backends::caps::TargetLlvm or state.file < listLength(state.index.fileOrigins) and isRuntimeSourceOrigin(listGet(state.index.fileOrigins, state.file)) or state.instance.declaration > 0 and ir::flat_guarantees::declarationHasGuarantees(state.index, listGet(state.index.declarations, state.instance.declaration))
-    if skipDetail
-      emitCheck(edit state, predicate, site)
+    let site = TrapSite(state.instance.name, span, Assert, if isEquality
+      "assertEq"
     else
-      let location = if state.file < listLength(state.index.filePaths) and listGet(state.index.filePaths, state.file) != ""
-        listGet(state.index.filePaths, state.file) + ":" + integerText(span.line as Int)
-      else
-        "line " + integerText(span.line as Int)
-      end
-      let savedReverse = state.reverse
-      state.reverse = MirNil
-      var message = MirExpression(MirExpressionString("assertion failed at " + location), MirTypeString)
-      if isEquality
-        let leftText = formatAssertValue(edit state, first)
-        if leftText.valueType == MirTypeString
-          let rightText = formatAssertValue(edit state, argumentAt(use.operands, 1))
-          message = concatAssertText(concatAssertText(message, MirExpression(MirExpressionString(" (left: "), MirTypeString)), leftText)
-          message = concatAssertText(concatAssertText(message, MirExpression(MirExpressionString(", right: "), MirTypeString)), rightText)
-          message = concatAssertText(message, MirExpression(MirExpressionString(")"), MirTypeString))
-        end
-      end
-      let finalMessage = savedValue(edit state, message)
-      emitFlat(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("runtime_core_record_assert_detail", MirCons(own(finalMessage), own(MirNil)), false), MirTypeUnit)))
-      emitCheck(edit state, MirExpression(MirExpressionBool(false), MirTypeBool), site)
-      let coldBody = orderedMir(state.reverse)
-      state.reverse = savedReverse
-      emitFlat(edit state, MirIf(negativeCondition(predicate), coldBody, MirNil))
+      "assert"
+    end)
+    let isRuntime = state.file < listLength(state.index.fileOrigins) and isRuntimeSourceOrigin(listGet(state.index.fileOrigins, state.file))
+    if state.request.mode != ExecutableMir or state.request.target.id != backends::caps::TargetLlvm or isRuntime or declarationReachedFromGuarantees(state, state.instance.declaration)
+      emitCheck(edit state, predicate, site)
+      return zeroValue(output)
     end
+    let location = if state.file < listLength(state.index.filePaths) and listGet(state.index.filePaths, state.file) != ""
+      listGet(state.index.filePaths, state.file) + ":" + integerText(span.line as Int)
+    else
+      "line " + integerText(span.line as Int)
+    end
+    let savedReverse = state.reverse
+    state.reverse = MirNil
+    let header = MirExpression(MirExpressionString("assertion failed at " + location), MirTypeString)
+    if equalKind > 0
+      let kindWord = MirExpression(MirExpressionInteger(equalKind as Int128), MirTypeInteger(MirUInt64))
+      let operands = MirCons(own(header), own(MirCons(own(kindWord), own(MirCons(own(assertEqualOperand(first)), own(MirCons(own(assertEqualOperand(argumentAt(use.operands, 1))), own(MirNil))))))))
+      emitFlat(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("runtime_core_record_assert_eq", operands, false), MirTypeUnit)))
+    else
+      emitFlat(edit state, MirExpressionStatement(MirExpression(MirExpressionRuntime("runtime_core_record_assert_detail", MirCons(own(header), own(MirNil)), false), MirTypeUnit)))
+    end
+    emitCheck(edit state, MirExpression(MirExpressionBool(false), MirTypeBool), site)
+    let coldBody = orderedMir(state.reverse)
+    state.reverse = savedReverse
+    emitFlat(edit state, MirIf(negativeCondition(predicate), coldBody, MirNil))
     return zeroValue(output)
   end
 
@@ -229,14 +293,15 @@ namespace ir.flat_builtins
     if builtin == builtinRotateLeft() or builtin == builtinRotateRight()
       return MirExpressionRotate(builtin == builtinRotateLeft(), own(first), own(second))
     end
-    if builtin == builtinPopCount()
-      return MirExpressionBitCount(MirBitsOnes, own(first))
-    end
-    if builtin == builtinLeadingZeros()
-      return MirExpressionBitCount(MirBitsLeading, own(first))
-    end
-    if builtin == builtinTrailingZeros()
-      return MirExpressionBitCount(MirBitsTrailing, own(first))
+    if builtin == builtinPopCount() or builtin == builtinLeadingZeros() or builtin == builtinTrailingZeros()
+      let countKind = if builtin == builtinPopCount()
+        MirBitsOnes
+      else if builtin == builtinLeadingZeros()
+        MirBitsLeading
+      else
+        MirBitsTrailing
+      end
+      return MirExpressionBitCount(countKind, own(first))
     end
     let operation = if builtin == builtinWrappingAdd()
       MirWrappingAdd
@@ -254,26 +319,14 @@ namespace ir.flat_builtins
     if builtin == builtinSliceSet()
       return MirExpressionRuntime(builtinRuntimeSymbol(catalog, builtinSliceSet()), operands, builtinIsCheckedRuntime(catalog, builtinSliceSet()))
     end
-    let operation = if builtin == builtinAsSlice() or builtin == builtinAsEditSlice()
-      MirViewAsSlice
-    else if builtin == builtinPartOfSlice() or builtin == builtinPartOfEditSlice()
-      MirViewSubslice
-    else if builtin == builtinSliceGet()
-      MirViewSliceGet
-    else if builtin == builtinSliceLength()
-      MirViewSliceLength
-    else if builtin == builtinAsStringSlice()
-      MirViewAsStringSlice
-    else if builtin == builtinPartOfStringSlice()
-      MirViewStringSubslice
-    else if builtin == builtinStringSliceByteAt()
-      MirViewStringByteAt
-    else if builtin == builtinStringSliceLength()
-      MirViewStringLength
-    else
-      MirViewStringEquals
+    let ids = [builtinAsSlice(), builtinAsEditSlice(), builtinPartOfSlice(), builtinPartOfEditSlice(), builtinSliceGet(), builtinSliceLength(), builtinAsStringSlice(), builtinPartOfStringSlice(), builtinStringSliceByteAt(), builtinStringSliceLength()]
+    let operations = [MirViewAsSlice, MirViewAsSlice, MirViewSubslice, MirViewSubslice, MirViewSliceGet, MirViewSliceLength, MirViewAsStringSlice, MirViewStringSubslice, MirViewStringByteAt, MirViewStringLength]
+    for index in 0..10
+      if builtin == arrayGet(ids, index)
+        return MirExpressionView(arrayGet(operations, index), operands)
+      end
     end
-    return MirExpressionView(operation, operands)
+    return MirExpressionView(MirViewStringEquals, operands)
   end
 
   use ir::lower_request
@@ -283,59 +336,12 @@ namespace ir.flat_builtins
   -- Maps a Phase 1 `Memory<item>` builtin name to its MIR runtime intrinsic symbol, or "".
   function memoryIntrinsicSymbol(name: String) returns String
   do
-    if name == "memoryAllocate"
-      return memoryAllocateSymbol()
-    end
-    if name == "memoryReallocate"
-      return ir::memory_slice_operations::memoryReallocateSymbol()
-    end
-    if name == "memoryRead"
-      return memoryReadSymbol()
-    end
-    if name == "memoryWrite"
-      return memoryWriteSymbol()
-    end
-    if name == "memoryTake"
-      return memoryTakeSymbol()
-    end
-    if name == "memoryMove"
-      return memoryMoveSymbol()
-    end
-    if name == "memoryCopy"
-      return memoryCopySymbol()
-    end
-    if name == "memoryShift"
-      return ir::hw_operations::memoryShiftSymbol()
-    end
-    if name == "zeroMemory"
-      return ir::hw_operations::memoryZeroSymbol()
-    end
-    if name == "slotLend"
-      return slotLendSymbol()
-    end
-    if name == "slotReturn"
-      return slotReturnSymbol()
-    end
-    if name == "sliceLend"
-      return ir::memory_slice_operations::sliceLendSymbol()
-    end
-    if name == "sliceReturn"
-      return ir::memory_slice_operations::sliceReturnSymbol()
-    end
-    if name == "memoryFree"
-      return memoryFreeSymbol()
-    end
-    if name == "memoryAsRawPtr"
-      return memoryAsRawPointerSymbol()
-    end
-    if name == "memoryFromAddress"
-      return memoryFromAddressSymbol()
-    end
-    if name == "memoryForget"
-      return memoryForgetSymbol()
-    end
-    if name == "memorySwap"
-      return memorySwapSymbol()
+    let names = ["memoryAllocate", "memoryReallocate", "memoryRead", "memoryWrite", "memoryTake", "memoryMove", "memoryCopy", "memoryShift", "zeroMemory", "slotLend", "slotReturn", "sliceLend", "sliceReturn", "memoryFree", "memoryAsRawPtr", "memoryFromAddress", "memoryForget", "memorySwap"]
+    let symbols = [memoryAllocateSymbol(), ir::memory_slice_operations::memoryReallocateSymbol(), memoryReadSymbol(), memoryWriteSymbol(), memoryTakeSymbol(), memoryMoveSymbol(), memoryCopySymbol(), ir::hw_operations::memoryShiftSymbol(), ir::hw_operations::memoryZeroSymbol(), slotLendSymbol(), slotReturnSymbol(), ir::memory_slice_operations::sliceLendSymbol(), ir::memory_slice_operations::sliceReturnSymbol(), memoryFreeSymbol(), memoryAsRawPointerSymbol(), memoryFromAddressSymbol(), memoryForgetSymbol(), memorySwapSymbol()]
+    for index in 0..18
+      if name == arrayGet(names, index)
+        return arrayGet(symbols, index)
+      end
     end
     return ir::shared_operations::sharedIntrinsicSymbol(name)
   end
@@ -369,29 +375,28 @@ namespace ir.flat_builtins
       end
       return Some(MirExpression(MirExpressionRuntime(ghostEraseSymbol(), arguments, false), MirTypeUnit))
     end
-    let symbol = memoryIntrinsicSymbol(call.name)
+    var symbol = memoryIntrinsicSymbol(call.name)
+    var checked = false
+    if symbol == ""
+      symbol = ir::device_operations::deviceIntrinsicSymbol(call.name)
+    end
+    if symbol == ""
+      symbol = ir::mir_operations::floatBitsIntrinsicSymbol(call.name)
+    end
+    if symbol == ""
+      symbol = ir::hw_operations::hwIntrinsicSymbol(call.name)
+      checked = ir::hw_operations::isCallFunctionPointerSymbol(symbol)
+    end
+    if symbol == ""
+      symbol = ir::simd_operations::simdIntrinsicSymbol(call.name)
+      checked = ir::simd_operations::simdOperationFallible(symbol)
+    end
+    if symbol == ""
+      symbol = ir::mir_operations::listMutationIntrinsicSymbol(call.name)
+      checked = true
+    end
     if symbol != ""
-      return Some(MirExpression(MirExpressionRuntime(symbol, call.operands, false), call.output))
-    end
-    let deviceSymbol = ir::device_operations::deviceIntrinsicSymbol(call.name)
-    if deviceSymbol != ""
-      return Some(MirExpression(MirExpressionRuntime(deviceSymbol, call.operands, false), call.output))
-    end
-    let hwSymbol = ir::hw_operations::hwIntrinsicSymbol(call.name)
-    if hwSymbol != ""
-      return Some(MirExpression(MirExpressionRuntime(hwSymbol, call.operands, ir::hw_operations::isCallFunctionPointerSymbol(hwSymbol)), call.output))
-    end
-    let simdSymbol = ir::simd_operations::simdIntrinsicSymbol(call.name)
-    if simdSymbol != ""
-      return Some(MirExpression(MirExpressionRuntime(simdSymbol, call.operands, ir::simd_operations::simdOperationFallible(simdSymbol)), call.output))
-    end
-    let floatSymbol = ir::mir_operations::floatBitsIntrinsicSymbol(call.name)
-    if floatSymbol != ""
-      return Some(MirExpression(MirExpressionRuntime(floatSymbol, call.operands, false), call.output))
-    end
-    let listSymbol = ir::mir_operations::listMutationIntrinsicSymbol(call.name)
-    if listSymbol != ""
-      return Some(MirExpression(MirExpressionRuntime(listSymbol, call.operands, true), call.output))
+      return Some(MirExpression(MirExpressionRuntime(symbol, call.operands, checked), call.output))
     end
     return None
   end
@@ -435,15 +440,11 @@ namespace ir.flat_builtins
     if builtin <= 0
       return false
     end
-    let isLocal = match value.kind
+    return match value.kind
       case MirExpressionLocal(_)
-        true
+        ir::ownership_plan::isNonEscapingReadQueryRuntime(builtinRuntimeSymbol(catalog, builtin))
       else
         false
     end
-    if not isLocal
-      return false
-    end
-    return ir::ownership_plan::isNonEscapingReadQueryRuntime(builtinRuntimeSymbol(catalog, builtin))
   end
 end
