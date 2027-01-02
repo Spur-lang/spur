@@ -1,4 +1,6 @@
-namespace docgen.driver
+namespace docgen::driver
+  use util::host_io
+
   use util::text
 
   use types::span
@@ -19,37 +21,7 @@ namespace docgen.driver
 
   -- Top-level `spur doc` driver coordinating CLI parsing, disk scanning,
   -- extraction, and static HTML/Markdown/JSON artifact writing.
-  extern function nativeReadFile(path: StrSlice) returns Int effects [ffi]
-
-  extern function nativeWriteFile(path: StrSlice, content: StrSlice) returns Int effects [ffi]
-
-  extern function nativeErrorLine(message: StrSlice) effects [ffi]
-
-  extern function nativeTextLength(handle: Int) returns Int effects [ffi]
-
-  extern function nativeTextWord(handle: Int, offset: Int) returns UInt64 effects [ffi]
-
-  extern function nativeTextDrop(handle: Int) effects [ffi]
-
-  extern function nativeFileStamp(path: StrSlice) returns Int effects [ffi]
-
-  extern function nativeCommandQueue(words: StrSlice, folder: StrSlice, milliseconds: Int) returns Int effects [ffi]
-
-  extern function nativeCommandRun(megabytes: Int) effects [ffi]
-
-  extern function nativeCommandStatus(index: Int) returns Int effects [ffi]
-
-  extern function nativeCommandDetail(index: Int) returns Int effects [ffi]
-
-  extern function nativeCommandStream(index: Int, channel: Int) returns Int effects [ffi]
-
-  extern function nativeCommandClear() effects [ffi]
-
-  private record DocProcessOutcome
-    exitCode: Option<Int>
-    standardOutput: String
-    standardError: String
-  end
+  extern unsafe function nativeErrorLine(message: StrSlice) effects [ffi]
 
   record DocCommandOutcome
     exitCode: Int
@@ -79,74 +51,13 @@ namespace docgen.driver
     return total
   end
 
-  private function decodeDocText(handle: Int) returns String effects [alloc, ffi]
-  do
-    var buffer = bytesNew()
-    let total = nativeTextLength(handle)
-    var offset = 0
-    while offset < total
-      var word = nativeTextWord(handle, offset)
-      let limit = min(total, offset + 8)
-      while offset < limit
-        bytesPush(edit buffer, (word & 255) as UInt8)
-        word = word >> 8
-        offset = offset + 1
-      end
-    end
-    nativeTextDrop(handle)
-    return bytesToString(buffer)
-  end
-
-  private function readDocStream(channel: Int) returns String effects [alloc, ffi]
-  do
-    let handle = nativeCommandStream(0, channel)
-    if handle == 0
-      return ""
-    end
-    return decodeDocText(handle)
-  end
-
-  private function runDocProcess(commandWords: List<String>, timeoutSeconds: Int) returns DocProcessOutcome effects [alloc, ffi]
-  do
-    nativeCommandClear()
-    var marker = bytesNew()
-    bytesPush(edit marker, 0)
-    let terminator = bytesToString(marker)
-    let encoded = joinText(commandWords, terminator) + terminator
-    let emptyFolder = ""
-    let _ = nativeCommandQueue(asStrSlice(encoded), asStrSlice(emptyFolder), timeoutSeconds * 1000)
-    nativeCommandRun(0)
-    let status = nativeCommandStatus(0)
-    let detail = nativeCommandDetail(0)
-    let output = readDocStream(0)
-    let errors = readDocStream(1)
-    nativeCommandClear()
-    var exitCode: Option<Int> = None
-    if status == 0
-      exitCode = Some(detail)
-    else if status != 3
-      exitCode = Some(128 + detail)
-    end
-    return DocProcessOutcome(exitCode, output, errors)
-  end
-
-  private function ensureDocFolder(folderPath: String) returns Bool effects [alloc, ffi]
-  do
-    if folderPath == "" or folderPath == "." or folderPath == "/"
-      return true
-    end
-    var command = words("mkdir -p")
-    listPush(edit command, folderPath)
-    return runDocProcess(command, 10).exitCode == Some(0)
-  end
-
   private function scanDocFolder(folderPath: String) returns Result<List<String>, String> effects [alloc, ffi]
   do
     var command = words("sh -c")
     listPush(edit command, "[ -d \"$1\" ] || exit 3; exec find -H \"$1\" -name '*.spur' ! -name 'package.spur' '(' -type f -o -type l -exec test -f {} ';' ')' -print0")
     listPush(edit command, "_")
     listPush(edit command, folderPath)
-    let outcome = runDocProcess(command, 30)
+    let outcome = hostRunProcess(command, 30)
     if outcome.exitCode == Some(3)
       return Err("source path not found: " + folderPath)
     end
@@ -178,7 +89,7 @@ namespace docgen.driver
     var collected: List<String> = listNew()
     for index in 0..listLength(roots)
       let candidate = listGet(roots, index)
-      if nativeFileStamp(asStrSlice(candidate)) != 0
+      if hostFileExists(candidate)
         listPush(edit collected, candidate)
       else
         let found = try scanDocFolder(candidate)
@@ -203,11 +114,12 @@ namespace docgen.driver
     var sources: List<SourceFile> = listNew()
     for index in 0..listLength(paths)
       let path = listGet(paths, index)
-      let handle = nativeReadFile(asStrSlice(path))
-      if handle == 0
-        return Err("cannot read source file: " + path)
+      match hostReadTextFile(path)
+        case None
+          return Err("cannot read source file: " + path)
+        case Some(content)
+          listPush(edit sources, SourceFile(path, content))
       end
-      listPush(edit sources, SourceFile(path, decodeDocText(handle)))
     end
     return Ok(sources)
   end
@@ -215,18 +127,17 @@ namespace docgen.driver
   private function writeDocArtifacts(outputFolder: String, artifacts: List<DocArtifact>) returns Result<Int, String>
     effects [alloc, ffi]
   do
-    if not ensureDocFolder(outputFolder)
+    if not hostEnsureFolder(outputFolder)
       return Err("cannot create output directory: " + outputFolder)
     end
     for index in 0..listLength(artifacts)
       let artifact = listGet(artifacts, index)
       let destination = pathJoin(outputFolder, artifact.relativePath)
       let parent = pathDirname(destination)
-      if parent != "" and parent != "." and not ensureDocFolder(parent)
+      if parent != "" and parent != "." and not hostEnsureFolder(parent)
         return Err("cannot create artifact parent directory: " + parent)
       end
-      let content = artifact.content
-      if nativeWriteFile(asStrSlice(destination), asStrSlice(content)) == 0
+      if not hostWriteTextFile(destination, artifact.content)
         return Err("cannot write documentation artifact: " + destination)
       end
     end
@@ -254,14 +165,9 @@ namespace docgen.driver
     return filtered
   end
 
-  private function docFileExists(path: String) returns Bool effects [ffi]
-  do
-    return nativeFileStamp(asStrSlice(path)) != 0
-  end
-
   private function diskDocOrigins(sources: List<SourceFile>) returns List<SourceOrigin> effects [alloc, ffi]
   do
-    if docFileExists("shell/native_entry.spur") and docFileExists("frontend/flat_check/extern_functions.spur") and docFileExists("runtime/spur/slab_abi.spur") and docFileExists("stdlib/concurrent/ffi.spur")
+    if hostFileExists("shell/native_entry.spur") and hostFileExists("frontend/flat_check/extern_functions.spur") and hostFileExists("runtime/spur/slab_abi.spur") and hostFileExists("stdlib/concurrent/ffi.spur")
       return defaultDocSourceOrigins(sources)
     end
     var origins: List<SourceOrigin> = listNew()
@@ -274,7 +180,9 @@ namespace docgen.driver
   private function failDocError(problem: String) returns Int effects [alloc, ffi]
   do
     let message = "error: " + problem
-    nativeErrorLine(asStrSlice(message))
+    unsafe do
+      nativeErrorLine(asStrSlice(message))
+    end
     return 1
   end
 
@@ -440,7 +348,9 @@ namespace docgen.driver
     end
     for index in 0..listLength(outcome.stderrLines)
       let line = listGet(outcome.stderrLines, index)
-      nativeErrorLine(asStrSlice(line))
+      unsafe do
+        nativeErrorLine(asStrSlice(line))
+      end
     end
     return outcome.exitCode
   end

@@ -323,11 +323,10 @@ end
 - **LLVM native TLS safety:** Functions with suspending effects (`io`, `net`, `concurrent`, `fs`, `proc`) guard calls so thread-local addresses are never hoisted across fiber suspension points across worker threads.
 
 > [!NOTE]
-> **Recently landed & queued Domain 09 cleanups:** Every working example in this chapter compiles and passes cleanly with today's compiler.
-> - **Now live:**
->   - **Channel recognition hardening:** `ChannelSender<t>` / `ChannelReceiver<t>` are verified to originate in `stdlib::concurrent`, closing spoofed-record bypasses, and duplicate linear-temporary channel diagnostics are suppressed.
->   - **Generic `channelNew<T>`, `channelSend<T>`, `channelRecv<T>`:** The old `*Int`/`*Text` wrappers (`channelNewInt`/`Text`, `sendInt`/`Text`, `receiveInt`/`Text`), `moved(...)`, and public `ManualScope` / `sharePromote*` helpers have been removed from the public `stdlib::concurrent` API. Thin `*Bytes` compatibility shims (`channelNewBytes`, `sendBytes`, `receiveBytes`) remain temporarily while `spur-gfx` finishes migrating.
-> - **Queued Step 2 (`spawn` `take`-capture enforcement):** `take` function parameters are already strictly read-only (`var local = take param`), and all in-repo `spawn(edit s, take x)` callers have been migrated to zero-copy `var local = take x`. Compiler enforcement making `spawn`-`take` captures read-only waits on a 1-line external `spur-gfx` PR; writing `var local = take x` inside `spawn` today keeps your code 100% future-proof.
+> **Domain 09 API guarantees:** Every working example in this chapter compiles and passes cleanly with today's compiler.
+> - **Channel recognition hardening:** `ChannelSender<t>` / `ChannelReceiver<t>` are verified to originate in `stdlib::concurrent`, closing spoofed-record bypasses, and duplicate linear-temporary channel diagnostics are suppressed.
+> - **Generic `channelNew<T>`, `channelSend<T>`, `channelRecv<T>`:** The old monomorphic channel wrappers (`channelNewInt`/`Text`/`Bytes`, `sendInt`/`Text`/`Bytes`, `receiveInt`/`Text`/`Bytes`), `moved(...)`, and public `ManualScope` / `sharePromote*` helpers have been removed from the public `stdlib::concurrent` API.
+> - **Read-only `take` bindings:** Both `take` function parameters and `spawn(edit s, take x)` captures are read-only; rebind with zero-copy `var local = take x` whenever you want to mutate a moved value in place.
 
 ---
 
@@ -355,7 +354,7 @@ end
 | `channelNew<item>(capacity)` | `[alloc, concurrent]` | Creates a typed channel (`capacity == 0` unbuffered handoff; `> 0` bounded; `requires capacity >= 0`) |
 | `senderClone<item>(edit sender)` | `[concurrent]` | Clones a sender handle for fan-out producers (all senders must be closed) |
 | `closeSender(take tx)` / `closeReceiver(take rx)` / `closeChannel(take pair)` | `[concurrent]` | Consumes linear `must` channel endpoints cleanly |
-| `channelSend<item>` / `channelRecv<item>` | `[concurrent]` | Generic `Result`-returning convenience wrappers over `select` (thin `*Bytes` shims remain temporarily for `spur-gfx`) |
+| `channelSend<item>` / `channelRecv<item>` | `[concurrent]` | Generic `Result`-returning convenience wrappers over `select` |
 | `scopeCancel(edit scope)` | `[concurrent]` | Requests cooperative cancellation of `scope` and all fibers inside it |
 | `fiberYield()` / `fiberIsCancelled()` | `[concurrent]` | Yields to the scheduler / queries whether the current fiber's scope is cancelled |
 

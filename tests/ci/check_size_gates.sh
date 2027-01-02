@@ -11,7 +11,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/spur_size_gates.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 cat > "$work/wasm_kernel.spur" <<'SPUR'
-namespace size_gate.wasm
+namespace size_gate::wasm
   private function checkedAdd(first: Int64, second: Int64) returns Int64
     requires first >= 0
     requires first < 1000
@@ -32,7 +32,7 @@ end
 SPUR
 
 cat > "$work/mcu_kernel.spur" <<'SPUR'
-namespace size_gate.mcu
+namespace size_gate::mcu
   private function clampPositive(value: Int64) returns Int64
     requires value >= 0
     requires value <= 10000
