@@ -97,12 +97,37 @@ namespace prove::float_domain
 
   private function isCertifiedFiniteRuntime(symbol: String) returns Bool
   do
-    return isFiniteCheckSymbol(symbol) or symbol == mathExactFloat64Symbol() or symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_from_sort_key_32"
+    return symbol == mathExactFloat64Symbol() or symbol == mathApproxFloat64Symbol() or symbol == "$math.f64_acos" or symbol == "$math.f32_acos" or symbol == "$math.f64_asin" or symbol == "$math.f32_asin" or symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_from_sort_key_32"
+  end
+
+  private function isTotalFiniteMathOperation(operation: MirFloatOperation) returns Bool
+  do
+    return operation == MirFloatSquareRoot or operation == MirFloatNaturalLog or operation == MirFloatAbsolute or operation == MirFloatFloor or operation == MirFloatCeiling or operation == MirFloatTruncate or operation == MirFloatMinimum or operation == MirFloatMaximum or operation == MirFloatSine or operation == MirFloatCosine
   end
 
   private function isOpaqueFloatRuntime(symbol: String) returns Bool
   do
-    return symbol != floatDomainCheckSymbol() and (startsWith(symbol, "$float.") or isKnownMathOrFloatIntrinsic(symbol))
+    return symbol == "$float.neg" or symbol == "$float.math_op" or symbol == mathExactFloat64Symbol() or symbol == mathApproxFloat64Symbol() or symbol == "$math.f64_acos" or symbol == "$math.f32_acos" or symbol == "$math.f64_asin" or symbol == "$math.f32_asin" or symbol == "$math.near" or symbol == "$math.morton_encode_3d" or symbol == "$math.morton_decode_3d" or symbol == "$math.float_sort_key_64" or symbol == "$math.float_sort_key_32"
+  end
+
+  private function checkedTemporaryLocal(arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    return match arguments
+      case MirCons(head, tail)
+        match unbox(tail)
+          case MirNil
+            match unbox(head).kind
+              case MirExpressionLocal(name)
+                name
+              else
+                ""
+            end
+          else
+            ""
+        end
+      case MirNil
+        ""
+    end
   end
 
   private function expressionHasFloatDomainCheck(expression: MirExpression) returns Bool effects [alloc]
@@ -745,8 +770,13 @@ namespace prove::float_domain
         end
       case MirExpressionCall(callee, _)
         hasKey(schema, "R:" + callee)
-      case MirExpressionRuntime(symbol, _, _)
-        isCertifiedFiniteRuntime(symbol)
+      case MirExpressionRuntime(symbol, arguments, _)
+        if isFiniteCheckSymbol(symbol)
+          let localName = checkedTemporaryLocal(arguments)
+          localName != "" and listHas(analysis.checkTemporaries, localName) and not listHas(analysis.rejected, localName)
+        else
+          isCertifiedFiniteRuntime(symbol) and floatItemsFinite(schema, analysis, arguments)
+        end
       else
         false
     end
@@ -771,14 +801,10 @@ namespace prove::float_domain
       return true
     end
     return match expression.kind
-      case MirExpressionFloatMath(_, arguments)
-        floatItemsFinite(schema, analysis, arguments)
+      case MirExpressionFloatMath(operation, arguments)
+        isTotalFiniteMathOperation(operation) and floatItemsFinite(schema, analysis, arguments)
       case MirExpressionRuntime(symbol, arguments, _)
-        isKnownMathOrFloatIntrinsic(symbol) and floatItemsFinite(schema, analysis, arguments)
-      case MirExpressionBinary(operator, left, right)
-        (operator == MirOperatorAdd or operator == MirOperatorSubtract or operator == MirOperatorMultiply or operator == MirOperatorDivide) and expressionIsFinite(schema, analysis, unbox(left)) and expressionIsFinite(schema, analysis, unbox(right))
-      case MirExpressionCast(operand)
-        isScalarFloat(unbox(operand).valueType) and expressionIsFinite(schema, analysis, unbox(operand))
+        isCertifiedFiniteRuntime(symbol) and floatItemsFinite(schema, analysis, arguments)
       else
         false
     end
@@ -882,7 +908,12 @@ namespace prove::float_domain
     isPromise: Bool
   end
 
-  private function buildFiniteLocals(schema: FiniteSchema, request: LocalRequest) returns List<String> effects [alloc]
+  private record FiniteLocalsResult
+    finiteLocals: List<String>
+    safeCheckTemporaries: List<String>
+  end
+
+  private function buildFiniteLocals(schema: FiniteSchema, request: LocalRequest) returns FiniteLocalsResult effects [alloc]
   do
     var analysis = LocalAnalysis(listNew(), listNew(), listNew(), listNew(), listNew())
     var cursor = request.routine.parameters
@@ -927,12 +958,20 @@ namespace prove::float_domain
         let _ = pushUnique(edit locals, name)
       end
     end
-    return locals
+    var safeTemporaries: List<String> = listNew()
+    for index in 0..listLength(analysis.checkTemporaries)
+      let name = listGet(analysis.checkTemporaries, index)
+      if not listHas(analysis.rejected, name)
+        let _ = pushUnique(edit safeTemporaries, name)
+      end
+    end
+    return FiniteLocalsResult(locals, safeTemporaries)
   end
 
   private record RewriteContext
     schema: FiniteSchema
     finiteLocals: List<String>
+    safeCheckTemporaries: List<String>
     returnType: MirType
   end
 
@@ -1155,6 +1194,16 @@ namespace prove::float_domain
     end
   end
 
+  private function sequenceHasScalarFloat(values: MirSeq<MirExpression>) returns Bool effects [alloc]
+  do
+    return match values
+      case MirNil
+        false
+      case MirCons(head, tail)
+        isScalarFloat(unbox(head).valueType) or sequenceHasScalarFloat(unbox(tail))
+    end
+  end
+
   private function rewriteArrayElements(
     context: RewriteContext,
     elements: MirSeq<MirExpression>,
@@ -1207,18 +1256,28 @@ namespace prove::float_domain
         end
       case MirExpressionFloatMath(operation, arguments)
         let rewritten = rewriteExpressionList(context, arguments)
-        if sequenceHasInt64(rewritten)
+        if isTotalFiniteMathOperation(operation) and sequenceHasInt64(rewritten) and not sequenceHasScalarFloat(rewritten)
           MirExpression(MirExpressionRuntime("$float.math_op", rewritten, false), MirTypeInteger(MirInt64))
         else
           MirExpression(MirExpressionFloatMath(operation, rewritten), expression.valueType)
         end
       case MirExpressionRuntime(symbol, arguments, checked)
-        let output = if isScalarFloat(expression.valueType) and isCertifiedFiniteRuntime(symbol)
-          MirTypeInteger(MirInt64)
+        if isFiniteCheckSymbol(symbol)
+          let localName = checkedTemporaryLocal(arguments)
+          if localName != "" and listHas(context.safeCheckTemporaries, localName)
+            MirExpression(MirExpressionLocal(localName), MirTypeInteger(MirInt64))
+          else
+            MirExpression(MirExpressionRuntime(symbol, rewriteExpressionList(context, arguments), checked), expression.valueType)
+          end
         else
-          expression.valueType
+          let rewritten = rewriteExpressionList(context, arguments)
+          let output = if isScalarFloat(expression.valueType) and isCertifiedFiniteRuntime(symbol) and not sequenceHasScalarFloat(rewritten)
+            MirTypeInteger(MirInt64)
+          else
+            expression.valueType
+          end
+          MirExpression(MirExpressionRuntime(symbol, rewritten, checked), output)
         end
-        MirExpression(MirExpressionRuntime(symbol, rewriteExpressionList(context, arguments), checked), output)
       case MirExpressionCall(callee, arguments)
         match ir::verify_calls::findCallable(context.schema.callables, callee)
           case Some(callable)
@@ -1402,6 +1461,8 @@ namespace prove::float_domain
   private function isDroppableFloatRuntime(expression: MirExpression) returns Bool effects [alloc]
   do
     return match expression.kind
+      case MirExpressionLocal(_)
+        true
       case MirExpressionRuntime(symbol, arguments, _)
         isOpaqueFloatRuntime(symbol) and not listHasCall(arguments)
       else
@@ -1655,7 +1716,7 @@ namespace prove::float_domain
           let header = unbox(head)
           let original = unwrapOr(indexedName(originalByName, header.name), header)
           let locals = buildFiniteLocals(schema, LocalRequest(original, original.body, false))
-          let rewritten = rewriteStatements(RewriteContext(schema, locals, header.returnType), original.body)
+          let rewritten = rewriteStatements(RewriteContext(schema, locals.finiteLocals, locals.safeCheckTemporaries, header.returnType), original.body)
           functions = MirCons(own(MirFunction(header.name, header.parameters, header.returnType, header.effectMask, pruneDeadOpaqueFloatBody(rewritten), header.span, header.origin)), own(functions))
           bodyCursor = unbox(tail)
       end
@@ -1680,7 +1741,7 @@ namespace prove::float_domain
                   case MirCons(predicateHead, predicateTail)
                     let predicate = unbox(predicateHead)
                     let locals = buildFiniteLocals(schema, LocalRequest(original, predicate.body, predicate.isPromise))
-                    let rewritten = rewriteStatements(RewriteContext(schema, locals, MirTypeBool), predicate.body)
+                    let rewritten = rewriteStatements(RewriteContext(schema, locals.finiteLocals, locals.safeCheckTemporaries, MirTypeBool), predicate.body)
                     predicates = MirCons(own(PredicateBody(predicate.isPromise, rewritten, predicate.span, predicate.origin)), own(predicates))
                     predicateCursor = unbox(predicateTail)
                 end

@@ -126,6 +126,74 @@ namespace ir::fir_blocks
     end
   end
 
+  private function firSortKeyCheck(edit context: FirContext, symbol: String, values: FirSeq<FirExpression>) returns FirExpression
+    effects [alloc]
+  do
+    let is64 = symbol == "$math.float_from_sort_key_64"
+    let width = if is64
+      FirUInt64
+    else
+      FirUInt32
+    end
+    let minimum: Int128 = if is64
+      4503599627370496
+    else
+      8388608
+    end
+    let maximum: Int128 = if is64
+      18442240474082181119
+    else
+      4286578687
+    end
+    let negativeZero: Int128 = if is64
+      9223372036854775807
+    else
+      2147483647
+    end
+    let loweredKey = match values
+      case FirCons(head, _)
+        unbox(head)
+      case FirNil
+        FirExpressionLiteral(FirLiteralInteger(0, width))
+    end
+    let needsBinding = match loweredKey
+      case FirExpressionVariable(_)
+        false
+      case FirExpressionLiteral(_)
+        false
+      else
+        true
+    end
+    var keyId: UInt32 = 0
+    let keyReference = if needsBinding
+      keyId = context.nextVariable
+      context.nextVariable = keyId + 1 as UInt32
+      FirExpressionVariable(keyId)
+    else
+      loweredKey
+    end
+    let aboveMinimum = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareGreaterEqual, Some(width)), twoOperands(keyReference, FirExpressionLiteral(FirLiteralInteger(minimum, width))))
+    let belowMaximum = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareLessEqual, Some(width)), twoOperands(keyReference, FirExpressionLiteral(FirLiteralInteger(maximum, width))))
+    let notNegativeZero = FirExpressionPrimitive(FirPrimitiveCompare(FirCompareNotEqual, Some(width)), twoOperands(keyReference, FirExpressionLiteral(FirLiteralInteger(negativeZero, width))))
+    let withinRange = FirExpressionIfThenElse(own(aboveMinimum), own(belowMaximum), own(FirExpressionLiteral(FirLiteralBool(false))))
+    let valid = FirExpressionIfThenElse(own(withinRange), own(notNegativeZero), own(FirExpressionLiteral(FirLiteralBool(false))))
+    let call = FirExpressionCall(symbol, oneOperand(keyReference))
+    let checked = checkedValueWithOrigin(edit context, CheckedOrigin(CheckInput(SiteContract, Contract, valid), "float_domain:sort_key"), call)
+    if needsBinding
+      let keyBinding = FirBinding(keyId, FirTypeInteger(width), "$sort_key")
+      return FirExpressionLet(FirCons(own(keyBinding), own(FirNil)), own(loweredKey), own(checked))
+    end
+    return checked
+  end
+
+  private function isSafeFirFloatRuntime(symbol: String) returns Bool
+  do
+    if ir::mir_operations::isFloatBitsOperation(symbol) or symbol == "$float.neg" or symbol == "$float.math_op"
+      return true
+    end
+    return symbol == "$math.f32_acos" or symbol == "$math.f64_acos" or symbol == "$math.f32_asin" or symbol == "$math.f64_asin" or symbol == "$math.near" or symbol == ir::mir_operations::mathRoundToIntegerSymbol() or symbol == ir::mir_operations::mathFloorToIntegerSymbol() or symbol == ir::mir_operations::mathCeilToIntegerSymbol() or symbol == ir::mir_operations::mathApproxFloat64Symbol() or symbol == ir::mir_operations::mathExactFloat64Symbol() or symbol == "$math.morton_encode_3d" or symbol == "$math.morton_decode_3d" or symbol == "$math.float_sort_key_64" or symbol == "$math.float_sort_key_32"
+  end
+
   private function firRuntimeExpression(
     edit context: FirContext,
     expression: MirExpression,
@@ -170,7 +238,10 @@ namespace ir::fir_blocks
           let valid = FirExpressionPrimitive(FirPrimitiveSequenceIndexValid, values)
           return checkedValue(edit context, CheckInput(SiteArrayBounds, Bounds, valid), FirExpressionPrimitive(FirPrimitiveSequenceGet, values))
         end
-        if ir::mir_operations::isFloatBitsOperation(symbol) or ir::mir_operations::isKnownMathOrFloatIntrinsic(symbol) or util::text::startsWith(symbol, "$float.arith_") or util::text::startsWith(symbol, "$float.math_") or symbol == "$float.neg" or symbol == "$float.cast" or symbol == "$float.opaque_call"
+        if symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_from_sort_key_32"
+          return firSortKeyCheck(edit context, symbol, values)
+        end
+        if isSafeFirFloatRuntime(symbol)
           return FirExpressionCall(symbol, values)
         end
         listPush(edit context.errors, "unsupported runtime operation " + symbol)
