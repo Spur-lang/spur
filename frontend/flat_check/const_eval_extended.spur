@@ -52,15 +52,12 @@ namespace frontend::flat_check::const_eval_extended
       return floatConstant(operand.kind, -floatConstantValue(operand), operand.unitDeclaration)
     end
     if operand.kind == constantDecimal()
-      if operand.text == "0"
-        return decimalConstant("0", operand.unitDeclaration)
+      let parsed = parseDecimalExact(operand.text)
+      if not parsed.valid
+        return unknownConstant()
       end
-      let negatedText = if startsWith(operand.text, "-")
-        stringSlice(operand.text, 1, stringLength(operand.text))
-      else
-        "-" + operand.text
-      end
-      return decimalConstant(negatedText, operand.unitDeclaration)
+      let flipped = ParsedDecimal(parsed.magnitude, parsed.scale, not parsed.negative and parsed.magnitude != 0 as UInt128, true)
+      return decimalConstant(formatDecimalText(flipped), operand.unitDeclaration)
     end
     if operand.unitDeclaration != 0
       return checkUnitRange(index, foldUnary(operator, withUnit(operand, 0), operand.node), operand.unitDeclaration)
@@ -262,6 +259,86 @@ namespace frontend::flat_check::const_eval_extended
     return evaluateInContext(index, childAt(index.tree, branchList, 0), EvalContext(context.expectedType, context.file, context.namespacePath, context.depth + 1))
   end
 
+  private record FloatDecimalInterval
+    center: UInt128
+    below: UInt128
+    above: UInt128
+    inclusive: Bool
+  end
+
+  private function nearestDecimalStep(interval: FloatDecimalInterval, divisor: UInt128) returns Option<UInt128>
+  do
+    let lower = interval.center / divisor
+    let distance = interval.center % divisor
+    let remaining = divisor - distance
+    let down = distance < interval.below or interval.inclusive and distance == interval.below
+    let up = remaining < interval.above or interval.inclusive and remaining == interval.above
+    if up and (not down or remaining <= distance)
+      return Some(lower + 1 as UInt128)
+    end
+    if down
+      return Some(lower)
+    end
+    return None
+  end
+
+  -- Shortest decimal inside the binary64 rounding interval, matching `runtimeDecimalFromFloat64`.
+  private function castFloatToDecimal(value: Float64, node: Int) returns ConstantValue effects [alloc]
+  do
+    let negative = value < 0.0
+    var magnitude = f64Abs(value)
+    if magnitude == 0.0
+      return ConstantValue(constantDecimal(), 0, "0", node, 0)
+    end
+    if not (magnitude >= 1.0e-28 and magnitude < 1.0e34)
+      return ConstantValue(constantFailure(), 3004, "constant float cast to `Decimal` is out of range", node, 0)
+    end
+    var shift = 2
+    while magnitude < 4503599627370496.0
+      magnitude = magnitude * 2.0
+      shift = shift + 1
+    end
+    while magnitude >= 9007199254740992.0
+      magnitude = magnitude * 0.5
+      shift = shift - 1
+    end
+    let significand = magnitude as UInt64 as UInt128
+    var interval = FloatDecimalInterval(significand * 4 as UInt128, 2 as UInt128, 2 as UInt128, significand % 2 as UInt128 == 0 as UInt128)
+    if significand == 4503599627370496 as UInt128
+      interval.below = 1 as UInt128
+    end
+    let one: UInt128 = 1 as UInt128
+    if shift <= 0
+      let factor = one << (-shift) as UInt32
+      interval.center = interval.center * factor
+      interval.below = interval.below * factor
+      interval.above = interval.above * factor
+      var divisor: UInt128 = 10000000000000000000000000000000000 as UInt128
+      while divisor > 0 as UInt128
+        match nearestDecimalStep(interval, divisor)
+          case Some(quotient)
+            return constantAt(decimalFromWide(quotient * divisor, negative, 0), node)
+          case None
+            divisor = divisor / 10 as UInt128
+        end
+      end
+    end
+    for scaleValue in 0..29
+      if shift >= 0 and shift < 128
+        match nearestDecimalStep(interval, one << shift as UInt32)
+          case Some(quotient)
+            return constantAt(decimalFromWide(quotient, negative, scaleValue), node)
+          case None
+        end
+      end
+      interval.center = interval.center * 5 as UInt128
+      interval.below = interval.below * 5 as UInt128
+      interval.above = interval.above * 5 as UInt128
+      shift = shift - 1
+    end
+    return ConstantValue(constantFailure(), 3004, "constant float cast to `Decimal` is out of range", node, 0)
+  end
+
   function evaluateCastIn(index: FlatIndex, id: Int, context: EvalContext) returns ConstantValue effects [alloc]
   do
     let node = nodeAt(index.tree, id)
@@ -277,7 +354,7 @@ namespace frontend::flat_check::const_eval_extended
     end
     let leftId = leftOf(node)
     let innerHint = if isBareNumericNode(index, leftId)
-      if targetScalar == typeDecimal() or targetScalar == typeFloat32()
+      if targetScalar == typeFloat32()
         targetScalar
       else if targetUnit != 0
         unitBaseScalar(index, targetUnit)
@@ -324,6 +401,9 @@ namespace frontend::flat_check::const_eval_extended
     if targetScalar == typeDecimal()
       if operand.kind == constantDecimal()
         return constantAt(operand, id)
+      end
+      if isFloatConstant(operand)
+        return castFloatToDecimal(floatConstantValue(operand), id)
       end
       if operand.kind == constantInteger()
         return constantAt(signedToDecimal(operand.number, 0), id)

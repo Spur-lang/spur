@@ -33,14 +33,15 @@ do
 end
 ```
 
-### 2. Built-In Exact Base-10 `Decimal` (Money Without Rounding Drift)
+### 2. Stack-Inline 128-Bit Exact Base-10 `Decimal` (Money Without Rounding Drift or Heap Allocation)
 
-In IEEE-754 binary floating point, `0.1 + 0.2 != 0.3`. Spur ships a first-class 128-bit exact base-10 `Decimal` (up to 34 significant digits, fractional scales `0..28`; currently runtime-managed in MIR and upgrading to stack-inline `alloc = 0` in Batch C). Addition, subtraction, multiplication, unary negation, and comparisons are exact—and unrounded `/` and `%` are **rejected at compile time** so silent financial rounding never slips into a ledger.
+In IEEE-754 binary floating point, `0.1 + 0.2 != 0.3`. Spur ships a first-class **stack-inline 128-bit exact base-10 `Decimal`** (up to 34 significant digits, fractional scales `0..28`, zero heap allocation, zero reference counting, genuinely `effects none`, and passing `guarantees alloc = 0, rc = 0, deterministic`). Addition, subtraction, multiplication, unary negation, comparisons, and `const` folding are exact—and unrounded `/` and `%` are **rejected at compile time** so silent financial rounding never slips into a ledger.
 
-- **Receipts:** Exact scaling, alignment, and rounding modes (`RoundTrunc`, `RoundHalfEven`, `RoundHalfAway`) live in [`kernels/decimal.spur`](../../kernels/decimal.spur) and are tested up to 34-digit boundaries in [`runtime/spur/values_abi_tests.spur`](../../runtime/spur/values_abi_tests.spur).
+- **Receipts:** Exact scaling, alignment, and rounding modes (`RoundTrunc`, `RoundHalfEven`, `RoundHalfAway`) live in [`kernels/decimal.spur`](../../kernels/decimal.spur); stack-inline 128-bit packing and native/C11 lowering live in [`ir/decimal_pack.spur`](../../ir/decimal_pack.spur), [`backends/llvm/decimals.spur`](../../backends/llvm/decimals.spur), [`backends/text/c11_decimals.spur`](../../backends/text/c11_decimals.spur), and [`runtime/spur/values_abi_tests.spur`](../../runtime/spur/values_abi_tests.spur).
 
 ```spur
 function invoiceTotal(unitCents: Int, qty: Int) returns Decimal
+  guarantees alloc = 0, rc = 0, deterministic
 do
   let price = decimalFromScaled(unitCents, 2)
   let count = decimalFromInt(qty)
@@ -72,7 +73,7 @@ You do not need an external formal-methods dialect to state mathematical facts a
 
 - **Refined integer types (`type ... where`):** `type Port = Int where self >= 1 and self <= 65535` checks constants at compile time and enforces bounds automatically.
 - **Record `invariant`s:** Rules like `invariant balance >= 0` and `invariant balance <= limit` live inside the `record` itself.
-- **Contracts (`requires` / `ensures`), quantifiers (`forall` / `exists`), `implies`, and algebraic `law` blocks:**
+- **Contracts (`requires` / `ensures`), lowered quantifiers (`forall` / `exists` across `ProofMir`/`FIR`, Tier 0, SMT-LIB, Lean 4, and Quint), `implies`, and algebraic `law` blocks:**
 
 ```spur
 type Percent = Int where self >= 0 and self <= 100
@@ -101,7 +102,7 @@ law midpointSymmetric(a: Int, b: Int)
 end
 ```
 
-- **Receipts:** Real `law` declarations with Lean proofs ship in [`kernels/arith.spur`](../../kernels/arith.spur) (e.g., `addFitsCommutes`, `intervalAddSound`); quantifier parsing and verification live in [`frontend/flat/parse_atoms.spur`](../../frontend/flat/parse_atoms.spur) and [`prove/walk_quantifiers.spur`](../../prove/walk_quantifiers.spur).
+- **Receipts:** Real `law` declarations with Lean proofs ship in [`kernels/arith.spur`](../../kernels/arith.spur) (e.g., `addFitsCommutes`, `intervalAddSound`); end-to-end `forall`/`exists` parsing, `ProofMir`/`FIR` lowering, Tier 0 walking, and SMT-LIB/Lean 4/Quint emission ship in [`frontend/flat/parse_atoms.spur`](../../frontend/flat/parse_atoms.spur), [`ir/flat_quantifiers.spur`](../../ir/flat_quantifiers.spur), [`ir/fir_expression_lower.spur`](../../ir/fir_expression_lower.spur), [`prove/walk_quantifiers.spur`](../../prove/walk_quantifiers.spur), [`backends/formal/smt_terms.spur`](../../backends/formal/smt_terms.spur), [`backends/formal/lean_expression.spur`](../../backends/formal/lean_expression.spur), [`backends/formal/quint_expression.spur`](../../backends/formal/quint_expression.spur), and [`prove/quantifiers_lowering_tests.spur`](../../prove/quantifiers_lowering_tests.spur).
 
 ### 5. Built-In Tiered Verification Stack & `--elide-proved` (Safety That Makes Code Faster)
 

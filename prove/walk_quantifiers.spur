@@ -104,40 +104,70 @@ namespace prove::walk_quantifiers
     return None
   end
 
-  -- `forall` holds when its body holds for an arbitrary value in range (or every concrete
-  -- element of a small constant range); `exists` holds when a concrete witness in a small
-  -- constant range (or the lower bound of a proved non-empty range) satisfies the body.
+  private function bindingWidth(binding: FirBinding) returns FirIntegerWidth
+  do
+    return match binding.valueType
+      case FirTypeInteger(width)
+        width
+      else
+        FirInt64
+    end
+  end
+
+  private function checkBodySafety(edit walker: Walker, instance: QuantifierInstance, bounds: QuantifierBounds) returns Bool
+    effects [alloc]
+  do
+    let width = bindingWidth(instance.quantified.binding)
+    let atom = freshAtom(edit walker.table)
+    let position = integerAtom(edit walker.table, atom, width)
+    var facts = assume(edit walker.table, instance.facts, atMost(bounds.lower, position))
+    facts = assume(edit walker.table, facts, lessThan(position, bounds.upper))
+    let symbolicInstance = QuantifierInstance(instance.quantified, instance.scope, facts)
+    return instanceHoldsAt(edit walker, symbolicInstance, position)
+  end
+
+  private function decideQuantified(
+    edit walker: Walker,
+    instance: QuantifierInstance,
+    bounds: QuantifierBounds
+  ) returns Option<Bool>
+    effects [alloc]
+  do
+    if decide(edit walker.table, instance.facts, atMost(bounds.upper, bounds.lower)) == DecisionHolds
+      return Some(instance.quantified.isUniversal)
+    end
+    let symbolicHolds = checkBodySafety(edit walker, instance, bounds)
+    if instance.quantified.isUniversal and symbolicHolds
+      return Some(true)
+    end
+    let wasRecording = walker.isRecording
+    walker.isRecording = false
+    var decided = evaluateBoundedQuantifier(edit walker, instance, bounds)
+    if isNone(decided) and not instance.quantified.isUniversal
+      if decide(edit walker.table, instance.facts, lessThan(bounds.lower, bounds.upper)) == DecisionHolds
+        if instanceHoldsAt(edit walker, instance, bounds.lower)
+          decided = Some(true)
+        end
+      end
+    end
+    walker.isRecording = wasRecording
+    return decided
+  end
+
+  -- Whenever the range is not proved empty, body safety obligations are always checked at a
+  -- fresh symbolic in-range index independently of existential witness truth.
   function quantifiedOutcomes(edit walker: Walker, quantified: Quantified, frame: Frame) returns List<Outcome>
     effects [alloc]
   do
     var results: List<Outcome> = listNew()
+    let width = bindingWidth(quantified.binding)
     let rows = evaluateMany(edit walker, FirCons(quantified.lower, own(FirCons(quantified.upper, own(FirNil)))), frame)
     for index in 0..listLength(rows)
       let row = listGet(rows, index)
-      let lower = asInteger(edit walker.table, listGet(row.values, 0), FirInt64)
-      let upper = asInteger(edit walker.table, listGet(row.values, 1), FirInt64)
-      var decided: Option<Bool> = None
-      if quantified.isUniversal
-        let position = atomLinear(freshAtom(edit walker.table))
-        var facts = assume(edit walker.table, row.facts, atMost(lower, position))
-        facts = assume(edit walker.table, facts, lessThan(position, upper))
-        let instance = QuantifierInstance(quantified, frame.scope, facts)
-        if instanceHoldsAt(edit walker, instance, position)
-          decided = Some(true)
-        end
-      end
-      if isNone(decided)
-        let instance = QuantifierInstance(quantified, frame.scope, row.facts)
-        decided = evaluateBoundedQuantifier(edit walker, instance, QuantifierBounds(lower, upper))
-      end
-      if isNone(decided) and not quantified.isUniversal
-        if decide(edit walker.table, row.facts, lessThan(lower, upper)) == DecisionHolds
-          let instance = QuantifierInstance(quantified, frame.scope, row.facts)
-          if instanceHoldsAt(edit walker, instance, lower)
-            decided = Some(true)
-          end
-        end
-      end
+      let lower = asInteger(edit walker.table, listGet(row.values, 0), width)
+      let upper = asInteger(edit walker.table, listGet(row.values, 1), width)
+      let instance = QuantifierInstance(quantified, frame.scope, row.facts)
+      let decided = decideQuantified(edit walker, instance, QuantifierBounds(lower, upper))
       let value = match decided
         case Some(flag)
           truthValue(flag)

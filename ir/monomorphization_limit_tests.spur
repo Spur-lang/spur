@@ -22,7 +22,10 @@ namespace ir::monomorphization_limit_tests
   private function assertMonomorphizationLimitError(errors: List<String>)
   do
     assert(listLength(errors) > 0)
-    assert(containsText(listGet(errors, 0), "monomorphization limit exceeded (possible infinite generic recursion)"))
+    let message = listGet(errors, 0)
+    assert(containsText(message, "monomorphization limit exceeded (possible infinite generic recursion)"))
+    assert(containsText(message, "line "))
+    assert(stringLength(message) <= 256)
   end
 
   test "polymorphic-recursive generic record fails cleanly instead of exhausting memory" effects [alloc]
@@ -56,5 +59,117 @@ namespace ir::monomorphization_limit_tests
     assertEq(joinText(lowerEntryErrors(nestedSource, TargetC11), "; "), "")
     assertEq(joinText(lowerEntryErrors(nestedSource, TargetWasm), "; "), "")
     assertEq(joinText(lowerEntryErrors(nestedSource, TargetVm), "; "), "")
+  end
+
+  private function buildNestedPairSource(depth: Int) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "record Two<left, right>")
+    listPush(edit lines, "  first: left")
+    listPush(edit lines, "  second: right")
+    listPush(edit lines, "end")
+    listPush(edit lines, "function entry() returns Int")
+    listPush(edit lines, "do")
+    listPush(edit lines, "  let layer0 = 7")
+    for level in 1..depth + 1
+      let previous = "layer" + integerText(level - 1)
+      listPush(edit lines, "  let layer" + integerText(level) + " = Two(" + previous + ", " + previous + ")")
+    end
+    var access = "layer" + integerText(depth)
+    for _ in 0..depth
+      access = access + ".first"
+    end
+    listPush(edit lines, "  return " + access)
+    listPush(edit lines, "end")
+    return joinText(lines, "\n") + "\n"
+  end
+
+  private function buildNestedBoxSource(depth: Int) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "record Box<item>")
+    listPush(edit lines, "  value: item")
+    listPush(edit lines, "end")
+    listPush(edit lines, "function entry() returns Int")
+    listPush(edit lines, "do")
+    listPush(edit lines, "  let layer0 = 42")
+    for level in 1..depth + 1
+      listPush(edit lines, "  let layer" + integerText(level) + " = Box(layer" + integerText(level - 1) + ")")
+    end
+    var access = "layer" + integerText(depth)
+    for _ in 0..depth
+      access = access + ".value"
+    end
+    listPush(edit lines, "  return " + access)
+    listPush(edit lines, "end")
+    return joinText(lines, "\n") + "\n"
+  end
+
+  private function buildNestedSinglePairSource(depth: Int) returns String effects [alloc]
+  do
+    var lines: List<String> = listNew()
+    listPush(edit lines, "record Two<item>")
+    listPush(edit lines, "  left: item")
+    listPush(edit lines, "  right: item")
+    listPush(edit lines, "end")
+    listPush(edit lines, "function entry() returns Int")
+    listPush(edit lines, "do")
+    listPush(edit lines, "  let layer0 = 7")
+    for level in 1..depth + 1
+      let previous = "layer" + integerText(level - 1)
+      listPush(edit lines, "  let layer" + integerText(level) + " = Two(" + previous + ", " + previous + ")")
+    end
+    var access = "layer" + integerText(depth)
+    for _ in 0..depth
+      access = access + ".left"
+    end
+    listPush(edit lines, "  return " + access)
+    listPush(edit lines, "end")
+    return joinText(lines, "\n") + "\n"
+  end
+
+  test "9-level shared generic DAG Two lowers cleanly across all targets" effects [alloc]
+  do
+    let pairSource = buildNestedPairSource(9)
+    assertEq(joinText(lowerEntryErrors(pairSource, TargetLlvm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(pairSource, TargetC11), "; "), "")
+    assertEq(joinText(lowerEntryErrors(pairSource, TargetWasm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(pairSource, TargetVm), "; "), "")
+
+    let singleSource = buildNestedSinglePairSource(9)
+    assertEq(joinText(lowerEntryErrors(singleSource, TargetLlvm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(singleSource, TargetC11), "; "), "")
+    assertEq(joinText(lowerEntryErrors(singleSource, TargetWasm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(singleSource, TargetVm), "; "), "")
+  end
+
+  test "64-deep finite Box chain lowers cleanly across all targets" effects [alloc]
+  do
+    let source = buildNestedBoxSource(64)
+    assertEq(joinText(lowerEntryErrors(source, TargetLlvm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(source, TargetC11), "; "), "")
+    assertEq(joinText(lowerEntryErrors(source, TargetWasm), "; "), "")
+    assertEq(joinText(lowerEntryErrors(source, TargetVm), "; "), "")
+  end
+
+  test "monomorphization limit diagnostic includes file location and truncates long types" effects [alloc]
+  do
+    let source = "must record Poly<item>\n" + "  value: item\n" + "  next: Option<Own<Poly<Option<item>>>>\n" + "end\n" + "function entry() returns Poly<Int>\n" + "do\n" + "  return Poly(value: 7, next: None)\n" + "end\n"
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    var paths: List<String> = listNew()
+    listPush(edit paths, "repro.spur")
+    program.index.filePaths = paths
+    var entries: List<String> = listNew()
+    listPush(edit entries, "entry")
+    let request = LowerRequest(entries, capabilitiesFor(TargetLlvm), ExecutableMir)
+    let errors = lowerFlatCheckedProgram(edit program, take request).errors
+    assertEq(listLength(errors), 1)
+    let message = listGet(errors, 0)
+    assert(startsWith(message, "repro.spur:5:1: "))
+    assert(containsText(message, "monomorphization limit exceeded (possible infinite generic recursion)"))
+    assert(containsText(message, "while instantiating entry ("))
+    assert(containsText(message, "..."))
+    assert(stringLength(message) <= 256)
   end
 end

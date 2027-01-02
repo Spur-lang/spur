@@ -27,6 +27,8 @@ namespace ir::flat_types
 
   use ir::flat_emit
 
+  use ir::flat_mono
+
   use ir::flat_state
 
   use ir::mir_util
@@ -81,86 +83,6 @@ namespace ir::flat_types
       else
         MirTypeHandle
     end
-  end
-
-  function monomorphizationLimitMessage() returns String
-  do
-    return "monomorphization limit exceeded (possible infinite generic recursion)"
-  end
-
-  function hasMonomorphizationLimitError(state: FlatState) returns Bool
-  do
-    let expected = monomorphizationLimitMessage()
-    for position in 0..listLength(state.output.errors)
-      if listGet(state.output.errors, position) == expected
-        return true
-      end
-    end
-    return false
-  end
-
-  function recordMonomorphizationLimitError(edit state: FlatState) effects [alloc]
-  do
-    if not hasMonomorphizationLimitError(state)
-      listPush(edit state.output.errors, monomorphizationLimitMessage())
-    end
-  end
-
-  private record TypeComplexityBudget
-    remainingNodes: Int
-    exceeded: Bool
-  end
-
-  private record TypeWalkFrame
-    typeId: Int
-    depth: Int
-  end
-
-  private function inspectTypeComplexity(types: TypeTable, frame: TypeWalkFrame, edit budget: TypeComplexityBudget)
-  do
-    if budget.exceeded
-      return
-    end
-    if frame.depth > 64 or budget.remainingNodes <= 0
-      budget.exceeded = true
-      return
-    end
-    budget.remainingNodes = budget.remainingNodes - 1
-    let canonical = canonicalOf(types, frame.typeId)
-    let row = typeAt(types, canonical)
-    let kind = rowKind(row)
-    if kind == kindScalarType() or kind == kindParameterType()
-      return
-    end
-    let nextDepth = frame.depth + 1
-    if kind == kindNamedType()
-      var cursor = row.second
-      while cursor != 0 and not budget.exceeded
-        inspectTypeComplexity(types, TypeWalkFrame(listItem(types, cursor), nextDepth), edit budget)
-        cursor = listRest(types, cursor)
-      end
-      return
-    end
-    if kind == kindFunctionType()
-      var cursor = row.first
-      while cursor != 0 and not budget.exceeded
-        inspectTypeComplexity(types, TypeWalkFrame(listItem(types, cursor) >> 2, nextDepth), edit budget)
-        cursor = listRest(types, cursor)
-      end
-      inspectTypeComplexity(types, TypeWalkFrame(row.second, nextDepth), edit budget)
-      return
-    end
-    inspectTypeComplexity(types, TypeWalkFrame(row.first, nextDepth), edit budget)
-    if kind == kindResultType() or kind == kindMapType()
-      inspectTypeComplexity(types, TypeWalkFrame(row.second, nextDepth), edit budget)
-    end
-  end
-
-  function exceedsMonomorphizationTypeLimit(types: TypeTable, typeId: Int) returns Bool
-  do
-    var budget = TypeComplexityBudget(512, false)
-    inspectTypeComplexity(types, TypeWalkFrame(typeId, 1), edit budget)
-    return budget.exceeded
   end
 
   -- How a type is spelled inside a name. Types that are equal have one key.
@@ -281,10 +203,31 @@ namespace ir::flat_types
     return MirTypeContainer(name, MirCons(own(element), own(MirNil)))
   end
 
+  private function fallbackMirType(state: FlatState, id: Int) returns MirType effects [alloc]
+  do
+    if id < scalarTypeCount()
+      return scalarMirType(id)
+    end
+    let kind = rowKind(typeAt(state.index.types, id))
+    if kind == kindOptionType() or kind == kindResultType()
+      return MirTypeChoice("__spur_mono_limit")
+    end
+    if kind == kindNamedType()
+      let declared = declaredOf(state.index.types, id).kind
+      if declared == declaredRecord()
+        return MirTypeRecord("__spur_mono_limit")
+      end
+      if declared == declaredChoice()
+        return MirTypeChoice("__spur_mono_limit")
+      end
+    end
+    return MirTypeHandle
+  end
+
   function mirType(edit state: FlatState, id: Int) returns MirType effects [alloc]
   do
     if hasMonomorphizationLimitError(state)
-      return MirTypeHandle
+      return fallbackMirType(state, id)
     end
     ensurePlainAliasesCanonical(edit state.index)
     if id < scalarTypeCount()
@@ -299,8 +242,8 @@ namespace ir::flat_types
       return MirTypeChoice(layoutName(edit state, id))
     end
     if kind == kindFunctionType()
-      if exceedsMonomorphizationTypeLimit(state.index.types, id)
-        recordMonomorphizationLimitError(edit state)
+      if ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, id)
+        recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(0, id))
         return MirTypeHandle
       end
       return MirTypeOwn(own(MirTypeChoice(environmentOf(edit state, id))))
@@ -392,8 +335,8 @@ namespace ir::flat_types
     if stringLength(known) > 0
       return known
     end
-    if hasMonomorphizationLimitError(state) or listLength(state.layouts.waiting) >= 16384 or exceedsMonomorphizationTypeLimit(state.index.types, canonical)
-      recordMonomorphizationLimitError(edit state)
+    if hasMonomorphizationLimitError(state) or listLength(state.layouts.waiting) >= 16384 or ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, canonical)
+      recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(0, canonical))
       listSet(edit state.layouts.names, canonical, "__spur_mono_limit")
       return "__spur_mono_limit"
     end

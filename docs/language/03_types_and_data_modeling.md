@@ -56,10 +56,11 @@ end
 
 ### Exact Base-10 `Decimal`
 
-Create exact decimal values with `decimalFromScaled(mantissa, scale)`, `decimalFromInt(n)`, or a decimal literal in a `Decimal` context. Use `+`, `-`, `*`, unary `-`, and comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`):
+`Decimal` is a **stack-inline 128-bit value** (zero heap allocation, zero reference counting, genuinely `effects none`, and satisfies `guarantees alloc = 0, rc = 0, deterministic`). Create exact decimal values with `decimalFromScaled(mantissa, scale)`, `decimalFromInt(n)`, or a decimal literal in a `Decimal` context. Use `+`, `-`, `*`, unary `-`, and comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`):
 
 ```spur
 function orderTotal() returns Decimal
+  guarantees alloc = 0, rc = 0, deterministic
 do
   let unitPrice = decimalFromScaled(1999, 2)
   let quantity = decimalFromInt(3)
@@ -72,7 +73,7 @@ Division (`/`) and remainder (`%`) are intentionally disallowed on `Decimal` so 
 
 ### Compile-Time Constants (`const`)
 
-Declare top-level compile-time constants with `const`. Types may be written explicitly or inferred. Constants can reference earlier constants and fold integer arithmetic, bitwise ops, `min`/`max`/`wrapping*`/`rotate*`, boolean logic, string concatenation (`+`), and float literals at compile time:
+Declare top-level compile-time constants with `const`. Types may be written explicitly or inferred. Constants can reference earlier constants and fold integer/unsigned arithmetic, bitwise ops, `min`/`max`/`wrapping*`/`rotate*`, `Float32`/`Float64` arithmetic/comparisons/casts (rejecting division by zero and non-finite overflow at compile time), exact `Decimal`, `unit` arithmetic/scaling, boolean logic, string concatenation (`+`), and `if`/`else` expressions at compile time:
 
 ```spur
 const MAX_RETRIES: Int = 2 + 3
@@ -80,6 +81,13 @@ const BACKOFF_CAP = MAX_RETRIES * 10
 const STRICT_MODE = true and not false
 const SERVICE_TAG = "billing" + "-v1"
 const PI: Float = 3.14159
+const TAU: Float = PI * 2.0
+const TAX_RATE: Decimal = 0.0825
+const DEFAULT_LIMIT: Int = if STRICT_MODE
+  64
+else
+  128
+end
 ```
 
 ### Nominal Units (`unit`)
@@ -139,7 +147,7 @@ namespace banking
 end
 ```
 
-For C FFI or hardware-aligned buffers, place layout modifiers before `record`:
+For C FFI or hardware-aligned buffers, place layout modifiers before `record`. Plain `record`s pack fields by descending alignment by default (preserving source order for ties, without unaligned byte-packing; the redundant `compact` modifier has been removed), while `c_layout` and `gpu_layout` preserve exact source field order:
 
 ```spur
 c_layout align(8) record PacketHeader
@@ -156,6 +164,30 @@ do
   return positional.sequence + named.sequence
 end
 ```
+
+### Record Destructuring (Including `var` Destructuring)
+
+Unpack record fields directly with positional, named, punned, or nested record patterns. Prefix individual bindings with `var`—or write whole-pattern `var Record(...) = ...` (which `spur fmt` canonicalizes to per-binding `let Record(var ...) = ...`)—when you need mutable locals (for example, unpacking mutable channel endpoints from `ChannelPair` with `take`):
+
+```spur
+record Point
+  x: Int
+  y: Int
+end
+
+function shiftPoint(point: Point) returns Int
+do
+  let Point(var left, right) = point
+  let Point(var x:, y) = point
+  var Point(dx, dy) = point
+  left = left + 1
+  x = x + y
+  dx = dx + dy
+  return left + right + x + dx
+end
+```
+
+Wildcards cannot be marked `var` (`var _` is rejected), and `var` pattern bindings are restricted to `let`/`var` record destructuring (not `match` or `if let`). All MVS, linearity (`must` requires `take`), `Secret<T>`, and borrow rules apply uniformly.
 
 ### Tagged Choices (`choice`)
 
@@ -279,11 +311,8 @@ end
 
 ## 4. Good to Know & Edge Cases
 
-> [!NOTE]
-> **Queued consistency cleanups not yet shipped in today's compiler:** All working snippets in this chapter compile as-is today. The following cleanups are queued for upcoming compiler cleanup batches:
-> - **Scalar scaling on `unit` (`5 Meters * 3`):** Unsound `unit * unit` / `unit / unit` / `unit % unit` between identical units is now rejected at compile time (only `+` and `-` apply to matching units). Direct scalar scaling (`5 Meters * 3`, `15 Meters / 3`) is queued; today, write `(5 Meters as Int * 3) Meters`.
-> - **Default record field layout:** Normal `record`s pack fields by descending alignment by default (minimizing padding without unaligned byte-packing; the redundant `compact` modifier has been removed). Use `c_layout` or `gpu_layout` whenever exact source field order is required; `align(N)` stays supported on all records.
-> - **Broader `const` folding and plain `type` aliases:** Today `const` folds integer/boolean/string expressions and float literals (expanding to float arithmetic, `Decimal`, `unit`, and `if` is queued), and `type Name = Base` currently requires an integer base type even without `where` (expanding plain `type Name = AnyType` to any type is queued).
+- **Default record field layout & `unit` scaling:** Normal `record`s pack fields by descending alignment by default (minimizing padding without unaligned byte-packing; the redundant `compact` modifier has been removed). Use `c_layout` or `gpu_layout` whenever exact source field order is required; `align(N)` stays supported on all records. For `unit` values, `+`/`-` apply to matching units and scalar scaling (`5 Meters * 3`, `3 * 5 Meters`, `15 Meters / 3`) uses the unit's plain base numeric type, while unsound `unit * / % unit` remains rejected at compile time.
+- **Plain `type` aliases & refined integer types:** `type Name = AnyType` declares a transparent type alias for any well-formed type, while `type Name = IntBase where <BoolExpr>` declares a checked refined integer type.
 
 - **Tight `flags` syntax & no mixed constructor calls:** `flags Name` never takes `do`, members must use `Flags::member` (`Flags.member` is rejected), bitwise complement uses `~` (`flagsNot` is removed), and record/choice constructors must be either all-positional (`Point(1, 2)`) or all-named/punned (`Point(x: 1, y: 2)`)—mixed calls like `Point(1, y: 2)` are rejected. In `record` `invariant`s, both `self.field` and bare `field` work.
 
@@ -307,7 +336,7 @@ end
 | Signed integers | `Int` (`= Int64`), `Int8`, `Int16`, `Int32`, `Int64`, `Int128` | Two's complement; `+ - *` and unary `-MIN` trap `Overflow`; `/ 0`, `% 0` trap `DivZero`; use `wrappingAdd`/`wrappingSub`/`wrappingMul` for wraparound |
 | Unsigned integers | `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128` | Unsigned binary; overflow traps `Overflow`; unary `-` rejected at compile time |
 | Floating point | `Float` (`= Float64`), `Float32`, `Float64` | IEEE-754 binary32/64; `%` rejected on floats; bit-casts via `float32ToBits`/`float32FromBits`/`float64ToBits`/`float64FromBits` |
-| Exact decimal | `Decimal` | Exact base-10 `Decimal128`; supports `+`, `-`, `*`, unary `-`, comparisons, and `decimal*` builtins; `/` and `%` disallowed |
+| Exact decimal | `Decimal` | Stack-inline 128-bit exact base-10 `Decimal128` (`alloc = 0, rc = 0, deterministic`); supports `+`, `-`, `*`, unary `-`, comparisons, `const` folding, and `decimal*` builtins; `/` and `%` disallowed |
 | Booleans & Unit | `Bool`, `Unit` | `true` / `false`; `Unit` is the zero-size empty value |
 | Text & bytes | `String`, `Bytes`, `StrSlice`, `Char` | Immutable UTF-8 `String`, CoW `Bytes`, borrowed `StrSlice`, opaque Unicode scalar `Char` (`charFromCodePoint` / `charToCodePoint`) |
 | Fixed & dynamic collections | `Array<T, N>`, `List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Slice<T>` | Value semantics (O(1) CoW snapshots on heap collections); `Array<T, N>` requires `N > 0` |
@@ -318,9 +347,9 @@ end
 
 | Construct | Canonical Syntax | Key Rules |
 |---|---|---|
-| Compile-time constant | `[private] const NAME [: Type] = expr` | Zero runtime cost; folds int/uint/bool/string ops & float literals today (broader folding queued) |
-| Nominal unit | `[private] unit Name: NumericBase` | Zero-cost wrapper; suffix `100 Name` on same line; explicit `as` to unwrap/wrap; distinct units never mix |
-| Refined integer type | `[private] type Name = IntBase where <BoolExpr>` | Binds `self`; constants checked at compile time; dynamic values checked at boundaries/casts (`Contract` trap) |
+| Compile-time constant | `[private] const NAME [: Type] = expr` | Zero runtime cost; folds int/uint/float/`Decimal`/`unit`/bool/string/`if` expressions at compile time |
+| Nominal unit | `[private] unit Name: NumericBase` | Zero-cost wrapper; suffix `100 Name` on same line; `+`/`-` on matching units, scalar `*`/`/` by base type; explicit `as` to unwrap/wrap |
+| Type alias / refined integer | `[private] type Name = AnyType` or `IntBase where <BoolExpr>` | Plain aliases work for any type; `where` binds `self` on integer bases with compile-time constant checks and runtime boundary/cast checks (`Contract` trap) |
 | Record | `[private] [must] [c_layout \| gpu_layout] [align(N)] record Name[<t>] ... end` | Fields (`[private] [ghost] f: T`), trailing `invariant <BoolExpr>` clauses; positional, named, or punned construction |
 | Choice | `[private] [must] [ghost] choice Name[<t>] ... end` | Unit and payload variants; `must choice` required for linear payloads; exhaustive `match`; positional or named construction |
 | Bitmask flags | `[private] flags Name [: UInt8..64] ... end` | Defaults to `UInt32`; auto `empty` & `all`; `Flags::member`; `\| & ^ ~ == !=`; `flagsContains`, `flagsRaw`, `flagsFromRaw<T>`, `flagsFromRawTruncate<T>` |

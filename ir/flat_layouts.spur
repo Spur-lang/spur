@@ -25,6 +25,8 @@ namespace ir::flat_layouts
 
   use ir::flat_emit
 
+  use ir::flat_mono
+
   use ir::flat_state
 
   use ir::flat_types
@@ -32,6 +34,117 @@ namespace ir::flat_layouts
   use ir::lower_request
 
   use ir::mir_util
+
+  private record TypeComplexityMetrics
+    height: Int
+    weight: Int
+  end
+
+  private record TypeComplexityBudget
+    distinctCount: Int
+    heights: Map<Int, Int>
+    weights: Map<Int, Int>
+    exceeded: Bool
+  end
+
+  private record TypeWalkFrame
+    typeId: Int
+    depth: Int
+  end
+
+  private function recordChildMetrics(
+    edit combined: TypeComplexityMetrics,
+    child: TypeComplexityMetrics,
+    edit budget: TypeComplexityBudget
+  )
+  do
+    if child.height > combined.height
+      combined.height = child.height
+    end
+    combined.weight = combined.weight + child.weight
+    if combined.weight > 65536
+      budget.exceeded = true
+    end
+  end
+
+  private function inspectTypeComplexity(
+    types: TypeTable,
+    frame: TypeWalkFrame,
+    edit budget: TypeComplexityBudget
+  ) returns TypeComplexityMetrics
+    effects [alloc]
+  do
+    if budget.exceeded
+      return TypeComplexityMetrics(0, 0)
+    end
+    let canonical = canonicalOf(types, frame.typeId)
+    if mapContains(budget.heights, canonical)
+      let cachedHeight = mapGet(budget.heights, canonical)
+      if frame.depth - 1 + cachedHeight > 128
+        budget.exceeded = true
+        return TypeComplexityMetrics(0, 0)
+      end
+      return TypeComplexityMetrics(cachedHeight, mapGet(budget.weights, canonical))
+    end
+    if frame.depth > 128 or budget.distinctCount >= 512
+      budget.exceeded = true
+      return TypeComplexityMetrics(0, 0)
+    end
+    budget.distinctCount = budget.distinctCount + 1
+    let row = typeAt(types, canonical)
+    let kind = rowKind(row)
+    if kind == kindScalarType() or kind == kindParameterType()
+      mapSet(edit budget.heights, canonical, 1)
+      mapSet(edit budget.weights, canonical, 4)
+      return TypeComplexityMetrics(1, 4)
+    end
+    var combined = TypeComplexityMetrics(0, 12)
+    let nextDepth = frame.depth + 1
+    if kind == kindNamedType() or kind == kindFunctionType()
+      var cursor = if kind == kindNamedType()
+        row.second
+      else
+        row.first
+      end
+      while cursor != 0 and not budget.exceeded
+        let raw = listItem(types, cursor)
+        let target = if kind == kindFunctionType()
+          raw >> 2
+        else
+          raw
+        end
+        let child = inspectTypeComplexity(types, TypeWalkFrame(target, nextDepth), edit budget)
+        recordChildMetrics(edit combined, child, edit budget)
+        cursor = listRest(types, cursor)
+      end
+      if kind == kindFunctionType() and not budget.exceeded
+        let returned = inspectTypeComplexity(types, TypeWalkFrame(row.second, nextDepth), edit budget)
+        recordChildMetrics(edit combined, returned, edit budget)
+      end
+    else
+      let firstChild = inspectTypeComplexity(types, TypeWalkFrame(row.first, nextDepth), edit budget)
+      recordChildMetrics(edit combined, firstChild, edit budget)
+      if not budget.exceeded and (kind == kindResultType() or kind == kindMapType())
+        let secondChild = inspectTypeComplexity(types, TypeWalkFrame(row.second, nextDepth), edit budget)
+        recordChildMetrics(edit combined, secondChild, edit budget)
+      end
+    end
+    let totalHeight = combined.height + 1
+    if budget.exceeded or frame.depth - 1 + totalHeight > 128 or combined.weight > 65536
+      budget.exceeded = true
+      return TypeComplexityMetrics(0, 0)
+    end
+    mapSet(edit budget.heights, canonical, totalHeight)
+    mapSet(edit budget.weights, canonical, combined.weight)
+    return TypeComplexityMetrics(totalHeight, combined.weight)
+  end
+
+  function exceedsMonomorphizationTypeLimit(types: TypeTable, typeId: Int) returns Bool effects [alloc]
+  do
+    var budget = TypeComplexityBudget(0, mapNew(), mapNew(), false)
+    let _ = inspectTypeComplexity(types, TypeWalkFrame(typeId, 1), edit budget)
+    return budget.exceeded
+  end
 
   -- Declarations of records and choices in MIR, with offsets and sizes. A type that stands in another
   -- one by value needs its layout first. One behind a box or a handle waits, since it may hold the
@@ -59,7 +172,7 @@ namespace ir::flat_layouts
     end
     let id = canonicalOf(state.index.types, shapeOf(state.index, valueType))
     if exceedsMonomorphizationTypeLimit(state.index.types, id)
-      recordMonomorphizationLimitError(edit state)
+      recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(0, id))
       return
     end
     let row = typeAt(state.index.types, id)

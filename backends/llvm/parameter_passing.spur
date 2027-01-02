@@ -151,9 +151,10 @@ namespace backends::llvm::builder
   end
 
   -- Flat, transferable requests in first-use order. Zero denotes a literal,
-  -- -4 denotes a call, -6 a runtime declaration, -7 a helper for fibers, -8 one
-  -- for reads, and -1 through -3 describe
-  -- ownership hooks.
+  -- -4 denotes a call, -5 a secret leaf hook, -6 a runtime declaration, -7 a
+  -- helper for fibers, -8 one for reads, -9 context switch, -10 a Secret
+  -- wrapper over the preceding element, and -1 through -3 describe ownership
+  -- hooks.
   -- A positive dimension wraps the preceding element. All managed scalar
   -- handles use the same i64 spelling and value hook.
   record LlvmDemand
@@ -181,8 +182,33 @@ namespace backends::llvm::builder
           match unwrapped
             case MirTypeOwn(_)
               listPush(edit demands, LlvmDemand(-5, "own"))
-            else
+            case MirTypeSecret(_)
               planHook(edit demands, unwrapped)
+            case MirTypeRecord(_)
+              planHook(edit demands, unwrapped)
+              listPush(edit demands, LlvmDemand(-10, ""))
+            case MirTypeChoice(_)
+              planHook(edit demands, unwrapped)
+              listPush(edit demands, LlvmDemand(-10, ""))
+            case MirTypeArray(_, _)
+              planHook(edit demands, unwrapped)
+              listPush(edit demands, LlvmDemand(-10, ""))
+            case MirTypeContainer(containerName, MirNil)
+              let scalarTag = backends::llvm::secret_guards::secretScalarTag(unwrapped)
+              if scalarTag != ""
+                listPush(edit demands, LlvmDemand(-5, "scalar:" + scalarTag))
+              else if backends::llvm::storage::handleGroup(unwrapped) == ""
+                listPush(edit demands, LlvmDemand(-5, "container:" + containerName))
+              else
+                planHook(edit demands, unwrapped)
+              end
+            else
+              let scalarTag = backends::llvm::secret_guards::secretScalarTag(unwrapped)
+              if scalarTag != ""
+                listPush(edit demands, LlvmDemand(-5, "scalar:" + scalarTag))
+              else
+                planHook(edit demands, unwrapped)
+              end
           end
         end
       else
@@ -240,9 +266,17 @@ namespace backends::llvm::builder
           element = MirTypeSecret(own(MirTypeBytes))
         else if demand.text == "str"
           element = MirTypeSecret(own(MirTypeString))
+        else if startsWith(demand.text, "scalar:")
+          let tag = stringSlice(demand.text, 7, stringLength(demand.text))
+          element = unwrapOr(backends::llvm::secret_guards::secretScalarTypeFromTag(tag), MirTypeString)
+        else if startsWith(demand.text, "container:")
+          let containerName = stringSlice(demand.text, 10, stringLength(demand.text))
+          element = MirTypeSecret(own(MirTypeContainer(containerName, MirNil)))
         else
           element = MirTypeSecret(own(MirTypeOwn(own(MirTypeInteger(MirInt64)))))
         end
+      else if demand.dimension == -10
+        element = MirTypeSecret(own(element))
       else
         element = MirTypeArray(own(element), demand.dimension as UInt32)
       end

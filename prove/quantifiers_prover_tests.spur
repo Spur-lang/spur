@@ -1,0 +1,223 @@
+namespace prove::quantifiers_prover_tests
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use backends::caps
+
+  use frontend::flat_check::driver
+
+  use ir::check_lower
+
+  use ir::flat_lower
+
+  use ir::lower_request
+
+  use ir::pipeline
+
+  use prove::driver
+
+  use prove::release_elision
+
+  use prove::report
+
+  use prove::source
+
+  use prove::stages
+
+  private function countBlockTraps(body: MirSeq<MirStatement>, targetCode: TrapCode) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirTrapIf(_, code, _)
+              if code == targetCode
+                total = total + 1
+              end
+            case MirIf(_, thenBody, elseBody)
+              total = total + countBlockTraps(thenBody, targetCode) + countBlockTraps(elseBody, targetCode)
+            case MirWhile(_, inner)
+              total = total + countBlockTraps(inner, targetCode)
+            case MirForRange(_, _, _, _, inner)
+              total = total + countBlockTraps(inner, targetCode)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countFunctionTraps(moduleValue: MirModule, functionName: String, targetCode: TrapCode) returns Int
+    effects [alloc]
+  do
+    var cursor = moduleValue.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if routine.name == functionName
+            return countBlockTraps(routine.body, targetCode)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return 0
+  end
+
+  private function assertNotAcceptedAndRefuted(source: String) effects [alloc]
+  do
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    assertEq(joinText(loaded.skipped, "; "), "")
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    assert(not isAccepted(report))
+    assert(reportCounts(report).refuted >= 1)
+  end
+
+  private function assertProvedAtTier0(source: String) effects [alloc]
+  do
+    let loaded = loadProofModule(source)
+    assertEq(joinText(loaded.errors, "; "), "")
+    assertEq(joinText(loaded.skipped, "; "), "")
+    let report = proveLoaded(loaded, defaultProveOptions(""))
+    assert(isAccepted(report))
+    assert(reportCounts(report).tier0 >= 1)
+    assertEq(reportCounts(report).refuted, 0)
+    assertEq(reportCounts(report).unknown, 0)
+  end
+
+  test "C13 P0: Tier 0 never proves unsafe existential quantifiers" effects [alloc]
+  do
+    let unsafeIndex = "namespace demo\n  law unsafe(items: Array<Int, 1>)\n    ensures exists index in 0..2 => items[index] == items[index]\n  end\nend\n"
+    assertNotAcceptedAndRefuted(unsafeIndex)
+
+    let wideDivZero = "namespace demo\n  law wide()\n    ensures exists index in 0..100 => 1 / (99 - index) == 0\n  end\nend\n"
+    assertNotAcceptedAndRefuted(wideDivZero)
+
+    let maskedByDisjunction = "namespace demo\n  law bad(items: Array<Int, 4>)\n    ensures (exists index in 0..1000 => items[index] == 1) or 1 == 1\n  end\nend\n"
+    assertNotAcceptedAndRefuted(maskedByDisjunction)
+
+    let witnessBeforeOob = "namespace demo\n  law badSecond(items: Array<Int, 4>)\n    requires items[0] == 1\n    ensures exists index in 0..5 => items[index] == 1\n  end\nend\n"
+    assertNotAcceptedAndRefuted(witnessBeforeOob)
+
+    let unsafeShortCircuit = "namespace demo\n  law unsafeGuard()\n    ensures exists index in 0..3 => index == 1 or 1 / index == 1\n  end\nend\n"
+    assertNotAcceptedAndRefuted(unsafeShortCircuit)
+
+    let nestedUnsafe = "namespace demo\n  law nestedUnsafe(items: Array<Int, 1>)\n    ensures exists first in 0..2 => exists second in 0..2 => items[first] == items[second]\n  end\nend\n"
+    assertNotAcceptedAndRefuted(nestedUnsafe)
+  end
+
+  test "C13 P0: safe existential quantifiers still prove at Tier 0" effects [alloc]
+  do
+    let safeWitness = "namespace demo\n  law safeArray(items: Array<Int, 4>)\n    requires items[0] == 1\n    ensures exists index in 0..4 => items[index] == 1\n  end\nend\n"
+    assertProvedAtTier0(safeWitness)
+
+    let safeShortCircuit = "namespace demo\n  law safeGuard()\n    ensures exists index in 0..2 => index == 0 or 1 / index == 1\n  end\nend\n"
+    assertProvedAtTier0(safeShortCircuit)
+
+    let emptyRange = "namespace demo\n  law emptyExists()\n    ensures not (exists index in 4..4 => index == 4)\n  end\nend\n"
+    assertProvedAtTier0(emptyRange)
+  end
+
+  test "C13 P1: narrow signed, unsigned, and 128-bit quantifier bounds never trap in prove" effects [alloc]
+  do
+    let narrowFalse = "namespace demo\n  law narrow()\n    ensures forall index in -2 as Int8..2 as Int8 => index >= 0 as Int8\n  end\nend\n"
+    assertNotAcceptedAndRefuted(narrowFalse)
+
+    let narrowTrue = "namespace demo\n  law narrowSafe()\n    ensures forall index in -2 as Int8..2 as Int8 => index >= -2 as Int8 and index < 2 as Int8\n  end\nend\n"
+    assertProvedAtTier0(narrowTrue)
+
+    let unsignedParameterFalse = "namespace demo\n  law unsignedBound(value: UInt64)\n    ensures forall index in 0 as UInt64..value => index < 5 as UInt64\n  end\nend\n"
+    assertNotAcceptedAndRefuted(unsignedParameterFalse)
+
+    let unsignedAboveSignedLimit = "namespace demo\n  law highUnsigned()\n    ensures forall index in 9223372036854775808 as UInt64..9223372036854775812 as UInt64 => index < 9223372036854775810 as UInt64\n  end\nend\n"
+    assertNotAcceptedAndRefuted(unsignedAboveSignedLimit)
+
+    let unsignedTrue = "namespace demo\n  law unsignedNonNeg(value: UInt64)\n    ensures forall index in 0 as UInt64..value => index >= 0 as UInt64\n  end\nend\n"
+    assertProvedAtTier0(unsignedTrue)
+
+    let signed128False = "namespace demo\n  law narrow128()\n    ensures forall index in -3 as Int128..3 as Int128 => index >= 0 as Int128\n  end\nend\n"
+    assertNotAcceptedAndRefuted(signed128False)
+
+    let unsigned128False = "namespace demo\n  law highUnsigned128()\n    ensures forall index in 9223372036854775808 as UInt128..9223372036854775812 as UInt128 => index < 9223372036854775810 as UInt128\n  end\nend\n"
+    assertNotAcceptedAndRefuted(unsigned128False)
+
+    let signed8MinimumRange = "namespace demo\n  law minInt8()\n    ensures forall index in -128 as Int8..-125 as Int8 => index > -128 as Int8\n  end\nend\n"
+    assertNotAcceptedAndRefuted(signed8MinimumRange)
+
+    let unsigned64MaximumRange = "namespace demo\n  law maxUInt64()\n    ensures forall index in 18446744073709551613 as UInt64..18446744073709551615 as UInt64 => index < 18446744073709551614 as UInt64\n  end\nend\n"
+    assertNotAcceptedAndRefuted(unsigned64MaximumRange)
+  end
+
+  test "C13 P2: record invariants containing quantifiers prove laws and reject violations without silent drop" effects [alloc]
+  do
+    let trueLaw = "namespace demo\n  record Cell\n    count: Int\n    invariant (forall index in 0..4 => index >= 0) and count < 10\n  end\n  law cellBound(cell: Cell)\n    ensures cell.count < 10\n  end\nend\n"
+    assertProvedAtTier0(trueLaw)
+
+    let falseLaw = "namespace demo\n  record Cell\n    count: Int\n    invariant (forall index in 0..4 => index >= 0) and count < 10\n  end\n  law badCellBound(cell: Cell)\n    ensures cell.count < 5\n  end\nend\n"
+    assertNotAcceptedAndRefuted(falseLaw)
+
+    let editViolation = "namespace demo\n  record Cell\n    count: Int\n    invariant (forall index in 0..4 => index >= 0) and count < 10\n  end\n  function corruptCell(edit cell: Cell)\n  do\n    cell.count = 20\n  end\nend\n"
+    let loadedEdit = loadProofModule(editViolation)
+    assertEq(joinText(loadedEdit.errors, "; "), "")
+    assertEq(joinText(loadedEdit.skipped, "; "), "")
+    let editReport = proveLoaded(loadedEdit, defaultProveOptions(""))
+    assert(not isAccepted(editReport))
+    let editCounts = reportCounts(editReport)
+    assert(editCounts.unknown >= 1 or editCounts.refuted >= 1)
+
+    let editPreserved = "namespace demo\n  record Cell\n    count: Int\n    invariant (forall index in 0..4 => index >= 0) and count < 10\n  end\n  function keepCellValid(edit cell: Cell)\n  do\n    cell.count = 5\n  end\nend\n"
+    assertProvedAtTier0(editPreserved)
+
+    let arrayQuantifierRecord = "namespace demo\n  record PositivePair\n    items: Array<Int, 2>\n    invariant forall index in 0..2 => items[index] > 0\n  end\n  function corruptPair(edit pair: PositivePair)\n  do\n    pair.items = [-1, 2]\n  end\nend\n"
+    let loadedPair = loadProofModule(arrayQuantifierRecord)
+    assertEq(joinText(loadedPair.errors, "; "), "")
+    assertEq(joinText(loadedPair.skipped, "; "), "")
+    let pairReport = proveLoaded(loadedPair, defaultProveOptions(""))
+    assert(not isAccepted(pairReport))
+
+    let ghostQuantifierInvariant = "namespace demo\n  record GhostCell\n    count: Int\n    ghost shadow: Int\n    invariant (forall index in 0..4 => shadow >= 0) and count < 10\n  end\n  law unprovedBound(cell: GhostCell)\n    ensures cell.count < 10\n  end\nend\n"
+    let loadedGhost = loadProofModule(ghostQuantifierInvariant)
+    assertEq(joinText(loadedGhost.errors, "; "), "")
+    assert(listLength(loadedGhost.skipped) > 0)
+    let ghostReport = proveLoaded(loadedGhost, defaultProveOptions(""))
+    assert(not isAccepted(ghostReport))
+  end
+
+  test "C13 P2 soundness: quantifier record invariant skipped at runtime never elides live overflow traps in release" effects [alloc]
+  do
+    let source = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\nfunction bumpCell(cell: Cell) returns Int\ndo\n  return cell.count + 1\nend\n"
+    var program = checkFlatSource(source)
+    assertEq(listLength(program.diagnostics), 0)
+    let target = capabilitiesFor(TargetWasm)
+    let entries = words("bumpCell")
+    let lowerRequest = LowerRequest(entries, target, ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit program, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    let expanded = match lowerCheckedForElision(lowered.module, target)
+      case Ok(checked)
+        checked
+      case Err(_)
+        assert(false)
+        lowered.module
+    end
+    let beforeCount = countFunctionTraps(expanded, "bumpCell", Overflow)
+    assert(beforeCount > 0)
+    match lowerFlatMirElided(edit program, entries, target)
+      case MirReady(elided)
+        assertEq(countFunctionTraps(elided, "bumpCell", Overflow), beforeCount)
+      case MirFailed(_, _)
+        assert(false)
+    end
+  end
+end

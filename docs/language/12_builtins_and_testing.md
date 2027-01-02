@@ -227,7 +227,7 @@ assertEq(listRefCount(items), 1)
 - **No `should_panic` syntax and no `bench` keyword today:**
   - Spur does not have a `should_panic` test modifier—design fallible logic around `Option<T>` / `Result<T, E>` and assert on `None` / `Err(...)` directly (or test traps in a dedicated harness).
   - Benchmarking is a CLI subcommand (`spur bench [--iterations N] [--entry NAME] FILE...`, `shell/native_bench.spur`) that discovers zero-argument `bench*` functions and times them on the VM (default `5` iterations; `--iterations 1..=1000000`), not a surface `bench` keyword.
-- **Native test runner failure output today (`runtime/spur/runtime_test_runner.spur:139-173`):** Parallel native tests report `FAIL <test>` and the trap code (`trap 6: assertion failed`), without source `file:line` or `left`/`right` values yet. Run `spur test --vm --filter <name>` whenever you want exact source `file:line` trap locations; rich native `assertEq` diagnostics are queued in Batch C.
+- **Rich native `assertEq` & `assert` diagnostics (`runtime/spur/runtime_test_runner.spur`, `ir/flat_builtins.spur`):** Parallel native `spur test` failures report exact source `file:line`, trap code (`trap 6: assertion failed`), and failing `(left: ..., right: ...)` values directly without dropping down to `--vm` (use `spur test --vm --filter <name>` when you also want interactive VM inspection or `--simulate`).
 - **CoW containers drop automatically on scope exit:** You rarely need `listDrop`/`mapDrop`/`setDrop`/`queueDrop`/`poolDrop`/`bytesDrop` in everyday tests or functions—Spur inserts automatic scope-exit drops for every owned CoW container. Explicit `*Drop(take xs)` exists only for eager release before scope exit.
 - **Running standalone files outside a repo checkout (`SPUR_RUNTIME`):** Default native `spur test` links against Spur's pure-Spur runtime sources in `./runtime`. When running a standalone `.spur` file from a directory without `./runtime`, either set `SPUR_RUNTIME=/path/to/spur/runtime` or pass `--vm` (`spur test --vm file.spur`).
 - **Mutating builtin return values & optional `let _ =`:** Most CoW mutating builtins return an `Int` (such as `listPush`, `bytesPush`, `bytesAppend`, `mapSet`, `setInsert`, `queuePush`) or `Bool` (`listSet`, `bytesSet`, `mapRemove`, `setRemove`, `poolSet`, `poolFree`), whereas `arraySet`, `sliceSet`, and `listTruncate` return `Unit` (`frontend/flat_check/builtin_table.spur`, `builtin_signatures.spur`). Because Spur allows discarding non-`Result`, non-`must` return values as bare statement calls, `listPush(edit xs, 1)` and `let _ = listPush(edit xs, 1)` are both valid—`let _ =` is purely optional stylistic explicitness.
@@ -235,12 +235,10 @@ assertEq(listRefCount(items), 1)
 - **No `asStrSlice("literal")` on a temporary:** `asStrSlice` and `asSlice` borrow a place (variable or field) so the view never outlives a temporary (`let s = "hello"`, then `s.asStrSlice()`).
 
 > [!NOTE]
-> **Recently landed & queued Domain 12 cleanups:** Every example in this chapter passes with today's compiler.
-> - **Now live:**
->   - `printInt`/`printText` return `Unit` (bare statements) and work on both native and non-simulated VM (`--simulate` still rejects raw I/O).
->   - `unreachable()` traps `Assert` (`6`) uniformly with `assert`/`assertEq`.
->   - `mapContains`, `mapValueAt`, and `poolAllocate` are the sole canonical names (short aliases `mapHas`, `mapValAt`, `poolAlloc` and all `*Clone`/`.clone()` builtins are removed), `memoryAt(edit mem, i)` replaces `edit mem.at(i)` (zero mutating dot methods anywhere!), `flagsNot` is removed, `wrapping*`/bit-count/`min`/`max` type constraints are enforced in the frontend, `List` `.pop()`/`.truncate()` emit explicit-`edit` hints, and `spur test` law execution is unified across `--native`/`--vm`/`--impacted`.
-> - **Still queued (Batch C):** Rich native `assertEq` failure diagnostics (source `file:line` and failing `left`/`right` values in `runtime/spur/runtime_test_runner.spur`).
+> **Shipped Domain 12 cleanups:** Every example in this chapter passes with today's compiler:
+> - `printInt`/`printText` return `Unit` (bare statements) and work on both native and non-simulated VM (`--simulate` still rejects raw I/O).
+> - `unreachable()` traps `Assert` (`6`) uniformly with `assert`/`assertEq`, and native `spur test` emits exact source `file:line` and failing `left`/`right` values on `assertEq` failures.
+> - `mapContains`, `mapValueAt`, and `poolAllocate` are the sole canonical names (short aliases `mapHas`, `mapValAt`, `poolAlloc` and all `*Clone`/`.clone()` builtins are removed), `memoryAt(edit mem, i)` replaces `edit mem.at(i)` (zero mutating dot methods anywhere!), `flagsNot` is removed, `wrapping*`/bit-count/`min`/`max` type constraints are enforced in the frontend, `List` `.pop()`/`.truncate()` emit explicit-`edit` hints, extended `const` folding covers float/`Decimal`/`unit`/`if` expressions, and `spur test` law execution is unified across `--native`/`--vm`/`--impacted`.
 
 ---
 

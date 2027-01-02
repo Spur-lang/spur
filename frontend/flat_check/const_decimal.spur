@@ -79,7 +79,7 @@ namespace frontend::flat_check::const_decimal
     return Some(value)
   end
 
-  function parseDecimalText(text: String) returns ParsedDecimal
+  private function parseDecimalRaw(text: String, trimTrailing: Bool) returns ParsedDecimal
   do
     let total = stringLength(text)
     if total == 0 or hasByte(text, 101) or hasByte(text, 69)
@@ -108,7 +108,7 @@ namespace frontend::flat_check::const_decimal
       digitsEnd = digitsEnd + 1
     end
     var trimEnd = digitsEnd
-    while seenPoint and trimEnd > pointIndex + 1 and stringByteAt(text, trimEnd - 1) == 48
+    while trimTrailing and seenPoint and trimEnd > pointIndex + 1 and stringByteAt(text, trimEnd - 1) == 48
       trimEnd = trimEnd - 1
     end
     var magnitude = 0 as UInt128
@@ -131,13 +131,32 @@ namespace frontend::flat_check::const_decimal
     if not sawDigit
       return invalidDecimal()
     end
-    return normalizeDecimal(magnitude, scale, negative)
+    if trimTrailing
+      return normalizeDecimal(magnitude, scale, negative)
+    end
+    if not scaleValid(scale) or magnitude >= decimalLimit()
+      return invalidDecimal()
+    end
+    return ParsedDecimal(magnitude, scale, negative and magnitude != 0 as UInt128, true)
+  end
+
+  function parseDecimalText(text: String) returns ParsedDecimal
+  do
+    return parseDecimalRaw(text, true)
+  end
+
+  function parseDecimalExact(text: String) returns ParsedDecimal
+  do
+    return parseDecimalRaw(text, false)
   end
 
   function formatDecimalText(value: ParsedDecimal) returns String effects [alloc]
   do
     if value.magnitude == 0 as UInt128
-      return "0"
+      if value.scale == 0
+        return "0"
+      end
+      return "0." + repeatText("0", value.scale)
     end
     let sign = if value.negative
       "-"
@@ -206,7 +225,7 @@ namespace frontend::flat_check::const_decimal
       return normalizeDecimal(right.magnitude, right.scale, rightNegative)
     end
     if right.magnitude == 0 as UInt128
-      return left
+      return normalizeDecimal(left.magnitude, left.scale, left.negative)
     end
     let scale = maximumScale(left.scale, right.scale)
     let leftScaled = scaleUpDecimal(left.magnitude, scale - left.scale)
@@ -277,6 +296,21 @@ namespace frontend::flat_check::const_decimal
       number as UInt128
     end
     return decimalFromWide(magnitude, isNegative, scale)
+  end
+
+  function decimalFromScaledExact(number: Int, scale: Int) returns ConstantValue effects [alloc]
+  do
+    if not scaleValid(scale)
+      return failedConstant(3001, "constant `Decimal` scale must be in 0..=28")
+    end
+    let isNegative = number < 0
+    let magnitude = if isNegative
+      (-(number + 1)) as UInt128 + 1 as UInt128
+    else
+      number as UInt128
+    end
+    let parsed = ParsedDecimal(magnitude, scale, isNegative and magnitude != 0 as UInt128, true)
+    return decimalConstant(formatDecimalText(parsed), 0)
   end
 
   function foldDecimalIntegerLiteral(literal: WideLiteral, node: Int) returns ConstantValue effects [alloc]
@@ -379,7 +413,7 @@ namespace frontend::flat_check::const_decimal
           return scale
         end
         if mantissa.kind == constantInteger() and scale.kind == constantInteger() and mantissa.unitDeclaration == 0 and scale.unitDeclaration == 0
-          return constantAt(signedToDecimal(mantissa.number, scale.number), id)
+          return constantAt(decimalFromScaledExact(mantissa.number, scale.number), id)
         end
       end
     end

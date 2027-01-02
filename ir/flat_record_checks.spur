@@ -87,7 +87,12 @@ namespace ir::flat_record_checks
     return false
   end
 
-  private function patternIsProofOnly(edit state: FlatState, ownerType: Int, patternId: Int) returns Bool effects [alloc]
+  private record ClauseScan
+    ownerType: Int
+    rejectQuantifiers: Bool
+  end
+
+  private function patternMatchesScan(edit state: FlatState, scan: ClauseScan, patternId: Int) returns Bool effects [alloc]
   do
     if patternId <= 0
       return false
@@ -98,13 +103,13 @@ namespace ir::flat_record_checks
     let node = flatNode(state, patternId)
     let tag = nodeTag(node)
     if tag == tagPatternGuard()
-      return patternIsProofOnly(edit state, ownerType, leftOf(node)) or clauseIsProofOnly(edit state, ownerType, rightOf(node))
+      return patternMatchesScan(edit state, scan, leftOf(node)) or clauseMatchesScan(edit state, scan, rightOf(node))
     end
     if tag == tagPatternOr() or tag == tagPatternVariant()
       let children = leftOf(node)
       for position in 0..childListLength(state.index.tree, children)
         let child = childAt(state.index.tree, children, position)
-        if patternIsProofOnly(edit state, ownerType, child)
+        if patternMatchesScan(edit state, scan, child)
           return true
         end
       end
@@ -122,19 +127,19 @@ namespace ir::flat_record_checks
         if recordType != 0 and isGhostField(state, recordType, leftOf(fieldPattern))
           return true
         end
-        if patternIsProofOnly(edit state, ownerType, rightOf(fieldPattern))
+        if patternMatchesScan(edit state, scan, rightOf(fieldPattern))
           return true
         end
       end
       return false
     end
     if tag == tagPatternField()
-      return patternIsProofOnly(edit state, ownerType, rightOf(node))
+      return patternMatchesScan(edit state, scan, rightOf(node))
     end
     return false
   end
 
-  private function controlFlowIsProofOnly(edit state: FlatState, ownerType: Int, clauseId: Int) returns Bool effects [alloc]
+  private function controlFlowMatchesScan(edit state: FlatState, scan: ClauseScan, clauseId: Int) returns Bool effects [alloc]
   do
     let node = flatNode(state, clauseId)
     let tag = nodeTag(node)
@@ -142,46 +147,44 @@ namespace ir::flat_record_checks
     if tag == tagIf()
       let thenList = partOf(tree, rightOf(node), 0)
       let elseList = partOf(tree, rightOf(node), 1)
-      return clauseIsProofOnly(edit state, ownerType, leftOf(node)) or listIsProofOnly(edit state, ownerType, thenList) or listIsProofOnly(edit state, ownerType, elseList)
+      return clauseMatchesScan(edit state, scan, leftOf(node)) or listMatchesScan(edit state, scan, thenList) or listMatchesScan(edit state, scan, elseList)
     end
     if tag == tagIfLet()
       let parts = rightOf(node)
-      let patternHit = patternIsProofOnly(edit state, ownerType, leftOf(node))
-      let scrutineeHit = clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 0))
-      return patternHit or scrutineeHit or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 1)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 2))
+      let patternHit = patternMatchesScan(edit state, scan, leftOf(node))
+      let scrutineeHit = clauseMatchesScan(edit state, scan, partOf(tree, parts, 0))
+      return patternHit or scrutineeHit or listMatchesScan(edit state, scan, partOf(tree, parts, 1)) or listMatchesScan(edit state, scan, partOf(tree, parts, 2))
     end
     if tag == tagMatch()
-      if clauseIsProofOnly(edit state, ownerType, leftOf(node))
+      if clauseMatchesScan(edit state, scan, leftOf(node))
         return true
       end
       for position in 0..childListLength(tree, rightOf(node))
         let arm = flatNode(state, childAt(tree, rightOf(node), position))
-        if patternIsProofOnly(edit state, ownerType, leftOf(arm)) or listIsProofOnly(edit state, ownerType, rightOf(arm))
+        if patternMatchesScan(edit state, scan, leftOf(arm)) or listMatchesScan(edit state, scan, rightOf(arm))
           return true
         end
       end
       return false
     end
     if tag == tagLambda()
-      return listIsProofOnly(edit state, ownerType, partOf(tree, leftOf(node), 2))
+      return listMatchesScan(edit state, scan, partOf(tree, leftOf(node), 2))
     end
     if tag == tagWhile()
       let parts = rightOf(node)
-      return clauseIsProofOnly(edit state, ownerType, leftOf(node)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 0)) or clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 1)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 2))
+      return clauseMatchesScan(edit state, scan, leftOf(node)) or listMatchesScan(edit state, scan, partOf(tree, parts, 0)) or clauseMatchesScan(edit state, scan, partOf(tree, parts, 1)) or listMatchesScan(edit state, scan, partOf(tree, parts, 2))
     end
     if tag == tagFor()
       let parts = rightOf(node)
-      return clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 0)) or clauseIsProofOnly(edit state, ownerType, partOf(tree, parts, 1)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 2)) or listIsProofOnly(edit state, ownerType, partOf(tree, parts, 3))
+      return clauseMatchesScan(edit state, scan, partOf(tree, parts, 0)) or clauseMatchesScan(edit state, scan, partOf(tree, parts, 1)) or listMatchesScan(edit state, scan, partOf(tree, parts, 2)) or listMatchesScan(edit state, scan, partOf(tree, parts, 3))
     end
     if tag == tagUnsafeBlock()
-      return listIsProofOnly(edit state, ownerType, rightOf(node))
+      return listMatchesScan(edit state, scan, rightOf(node))
     end
     return false
   end
 
-  -- Whether `clauseId` references ghost fields, ghost functions, ghost choices, or quantifiers
-  -- and therefore must be skipped at runtime (`ExecutableMir`) while staying alive in `ProofMir`.
-  function clauseIsProofOnly(edit state: FlatState, ownerType: Int, clauseId: Int) returns Bool effects [alloc]
+  private function clauseMatchesScan(edit state: FlatState, scan: ClauseScan, clauseId: Int) returns Bool effects [alloc]
   do
     if clauseId <= 0
       return false
@@ -189,59 +192,77 @@ namespace ir::flat_record_checks
     let node = flatNode(state, clauseId)
     let tag = nodeTag(node)
     if tag == tagQuantifier()
-      return true
+      if scan.rejectQuantifiers
+        return true
+      end
+      let parts = leftOf(node)
+      let tree = state.index.tree
+      return clauseMatchesScan(edit state, scan, partOf(tree, parts, 0)) or clauseMatchesScan(edit state, scan, partOf(tree, parts, 1)) or clauseMatchesScan(edit state, scan, partOf(tree, parts, 2))
     end
     if tag == tagRequires() or tag == tagEnsures()
-      return clauseIsProofOnly(edit state, ownerType, leftOf(node))
+      return clauseMatchesScan(edit state, scan, leftOf(node))
     end
     if nodeHasGhostMetadata(edit state, clauseId)
       return true
     end
     if tag == tagName()
-      return not hasFlag(node, flagQualified()) and ownerType != 0 and isGhostField(state, ownerType, rightOf(node))
+      return not hasFlag(node, flagQualified()) and scan.ownerType != 0 and isGhostField(state, scan.ownerType, rightOf(node))
     end
     if tag == tagFieldAccess()
       let receiverType = nodeType(edit state, leftOf(node))
       let checkOwner = if receiverType != 0
         receiverType
       else
-        ownerType
+        scan.ownerType
       end
       if checkOwner != 0 and isGhostField(state, checkOwner, rightOf(node))
         return true
       end
-      return clauseIsProofOnly(edit state, ownerType, leftOf(node))
+      return clauseMatchesScan(edit state, scan, leftOf(node))
     end
     if tag == tagCall()
-      if clauseIsProofOnly(edit state, ownerType, leftOf(node))
+      if clauseMatchesScan(edit state, scan, leftOf(node))
         return true
       end
       let arguments = rightOf(node)
       let firstArgument = nodeExtra(node)
       for position in firstArgument..childListLength(state.index.tree, arguments)
         let child = childArgumentNode(state, childAt(state.index.tree, arguments, position))
-        if clauseIsProofOnly(edit state, ownerType, child)
+        if clauseMatchesScan(edit state, scan, child)
           return true
         end
       end
       return false
     end
     if tag == tagArray() or tag == tagInterpolated()
-      return listIsProofOnly(edit state, ownerType, leftOf(node))
+      return listMatchesScan(edit state, scan, leftOf(node))
     end
     if tag == tagBinary() or tag == tagIndex() or tag == tagAssign() or tag == tagArrayRepeat()
-      return clauseIsProofOnly(edit state, ownerType, leftOf(node)) or clauseIsProofOnly(edit state, ownerType, rightOf(node))
+      return clauseMatchesScan(edit state, scan, leftOf(node)) or clauseMatchesScan(edit state, scan, rightOf(node))
     end
     if tag == tagLet() or tag == tagVariable()
-      return clauseIsProofOnly(edit state, ownerType, rightOf(node))
+      return clauseMatchesScan(edit state, scan, rightOf(node))
     end
     if tag == tagLetPattern()
-      return patternIsProofOnly(edit state, ownerType, leftOf(node)) or clauseIsProofOnly(edit state, ownerType, rightOf(node))
+      return patternMatchesScan(edit state, scan, leftOf(node)) or clauseMatchesScan(edit state, scan, rightOf(node))
     end
     if tag == tagUnary() or tag == tagCast() or tag == tagGroup() or tag == tagUnitWrap() or tag == tagOld() or tag == tagTry() or tag == tagAnnotated() or tag == tagReturn() or tag == tagArgument()
-      return clauseIsProofOnly(edit state, ownerType, leftOf(node))
+      return clauseMatchesScan(edit state, scan, leftOf(node))
     end
-    return controlFlowIsProofOnly(edit state, ownerType, clauseId)
+    return controlFlowMatchesScan(edit state, scan, clauseId)
+  end
+
+  -- Whether `clauseId` references ghost fields, ghost functions, ghost choices, or quantifiers
+  -- and therefore must be skipped at runtime (`ExecutableMir`) while staying alive in `ProofMir`.
+  function clauseIsProofOnly(edit state: FlatState, ownerType: Int, clauseId: Int) returns Bool effects [alloc]
+  do
+    return clauseMatchesScan(edit state, ClauseScan(ownerType, true), clauseId)
+  end
+
+  -- Whether `clauseId` references ghost fields, ghost functions, or ghost choices (excluding pure quantifiers).
+  function clauseUsesGhost(edit state: FlatState, ownerType: Int, clauseId: Int) returns Bool effects [alloc]
+  do
+    return clauseMatchesScan(edit state, ClauseScan(ownerType, false), clauseId)
   end
 
   function invariantReferencesGhost(edit state: FlatState, ownerType: Int, id: Int) returns Bool effects [alloc]
@@ -305,7 +326,7 @@ namespace ir::flat_record_checks
     state.file = file
   end
 
-  function activeRecordInvariants(edit state: FlatState, ownerType: Int, recordDeclaration: Int) returns List<Int>
+  private function filteredRecordInvariants(edit state: FlatState, scan: ClauseScan, recordDeclaration: Int) returns List<Int>
     effects [alloc]
   do
     var active: List<Int> = listNew()
@@ -319,11 +340,23 @@ namespace ir::flat_record_checks
     end
     for position in 0..childListLength(state.index.tree, invariants)
       let clause = childAt(state.index.tree, invariants, position)
-      if not clauseIsProofOnly(edit state, ownerType, clause)
+      if not clauseMatchesScan(edit state, scan, clause)
         listPush(edit active, clause)
       end
     end
     return active
+  end
+
+  function activeRecordInvariants(edit state: FlatState, ownerType: Int, recordDeclaration: Int) returns List<Int>
+    effects [alloc]
+  do
+    return filteredRecordInvariants(edit state, ClauseScan(ownerType, true), recordDeclaration)
+  end
+
+  function proofRecordInvariants(edit state: FlatState, ownerType: Int, recordDeclaration: Int) returns List<Int>
+    effects [alloc]
+  do
+    return filteredRecordInvariants(edit state, ClauseScan(ownerType, false), recordDeclaration)
   end
 
   function recordInvariantSlots(edit state: FlatState, target: RecordInvariantTarget) returns MirSeq<FlatSlot>
@@ -396,14 +429,14 @@ namespace ir::flat_record_checks
     originPrefix: String
   end
 
-  private function listIsProofOnly(edit state: FlatState, ownerType: Int, list: Int) returns Bool effects [alloc]
+  private function listMatchesScan(edit state: FlatState, scan: ClauseScan, list: Int) returns Bool effects [alloc]
   do
     if list == 0
       return false
     end
     for position in 0..childListLength(state.index.tree, list)
       let item = childAt(state.index.tree, list, position)
-      if clauseIsProofOnly(edit state, ownerType, item)
+      if clauseMatchesScan(edit state, scan, item)
         return true
       end
     end
