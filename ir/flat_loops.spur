@@ -31,6 +31,8 @@ namespace ir.flat_loops
 
   use ir::mir_util
 
+  use ir::cow_lower
+
   -- Loops. Only a proof sees what a loop promises: its invariants hold where the condition is
   -- evaluated, on entry and after every iteration, and its measure gets smaller.
   private function loopBody(edit state: FlatState, list: Int) returns MirSeq<MirStatement> effects [alloc]
@@ -139,18 +141,20 @@ namespace ir.flat_loops
     let counter = freshName(edit state, "index")
     let reads = iterationReads(edit state, checked, IterationPair(start, localValue(counter, word)))
     let length = savedValue(edit state, reads.length)
+    let first = MirExpression(MirExpressionInteger(0), word)
     if hasInvariants
-      lowerCollectionEntryInvariants(edit state, CollectionEntryInvariants(invariants, leftOf(node), itemType, checked, start, length))
+      let entrySlots = state.scope.slots
+      emitCollectionInvariants(edit state, CollectionInvariantCheck(invariants, leftOf(node), itemType, entrySlots, length, reads.item, first, false))
     end
     let local = bindLocal(edit state, leftOf(node), itemType)
     if hasInvariants
-      state.scope.promise = Some(FlatPromise(invariants, 0, None, state.scope.slots, state.scope.depth + 1))
+      let collectionStep = MirExpression(MirExpressionArrayLiteral(MirCons(own(localValue(counter, word)), own(MirCons(own(length), own(MirCons(own(reads.item), own(MirNil))))))), reads.item.valueType)
+      state.scope.promise = Some(FlatPromise(invariants, 0 - leftOf(node), Some(collectionStep), state.scope.slots, state.scope.depth + 1))
     end
     let body = loopBody(edit state, list)
     state.scope = outer
     state.scope.promise = enclosing
     let binding = MirLet(local, reads.item.valueType, reads.item)
-    let first = MirExpression(MirExpressionInteger(0), word)
     emitFlat(edit state, MirForRange(counter, word, first, length, MirCons(own(binding), own(body))))
   end
 
@@ -177,32 +181,101 @@ namespace ir.flat_loops
     state.scope = outer
   end
 
-  private record CollectionEntryInvariants
+  private record CollectionInvariantCheck
     invariants: Int
     symbol: Int
     itemType: Int
-    collectionType: Int
-    start: MirExpression
+    slots: MirSeq<FlatSlot>
     length: MirExpression
+    itemTemplate: MirExpression
+    indexValue: MirExpression
+    advanceIndex: Bool
   end
 
-  private function lowerCollectionEntryInvariants(edit state: FlatState, entry: CollectionEntryInvariants) effects [alloc]
+  private function collectionReadAt(template: MirExpression, targetIndex: MirExpression) returns MirExpression effects [alloc]
   do
-    let word = MirTypeInteger(MirInt64)
-    let zero = MirExpression(MirExpressionInteger(0), word)
-    let hasElement = MirExpression(MirExpressionBinary(MirOperatorLess, own(zero), own(entry.length)), MirTypeBool)
+    return match template.kind
+      case MirExpressionArrayGet(collectionBox, _)
+        MirExpression(MirExpressionArrayGet(collectionBox, own(targetIndex)), template.valueType)
+      case MirExpressionView(operator, arguments)
+        match fixedOperands(arguments)
+          case TwoOperands(collection, _)
+            let pair: MirSeq<MirExpression> = MirCons(own(collection), own(MirCons(own(targetIndex), own(MirNil))))
+            MirExpression(MirExpressionView(operator, pair), template.valueType)
+          else
+            template
+        end
+      case MirExpressionRuntime(symbol, arguments, checkError)
+        match fixedOperands(arguments)
+          case TwoOperands(collection, _)
+            let pair: MirSeq<MirExpression> = MirCons(own(collection), own(MirCons(own(targetIndex), own(MirNil))))
+            MirExpression(MirExpressionRuntime(symbol, pair, checkError), template.valueType)
+          else
+            template
+        end
+      else
+        template
+    end
+  end
+
+  private function emitCollectionInvariants(edit state: FlatState, check: CollectionInvariantCheck) effects [alloc]
+  do
     let savedReverse = state.reverse
+    let savedSites = state.sites
     let savedScope = state.scope
-    state.reverse = MirNil
-    let initialRead = iterationReads(edit state, entry.collectionType, IterationPair(entry.start, zero))
-    let firstItem = freshName(edit state, "for_item")
-    emitFlat(edit state, MirLet(firstItem, initialRead.item.valueType, initialRead.item))
-    state.scope.slots = MirCons(own(FlatSlot(entry.symbol, firstItem, entry.itemType)), own(state.scope.slots))
-    lowerInvariants(edit state, entry.invariants)
-    let guarded = orderedMir(state.reverse)
-    state.scope = savedScope
+    let itemLocal = freshName(edit state, "for_item")
+    let boundSlots = MirCons(own(FlatSlot(check.symbol, itemLocal, check.itemType)), own(check.slots))
+    var dependentReverse: MirSeq<MirStatement> = MirNil
+    var dependentSites: List<TrapSite> = listNew()
+    var independentReverse: MirSeq<MirStatement> = MirNil
+    var independentSites: List<TrapSite> = listNew()
+    for position in 0..childListLength(state.index.tree, check.invariants)
+      let clause = childAt(state.index.tree, check.invariants, position)
+      state.reverse = MirNil
+      state.sites = listNew()
+      state.scope.slots = boundSlots
+      let holds = lowerValue(edit state, clause)
+      emitFlat(edit state, MirTrapIf(negativeCondition(holds), Contract, ""))
+      let lowered = orderedMir(state.reverse)
+      let clauseSites = state.sites
+      if blockMentionsLocal(itemLocal, lowered)
+        dependentReverse = reverseOnto(lowered, dependentReverse)
+        for siteIndex in 0..listLength(clauseSites)
+          listPush(edit dependentSites, listGet(clauseSites, siteIndex))
+        end
+      else
+        independentReverse = reverseOnto(lowered, independentReverse)
+        for siteIndex in 0..listLength(clauseSites)
+          listPush(edit independentSites, listGet(clauseSites, siteIndex))
+        end
+      end
+    end
     state.reverse = savedReverse
-    emitFlat(edit state, MirIf(hasElement, guarded, MirNil))
+    state.sites = savedSites
+    state.scope = savedScope
+    let itemDependent = orderedMir(dependentReverse)
+    if hasItems(itemDependent)
+      let targetIndex = if check.advanceIndex
+        let word = check.indexValue.valueType
+        let one = MirExpression(MirExpressionInteger(1), word)
+        let nextValue = MirExpression(MirExpressionWrapping(MirWrappingAdd, own(check.indexValue), own(one)), word)
+        let nextName = freshName(edit state, "next_index")
+        emitFlat(edit state, MirLet(nextName, word, nextValue))
+        localValue(nextName, word)
+      else
+        check.indexValue
+      end
+      let hasElement = MirExpression(MirExpressionBinary(MirOperatorLess, own(targetIndex), own(check.length)), MirTypeBool)
+      let itemRead = collectionReadAt(check.itemTemplate, targetIndex)
+      let bindItem = MirLet(itemLocal, itemRead.valueType, itemRead)
+      appendSites(edit state, dependentSites)
+      emitFlat(edit state, MirIf(hasElement, MirCons(own(bindItem), own(itemDependent)), MirNil))
+    end
+    let itemIndependent = orderedMir(independentReverse)
+    if hasItems(itemIndependent)
+      appendSites(edit state, independentSites)
+      appendFlat(edit state, itemIndependent)
+    end
   end
 
   private record InclusiveRange
@@ -288,6 +361,20 @@ namespace ir.flat_loops
     state.scope.promise = Some(FlatPromise(invariants, measure, saved, slots, state.scope.depth + 1))
   end
 
+  private function advanceCollectionIteration(edit state: FlatState, promise: FlatPromise, operands: MirSeq<MirExpression>)
+    effects [alloc]
+  do
+    match fixedOperands(operands)
+      case ThreeOperands(counter, length, itemTemplate)
+        let symbol = 0 - promise.measure
+        let currentSlot = findSlot(promise.slots, symbol)
+        emitCollectionInvariants(edit state, CollectionInvariantCheck(promise.invariants, symbol, currentSlot.valueType, promise.slots, length, itemTemplate, counter, true))
+      else
+        state.scope.slots = promise.slots
+        lowerInvariants(edit state, promise.invariants)
+    end
+  end
+
   private function advanceInclusiveIteration(edit state: FlatState, promise: FlatPromise, guard: MirExpression) effects [alloc]
   do
     match guard.kind
@@ -307,6 +394,8 @@ namespace ir.flat_loops
           state.scope.slots = promise.slots
           lowerInvariants(edit state, promise.invariants)
         end
+      case MirExpressionArrayLiteral(operands)
+        advanceCollectionIteration(edit state, promise, operands)
       else
         let symbol = 0 - promise.measure
         let one = MirExpression(MirExpressionInteger(1), guard.valueType)

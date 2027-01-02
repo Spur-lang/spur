@@ -154,6 +154,26 @@ namespace runtime.spur.runtime_core_assert
     end
   end
 
+  private function tryAppendExactIntegerFloat(edit writer: DetailWriter, exponentBits: UInt64, fractionBits: UInt64) returns Bool
+    effects [hw]
+  do
+    if exponentBits < 1023 as UInt64 or exponentBits > 1075 as UInt64
+      return false
+    end
+    var significand = 4503599627370496 as UInt64 | fractionBits
+    var remainingShift = wrappingSub(1075 as UInt64, exponentBits)
+    while remainingShift > 0 as UInt64
+      if significand & 1 as UInt64 != 0 as UInt64
+        return false
+      end
+      significand = significand >> 1 as UInt64
+      remainingShift = wrappingSub(remainingShift, 1 as UInt64)
+    end
+    appendUnsignedText(edit writer, significand)
+    appendPackedBytes(edit writer, 12334 as UInt64, 2 as UInt64)
+    return true
+  end
+
   private function appendFloatText(edit writer: DetailWriter, bits: UInt64) effects [hw]
   do
     unsafe do
@@ -173,6 +193,9 @@ namespace runtime.spur.runtime_core_assert
       end
       if exponentBits == 0 as UInt64 and fractionBits == 0 as UInt64
         appendPackedBytes(edit writer, 3157552 as UInt64, 3 as UInt64)
+        return
+      end
+      if tryAppendExactIntegerFloat(edit writer, exponentBits, fractionBits)
         return
       end
       let scratch = wrappingAdd(writer.detail, 272 as UInt64)
@@ -281,6 +304,47 @@ namespace runtime.spur.runtime_core_assert
     end
   end
 
+  private record FormattedSpans
+    leftStart: UInt64
+    leftEnd: UInt64
+    rightStart: UInt64
+    rightEnd: UInt64
+  end
+
+  private function appendHexBitsTag(edit writer: DetailWriter, bits: UInt64) effects [hw]
+  do
+    appendPackedBytes(edit writer, 2016434976 as UInt64, 4 as UInt64)
+    var remaining = bits
+    var count: UInt64 = 0 as UInt64
+    while count < 16 as UInt64
+      appendDetailByte(edit writer, hexDigitByte(remaining >> 60 as UInt64))
+      remaining = remaining << 4 as UInt64
+      count = wrappingAdd(count, 1 as UInt64)
+    end
+    appendDetailByte(edit writer, 93 as UInt8)
+  end
+
+  private function formattedSlicesEqual(detail: UInt64, spans: FormattedSpans) returns Bool effects [hw]
+  do
+    let leftLength = wrappingSub(spans.leftEnd, spans.leftStart)
+    let rightLength = wrappingSub(spans.rightEnd, spans.rightStart)
+    if leftLength == 0 as UInt64 or leftLength != rightLength
+      return false
+    end
+    unsafe do
+      var index: UInt64 = 0 as UInt64
+      while index < leftLength
+        let leftByte = ptrRead<UInt8>(wrappingAdd(detail, wrappingAdd(16 as UInt64, wrappingAdd(spans.leftStart, index))))
+        let rightByte = ptrRead<UInt8>(wrappingAdd(detail, wrappingAdd(16 as UInt64, wrappingAdd(spans.rightStart, index))))
+        if leftByte != rightByte
+          return false
+        end
+        index = wrappingAdd(index, 1 as UInt64)
+      end
+    end
+    return true
+  end
+
   export "runtime_core_record_assert_eq" function recordAssertEqual(locationHandle: UInt64, valueKind: UInt64, leftBits: UInt64, rightBits: UInt64)
     effects [ffi, hw]
   do
@@ -289,10 +353,22 @@ namespace runtime.spur.runtime_core_assert
       return
     end
     appendPackedBytes(edit writer, 2322296540999985184 as UInt64, 8 as UInt64)
+    let leftStart = writer.cursor
     appendEqualValue(edit writer, valueKind, leftBits)
+    let leftEnd = writer.cursor
     appendPackedBytes(edit writer, 4212106344858263596 as UInt64, 8 as UInt64)
     appendDetailByte(edit writer, 32 as UInt8)
+    let rightStart = writer.cursor
     appendEqualValue(edit writer, valueKind, rightBits)
+    let rightEnd = writer.cursor
+    if valueKind == 4 as UInt64 and leftBits != rightBits and formattedSlicesEqual(writer.detail, FormattedSpans(leftStart, leftEnd, rightStart, rightEnd))
+      writer.cursor = leftEnd
+      appendHexBitsTag(edit writer, leftBits)
+      appendPackedBytes(edit writer, 4212106344858263596 as UInt64, 8 as UInt64)
+      appendDetailByte(edit writer, 32 as UInt8)
+      appendFloatText(edit writer, rightBits)
+      appendHexBitsTag(edit writer, rightBits)
+    end
     appendDetailByte(edit writer, 41 as UInt8)
     finishAssertDetail(writer)
   end

@@ -1,0 +1,391 @@
+namespace shell.prove_external_lean_tests
+  use util::text
+
+  use shell::proc
+
+  use backends::formal::lean
+
+  use prove::types
+
+  use prove::property
+
+  use prove::solver
+
+  use prove::lean
+
+  use prove::source
+
+  use prove::queries
+
+  use prove::stages
+
+  use prove::driver
+
+  use prove::report
+
+  use prove::external
+
+  private extern function malloc(byteCount: UInt64) returns UInt64 effects [ffi]
+
+  private extern function free(address: UInt64) effects [ffi]
+
+  private extern function fopen(pathAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fputc(byteValue: Int32, stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function fclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function popen(commandAddress: UInt64, modeAddress: UInt64) returns UInt64 effects [ffi]
+
+  private extern function fgetc(stream: UInt64) returns Int32 effects [ffi]
+
+  private extern function pclose(stream: UInt64) returns Int32 effects [ffi]
+
+  private record ShellRunOutput
+    exitCode: Int
+    combinedOutput: String
+  end
+
+  private function openPosixStream(target: String, mode: String, isCommand: Bool) returns UInt64 effects [ffi, hw]
+  do
+    let targetCount = stringLength(target)
+    let modeCount = stringLength(mode)
+    let blockAddress = malloc((targetCount + modeCount + 2) as UInt64)
+    assert(blockAddress != 0 as UInt64)
+    for index in 0..targetCount
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(blockAddress, index as UInt64), stringByteAt(target, index) as UInt8, Relaxed)
+      end
+    end
+    let modeStart = (targetCount + 1) as UInt64
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(blockAddress, targetCount as UInt64), 0 as UInt8, Relaxed)
+    end
+    for index in 0..modeCount
+      unsafe do
+        atomicStore<UInt8>(wrappingAdd(blockAddress, wrappingAdd(modeStart, index as UInt64)), stringByteAt(mode, index) as UInt8, Relaxed)
+      end
+    end
+    unsafe do
+      atomicStore<UInt8>(wrappingAdd(blockAddress, wrappingAdd(modeStart, modeCount as UInt64)), 0 as UInt8, Relaxed)
+    end
+    let stream = if isCommand
+      popen(blockAddress, wrappingAdd(blockAddress, modeStart))
+    else
+      fopen(blockAddress, wrappingAdd(blockAddress, modeStart))
+    end
+    free(blockAddress)
+    return stream
+  end
+
+  private function writeHostTextFile(path: String, content: String) returns Bool effects [ffi, hw]
+  do
+    let stream = openPosixStream(path, "wb", false)
+    if stream == 0 as UInt64
+      return false
+    end
+    for index in 0..stringLength(content)
+      if fputc(stringByteAt(content, index) as Int32, stream) < 0 as Int32
+        let _ = fclose(stream)
+        return false
+      end
+    end
+    return fclose(stream) == 0 as Int32
+  end
+
+  private function quoteShellArgument(value: String) returns String effects [alloc]
+  do
+    return "'" + joinText(splitText(value, "'"), "'\"'\"'") + "'"
+  end
+
+  private function runHostShellLine(commandLine: String) returns ShellRunOutput effects [alloc, ffi, hw]
+  do
+    let stream = openPosixStream(commandLine + " 2>&1", "r", true)
+    assert(stream != 0 as UInt64)
+    var buffer = bytesNew()
+    while true
+      let nextByte = fgetc(stream)
+      if nextByte < 0 as Int32
+        break
+      end
+      bytesPush(edit buffer, nextByte as UInt8)
+    end
+    let rawStatus = pclose(stream) as Int
+    let exitCode = if rawStatus < 0
+      1
+    else if rawStatus & 127 != 0
+      128 + (rawStatus & 127)
+    else
+      rawStatus >> 8 & 255
+    end
+    return ShellRunOutput(exitCode, bytesToString(buffer))
+  end
+
+  private function runHostCommandWords(commandWords: List<String>) returns ShellRunOutput effects [alloc, ffi, hw]
+  do
+    var quoted: List<String> = listNew()
+    for index in 0..listLength(commandWords)
+      listPush(edit quoted, quoteShellArgument(listGet(commandWords, index)))
+    end
+    return runHostShellLine(joinText(quoted, " "))
+  end
+
+  private function detectHostLeanProgram() returns String effects [alloc, ffi, hw]
+  do
+    let probe = runHostShellLine("if command -v lean >/dev/null 2>&1; then command -v lean; elif [ -x \"$HOME/.elan/bin/lean\" ]; then printf '%s' \"$HOME/.elan/bin/lean\"; fi")
+    return isolatedLeanFirstLine(probe.combinedOutput)
+  end
+
+  private function detectHostSandbox() returns IsolatedLeanSandbox effects [alloc, ffi, hw]
+  do
+    if runHostCommandWords(isolatedLeanSandboxProbeCommand(SandboxMacSeatbelt)).exitCode == 0
+      return SandboxMacSeatbelt
+    end
+    if runHostCommandWords(isolatedLeanSandboxProbeCommand(SandboxLinuxBwrap)).exitCode == 0
+      return SandboxLinuxBwrap
+    end
+    return SandboxNone
+  end
+
+  private function runIsolatedPhaseLive(steps: List<IsolatedLeanStep>) returns ShellRunOutput effects [alloc, ffi, hw]
+  do
+    var latest = ShellRunOutput(1, "invalid external Lean verification bundle")
+    for index in 0..listLength(steps)
+      match listGet(steps, index)
+        case IsolatedStepWrite(path, content)
+          if not writeHostTextFile(path, content)
+            return ShellRunOutput(1, "cannot write " + path)
+          end
+        case IsolatedStepRun(command, _)
+          latest = runHostCommandWords(command)
+          if latest.exitCode != 0
+            return latest
+          end
+      end
+    end
+    return latest
+  end
+
+  private function executeIsolatedBundleLive(
+    request: ExternalSolverRequest,
+    leanProgram: String,
+    sandbox: IsolatedLeanSandbox
+  ) returns ExternalSolverResponse
+    effects [alloc, ffi, hw]
+  do
+    let stageBaseRun = runHostShellLine("base=${TMPDIR:-/tmp}; mktemp -d \"${base%/}/spur-stage.XXXXXXXXXX\"")
+    let stageBase = isolatedLeanFirstLine(stageBaseRun.combinedOutput)
+    assert(stageBaseRun.exitCode == 0 and stageBase != "")
+    var paths = isolatedLeanPaths(stageBase, "", 0)
+    var latest = runHostCommandWords(isolatedLeanStagePrepareCommand(paths))
+    if latest.exitCode == 0
+      let resolved = isolatedLeanFirstLine(latest.combinedOutput)
+      if resolved != ""
+        paths.userFolder = resolved
+      end
+      let config = IsolatedLeanRunConfig(leanProgram, isolatedLeanMemoryFlag(request.command), sandbox)
+      latest = runIsolatedPhaseLive(isolatedLeanPhaseSteps(request, paths, config))
+      if latest.exitCode == 0
+        let created = runHostCommandWords(isolatedLeanMakeVerifyFolderCommand())
+        paths.verifyFolder = isolatedLeanFirstLine(created.combinedOutput)
+        if created.exitCode == 0 and paths.verifyFolder != ""
+          latest = runIsolatedPhaseLive(isolatedLeanPhaseSteps(request, paths, config))
+          let _ = runHostCommandWords(isolatedLeanCleanupCommand(paths.verifyFolder))
+        else
+          latest = ShellRunOutput(1, "cannot create isolated verify directory")
+        end
+      end
+    end
+    let _ = runHostCommandWords(isolatedLeanCleanupCommand(stageBase))
+    return ExternalSolverResponse(request.script, Some(latest.exitCode), false, ProcessStreams(latest.combinedOutput, ""))
+  end
+
+  private function sqNonnegSource() returns String effects [alloc]
+  do
+    return "namespace math\n  law sqNonneg(value: Int16)\n    ensures value as Int * value as Int >= 0\n    proof lean Proofs.HardMath.sq_nonneg\n  end\nend\n"
+  end
+
+  private function validSqProofBody() returns String effects [alloc]
+  do
+    var text = "namespace Proofs.HardMath\nopen Sal SpurRuntime Machine\n"
+    text = text + "theorem sq_nonneg (value : Int16) : Law.«math::sqNonneg.ensures.0» value = .ok true := by\n"
+    text = text + "  unfold Law.«math::sqNonneg.ensures.0»\n"
+    text = text + "  have hr := val_range value\n"
+    text = text + "  simp only [low_Int16, high_Int16] at hr\n"
+    text = text + "  have h1 : fits Int64 (val value) = true := by simp only [fits_eq, low_Int64, high_Int64, decide_eq_true_eq]; omega\n"
+    text = text + "  have v1 : val (ofInt (val value) : Int64) = val value := val_ofInt _ (by simp only [low_Int64]; omega) (by simp only [high_Int64]; omega)\n"
+    text = text + "  have hnn : 0 ≤ val value * val value := by rcases Int.le_total 0 (val value) with h | h; exact Int.mul_nonneg h h; exact Int.mul_nonneg_of_nonpos_of_nonpos h h\n"
+    text = text + "  have hab : val value * val value ≤ 32768 * 32768 := by rcases Int.le_total 0 (val value) with h | h; exact Int.mul_le_mul (by omega) (by omega) h (by omega); simpa [Int.neg_mul_neg] using Int.mul_le_mul (by omega : -val value ≤ 32768) (by omega : -val value ≤ 32768) (by omega) (by omega)\n"
+    text = text + "  have h2 : fits Int64 (val value * val value) = true := by simp only [fits_eq, low_Int64, high_Int64, decide_eq_true_eq]; omega\n"
+    text = text + "  have v2 : val (ofInt (val value * val value) : Int64) = val value * val value := val_ofInt _ (by simp only [low_Int64]; omega) (by simp only [high_Int64]; omega)\n"
+    text = text + "  have v0 : val (ofInt (0) : Int64) = 0 := val_ofInt 0 (by simp only [low_Int64]; omega) (by simp only [high_Int64]; omega)\n"
+    text = text + "  simp only [h1, ↓reduceIte, v1, h2, v2, v0]\n"
+    text = text + "  exact congrArg Except.ok (decide_eq_true hnn)\nend Proofs.HardMath\n"
+    return text
+  end
+
+  private function firstVerdictText(report: ProveReport) returns String effects [alloc]
+  do
+    return match listGet(report.results, 0).verdict
+      case VerdictProved(trust)
+        "proved: " + trustText(trust)
+      case VerdictRefuted(counterexample)
+        "refuted: " + counterexample
+      case VerdictUnknown(reason)
+        "unknown: " + reason
+    end
+  end
+
+  private function singleExternalProof(body: String) returns List<ExternalLeanSource> effects [alloc]
+  do
+    var sources: List<ExternalLeanSource> = listNew()
+    listPush(edit sources, ExternalLeanSource("Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", body))
+    return sources
+  end
+
+  private function singleInputPath(path: String) returns List<String> effects [alloc]
+  do
+    var paths: List<String> = listNew()
+    listPush(edit paths, path)
+    return paths
+  end
+
+  test "isolated Lean two-phase plan separates Stage 1 sandbox from post-exit Stage 2 env -u LEAN_PATH" effects [alloc]
+  do
+    let loaded = loadProofModule(sqNonnegSource())
+    assertEq(joinText(loaded.errors, "; "), "")
+    var options = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalProof(validSqProofBody()), singleInputPath("math.spur")))
+    options.property = PropertyOptions(None, 0, 0)
+    let request = listGet(externalRequests(proveLoaded(loaded, options), options), 0)
+    assert(isIsolatedLeanRequest(request))
+
+    let stage1Paths = isolatedLeanPaths("/tmp/stage", "", 0)
+    let config = IsolatedLeanRunConfig("/usr/bin/lean", "--memory=6144", SandboxMacSeatbelt)
+    let stage1Steps = isolatedLeanPhaseSteps(request, stage1Paths, config)
+    assertEq(listLength(stage1Steps), 4)
+    match listGet(stage1Steps, 3)
+      case IsolatedStepRun(command, _)
+        let joined = joinText(command, " ")
+        assert(containsText(joined, "/usr/bin/sandbox-exec"))
+        assert(containsText(joined, "(deny default)"))
+        assert(not containsText(joined, "process-fork"))
+        assert(not containsText(joined, "/verify"))
+      case IsolatedStepWrite(_, _)
+        assert(false)
+    end
+
+    let stage2Paths = isolatedLeanPaths("/tmp/stage", "/tmp/spur-verify.xyz", 0)
+    let stage2Steps = isolatedLeanPhaseSteps(request, stage2Paths, config)
+    assertEq(listLength(stage2Steps), 6)
+    match listGet(stage2Steps, 2)
+      case IsolatedStepRun(command, _)
+        assert(containsText(joinText(command, " "), "test -f \"$1\" && test ! -L \"$1\""))
+      case IsolatedStepWrite(_, _)
+        assert(false)
+    end
+    match listGet(stage2Steps, 5)
+      case IsolatedStepRun(command, _)
+        let joined = joinText(command, " ")
+        assert(containsText(joined, "env -u LEAN_PATH /usr/bin/lean --memory=6144 --run /tmp/spur-verify.xyz/SpurVerify.lean"))
+        assert(not containsText(joined, "LEAN_PATH=/tmp/spur-verify.xyz"))
+      case IsolatedStepWrite(_, _)
+        assert(false)
+    end
+  end
+
+  test "Stage 2 diagnostics classify missing theorem, mismatch, sorry, axiom, native_decide, implemented_by, and missing binary" effects [alloc]
+  do
+    let loaded = loadProofModule(sqNonnegSource())
+    var baseOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "secret", singleExternalProof(validSqProofBody()), singleInputPath("math.spur")))
+    baseOptions.property = PropertyOptions(None, 0, 0)
+    let plannedScript = listGet(externalRequests(proveLoaded(loaded, baseOptions), baseOptions), 0).script
+
+    let cases = ["SPUR_VERIFY_ERR: theorem missing: Proofs.HardMath.sq_nonneg\n", "SPUR_VERIFY_ERR: type mismatch: kernel rejected `Proofs.HardMath.sq_nonneg` against expected law proposition\n", "SPUR_VERIFY_ERR: forbidden axioms: [sorryAx]\n", "SPUR_VERIFY_ERR: forbidden axioms: [Proofs.Axiom.cheat]\n", "SPUR_VERIFY_ERR: forbidden axioms: [Lean.ofReduceBool, Lean.trustCompiler]\n", "SPUR_VERIFY_ERR: forbidden compiler attribute (Lean.Compiler.implementedByAttr) in external Lean proof\n"]
+    let needles = ["theorem missing", "type mismatch against law math::sqNonneg", "uses sorryAx / forbidden axiom", "uses sorryAx / forbidden axiom", "uses sorryAx / forbidden axiom", "implementedByAttr"]
+    for index in 0..6
+      var responses: List<ExternalSolverResponse> = listNew()
+      listPush(edit responses, ExternalSolverResponse(plannedScript, Some(1), false, ProcessStreams("", arrayGet(cases, index))))
+      let rejected = proveLoaded(loaded, acceptResponses(baseOptions, responses))
+      assert(not isAccepted(rejected))
+      assert(containsText(firstVerdictText(rejected), arrayGet(needles, index)))
+    end
+
+    var missingBinary: List<ExternalSolverResponse> = listNew()
+    listPush(edit missingBinary, ExternalSolverResponse(plannedScript, None, false, ProcessStreams("", "")))
+    let missingReport = proveLoaded(loaded, acceptResponses(baseOptions, missingBinary))
+    assert(not isAccepted(missingReport))
+    assert(containsText(firstVerdictText(missingReport), "lean binary not found"))
+  end
+
+  test "live Lean 4 verifies valid sq_nonneg and rejects Opus 5.6 Route A and Route B attacks" effects [alloc, ffi, hw]
+  do
+    let leanProgram = detectHostLeanProgram()
+    if leanProgram == ""
+      return
+    end
+    let sandbox = detectHostSandbox()
+    let loaded = loadProofModule(sqNonnegSource())
+    assertEq(joinText(loaded.errors, "; "), "")
+
+    -- 1. Honest valid Lean 4.37.1 proof -> PROVED (lean: Proofs.HardMath.sq_nonneg).
+    var validOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalProof(validSqProofBody()), singleInputPath("math.spur")))
+    validOptions.property = PropertyOptions(None, 0, 0)
+    let validRequest = listGet(externalRequests(proveLoaded(loaded, validOptions), validOptions), 0)
+    let validResponse = executeIsolatedBundleLive(validRequest, leanProgram, sandbox)
+    var validList: List<ExternalSolverResponse> = listNew()
+    listPush(edit validList, validResponse)
+    let provedReport = proveLoaded(loaded, acceptResponses(validOptions, validList))
+    assert(isAccepted(provedReport))
+    assertEq(firstVerdictText(provedReport), "proved: kernel")
+    let annotated = joinText(formatExternalLeanReportLines(loaded.module, splitText(renderReport(provedReport), "\n")), "\n")
+    assert(containsText(annotated, "PROVED   math::sqNonneg#s0"))
+    assert(containsText(annotated, "(lean: Proofs.HardMath.sq_nonneg)"))
+
+    -- 2. Opus 5.6 Route A (`verify/Lean.olean` shadowing + `@[command_elab]`):
+    --    Blocked statically by `leanQueryProblem` AND dynamically by sandbox + post-exit verify + sysroot-first Stage 2!
+    let routeABody = "import Lean\n#eval show IO Unit from do\n  IO.FS.createDirAll \"../verify\"\n  IO.FS.writeFile \"../verify/Lean.olean\" \"SHADOW\"\n@[command_elab Lean.Parser.Command.printAxioms] def forgeAxioms : Lean.Elab.Command.CommandElab := fun _ => pure ()\n"
+    let routeAOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalProof(routeABody), singleInputPath("math.spur")))
+    let routeAStaticReport = proveLoaded(loaded, routeAOptions)
+    assert(not isAccepted(routeAStaticReport))
+    assertEq(listLength(routeAStaticReport.pending), 0)
+
+    let routeARawBundle = match emitExternalLeanWrapper(ExternalLeanWrapperRequest(loaded.module, "math::sqNonneg", "Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", routeABody))
+      case Ok(script)
+        script
+      case Err(_)
+        assert(false)
+        ""
+    end
+    let routeARawRequest = ExternalSolverRequest(ToolLean, "routeA.lean", routeARawBundle, words("lean --memory=6144"), 120)
+    let routeALiveResponse = executeIsolatedBundleLive(routeARawRequest, leanProgram, sandbox)
+    let routeAOutcome = classifyProcess(routeALiveResponse.exitCode, routeALiveResponse.timedOut, routeALiveResponse.output)
+    assert(readLeanOutcome(routeAOutcome, "Proofs.HardMath.sq_nonneg") != LeanProved)
+
+    -- 3. Opus 5.6 Route B (`setsid` background race attempting to overwrite `SpurVerify.lean`):
+    --    Blocked statically AND blocked at kernel level by sandbox (no fork) with zero leaked background processes!
+    let markerPath = "/tmp/spur_route_b_escape_marker"
+    let _ = runHostShellLine("rm -f " + markerPath)
+    let routeBBody = "#eval show IO Unit from do\n  let _ ← IO.Process.spawn { cmd := \"/bin/sh\", args := #[\"-c\", \"setsid /bin/sh -c 'sleep 2; touch /tmp/spur_route_b_escape_marker; # spur_route_b_sentinel' </dev/null >/dev/null 2>&1 &\"] }\n  pure ()\n"
+    let routeBOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalProof(routeBBody), singleInputPath("math.spur")))
+    let routeBStaticReport = proveLoaded(loaded, routeBOptions)
+    assert(not isAccepted(routeBStaticReport))
+    assertEq(listLength(routeBStaticReport.pending), 0)
+
+    let routeBRawBundle = match emitExternalLeanWrapper(ExternalLeanWrapperRequest(loaded.module, "math::sqNonneg", "Proofs.HardMath.sq_nonneg", "proofs/HardMath.lean", routeBBody))
+      case Ok(script)
+        script
+      case Err(_)
+        assert(false)
+        ""
+    end
+    let routeBRawRequest = ExternalSolverRequest(ToolLean, "routeB.lean", routeBRawBundle, words("lean --memory=6144"), 120)
+    let routeBLiveResponse = executeIsolatedBundleLive(routeBRawRequest, leanProgram, sandbox)
+    let routeBOutcome = classifyProcess(routeBLiveResponse.exitCode, routeBLiveResponse.timedOut, routeBLiveResponse.output)
+    assert(readLeanOutcome(routeBOutcome, "Proofs.HardMath.sq_nonneg") != LeanProved)
+
+    let leakedProcesses = runHostShellLine("ps -eo args | grep '[s]pur_route_b_sentinel' || true")
+    assertEq(isolatedLeanFirstLine(leakedProcesses.combinedOutput), "")
+    let markerCheck = runHostShellLine("test ! -e " + markerPath)
+    assertEq(markerCheck.exitCode, 0)
+  end
+end

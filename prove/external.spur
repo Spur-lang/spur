@@ -3,6 +3,8 @@ namespace prove.external
 
   use shell::proc
 
+  use backends::formal::lean
+
   use prove::source
 
   use prove::solver
@@ -15,9 +17,7 @@ namespace prove.external
 
   use prove::driver
 
-  -- The value of `--solver`. `SolverAuto` runs Tier 0, asks Z3 and hands what Z3
-  -- leaves open to Lean. `SolverLean` wants a kernel proof of everything, so it
-  -- takes none from Tier 0.
+  -- Value of `--solver`.
   choice SolverKind
     SolverAuto
     SolverZ3
@@ -28,27 +28,21 @@ namespace prove.external
 
   function solverNamed(name: String) returns Option<SolverKind>
   do
-    if name == "auto"
-      return Some(SolverAuto)
+    return if name == "auto"
+      Some(SolverAuto)
+    else if name == "z3"
+      Some(SolverZ3)
+    else if name == "bitwuzla"
+      Some(SolverBitwuzla)
+    else if name == "cross"
+      Some(SolverCross)
+    else if name == "lean"
+      Some(SolverLean)
+    else
+      None
     end
-    if name == "z3"
-      return Some(SolverZ3)
-    end
-    if name == "bitwuzla"
-      return Some(SolverBitwuzla)
-    end
-    if name == "cross"
-      return Some(SolverCross)
-    end
-    if name == "lean"
-      return Some(SolverLean)
-    end
-    return None
   end
 
-  -- One process for the shell to run: write `script` to `fileName` in an empty
-  -- directory, run `command` there without a shell, and kill it after
-  -- `timeoutSeconds`. The last argument is `fileName`.
   record ExternalSolverRequest
     tool: ExternalTool
     fileName: String
@@ -57,8 +51,6 @@ namespace prove.external
     timeoutSeconds: Int
   end
 
-  -- What came of a request. `script` is the text that really ran and binds the
-  -- answer to its question. `exitCode` is `None` when the program is missing.
   record ExternalSolverResponse
     script: String
     exitCode: Option<Int>
@@ -66,8 +58,6 @@ namespace prove.external
     output: ProcessStreams
   end
 
-  -- Options that let `proveLoaded` ask the solvers of `kind`. An empty `secret`
-  -- turns the cache off.
   function externalOptions(source: ProofSource, kind: SolverKind, secret: String) returns ProveOptions effects [alloc]
   do
     var options = defaultProveOptions(secret)
@@ -94,8 +84,6 @@ namespace prove.external
     return options
   end
 
-  -- Request bundling solver selection with pre-loaded external `.lean` files
-  -- and source paths for `proof lean <TheoremName>` lookup diagnostics.
   record ExternalProveRequest
     source: ProofSource
     kind: SolverKind
@@ -129,9 +117,6 @@ namespace prove.external
     return stringSlice(trimmed, 0, lastSlash)
   end
 
-  -- Deterministic base directories searched for external `.lean` files:
-  --   1. Each input `.spur` file's directory, then its parent directories (up to 4 levels)
-  --   2. Current working directory (`""`)
   function externalLeanSearchBases(inputPaths: List<String>) returns List<String> effects [alloc]
   do
     var bases: List<String> = listNew()
@@ -152,7 +137,6 @@ namespace prove.external
     return bases
   end
 
-  -- Full ordered list of candidate file paths to probe for `theoremName`.
   function externalLeanSearchPaths(theoremName: String, inputPaths: List<String>) returns List<String> effects [alloc]
   do
     let candidates = externalLeanCandidatePaths(theoremName)
@@ -182,13 +166,11 @@ namespace prove.external
     for index in 0..listLength(querySet.missing)
       let entry = listGet(querySet.missing, index)
       let searched = externalLeanSearchPaths(entry.theoremName, request.inputPaths)
-      let detail = if listLength(searched) > 0
-        " (searched: " + joinText(searched, ", ") + ")"
-      else
-        ""
+      var detail = ""
+      if listLength(searched) > 0
+        detail = " (searched: " + joinText(searched, ", ") + ")"
       end
-      let message = "external Lean proof missing for `" + entry.theoremName + "`" + detail
-      listPush(edit options.externalLeanFailures, ExternalLeanFailure(entry.lawName, entry.theoremName, message))
+      listPush(edit options.externalLeanFailures, ExternalLeanFailure(entry.lawName, entry.theoremName, "external Lean proof missing for `" + entry.theoremName + "`" + detail))
     end
     for index in 0..listLength(querySet.problems)
       let problem = listGet(querySet.problems, index)
@@ -203,8 +185,6 @@ namespace prove.external
     return options
   end
 
-  -- Tier 0 for regular obligations plus Lean 4 kernel verification for any
-  -- `proof lean <TheoremName>` laws (used by default `spur prove` without `--solver`).
   function directExternalLeanOptions(request: ExternalProveRequest) returns ProveOptions effects [alloc]
   do
     var options = defaultProveOptions(request.secret)
@@ -236,9 +216,6 @@ namespace prove.external
     end
   end
 
-  -- Processes that could still settle something in `report`. When there are
-  -- none, the report is final. Z3 also stops by itself, so its answer gets a few
-  -- more seconds to arrive.
   function externalRequests(report: ProveReport, options: ProveOptions) returns List<ExternalSolverRequest>
     effects [alloc]
   do
@@ -246,26 +223,22 @@ namespace prove.external
     for index in 0..listLength(report.pending)
       let plan = listGet(report.pending, index)
       let run = plan.invocation
-      let seconds = if run.tool == ToolLean
-        options.leanLimits.seconds
-      else
-        options.smtLimits.seconds + 5
+      var seconds = options.smtLimits.seconds + 5
+      if run.tool == ToolLean
+        seconds = options.leanLimits.seconds
       end
       listPush(edit requests, ExternalSolverRequest(run.tool, plan.fileName, plan.script, run.command, seconds))
     end
     return requests
   end
 
-  -- The options for the next `proveLoaded` call, with these answers. Nothing is judged here: the
-  -- stages read each transcript and leave a site open unless it is a proof.
   function acceptResponses(options: ProveOptions, responses: List<ExternalSolverResponse>) returns ProveOptions
     effects [alloc]
   do
     var transcripts = options.transcripts
     for index in 0..listLength(responses)
       let response = listGet(responses, index)
-      let outcome = classifyProcess(response.exitCode, response.timedOut, response.output)
-      listPush(edit transcripts, SolverTranscript(response.script, outcome))
+      listPush(edit transcripts, SolverTranscript(response.script, classifyProcess(response.exitCode, response.timedOut, response.output)))
     end
     var answered = options
     answered.transcripts = transcripts
@@ -280,8 +253,6 @@ namespace prove.external
     return acceptResponses(options, responses)
   end
 
-  -- Every round settles or hands on what it asked, so this many are enough:
-  -- one for each solver.
   function externalRounds(kind: SolverKind) returns Int
   do
     if kind == SolverAuto
@@ -290,44 +261,35 @@ namespace prove.external
     return 1
   end
 
-  -- Isolated temp directory layout for two-stage `.olean` + kernel replay verification.
+  choice IsolatedLeanSandbox
+    SandboxNone
+    SandboxMacSeatbelt
+    SandboxLinuxBwrap
+  end
+
   record IsolatedLeanPaths
-    rootFolder: String
+    stageRoot: String
     specificationFolder: String
     userFolder: String
     verifyFolder: String
-    specificationLeanPath: String
-    specificationOleanPath: String
-    userLeanPath: String
-    userOleanPath: String
-    verifySpecificationLeanPath: String
-    verifySpecificationOleanPath: String
-    verifyUserOleanPath: String
-    verifyScriptPath: String
   end
 
-  -- One step of the isolated external Lean pipeline: write a file or run a process.
   choice IsolatedLeanStep
     IsolatedStepWrite(path: String, content: String)
     IsolatedStepRun(command: List<String>, megabytes: Int)
   end
 
-  private record IsolatedLeanCompileInput
+  record IsolatedLeanRunConfig
     leanProgram: String
-    leanPath: String
-    rootFolder: String
-    outputOleanPath: String
-    inputLeanPath: String
     memoryFlag: String
+    sandbox: IsolatedLeanSandbox
   end
 
-  function isolatedLeanPaths(baseFolder: String, index: Int) returns IsolatedLeanPaths effects [alloc]
+  function isolatedLeanPaths(stageBase: String, verifyFolder: String, index: Int) returns IsolatedLeanPaths
+    effects [alloc]
   do
-    let root = baseFolder + "/ext-lean-" + integerText(index)
-    let specificationFolder = root + "/spec"
-    let userFolder = root + "/user"
-    let verifyFolder = root + "/verify"
-    return IsolatedLeanPaths(root, specificationFolder, userFolder, verifyFolder, specificationFolder + "/SpurLawSpec.lean", specificationFolder + "/SpurLawSpec.olean", userFolder + "/SpurUserProof.lean", userFolder + "/SpurUserProof.olean", verifyFolder + "/SpurLawSpec.lean", verifyFolder + "/SpurLawSpec.olean", verifyFolder + "/SpurUserProof.olean", verifyFolder + "/SpurVerify.lean")
+    let root = stageBase + "/ext-lean-" + integerText(index)
+    return IsolatedLeanPaths(root, root + "/spec", root + "/user", verifyFolder)
   end
 
   function isIsolatedLeanRequest(request: ExternalSolverRequest) returns Bool
@@ -335,62 +297,123 @@ namespace prove.external
     return request.tool == ToolLean and isExternalLeanBundle(request.script)
   end
 
-  function isolatedLeanCleanupCommand(rootFolder: String) returns List<String> effects [alloc]
+  private record ShellArguments
+    first: String
+    second: String
+  end
+
+  private function appendCommandWords(edit command: List<String>, text: String) effects [alloc]
   do
-    var command = words("rm -rf")
-    listPush(edit command, rootFolder)
+    let items = words(text)
+    for index in 0..listLength(items)
+      listPush(edit command, listGet(items, index))
+    end
+  end
+
+  private function shellScriptCommand(script: String, arguments: ShellArguments) returns List<String> effects [alloc]
+  do
+    var command = words("sh -c")
+    listPush(edit command, script)
+    if arguments.first != "" or arguments.second != ""
+      listPush(edit command, "sh")
+      listPush(edit command, arguments.first)
+    end
+    if arguments.second != ""
+      listPush(edit command, arguments.second)
+    end
     return command
+  end
+
+  function isolatedLeanCleanupCommand(folder: String) returns List<String> effects [alloc]
+  do
+    return shellScriptCommand("rm -rf \"$1\"", ShellArguments(folder, ""))
   end
 
   function proofCacheLockCommand(parentPath: String, lockPath: String) returns List<String> effects [alloc]
   do
-    var command = words("sh -c")
-    listPush(edit command, "mkdir -p \"$1\" || exit 1; round=0; until mkdir \"$2\" 2>/dev/null; do round=$((round + 1)); [ $round -lt 100 ] && [ -w \"$1\" ] || exit 1; find \"$2\" -prune -mmin +1 -exec rmdir {} ';' 2>/dev/null; sleep 0.05; done")
-    listPush(edit command, "sh")
-    listPush(edit command, parentPath)
-    listPush(edit command, lockPath)
-    return command
+    return shellScriptCommand("mkdir -p \"$1\" || exit 1; round=0; until mkdir \"$2\" 2>/dev/null; do round=$((round + 1)); [ $round -lt 100 ] && [ -w \"$1\" ] || exit 1; find \"$2\" -prune -mmin +1 -exec rmdir {} ';' 2>/dev/null; sleep 0.05; done", ShellArguments(parentPath, lockPath))
   end
 
-  private function isolatedLeanCompileCommand(input: IsolatedLeanCompileInput) returns List<String> effects [alloc]
-  do
-    var command: List<String> = listNew()
-    if input.leanPath != ""
-      listPush(edit command, "env")
-      listPush(edit command, "LEAN_PATH=" + input.leanPath)
-    end
-    listPush(edit command, input.leanProgram)
-    if input.memoryFlag != ""
-      listPush(edit command, input.memoryFlag)
-    end
-    listPush(edit command, "-R")
-    listPush(edit command, input.rootFolder)
-    listPush(edit command, "-o")
-    listPush(edit command, input.outputOleanPath)
-    listPush(edit command, input.inputLeanPath)
-    return command
-  end
-
-  private function isolatedLeanMemoryFlag(command: List<String>) returns String
+  function isolatedLeanMemoryFlag(command: List<String>) returns String
   do
     for index in 0..listLength(command)
-      let item = listGet(command, index)
-      if startsWith(item, "--memory=")
-        return item
+      if startsWith(listGet(command, index), "--memory=")
+        return listGet(command, index)
       end
     end
     return ""
   end
 
-  -- Ordered two-stage isolated execution plan:
-  --   Stage 0: compile trusted `SpurLawSpec.lean` -> `spec/SpurLawSpec.olean`
-  --   Stage 1: compile untrusted `SpurUserProof.lean` -> `user/SpurUserProof.olean`
-  --   Stage 2: AFTER Stage 1 exits, compile fresh `verify/SpurLawSpec.olean`, copy ONLY
-  --            `user/SpurUserProof.olean`, write `verify/SpurVerify.lean`, and kernel-replay.
-  function isolatedLeanExecutionSteps(
+  function isolatedLeanSandboxProbeCommand(kind: IsolatedLeanSandbox) returns List<String> effects [alloc]
+  do
+    if kind == SandboxLinuxBwrap
+      return words("bwrap --ro-bind / / --dev /dev --unshare-net --unshare-pid --die-with-parent -- /bin/true")
+    else if kind == SandboxNone
+      return words("true")
+    end
+    var command = words("/usr/bin/sandbox-exec -p")
+    listPush(edit command, "(version 1)\n(deny default)\n(allow file-read*)\n(allow sysctl-read)\n(allow mach-lookup)\n(allow process-exec)\n")
+    listPush(edit command, "/usr/bin/true")
+    return command
+  end
+
+  function isolatedLeanStagePrepareCommand(paths: IsolatedLeanPaths) returns List<String> effects [alloc]
+  do
+    return shellScriptCommand("mkdir -p \"$1\" \"$2\" && cd \"$2\" && pwd -P", ShellArguments(paths.specificationFolder, paths.userFolder))
+  end
+
+  function isolatedLeanMakeVerifyFolderCommand() returns List<String> effects [alloc]
+  do
+    return shellScriptCommand("base=${TMPDIR:-/tmp}; mktemp -d \"${base%/}/spur-verify.XXXXXXXXXX\"", ShellArguments("", ""))
+  end
+
+  function isolatedLeanFirstLine(text: String) returns String effects [alloc]
+  do
+    return joinText(splitText(listGet(splitText(text, "\n"), 0), "\r"), "")
+  end
+
+  private function isolatedLeanCompileCommand(
+    config: IsolatedLeanRunConfig,
+    rootFolder: String,
+    leanPath: String
+  ) returns List<String>
+    effects [alloc]
+  do
+    var command = words("env")
+    let stem = if leanPath != ""
+      listPush(edit command, "LEAN_PATH=" + leanPath)
+      match config.sandbox
+        case SandboxMacSeatbelt
+          appendCommandWords(edit command, "/usr/bin/sandbox-exec -p")
+          listPush(edit command, isolatedLeanSeatbeltProfile(rootFolder))
+        case SandboxLinuxBwrap
+          appendCommandWords(edit command, "bwrap --ro-bind / / --dev /dev --bind")
+          listPush(edit command, rootFolder)
+          listPush(edit command, rootFolder)
+          appendCommandWords(edit command, "--unshare-net --unshare-pid --die-with-parent --")
+        case SandboxNone
+      end
+      "SpurUserProof"
+    else
+      appendCommandWords(edit command, "-u LEAN_PATH")
+      "SpurLawSpec"
+    end
+    listPush(edit command, config.leanProgram)
+    if config.memoryFlag != ""
+      listPush(edit command, config.memoryFlag)
+    end
+    listPush(edit command, "-R")
+    listPush(edit command, rootFolder)
+    listPush(edit command, "-o")
+    listPush(edit command, rootFolder + "/" + stem + ".olean")
+    listPush(edit command, rootFolder + "/" + stem + ".lean")
+    return command
+  end
+
+  function isolatedLeanPhaseSteps(
     request: ExternalSolverRequest,
     paths: IsolatedLeanPaths,
-    leanProgram: String
+    config: IsolatedLeanRunConfig
   ) returns List<IsolatedLeanStep>
     effects [alloc]
   do
@@ -400,33 +423,27 @@ namespace prove.external
       case None
         return listNew()
     end
-    let memoryFlag = isolatedLeanMemoryFlag(request.command)
     var steps: List<IsolatedLeanStep> = listNew()
-    var makeFolders = words("mkdir -p")
-    listPush(edit makeFolders, paths.specificationFolder)
-    listPush(edit makeFolders, paths.userFolder)
-    listPush(edit makeFolders, paths.verifyFolder)
-    listPush(edit steps, IsolatedStepRun(makeFolders, 0))
-    listPush(edit steps, IsolatedStepWrite(paths.specificationLeanPath, bundle.lawSpecification))
-    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(IsolatedLeanCompileInput(leanProgram, "", paths.specificationFolder, paths.specificationOleanPath, paths.specificationLeanPath, memoryFlag)), 1536))
-    listPush(edit steps, IsolatedStepWrite(paths.userLeanPath, bundle.userProofSource))
-    let stage1Path = paths.specificationFolder + ":" + paths.userFolder
-    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(IsolatedLeanCompileInput(leanProgram, stage1Path, paths.userFolder, paths.userOleanPath, paths.userLeanPath, memoryFlag)), 1536))
-    listPush(edit steps, IsolatedStepWrite(paths.verifySpecificationLeanPath, bundle.lawSpecification))
-    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(IsolatedLeanCompileInput(leanProgram, "", paths.verifyFolder, paths.verifySpecificationOleanPath, paths.verifySpecificationLeanPath, memoryFlag)), 1536))
-    var copyProof = words("cp")
-    listPush(edit copyProof, paths.userOleanPath)
-    listPush(edit copyProof, paths.verifyUserOleanPath)
-    listPush(edit steps, IsolatedStepRun(copyProof, 0))
-    listPush(edit steps, IsolatedStepWrite(paths.verifyScriptPath, externalLeanVerifierScript(bundle.theoremName)))
-    var verifyCommand = words("env")
-    listPush(edit verifyCommand, "LEAN_PATH=" + paths.verifyFolder)
-    listPush(edit verifyCommand, leanProgram)
-    if memoryFlag != ""
-      listPush(edit verifyCommand, memoryFlag)
+    if paths.verifyFolder == ""
+      listPush(edit steps, IsolatedStepWrite(paths.specificationFolder + "/SpurLawSpec.lean", bundle.lawSpecification))
+      listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(config, paths.specificationFolder, ""), 1536))
+      listPush(edit steps, IsolatedStepWrite(paths.userFolder + "/SpurUserProof.lean", bundle.userProofSource))
+      listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(config, paths.userFolder, paths.specificationFolder + ":" + paths.userFolder), 1536))
+      return steps
+    end
+    let verifyScript = paths.verifyFolder + "/SpurVerify.lean"
+    listPush(edit steps, IsolatedStepWrite(paths.verifyFolder + "/SpurLawSpec.lean", bundle.lawSpecification))
+    listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(config, paths.verifyFolder, ""), 1536))
+    listPush(edit steps, IsolatedStepRun(shellScriptCommand("test -f \"$1\" && test ! -L \"$1\" && cp \"$1\" \"$2\"", ShellArguments(paths.userFolder + "/SpurUserProof.olean", paths.verifyFolder + "/SpurUserProof.olean")), 0))
+    listPush(edit steps, IsolatedStepWrite(verifyScript, externalLeanIsolatedVerifierScript(bundle.theoremName, paths.verifyFolder)))
+    listPush(edit steps, IsolatedStepRun(shellScriptCommand("for req in SpurLawSpec.lean SpurLawSpec.olean SpurUserProof.olean SpurVerify.lean; do if [ -L \"$1/$req\" ] || [ ! -f \"$1/$req\" ]; then echo \"SPUR_VERIFY_ERR: missing or invalid verify file: $req\" >&2; exit 1; fi; done; for entry in \"$1\"/* \"$1\"/.*; do base=$(basename \"$entry\"); case \"$base\" in .|..|SpurLawSpec.lean|SpurLawSpec.olean|SpurUserProof.olean|SpurVerify.lean) ;; *) echo \"SPUR_VERIFY_ERR: unexpected file in verify directory: $base\" >&2; exit 1 ;; esac; if [ \"$base\" != \".\" ] && [ \"$base\" != \"..\" ] && { [ -L \"$entry\" ] || [ ! -f \"$entry\" ]; }; then echo \"SPUR_VERIFY_ERR: non-regular file in verify directory: $base\" >&2; exit 1; fi; done", ShellArguments(paths.verifyFolder, "")), 0))
+    var verifyCommand = words("env -u LEAN_PATH")
+    listPush(edit verifyCommand, config.leanProgram)
+    if config.memoryFlag != ""
+      listPush(edit verifyCommand, config.memoryFlag)
     end
     listPush(edit verifyCommand, "--run")
-    listPush(edit verifyCommand, paths.verifyScriptPath)
+    listPush(edit verifyCommand, verifyScript)
     listPush(edit steps, IsolatedStepRun(verifyCommand, 1536))
     return steps
   end
