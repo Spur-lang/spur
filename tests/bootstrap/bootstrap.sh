@@ -260,8 +260,12 @@ can_emit_slab() {
     read -ra sw <<< "$(read_slab_switches "$1")"
     for abi in "${abi_modules[@]}"; do
         (
-            "$1" emit llvm "${sw[@]+"${sw[@]}"}" --triple "$host_triple" "runtime/spur/${abi}_abi.spur" -o "$work/probe_${abi}_cap.ll" >/dev/null 2>&1 || exit 1
-            ! grep -qE 'call .*@(spur_runtime_has_arith_error|spur_runtime_set_trap)' "$work/probe_${abi}_cap.ll" || exit 1
+            probe="$work/probe_${abi}_cap.ll"
+            "$1" emit llvm "${sw[@]+"${sw[@]}"}" --triple "$host_triple" "runtime/spur/${abi}_abi.spur" -o "$probe" >/dev/null 2>&1 || exit 1
+            [[ -s "$probe" ]] || exit 1
+            status=0
+            grep -qE 'call .*@(spur_runtime_has_arith_error|spur_runtime_set_trap)' "$probe" || status=$?
+            [[ $status -eq 1 ]] || exit 1
         ) &
         pids+=("$!")
     done

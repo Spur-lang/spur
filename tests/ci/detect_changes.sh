@@ -77,7 +77,7 @@ run_memory_model=false
 while IFS= read -r file; do
   [[ -z "$file" ]] && continue
   case "$file" in
-    backends/llvm/*|runtime/*|shell/*|ir/*|types/*|frontend/*|stdlib/*|tests/parity/*|tests/bootstrap/*|tests/ci/*|examples/*|docs/patterns/*.spur|.github/workflows/ci.yml)
+    kernels/*|types/*|util/*|diag/*|frontend/*|pkg/*|ir/*|prove/*|backends/*|bindgen/*|lsp/*|docgen/*|repl/*|runtime/*|shell/*|stdlib/*|tests/parity/*|tests/bootstrap/*|tests/ci/*|examples/*|docs/patterns/*.spur|.github/workflows/ci.yml)
       run_macos=true
       ;;
   esac
@@ -92,7 +92,7 @@ while IFS= read -r file; do
       ;;
   esac
   case "$file" in
-    proofs/*|tests/ci/run_memory_model.sh|.github/workflows/ci.yml)
+    proofs/*|tests/ci/run_memory_model.sh|tests/ci/install_lean.sh|tests/oracle/check_lean_strict.sh|.github/workflows/ci.yml)
       run_memory_model=true
       ;;
   esac
