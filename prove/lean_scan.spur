@@ -1,0 +1,211 @@
+namespace prove.lean_scan
+  use util::text
+
+  function isLeanNameByte(byte: Int) returns Bool
+  do
+    return byte >= 48 and byte <= 57 or byte >= 65 and byte <= 90 or byte >= 97 and byte <= 122 or byte == 95 or byte == 39 or byte >= 128
+  end
+
+  private function isHexByte(byte: Int) returns Bool
+  do
+    return byte >= 48 and byte <= 57 or byte >= 65 and byte <= 70 or byte >= 97 and byte <= 102
+  end
+
+  private function hasHexRun(text: String, start: Int, count: Int) returns Bool
+  do
+    if start + count > stringLength(text)
+      return false
+    end
+    for offset in 0..count
+      if not isHexByte(stringByteAt(text, start + offset))
+        return false
+      end
+    end
+    return true
+  end
+
+  -- End of a Lean 4 character literal opening at `start`, or -1.
+  private function charEnd(text: String, start: Int) returns Int
+  do
+    let size = stringLength(text)
+    var cursor = start + 1
+    if cursor >= size
+      return -1
+    end
+    let first = stringByteAt(text, cursor)
+    if first == 10 or first == 13 or first == 39
+      return -1
+    end
+    if first == 92
+      cursor = cursor + 1
+      if cursor >= size
+        return -1
+      end
+      let escaped = stringByteAt(text, cursor)
+      if escaped == 120 and hasHexRun(text, cursor + 1, 2)
+        cursor = cursor + 3
+      else if escaped == 117 and hasHexRun(text, cursor + 1, 4)
+        cursor = cursor + 5
+      else if escaped == 92 or escaped == 34 or escaped == 39 or escaped == 114 or escaped == 110 or escaped == 116 or escaped == 48
+        cursor = cursor + 1
+      else
+        return -1
+      end
+    else
+      let width = utf8Width(text, cursor)
+      if width == 0
+        return -1
+      end
+      cursor = cursor + width
+    end
+    if cursor < size and stringByteAt(text, cursor) == 39
+      return cursor + 1
+    end
+    return -1
+  end
+
+  -- End of the string that opens at `start`, or -1.
+  private function stringEnd(text: String, start: Int) returns Int
+  do
+    var cursor = start + 1
+    while cursor < stringLength(text)
+      let byte = stringByteAt(text, cursor)
+      if byte == 34
+        return cursor + 1
+      end
+      if byte == 92
+        cursor = cursor + 1
+      end
+      cursor = cursor + 1
+    end
+    return -1
+  end
+
+  -- End of a Lean 4 raw string literal (`r"..."`, `r#"..."#`, ...) opening at `start`,
+  -- 0 when `start` is a plain identifier, or -1 when unterminated.
+  private function rawStringEnd(text: String, start: Int) returns Int
+  do
+    let size = stringLength(text)
+    var probe = start + 1
+    while probe < size and stringByteAt(text, probe) == 35
+      probe = probe + 1
+    end
+    if probe >= size or stringByteAt(text, probe) != 34
+      return 0
+    end
+    let hashes = probe - start - 1
+    var cursor = probe + 1
+    while cursor < size
+      if stringByteAt(text, cursor) == 34
+        var matched = true
+        for offset in 0..hashes
+          if byteAt(text, cursor + 1 + offset) != 35
+            matched = false
+            break
+          end
+        end
+        if matched
+          return cursor + 1 + hashes
+        end
+      end
+      cursor = cursor + 1
+    end
+    return -1
+  end
+
+  -- End of the comment that opens at `start`, or -1. Block comments nest.
+  private function commentEnd(text: String, start: Int) returns Int
+  do
+    let size = stringLength(text)
+    var cursor = start
+    if matchAt(text, start, "--")
+      while cursor < size and stringByteAt(text, cursor) != 10
+        cursor = cursor + 1
+      end
+      return cursor
+    end
+    var depth = 0
+    while cursor < size
+      if matchAt(text, cursor, "/-")
+        depth = depth + 1
+        cursor = cursor + 2
+      else if matchAt(text, cursor, "-/")
+        depth = depth - 1
+        cursor = cursor + 2
+        if depth == 0
+          return cursor
+        end
+      else
+        cursor = cursor + 1
+      end
+    end
+    return -1
+  end
+
+  -- End of the quoted name `«...»` that opens at `start`, or -1.
+  function quotedEnd(text: String, start: Int) returns Int
+  do
+    for cursor in start + 2..stringLength(text)
+      if stringByteAt(text, cursor) == 10
+        return -1
+      end
+      if matchAt(text, cursor, "»")
+        return cursor + 2
+      end
+    end
+    return -1
+  end
+
+  -- Names in code, each part of a dotted name on its own and a quoted part
+  -- whole. `None` for an open/unsupported literal, name, or comment.
+  function codeNames(text: String) returns Option<List<String>> effects [alloc]
+  do
+    var names: List<String> = listNew()
+    let size = stringLength(text)
+    var cursor = 0
+    while cursor < size
+      let start = cursor
+      let byte = stringByteAt(text, cursor)
+      if matchAt(text, cursor, "--") or matchAt(text, cursor, "/-")
+        cursor = commentEnd(text, cursor)
+      else if matchAt(text, cursor, "!\"")
+        return None
+      else if byte == 39
+        cursor = charEnd(text, cursor)
+      else if byte == 34
+        cursor = stringEnd(text, cursor)
+      else if byte == 114
+        let rawEnd = rawStringEnd(text, cursor)
+        if rawEnd != 0
+          cursor = rawEnd
+        else
+          while cursor < size and isLeanNameByte(stringByteAt(text, cursor))
+            cursor = cursor + 1
+          end
+          listPush(edit names, stringSlice(text, start, cursor))
+        end
+      else if byte == 35
+        cursor = cursor + 1
+        if cursor < size and isLeanNameByte(stringByteAt(text, cursor))
+          listPush(edit names, "#")
+        end
+      else if matchAt(text, cursor, "«")
+        cursor = quotedEnd(text, cursor)
+        if cursor > 0
+          listPush(edit names, stringSlice(text, start + 2, cursor - 2))
+        end
+      else if isLeanNameByte(byte)
+        while cursor < size and isLeanNameByte(stringByteAt(text, cursor))
+          cursor = cursor + 1
+        end
+        listPush(edit names, stringSlice(text, start, cursor))
+      else
+        cursor = cursor + 1
+      end
+      if cursor < 0
+        return None
+      end
+    end
+    return Some(names)
+  end
+end

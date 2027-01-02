@@ -173,6 +173,9 @@ namespace shell.prove_external_lean_tests
   ) returns ExternalSolverResponse
     effects [alloc, ffi, hw]
   do
+    if sandbox == SandboxNone
+      return ExternalSolverResponse(request.script, Some(1), false, ProcessStreams("", "SPUR_VERIFY_ERR: external Lean verification requires OS sandbox (sandbox-exec or bwrap)"))
+    end
     let stageBaseRun = runHostShellLine("base=${TMPDIR:-/tmp}; mktemp -d \"${base%/}/spur-stage.XXXXXXXXXX\"")
     let stageBase = isolatedLeanFirstLine(stageBaseRun.combinedOutput)
     assert(stageBaseRun.exitCode == 0 and stageBase != "")
@@ -291,6 +294,17 @@ namespace shell.prove_external_lean_tests
       case IsolatedStepWrite(_, _)
         assert(false)
     end
+
+    let noSandboxSteps = isolatedLeanPhaseSteps(request, stage1Paths, IsolatedLeanRunConfig("/usr/bin/lean", "--memory=6144", SandboxNone))
+    assertEq(listLength(noSandboxSteps), 1)
+    match listGet(noSandboxSteps, 0)
+      case IsolatedStepRun(command, _)
+        let joined = joinText(command, " ")
+        assert(containsText(joined, "SPUR_VERIFY_ERR: external Lean verification requires OS sandbox (sandbox-exec or bwrap)"))
+        assert(not containsText(joined, "/usr/bin/lean"))
+      case IsolatedStepWrite(_, _)
+        assert(false)
+    end
   end
 
   test "Stage 2 diagnostics classify missing theorem, mismatch, sorry, axiom, native_decide, implemented_by, and missing binary" effects [alloc]
@@ -319,18 +333,27 @@ namespace shell.prove_external_lean_tests
 
   test "live Lean 4 verifies valid sq_nonneg and rejects Opus 5.6 Route A and Route B attacks" effects [alloc, ffi, hw]
   do
-    let leanProgram = detectHostLeanProgram()
-    if leanProgram == ""
-      return
-    end
-    let sandbox = detectHostSandbox()
     let loaded = loadProofModule(sqNonnegSource())
     assertEq(joinText(loaded.errors, "; "), "")
-
-    -- 1. Honest valid Lean 4.37.1 proof -> PROVED (lean: Proofs.HardMath.sq_nonneg).
     var validOptions = externalOptionsWithLean(ExternalProveRequest(loaded, SolverLean, "", singleExternalProof(validSqProofBody()), singleInputPath("math.spur")))
     validOptions.property = PropertyOptions(None, 0, 0)
     let validRequest = listGet(externalRequests(proveLoaded(loaded, validOptions), validOptions), 0)
+
+    -- 0. Missing OS sandbox ALWAYS fails closed (never falls back to unsandboxed Stage 1).
+    let noSandboxResponse = executeIsolatedBundleLive(validRequest, "/usr/bin/lean", SandboxNone)
+    var noSandboxList: List<ExternalSolverResponse> = listNew()
+    listPush(edit noSandboxList, noSandboxResponse)
+    let noSandboxReport = proveLoaded(loaded, acceptResponses(validOptions, noSandboxList))
+    assert(not isAccepted(noSandboxReport))
+    assert(containsText(firstVerdictText(noSandboxReport), "OS sandbox"))
+
+    let leanProgram = detectHostLeanProgram()
+    let sandbox = detectHostSandbox()
+    if leanProgram == "" or sandbox == SandboxNone
+      return
+    end
+
+    -- 1. Honest valid Lean 4.37.1 proof -> PROVED (lean: Proofs.HardMath.sq_nonneg).
     let validResponse = executeIsolatedBundleLive(validRequest, leanProgram, sandbox)
     var validList: List<ExternalSolverResponse> = listNew()
     listPush(edit validList, validResponse)

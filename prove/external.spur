@@ -125,11 +125,7 @@ namespace prove.external
       var depth = 0
       while current != "" and current != "." and depth < 4
         appendUniquePath(edit bases, current)
-        let next = parentDirectoryText(current)
-        if next == current
-          break
-        end
-        current = next
+        current = parentDirectoryText(current)
         depth = depth + 1
       end
     end
@@ -146,14 +142,12 @@ namespace prove.external
       let base = listGet(bases, baseIndex)
       for candidateIndex in 0..listLength(candidates)
         let relative = listGet(candidates, candidateIndex)
-        let combined = if base == ""
-          relative
-        else if endsWith(base, "/")
-          base + relative
+        let divider = if base == "" or endsWith(base, "/")
+          ""
         else
-          base + "/" + relative
+          "/"
         end
-        appendUniquePath(edit paths, combined)
+        appendUniquePath(edit paths, base + divider + relative)
       end
     end
     return paths
@@ -185,13 +179,6 @@ namespace prove.external
     return options
   end
 
-  function directExternalLeanOptions(request: ExternalProveRequest) returns ProveOptions effects [alloc]
-  do
-    var options = defaultProveOptions(request.secret)
-    attachExternalLeanQueries(edit options, request)
-    return options
-  end
-
   function resolveExternalProveKind(solverName: String) returns Option<SolverKind>
   do
     if solverName == ""
@@ -204,7 +191,9 @@ namespace prove.external
     effects [alloc]
   do
     if solverName == ""
-      return directExternalLeanOptions(request)
+      var options = defaultProveOptions(request.secret)
+      attachExternalLeanQueries(edit options, request)
+      return options
     end
     return externalOptionsWithLean(request)
   end
@@ -349,12 +338,17 @@ namespace prove.external
     if kind == SandboxLinuxBwrap
       return words("bwrap --ro-bind / / --dev /dev --unshare-net --unshare-pid --die-with-parent -- /bin/true")
     else if kind == SandboxNone
-      return words("true")
+      return words("false")
     end
     var command = words("/usr/bin/sandbox-exec -p")
     listPush(edit command, "(version 1)\n(deny default)\n(allow file-read*)\n(allow sysctl-read)\n(allow mach-lookup)\n(allow process-exec)\n")
     listPush(edit command, "/usr/bin/true")
     return command
+  end
+
+  private function isolatedLeanNoSandboxCommand() returns List<String> effects [alloc]
+  do
+    return shellScriptCommand("echo \"SPUR_VERIFY_ERR: external Lean verification requires OS sandbox (sandbox-exec or bwrap)\" >&2; exit 1", ShellArguments("", ""))
   end
 
   function isolatedLeanStagePrepareCommand(paths: IsolatedLeanPaths) returns List<String> effects [alloc]
@@ -392,6 +386,7 @@ namespace prove.external
           listPush(edit command, rootFolder)
           appendCommandWords(edit command, "--unshare-net --unshare-pid --die-with-parent --")
         case SandboxNone
+          return isolatedLeanNoSandboxCommand()
       end
       "SpurUserProof"
     else
@@ -424,6 +419,10 @@ namespace prove.external
         return listNew()
     end
     var steps: List<IsolatedLeanStep> = listNew()
+    if config.sandbox == SandboxNone
+      listPush(edit steps, IsolatedStepRun(isolatedLeanNoSandboxCommand(), 0))
+      return steps
+    end
     if paths.verifyFolder == ""
       listPush(edit steps, IsolatedStepWrite(paths.specificationFolder + "/SpurLawSpec.lean", bundle.lawSpecification))
       listPush(edit steps, IsolatedStepRun(isolatedLeanCompileCommand(config, paths.specificationFolder, ""), 1536))
