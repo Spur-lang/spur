@@ -155,7 +155,7 @@ Because ordinary `==` is banned on `Secret<T>`, **`Secret<Bytes>` is Spur's prim
 
 ```spur
 -- Requires `--stdlib=stdlib` (uses `stdlib::crypto::secretEq`).
-namespace examples.secret_crypto_check
+namespace examples::secret_crypto_check
   use stdlib::crypto
 
   function verifySharedKey(providedRaw: String, expectedRaw: String) returns Bool effects [alloc]
@@ -250,13 +250,9 @@ end
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Honest current caveats & queued Domain 07 cleanups:** All standalone working snippets in this chapter compile cleanly today. The following follow-ups are queued for upcoming compiler cleanup batches:
-> - **`for item in listOfSecrets` (Batch A):** Today `for item in tokens` on `List<Secret<Int>>` is conservatively blocked (`safety_statements.spur:328`), even though collection length is public and `for position in 0..listLength(tokens)` already compiles. Allowing `for item in listOfSecrets` (while keeping `0..secretCount` range bounds strictly blocked and tainting `item` inside closures) is queued in **Batch A**.
-> - **Uniform secret-index diagnostics (Batch A):** Today `buckets[secretIndex]` emits a duplicate diagnostic (`secret_flow.spur:138–142`) while `listGet`/`listSet` with a secret index fall back to a generic type error. Unifying all of them onto one clear secret-index diagnostic is queued in **Batch A**.
-> - **Auto-flattening `Secret<Secret<T>>` → `Secret<T>` (Batch A):** Making `Secret<T>` an idempotent security label (`resolve_types.spur:171`) so generic wrappers compose cleanly without double-wrapped `Secret<Secret<T>>` types is queued in **Batch A**.
-> - **Constant-time equality for `Secret<String>` and scalar secrets (Batch C):** Today `stdlib::crypto::secretEq` accepts `Secret<Bytes>`. Adding constant-time `secretEq` support for `Secret<String>` and scalar secrets (or a `secretAsBytes` bridge into `Secret<Bytes>`) without adding any unwrap hatch is queued in **Batch C**.
-> - **Scalar `Secret<Int>` and `guarantees alloc = 0, rc = 0` (Batch A):** Even though wrapping a scalar (`secret(42)`) is pure (`effects none`), scalar `Secret<Int>` (and other scalar `Secret<T>`) currently lowers through `MirExpressionDeepClone`/managed return in MIR and falsely trips `guarantees alloc = 0, rc = 0` (while `locks = 0, no_recursion, deterministic` pass cleanly); fixing scalar `Secret<T>` lowering is queued in **Batch A**.
-> - **Compiler hygiene cleanups (Batch A):** Updating the stale 5-sink hints in `extern_standard.spur:182` and `diag/hints.spur:234` to list `fs`/`proc`, fixing the outdated arithmetic comment in `secret_flow.spur:102`, and pruning dead `withoutSecret` in `type_operations.spur:200` are queued in **Batch A**.
+> **Current status & queued Domain 07 cleanups:** All standalone working snippets in this chapter compile cleanly today.
+> - **Now live:** `for item in tokens` iterates cleanly over `List<Secret<T>>`, `Array<Secret<T>, N>`, and `Slice<Secret<T>>` (while `0..secretCount` stays rejected); `Secret<Secret<T>>` auto-flattens idempotently to `Secret<T>`; scalar `Secret<T>` (such as `Secret<Int>`) passes `guarantees alloc = 0, rc = 0`; and secret-index diagnostics and 7-sink hints are unified across indexing and collection lookups.
+> - **Still queued (Batch C):** Today `stdlib::crypto::secretEq` accepts `Secret<Bytes>`. Adding constant-time `secretEq` support for `Secret<String>` and scalar secrets (or a `secretAsBytes` bridge into `Secret<Bytes>`) without adding any unwrap hatch is queued in **Batch C**.
 
 ### Honest 4-Tier Backend Scrubbing Matrix (`backends/caps.spur`)
 
@@ -307,7 +303,7 @@ Compile-time information-flow isolation (blocking branches, comparisons, indexin
 | `stdlib::crypto::secretEq(a, b)` on `Secret<Bytes>` | **Allowed (`effects [alloc]`)** | Constant-time comparison inside audited `stdlib.crypto` (`--stdlib=stdlib`) |
 | Arithmetic (`+`, `-`, `*`), boolean (`and`, `not`), `$"..."` | **Rejected** | `Secret<T>` is opaque |
 | Index *with* `Secret<Int>` or *into* `Secret<Array<...>>` | **Rejected** | Prevents cache-timing leaks |
-| `List<Secret<T>>`, `Queue<Secret<T>>`, `Map<K, Secret<V>>`, `Array<Secret<T>, N>`, `Own<Secret<T>>` | **Allowed** | `listLength` is public; `for position in 0..listLength(xs)` works today |
+| `List<Secret<T>>`, `Queue<Secret<T>>`, `Map<K, Secret<V>>`, `Array<Secret<T>, N>`, `Own<Secret<T>>` | **Allowed** | `listLength` is public; both `for item in xs` and `for i in 0..listLength(xs)` work |
 | `Set<Secret<T>>`, `Map<Secret<K>, V>` | **Rejected** | Secrets have no structural equality or hash |
 | `must record` holding `Secret<T>` / `Secret<MustRecord>` | **Allowed** | `Secret<MustRecord>` inherits `must` linearity (`take` required) |
 | `export`, non-crypto `extern`, `global var`, `thread_local var`, `gpu_layout`, WASM host export | **Rejected** | Enforced for both direct and nested `Secret<T>` |

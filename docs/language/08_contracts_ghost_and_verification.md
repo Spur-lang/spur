@@ -182,6 +182,7 @@ Run the prover across any file or package from the CLI:
 
 ```text
 spur prove file.spur                    -- Tier 0 local intervals + 7-rule cert kernel
+spur prove --allow-skipped file.spur    -- Exit 0 when all checked FIR obligations prove (allowing non-FIR skipped items)
 spur prove --entry app::kernel file.spur -- Prove one FIR function cleanly (exit 0 even if sibling functions are non-FIR)
 spur prove --solver auto file.spur      -- Tier 0 -> SMT -> Lean escalation (with HMAC cache)
 spur prove --solver cross file.spur     -- Cross-check SMT obligations with both Z3 and Bitwuzla
@@ -270,15 +271,16 @@ end
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Honest Today vs. Queued Status:** Every working snippet in this chapter compiles and proves cleanly with today's compiler. The following verification features and edge cases are queued for upcoming compiler cleanup batches so you know exactly what is wired end-to-end today vs. queued:
-> - **`forall` / `exists` quantifiers (Batch C):** `forall i in lo..hi => pred` and `exists i in lo..hi => pred` are **parsed and typechecked today**, while IR lowering (`ir/flat_expressions.spur`) and formal backend emission are queued in **Batch C**. Do not use them in code you expect to run or prove until Batch C lands.
-> - **`for` loop invariants & function-level `decreases` (Batch C):** `while` `invariant` + `decreases` lower to `ProofMir` and verify end-to-end today. `for` loop `invariant` clauses (`ir/flat_loops.spur`) and function-level `decreases` clauses (`ir/flat_contracts.spur`) are **parsed and typechecked today**, while `ProofMir`/`FIR` lowering is queued in **Batch C**. Also, `decreases` currently accepts `Int`/`Int64`/`UInt64` on functions and will be unified to accept any integer scalar on both `function` and `while` in **Batch A**.
-> - **External `proof lean <TheoremName>` file loading (Batch A warning + Batch C wiring):** `proof auto` and `proof tested` work end-to-end today, and `spur prove --lean` generates and kernel-checks Lean 4 proofs automatically. Today, `proof lean <TheoremName>` parses and records the external theorem reference, while real external `.lean` lookup + `#print axioms` verification is queued in **Batch C** (with an explicit warning queued in **Batch A** so hand proofs are never silently skipped without notice).
-> - **Two `ghost function` checker bugs (Batch A):** Today `frontend/flat_check/body_names.spur:234–236, 265–274` (1) sets `calledSelf` whenever a `ghost function` calls *any* other `ghost function` (falsely demanding `decreases` on non-recursive ghost helpers), and (2) rejects calling normal pure `effects none` user functions from inside a `ghost function` (allowing only other ghost functions and pure builtins). Both fixes are queued in **Batch A**.
-> - **`self` in `record` `invariant`s (Batch A):** Today `record` `invariant` clauses bind bare field names (`invariant balance >= 0`), unlike `type ... where` which binds `self`. Binding `self` alongside bare field names (`contracts_clauses.spur:92–97`) so both `self.balance >= 0` and `balance >= 0` work uniformly is queued in **Batch A**.
-> - **`old(...)` inside `Fn`-type `ensures` (Batch A):** Today `old(...)` works soundly on normal function `ensures` clauses (`ir/flat_contracts.spur`), while `emitFunctionTypeEnsures` (`ir/flat_contracts.spur:230–290`) does not yet capture `old(...)` *before* calling a `Fn`-typed value. Fixing pre-call `old(...)` capture for `Fn` calls is queued in **Batch A**—avoid `old(...)` in `Fn`-type `ensures` until then.
-> - **Record `invariant`s inside `requires` overflow checks (Batch A):** Today, record parameter `invariant`s are assumed inside function bodies and `ensures`, but are not yet assumed when proving arithmetic overflow *inside* a function's `requires` clauses. Until that Batch A fix lands, guard arithmetic inside `requires` directly (e.g. `requires a.balance >= 0 and a.balance - amount >= 0` or `requires amount <= a.balance`).
-> - **Whole-file `spur prove` with mixed FIR + non-FIR functions & `default`/`target(...)` dispatch (Batch A):** Today, functions outside the FIR fragment (such as shell helpers using `Secret<T>`, `List<T>`, `String`, or `edit` calls) and `default`/`target(...)` multi-target functions are reported as `SKIPPED` by `spur prove`, and whole-file `spur prove` exits `1` whenever any function is `SKIPPED` even if 100% of checked obligations are `PROVED`. Use `--entry <fn>` to prove individual FIR functions cleanly with exit `0` (`--entry` targets `function` declarations, not `law`s); separating skipped-only exit behavior (or adding `--allow-skipped`) is queued in **Batch A**.
+> **Honest Today vs. Queued Status:** Every working snippet in this chapter compiles and proves cleanly with today's compiler.
+> - **Recently landed:**
+>   - **`self` in `record` `invariant`s:** Both `self.balance >= 0` and bare `balance >= 0` work uniformly.
+>   - **`ghost function` calling rules:** Non-recursive `ghost function`s no longer falsely require `decreases`, and `ghost function`s can call both other `ghost function`s and pure (`effects none`) user functions.
+>   - **Record `invariant`s inside `requires` & `old(...)` on `Fn` contracts:** Record parameter invariants are assumed during `requires` overflow checks, and `old(...)` captures pre-call state cleanly on contracted `Fn` calls.
+>   - **`spur prove --allow-skipped` & explicit `proof lean` warning:** Pass `--allow-skipped` when proving files that mix FIR kernels with non-FIR shell functions (or use `--entry <fn>` to target one FIR `function`), and `proof lean <TheoremName>` now emits an explicit skipped warning instead of passing silently.
+> - **Still queued (Batch C):**
+>   - **`forall` / `exists` quantifiers:** `forall i in lo..hi => pred` and `exists i in lo..hi => pred` are **parsed and typechecked today**, while IR lowering (`ir/flat_expressions.spur`) and formal backend emission are queued in **Batch C**. Do not use them in code you expect to run or prove until Batch C lands.
+>   - **`for` loop invariants & function-level `decreases`:** `while` `invariant` + `decreases` lower to `ProofMir` and verify end-to-end today. `for` loop `invariant` clauses (`ir/flat_loops.spur`) and function-level `decreases` clauses (`ir/flat_contracts.spur`) are **parsed and typechecked today**, while `ProofMir`/`FIR` lowering is queued in **Batch C**.
+>   - **External `proof lean <TheoremName>` file loading:** `proof auto` and `proof tested` work end-to-end today, and `spur prove --lean` generates and kernel-checks Lean 4 proofs automatically. Real external `.lean` lookup + `#print axioms` verification for `proof lean <TheoremName>` is queued in **Batch C** (emitting an explicit warning and skipping today).
 
 ### What `--elide-proved` Deletes Today (Honestly)
 
@@ -314,7 +316,7 @@ Spur's check elision pipeline (`kernels/elide.spur`, `prove/elision.spur`, `prov
 | Record invariant | `invariant balance >= 0` | Yes (construct, entry, `edit` exit, return) | Yes (non-ghost invariants) | **Yes** (`prove/invariant_elision.spur`) |
 | Refined integer type | `type Port = Int where self >= 1 and self <= 65535` | Yes (params, returns, casts, fields) | Yes (auto-assumed on params/fields) | **Yes** (when `Certified`) |
 | `while` loop spec | `invariant 0 <= i and i <= n` + `decreases n - i` | No (proof-only) | **Yes** (`tier0` / `lean`) | Unlocks body bounds/overflow elision |
-| `Fn` / `FnOnce` contract | `Fn(x: Int) returns Int requires x > 0 ensures result >= x` | Yes (call-site `requires`/`ensures`) | **Yes** (call sites + behavioral subtyping) | N/A (`old(...)` pre-call capture queued in Batch A) |
+| `Fn` / `FnOnce` contract | `Fn(x: Int) returns Int requires x > 0 ensures result >= x` | Yes (call-site `requires`/`ensures`) | **Yes** (call sites + behavioral subtyping) | N/A |
 | `ghost` function / choice / field | `ghost function`, `ghost choice`, `ghost field: T` | **Erased** (0 bytes, 0 cycles) | Available in `ProofMir` | N/A (always erased) |
 | Universal `law` | `law id(n: Int) ... ensures ... proof auto end` | Tested via `proof tested` / fuzzing | **Yes** (`proof auto`; external `proof lean` queued) | Proved `law`s feed `CertLaw` (Rule 7) |
 | `for` `invariant` / fn `decreases` / `forall` / `exists` | `forall i in 0..n => ...` | No | Parsed & typechecked today; lowering queued (Batch C) | Queued (Batch C) |
@@ -330,6 +332,7 @@ Spur's check elision pipeline (`kernels/elide.spur`, `prove/elision.spur`, `prov
 | `spur prove --solver lean` (`--lean`) | Lean 4 kernel (`0 sorry`, standard axioms only, zero `native_decide`) | **`Certified`** |
 | `spur prove --solver auto` | Escalates Tier 0 → SMT → Lean with HMAC-cached `ProofKey`s | Highest tier reached |
 | `spur prove --entry <fn>` | Proves a single FIR `function` cleanly with exit `0` in files mixing provable kernels and non-FIR shell code (`Secret<T>`/`List<T>`/`String`/`edit` calls, or `default`/`target(...)` dispatch); targets `function`s, not `law`s | Depends on `--solver` |
+| `spur prove --allow-skipped` | Exits `0` when all checked FIR obligations prove even if sibling non-FIR functions or `proof lean` laws are skipped | Depends on `--solver` |
 | `spur build --release` / `spur emit --elide-proved` | Fail-closed certified CPU & GPU bounds/overflow/divzero/cast/ensures/invariant elision | Requires **`Certified`** |
 
 ### Runnable Fixtures

@@ -40,7 +40,7 @@ Picture **a team manager running a sprint, typed conveyor belts, and a kitchen t
 ## 3. How to Use It
 
 > [!TIP]
-> **Using `stdlib::concurrent`:** `scope`, `spawn`, `select`, and `Scope` are built into the language, while `ChannelPair<item>`, `ChannelSender<item>`, `ChannelReceiver<item>`, `ChannelError`, `channelNew<item>`, `sendInt`/`receiveInt`, `closeSender`, `closeReceiver`, and `scopeCancel` live in `stdlib::concurrent`. Pass `--stdlib=stdlib` when checking or running code that imports `use stdlib::concurrent`:
+> **Using `stdlib::concurrent`:** `scope`, `spawn`, `select`, and `Scope` are built into the language, while `ChannelPair<item>`, `ChannelSender<item>`, `ChannelReceiver<item>`, `ChannelError`, `channelNew<item>`, `channelSend<item>`, `channelRecv<item>`, `closeSender`, `closeReceiver`, and `scopeCancel` live in `stdlib::concurrent`. Pass `--stdlib=stdlib` when checking or running code that imports `use stdlib::concurrent`:
 > ```text
 > spur check --stdlib=stdlib docs/language/examples/09_concurrency/good_concurrency.spur
 > spur test --stdlib=stdlib docs/language/examples/09_concurrency/good_concurrency.spur
@@ -51,7 +51,7 @@ Picture **a team manager running a sprint, typed conveyor belts, and a kitchen t
 Unmentioned outer locals (`shared`) are captured automatically as O(1) CoW read-only snapshots. Values you want to hand over exclusively—such as a linear `ChannelSender<Int>` or a `List<Int>` the fiber will mutate—are passed with mandatory `take`:
 
 ```spur
-namespace examples.sprint
+namespace examples::sprint
   use stdlib::concurrent
 
   function sumList(values: List<Int>) returns Int
@@ -124,9 +124,9 @@ Notice two subtle wins here:
 - `var local = take batch` mutates `batch`'s buffer in place with **zero copy** (the fiber is its sole owner), and it matches Spur's uniform rule that mutating *any* variable always requires `var` or `edit`.
 - Once both worker fibers call `closeSender(take sender)`, all senders are closed and the receiver's `while open` loop terminates cleanly on `case closed`—guaranteed before `scope sprint` returns.
 
-### Convenience Channel Helpers (`channelNew<Int>`, `sendInt`, `receiveInt`)
+### Generic Channel Helpers (`channelNew<T>`, `channelSend<T>`, `channelRecv<T>`)
 
-When you do not need multi-way `select` multiplexing, `stdlib::concurrent` provides `Result`-returning send/receive helpers (`sendInt`/`receiveInt`, `sendText`/`receiveText`, `sendBytes`/`receiveBytes`) built directly on `select`:
+When you do not need multi-way `select` multiplexing, `stdlib::concurrent` provides generic `Result`-returning send/receive helpers (`channelSend<item>` and `channelRecv<item>`) built directly on `select` that work uniformly on scalars, `String`, `Bytes`, `List<T>`, records, and choices:
 
 ```spur
     let pair = channelNew<Int>(2)
@@ -134,17 +134,17 @@ When you do not need multi-way `select` multiplexing, `stdlib::concurrent` provi
     var tx = take sender
     var rx = take receiver
 
-    assertEq(sendInt(edit tx, 10), Ok())
-    assertEq(sendInt(edit tx, 25), Ok())
-    assertEq(receiveInt(edit rx), Ok(10))
-    assertEq(receiveInt(edit rx), Ok(25))
+    assertEq(channelSend(edit tx, 10), Ok())
+    assertEq(channelSend(edit tx, 25), Ok())
+    assertEq(channelRecv(edit rx), Ok(10))
+    assertEq(channelRecv(edit rx), Ok(25))
 
     closeSender(take tx)
-    assertEq(receiveInt(edit rx), Err(ChannelError::ChannelClosed))
+    assertEq(channelRecv(edit rx), Err(ChannelError::ChannelClosed))
     closeReceiver(take rx)
 ```
 
-For arbitrary record, choice, or `List<T>` messages, create `channelNew<MyRecord>(capacity)` and send/receive directly with `select` `case send(edit tx, value)` / `case recv(edit rx) => value`. (Generic `channelSend<item>`/`channelRecv<item>` convenience helpers are queued in Batch B—see the note in §4.)
+For multi-way multiplexing, timeouts, or cancellation, use `select` with `case send(edit tx, value)` / `case recv(edit rx) => value` directly on the same `ChannelSender<T>` / `ChannelReceiver<T>`.
 
 ### Timeouts (`after`) & Cooperative Cancellation (`scopeCancel`, `cancelled`)
 
@@ -323,13 +323,11 @@ end
 - **LLVM native TLS safety:** Functions with suspending effects (`io`, `net`, `concurrent`, `fs`, `proc`) guard calls so thread-local addresses are never hoisted across fiber suspension points across worker threads.
 
 > [!NOTE]
-> **Queued Domain 09 Cleanups:** Every working example in this chapter compiles and passes cleanly with today's compiler. The following cleanups are queued for upcoming compiler cleanup batches:
-> - **[SAFETY FIX] Channel recognition hardening (Batch A):** `frontend/flat_check/stmt_fibers.spur:251-302` (`channelElement` / `channelLinearElement`) currently matches any record named `ChannelSender<t>` or `ChannelReceiver<t>` with a single `Int` field. Batch A hardens this to verify the declaration originates in `stdlib::concurrent` (plus an internal test-origin allowance), closing a safe-code raw-pointer bypass without `unsafe`.
-> - **Generic `channelSend<item>` & `channelRecv<item>` consolidation (Batch B):** Today `stdlib::concurrent` ships generic `channelNew<item>` alongside 9 type-specific wrappers (`channelNewInt`/`Text`/`Bytes`, `sendInt`/`Text`/`Bytes`, `receiveInt`/`Text`/`Bytes`), while direct `select` works on any `ChannelSender<T>`/`ChannelReceiver<T>`. Batch B consolidates onto generic `channelNew<item>`, `channelSend<item>`, and `channelRecv<item>` and drops the 9 redundant wrappers (`stdlib/concurrent/channel.spur`).
-> - **`spawn` `take`-capture read-only alignment (Batch B, Option 5A):** Today `safety_fibers.spur:160` marks `take`-captured variables inside `spawn` as mutable (`bitMutable()`). Batch B aligns `spawn` with Pass 4 Option 5A so `take`-captured bindings are read-only and mutating inside a fiber uses zero-copy `var local = take x` (already used throughout this chapter so your code is future-proof today).
-> - **Remove `moved(take value)` workaround (Batch B):** `stdlib/concurrent/types.spur:32-35` still exports `moved(take value)` from before `var tx = take sender` was added; Batch B removes it once Batch A wires `var tx = take sender` cleanly in `checkBinding` (with optional `var` in record destructuring tracked in Batch C).
-> - **`ManualScope` & `sharePromote*` API cleanup (Batch B):** `ManualScope` (`scopeEnter`/`scopeExit`/`manualScopeCancel`, `stdlib/concurrent/scope.spur:16-27, 37-40`) will become internal/testing-only, and raw `ffi` `sharePromoteText`/`sharePromoteBytes`/`sharePromoteList` (`stdlib/concurrent/channel.spur:153-166`) will be removed from the public `stdlib::concurrent` API.
-> - **Linear-temporary duplicate diagnostic suppression (Batch A):** `safety_fibers.spur:260-263` keeps its linear-temporary check as forward groundwork for future unbuffered linear channels, skipping duplicate error emission when `stmt_fibers.spur` already errored on the channel type.
+> **Recently landed & queued Domain 09 cleanups:** Every working example in this chapter compiles and passes cleanly with today's compiler.
+> - **Now live:**
+>   - **Channel recognition hardening:** `ChannelSender<t>` / `ChannelReceiver<t>` are verified to originate in `stdlib::concurrent`, closing spoofed-record bypasses, and duplicate linear-temporary channel diagnostics are suppressed.
+>   - **Generic `channelNew<T>`, `channelSend<T>`, `channelRecv<T>`:** The old `*Int`/`*Text` wrappers (`channelNewInt`/`Text`, `sendInt`/`Text`, `receiveInt`/`Text`), `moved(...)`, and public `ManualScope` / `sharePromote*` helpers have been removed from the public `stdlib::concurrent` API. Thin `*Bytes` compatibility shims (`channelNewBytes`, `sendBytes`, `receiveBytes`) remain temporarily while `spur-gfx` finishes migrating.
+> - **Queued Step 2 (`spawn` `take`-capture enforcement):** `take` function parameters are already strictly read-only (`var local = take param`), and all in-repo `spawn(edit s, take x)` callers have been migrated to zero-copy `var local = take x`. Compiler enforcement making `spawn`-`take` captures read-only waits on a 1-line external `spur-gfx` PR; writing `var local = take x` inside `spawn` today keeps your code 100% future-proof.
 
 ---
 
@@ -357,7 +355,7 @@ end
 | `channelNew<item>(capacity)` | `[alloc, concurrent]` | Creates a typed channel (`capacity == 0` unbuffered handoff; `> 0` bounded; `requires capacity >= 0`) |
 | `senderClone<item>(edit sender)` | `[concurrent]` | Clones a sender handle for fan-out producers (all senders must be closed) |
 | `closeSender(take tx)` / `closeReceiver(take rx)` / `closeChannel(take pair)` | `[concurrent]` | Consumes linear `must` channel endpoints cleanly |
-| `sendInt` / `receiveInt` (and `*Text` / `*Bytes` today) | `[concurrent]` | `Result`-returning convenience wrappers over `select` (generic `channelSend<T>`/`channelRecv<T>` queued in Batch B) |
+| `channelSend<item>` / `channelRecv<item>` | `[concurrent]` | Generic `Result`-returning convenience wrappers over `select` (thin `*Bytes` shims remain temporarily for `spur-gfx`) |
 | `scopeCancel(edit scope)` | `[concurrent]` | Requests cooperative cancellation of `scope` and all fibers inside it |
 | `fiberYield()` / `fiberIsCancelled()` | `[concurrent]` | Yields to the scheduler / queries whether the current fiber's scope is cancelled |
 
