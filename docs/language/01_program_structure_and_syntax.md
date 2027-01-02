@@ -184,7 +184,7 @@ end
 ## 4. Good to Know & Edge Cases
 
 > [!NOTE]
-> **Canonical `::` path separator (`namespace a::b`, `use a::b`):** `namespace a::b` is canonical and emitted by `spur fmt`, and `use` paths strictly require `::` (`.` inside `use` is rejected). Legacy dotted `namespace a.b` declarations remain temporarily dual-accepted during the `seed-v2` / ecosystem transition; always write `namespace a::b` in new code.
+> **Canonical `::` path separator (`namespace a::b`, `use a::b`):** Both `namespace` and `use` paths strictly require `::` (`.` inside either path is a parse error).
 
 - **Public is the default (`public` is rejected).** Never write a `public` modifier on declarations—it is rejected at parse time. Omit any modifier for public items and write `private` only when hiding an implementation detail. (`test` and `law` declarations never take `private`.)
 - **Canonical block layout (`do` required).** Put `do` on its own line, one statement per line inside the block, and `end` on its own line. Normal `function` and `test` bodies strictly require `do ... end`. The only functions that omit `do` are multi-target dispatch functions with `default` / `target(...)` sections (covered in Chapter 10).
@@ -204,7 +204,7 @@ end
 
 | Construct | Canonical Syntax | Rule / Constraint |
 |---|---|---|
-| Namespace block | `namespace a::b` ... `end` | Logical grouping (`::` canonical & emitted by `spur fmt`; dotted `a.b` temporarily dual-accepted); may nest; cannot be marked `private` |
+| Namespace block | `namespace a::b` ... `end` | Logical grouping (strictly `::` only; `.` rejected); may nest; cannot be marked `private` |
 | Open namespace | `use a::b` | Lexical shorthand for public names in `a::b`; strictly `::` only (`.` rejected); cannot be `private` |
 | Namespace alias | `use a::b as short` | Qualify items as `short::Name`; cannot alias a single segment to itself |
 | Visibility | *(omitted)* or `private` | Public by default; `private` is package-sealed to the namespace subtree (file-local at top level) |

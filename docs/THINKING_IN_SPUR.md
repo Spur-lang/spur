@@ -10,7 +10,7 @@ This page is about design. Syntax is in [`GRAMMAR.md`](./spec/GRAMMAR.md), exact
 - Values that belong together: one record, not parallel lists that can get out of step.
 
 **2. Who owns it?** Exactly one place holds the current value. Pick the parameter mode from what the function does:
-- It only looks: no mode, which means `read`. Direct `read` parameters and borrowed views (`Slice<T>`, `StrSlice`) stay read-only; if the body needs a mutable local copy, `var copy = items` creates an independently owned mutable value with CoW protecting the caller's borrowed `items` (no `listClone` needed).
+- It only looks: no mode, which means `read`. Direct `read` parameters and borrowed views (`Slice<T>`, `StrSlice`) stay read-only; if the body needs a mutable local copy, `var copy = items` creates an independently owned mutable value with CoW protecting the caller's borrowed `items` (no explicit clone needed).
 - It changes the caller's value: `edit`, and it returns only what is new.
 - It uses the value up, so that the caller is done with it: `take`.
 

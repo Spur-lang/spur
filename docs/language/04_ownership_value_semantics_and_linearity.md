@@ -352,7 +352,7 @@ If a function needs a private scratch copy to mutate, bind `var local = items` (
 >   - `must choice` is now required explicitly on any `choice` containing a linear `must` payload.
 >   - `take` function parameters are now strictly read-only until rebound with zero-copy `var local = take param`.
 >   - `memoryAt(edit mem, i)` is now the only in-place element borrow on `Memory<T>` (`edit mem.at(i)` is rejected with a hint — zero mutating dot methods exist anywhere in Spur!).
->   - `mapClone`, `setClone`, `queueClone`, and `sharedClone` are removed; `listClone` remains temporarily as an ecosystem compatibility alias for `spur-ai`/`spur-ui` (always prefer plain CoW assignment `let copy = xs` / `var copy = xs`, which is O(1) without `[alloc]`, while `*Drop` and `cowRelease` stay for eager memory release).
+>   - All explicit `*Clone` builtins (`listClone`, `mapClone`, `setClone`, `queueClone`, `sharedClone`, and `.clone()`) are removed: always use plain CoW assignment `let copy = xs` / `var copy = xs`, which is O(1) without `[alloc]`, while `*Drop` and `cowRelease` stay for eager memory release.
 > - **Still queued:**
 >   - **Compile-time `EmptySlot<item>` origin tracking:** Today `slotReturn(take slot, edit mem)` checks element types but not that `mem` is the exact `Memory` variable that lent `slot`. Static origin tracking (matching `Slice` origin tracking) is queued.
 >   - **Lifting the `List<Pool<T>>` ban & `poolGet` trap code:** Today containers reject storing `Pool<T>` handles (`container_slots.spur`), and looking up a stale `Id<T>` with `poolGet` traps `Overflow` (`1`). Verifying `Pool<T>` container CoW hooks to lift that ban and aligning stale-`Id<T>` `poolGet` to trap `Bounds` (`5`) are queued.
@@ -386,7 +386,7 @@ If a function needs a private scratch copy to mutate, bind `var local = items` (
 | Type | Semantics | Copy Cost | Key Operations & Notes |
 |---|---|---|---|
 | `List<T>`, `Map<K, V>`, `Set<T>`, `Queue<T>`, `Bytes` | O(1) CoW value containers | O(1) snapshot; O(n) detach only on shared write | `*New`, `*Push`/`*Set`/`*Insert`, `*Get`, `*Drop` (eager release); `effects [alloc]` on creation/mutation |
-| `Pool<T>` & `Id<T>` | Generational arena + typed handle (O(1) CoW) | O(1) snapshot | `poolNew`, `poolNewBounded`, `poolAllocate` *(alias `poolAlloc`)*, `poolGet`, `poolSet`, `poolFree`, `poolIsLive`, `poolLength`, `poolCapacity`, `poolDrop` |
+| `Pool<T>` & `Id<T>` | Generational arena + typed handle (O(1) CoW) | O(1) snapshot | `poolNew`, `poolNewBounded`, `poolAllocate`, `poolGet`, `poolSet`, `poolFree`, `poolIsLive`, `poolLength`, `poolCapacity`, `poolDrop` |
 | `Own<T>` | Unique heap box for recursive types | Deep clone (`effects [alloc]`) | `own(v)` (`effects [alloc]`), `unbox(b)` (pure peek); automatic drop on scope exit |
 | `Cow<T>` | Explicit O(1) CoW box for large records | O(1) refcount retain | `cowNew<T>(v)`, `cowRead(c)`, `cowSwap(edit c, take next)`, `cowRelease(take c)`; `cowIsUnique` diagnostic-only; rejects `must` payloads |
 | `Slice<T>`, `StrSlice` | Non-escaping borrowed view | Borrowed (lexical scope) | `asSlice`, `asEditSlice`, `subSlice`, `subSliceEdit`, `sliceGet`, `sliceSet`, `asStrSlice`; cannot be returned or stored |

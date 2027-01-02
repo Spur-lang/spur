@@ -77,7 +77,7 @@ end
 
 ### 5. Mutable Slice-Aliasing Surprise (The `append` Footgun)
 
-- **The Symptom:** Calling `listClone` defensively before passing a `List<T>` to a helper because you still have flashbacks to Go's `append(a[:2], x)` silently overwriting `a[2]` in the caller's slice.
+- **The Symptom:** Manually copying a `List<T>` defensively before passing it to a helper because you still have flashbacks to Go's `append(a[:2], x)` silently overwriting `a[2]` in the caller's slice.
 - **Why Go trained you to do this:** Go slices and maps are reference headers pointing to shared mutable backing arrays—passing a slice to a function lets it silently mutate your data unless capacity happens to reallocate!
 - **The SPUR Cure:** **Mutable Value Semantics + O(1) CoW.** Passing `xs: List<Int>` (`read`, the default) guarantees the callee *cannot* mutate your list. Only `edit xs` mutates in place—and it's visible at the call site! Two variables never silently corrupt each other's backing array.
 

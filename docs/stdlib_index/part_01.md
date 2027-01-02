@@ -179,7 +179,6 @@ stdlib.concurrent::appendAll | function appendAll<output>(edit target: List<outp
 stdlib.concurrent::boundedAdvance | function boundedAdvance(read bounds: stdlib::concurrent::BoundedSpan, read requestedSpan: Int) returns Int effects none
 stdlib.concurrent::channelErrorOf | function channelErrorOf(read status: Int) returns stdlib::concurrent::ChannelError effects none
 stdlib.concurrent::channelNew | function channelNew<item>(read capacity: Int) returns stdlib::concurrent::ChannelPair<item> effects [alloc, concurrent] | requires capacity >= 0
-stdlib.concurrent::channelNewBytes | function channelNewBytes(read capacity: Int) returns stdlib::concurrent::ChannelPair<Bytes> effects [alloc, concurrent] | requires capacity >= 0
 stdlib.concurrent::channelRecv | function channelRecv<item>(edit receiver: stdlib::concurrent::ChannelReceiver<item>) returns Result<item, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::channelSend | function channelSend<item>(edit sender: stdlib::concurrent::ChannelSender<item>, read value: item) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::closeChannel | function closeChannel<item>(take pair: stdlib::concurrent::ChannelPair<item>) returns Unit effects [concurrent]
@@ -214,11 +213,9 @@ stdlib.concurrent::parallelFoldRequest | function parallelFoldRequest<item>(read
 stdlib.concurrent::parallelLeastErrorIndex | function parallelLeastErrorIndex(read leftError: Int, read rightError: Int) returns Int effects none | requires leftError >= -1 and rightError >= -1
 stdlib.concurrent::parallelResolveWaveError | function parallelResolveWaveError(read slotStatuses: List<Int>, read bestErrorSlot: Int) returns Bool effects none
 stdlib.concurrent::parallelSubtreeWorkerLease | function parallelSubtreeWorkerLease(read workerLease: Int) returns Int effects none | requires workerLease >= 1; ensures result >= 1 and result <= workerLease
-stdlib.concurrent::receiveBytes | function receiveBytes(edit receiver: stdlib::concurrent::ChannelReceiver<Bytes>) returns Result<Bytes, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::schedulerStart | function schedulerStart(read workers: Int) returns Unit effects [concurrent] | requires workers >= 0
 stdlib.concurrent::schedulerStop | function schedulerStop() returns Unit effects [concurrent]
 stdlib.concurrent::scopeCancel | function scopeCancel(edit scope: Scope) returns Unit effects [concurrent]
-stdlib.concurrent::sendBytes | function sendBytes(edit sender: stdlib::concurrent::ChannelSender<Bytes>, read data: Bytes) returns Result<Unit, stdlib::concurrent::ChannelError> effects [concurrent]
 stdlib.concurrent::senderClone | function senderClone<item>(edit sender: stdlib::concurrent::ChannelSender<item>) returns stdlib::concurrent::ChannelSender<item> effects [concurrent]
 stdlib.concurrent::spur_epoch_wake_current | extern function spur_epoch_wake_current(read handle: UInt64) returns UInt64 effects [ffi]
 stdlib.concurrent::spur_epoch_wake_drop | extern function spur_epoch_wake_drop(read handle: UInt64) returns UInt64 effects [ffi]

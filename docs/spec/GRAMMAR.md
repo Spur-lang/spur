@@ -68,7 +68,7 @@ Exact binding powers from `frontend/flat/parser.spur` (`powerTable`) and `fronte
 
 ## 3. Top-Level Declarations
 
-Declarations are public by default (`public` is rejected at parse time); write `private` only to hide an item (`use`, `namespace`, `test`, and `law` cannot be `private`). Items can be grouped in nested `namespace a::b ... end` blocks (`::` is canonical and emitted by `spur fmt`; dotted `namespace a.b` is temporarily dual-accepted during the `seed-v2` / ecosystem transition) (`frontend/flat/parse_declarations.spur`).
+Declarations are public by default (`public` is rejected at parse time); write `private` only to hide an item (`use`, `namespace`, `test`, and `law` cannot be `private`). Items can be grouped in nested `namespace a::b ... end` blocks (`::` is strictly required; `.` in `namespace` and `use` paths is rejected) (`frontend/flat/parse_declarations.spur`).
 
 ```text
 use ns::path                      -- open namespace path (strictly `::`; `.` is rejected)
