@@ -1,0 +1,226 @@
+namespace frontend::flat_check::units_algebra
+  use frontend::flat::tokens
+
+  use frontend::flat_check::body_state
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::expr_operands
+
+  use frontend::flat_check::expr_operators
+
+  use frontend::flat_check::math_type_store
+
+  use frontend::flat_check::notes
+
+  use frontend::flat_check::scalar_types
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use frontend::flat_check::unit_dimensions
+
+  -- Level 3 dimensional unit arithmetic, affine point/delta rules, and scalar scaling.
+  -- Returns the resulting type id, or 0 when standard mismatch reporting should run.
+  function checkUnitArithmetic(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let table = checker.index.types
+    let leftAffine = unitIsAffineType(table, left)
+    let rightAffine = unitIsAffineType(table, right)
+    if leftAffine or rightAffine
+      return checkAffineArithmetic(edit checker, use, operands)
+    end
+    let leftDimension = unitDimensionOfType(table, left)
+    let rightDimension = unitDimensionOfType(table, right)
+    if leftDimension.first != 0 and rightDimension.first != 0
+      return checkUnitPairArithmetic(edit checker, use, operands)
+    end
+    if leftDimension.first != 0
+      return checkLeftUnitScaling(edit checker, use, operands)
+    end
+    if rightDimension.first != 0
+      return checkRightUnitScaling(edit checker, use, operands)
+    end
+    return 0
+  end
+
+  private function isDeltaOfAffine(table: TypeTable, affineType: Int, candidateType: Int) returns Bool
+  do
+    if unitIsAffineType(table, candidateType) or isDimensionType(table, candidateType)
+      return false
+    end
+    let deltaDeclared = affineDeltaDeclaredOf(table, affineType)
+    if deltaDeclared == 0
+      return false
+    end
+    let declared = declaredOf(table, candidateType)
+    return declared.kind == declaredUnit() and typeAt(table, candidateType).first == deltaDeclared
+  end
+
+  private function checkAffineArithmetic(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let table = checker.index.types
+    let leftAffine = unitIsAffineType(table, left)
+    let rightAffine = unitIsAffineType(table, right)
+    let symbol = "`" + operatorText(checker, use) + "`"
+    if leftAffine and rightAffine and sameType(table, left, right)
+      if use.operator == kindMinus()
+        let deltaDeclared = affineDeltaDeclaredOf(table, left)
+        if deltaDeclared != 0
+          return namedType(edit checker.index.types, deltaDeclared, 0)
+        end
+        return left
+      end
+      if use.operator == kindPlus()
+        let message = "cannot add two affine unit values of type " + quotedType(checker, operands.left)
+        reportHinted(edit checker, Note(use.node, message, "add a delta unit instead, or subtract two affine points to get a delta"))
+        return left
+      end
+      let message = "cannot apply " + symbol + " to affine unit " + quotedType(checker, operands.left)
+      reportHinted(edit checker, Note(use.node, message, "subtract two affine points to obtain a linear delta unit first"))
+      return left
+    end
+    if leftAffine and isDeltaOfAffine(table, left, right)
+      if use.operator == kindPlus() or use.operator == kindMinus()
+        return left
+      end
+      let message = "cannot apply " + symbol + " to affine unit " + quotedType(checker, operands.left) + " and delta " + quotedType(checker, operands.right)
+      reportBody(edit checker, use.node, message)
+      return left
+    end
+    if rightAffine and isDeltaOfAffine(table, right, left)
+      if use.operator == kindPlus()
+        return right
+      end
+      let message = "cannot apply " + symbol + " to delta " + quotedType(checker, operands.left) + " and affine unit " + quotedType(checker, operands.right)
+      reportBody(edit checker, use.node, message)
+      return right
+    end
+    let message = "cannot apply " + symbol + " to affine unit operand(s) " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+    reportHinted(edit checker, Note(use.node, message, "affine units only support `point - point -> delta`, `point + delta -> point`, and `point - delta -> point`"))
+    if leftAffine
+      return left
+    end
+    return right
+  end
+
+  private function checkUnitPairArithmetic(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let table = checker.index.types
+    let leftDimension = unitDimensionOfType(table, left)
+    let rightDimension = unitDimensionOfType(table, right)
+    let symbol = "`" + operatorText(checker, use) + "`"
+    if not sameType(table, leftDimension.second, rightDimension.second)
+      let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+      reportHinted(edit checker, Note(use.node, message, "convert widths or units explicitly with `as` if intended"))
+      return left
+    end
+    if use.operator == kindPlus() or use.operator == kindMinus()
+      if leftDimension.first == rightDimension.first
+        return left
+      end
+      let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+      reportHinted(edit checker, Note(use.node, message, "convert units explicitly with `convertUnit` or `as` if intended"))
+      return left
+    end
+    if use.operator == kindPercent()
+      let underlyingText = formatType(table, leftDimension.second)
+      let message = "cannot apply `%` to two " + quotedType(checker, operands.left) + " unit values"
+      let hint = "unwrap to `" + underlyingText + "` with `as " + underlyingText + "` first"
+      reportHinted(edit checker, Note(use.node, message, hint))
+      return left
+    end
+    if use.operator == kindStar()
+      let product = dimensionMultiply(edit checker.index.types.mathTypes, DimensionPair(leftDimension.first, rightDimension.first))
+      return typeForDimension(edit checker.index, product, leftDimension.second)
+    end
+    if use.operator == kindSlash()
+      if leftDimension.second == typeDecimal()
+        reportBody(edit checker, use.node, "operator `/` is not supported on exact `Decimal` without explicit rounding")
+        return left
+      end
+      let quotient = dimensionDivide(edit checker.index.types.mathTypes, DimensionPair(leftDimension.first, rightDimension.first))
+      return typeForDimension(edit checker.index, quotient, leftDimension.second)
+    end
+    return left
+  end
+
+  private function checkLeftUnitScaling(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let table = checker.index.types
+    let leftDimension = unitDimensionOfType(table, left)
+    let leftUnit = leftDimension.second
+    let matchesBase = sameType(table, leftUnit, right)
+    if (use.operator == kindStar() or use.operator == kindSlash()) and matchesBase
+      if use.operator == kindSlash() and leftUnit == typeDecimal()
+        reportBody(edit checker, use.node, "operator `/` is not supported on exact `Decimal` without explicit rounding")
+      end
+      return left
+    end
+    let underlyingText = formatType(table, leftUnit)
+    if use.operator == kindPercent() and matchesBase
+      let message = "cannot apply `%` to unit " + quotedType(checker, operands.left) + " and scalar " + quotedType(checker, operands.right)
+      let hint = "unwrap to `" + underlyingText + "` with `as " + underlyingText + "` first"
+      reportHinted(edit checker, Note(use.node, message, hint))
+      return left
+    end
+    if use.operator == kindStar() or use.operator == kindSlash()
+      let symbol = "`" + operatorText(checker, use) + "`"
+      let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+      let hint = "scale " + quotedType(checker, operands.left) + " by its base type `" + underlyingText + "`, or convert explicitly with `as`"
+      reportHinted(edit checker, Note(use.node, message, hint))
+      return left
+    end
+    return 0
+  end
+
+  private function checkRightUnitScaling(edit checker: BodyChecker, use: OperatorUse, operands: OperandTypes) returns Int
+    effects [alloc]
+  do
+    let left = plainType(checker, operands.left)
+    let right = plainType(checker, operands.right)
+    let table = checker.index.types
+    let rightDimension = unitDimensionOfType(table, right)
+    let rightUnit = rightDimension.second
+    let matchesBase = sameType(table, left, rightUnit)
+    if use.operator == kindStar() and matchesBase
+      return right
+    end
+    let underlyingText = formatType(table, rightUnit)
+    if use.operator == kindSlash() and matchesBase
+      if rightUnit == typeDecimal()
+        reportBody(edit checker, use.node, "operator `/` is not supported on exact `Decimal` without explicit rounding")
+        return right
+      end
+      let inverse = dimensionPower(edit checker.index.types.mathTypes, rightDimension.first, -1)
+      return typeForDimension(edit checker.index, inverse, rightUnit)
+    end
+    if use.operator == kindPercent() and matchesBase
+      let message = "cannot apply `%` to scalar " + quotedType(checker, operands.left) + " and unit " + quotedType(checker, operands.right)
+      let hint = "unwrap to `" + underlyingText + "` with `as " + underlyingText + "` first"
+      reportHinted(edit checker, Note(use.node, message, hint))
+      return right
+    end
+    if use.operator == kindStar() or use.operator == kindSlash()
+      let symbol = "`" + operatorText(checker, use) + "`"
+      let message = "cannot apply " + symbol + " to mismatched types " + quotedType(checker, operands.left) + " and " + quotedType(checker, operands.right)
+      let hint = "scale " + quotedType(checker, operands.right) + " by its base type `" + underlyingText + "`, or convert explicitly with `as`"
+      reportHinted(edit checker, Note(use.node, message, hint))
+      return right
+    end
+    return 0
+  end
+end

@@ -1,0 +1,206 @@
+namespace backends::vm::d_pr1_exec_tests
+  use types::bc
+
+  use types::span
+
+  use kernels::bitmath
+
+  use kernels::decimal
+
+  use kernels::decimal_division
+
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::scalar
+
+  use backends::vm::decimal_math
+
+  use backends::vm::containers
+
+  use backends::vm::float_bits_ops
+
+  use backends::vm::vm_test_helpers
+
+  private function vmJoinArguments(prefix: List<VmValue>, suffix: List<VmValue>) returns List<VmValue> effects [alloc]
+  do
+    var items: List<VmValue> = listNew()
+    for index in 0..listLength(prefix)
+      listPush(edit items, listGet(prefix, index))
+    end
+    for index in 0..listLength(suffix)
+      listPush(edit items, listGet(suffix, index))
+    end
+    return items
+  end
+
+  private function vmDecimalFromText(text: String) returns VmValue effects [alloc]
+  do
+    return expectSuccessValue(vmParseDecimal(text))
+  end
+
+  private function vmModeChoice(tag: Int) returns VmValue effects [alloc]
+  do
+    return VmChoice("RoundMode", tag, listNew())
+  end
+
+  test "vm decimalDivRound executes all 3 modes, Choice and Int modes, scale preservation, and traps" effects [alloc]
+  do
+    let oneScaled = expectSuccessValue(vmDecimalScaled(vmWord(100), 2))
+    let twoScaled = expectSuccessValue(vmDecimalScaled(vmWord(200), 2))
+    let halfResult = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(oneScaled, twoScaled), vmTwoArguments(vmWord(2), vmModeChoice(1)))))
+    let halfCoeff = vmCoefficient(halfResult)
+    assertEq(halfCoeff.scale, 2)
+    assertEq(vmDecimalMagnitude(halfCoeff, 0), 50 as UInt128)
+    assert(not halfCoeff.negative)
+
+    -- Ties at 0.5, 1.5, 2.5 across RoundTrunc (0), RoundHalfEven (1), RoundHalfAway (2)
+    let one = vmDecimalFromText("1")
+    let two = vmDecimalFromText("2")
+    let three = vmDecimalFromText("3")
+    let five = vmDecimalFromText("5")
+    let tieZeroTrunc = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, two), vmTwoArguments(vmWord(0), vmWord(0)))))
+    let tieZeroEven = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, two), vmTwoArguments(vmWord(0), vmModeChoice(1)))))
+    let tieZeroAway = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, two), vmTwoArguments(vmWord(0), vmModeChoice(2)))))
+    assertEq(vmDecimalMagnitude(vmCoefficient(tieZeroTrunc), 0), 0 as UInt128)
+    assertEq(vmDecimalMagnitude(vmCoefficient(tieZeroEven), 0), 0 as UInt128)
+    assertEq(vmDecimalMagnitude(vmCoefficient(tieZeroAway), 0), 1 as UInt128)
+
+    let tieOneEven = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(three, two), vmTwoArguments(vmWord(0), vmModeChoice(1)))))
+    let tieTwoEven = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(five, two), vmTwoArguments(vmWord(0), vmModeChoice(1)))))
+    let tieTwoAway = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(five, two), vmTwoArguments(vmWord(0), vmWord(2)))))
+    assertEq(vmDecimalMagnitude(vmCoefficient(tieOneEven), 0), 2 as UInt128)
+    assertEq(vmDecimalMagnitude(vmCoefficient(tieTwoEven), 0), 2 as UInt128)
+    assertEq(vmDecimalMagnitude(vmCoefficient(tieTwoAway), 0), 3 as UInt128)
+
+    -- Negative shift (`leftScale = 4`, `targetScale = 1` -> `shift = -3`) with sticky tie-break
+    let stickyLeft = expectSuccessValue(vmDecimalScaled(vmWord(24501), 4))
+    let stickyEven = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(stickyLeft, one), vmTwoArguments(vmWord(1), vmModeChoice(1)))))
+    assertEq(vmDecimalMagnitude(vmCoefficient(stickyEven), 0), 25 as UInt128)
+    assertEq(vmCoefficient(stickyEven).scale, 1)
+
+    -- Underflow to zero preserves requested scale and clears sign bit
+    let negOne = vmDecimalFromText("-1")
+    let thousand = vmDecimalFromText("1000")
+    let zeroUnderflow = expectSuccessValue(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(negOne, thousand), vmTwoArguments(vmWord(2), vmModeChoice(0)))))
+    let zeroCoeff = vmCoefficient(zeroUnderflow)
+    assertEq(vmDecimalMagnitude(zeroCoeff, 0), 0 as UInt128)
+    assertEq(zeroCoeff.scale, 2)
+    assert(not zeroCoeff.negative)
+
+    -- Exact trap order: Cast (3) before DivZero (2) before Overflow (1)
+    let zeroDecimal = vmDecimalFromText("0")
+    expectDirectTrap(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, zeroDecimal), vmTwoArguments(vmWord(-1), vmWord(0)))), Cast, "cast")
+    expectDirectTrap(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, zeroDecimal), vmTwoArguments(vmWord(29), vmWord(0)))), Cast, "cast")
+    expectDirectTrap(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, zeroDecimal), vmTwoArguments(vmWord(2), vmWord(3)))), Cast, "cast")
+    expectDirectTrap(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(one, zeroDecimal), vmTwoArguments(vmWord(2), vmWord(1)))), DivZero, "division by zero")
+    let huge = vmDecimalFromText("9999999999999999999999999999999999")
+    let tenth = vmDecimalFromText("0.1")
+    expectDirectTrap(vmRuntime("spur_runtime_dec_div_round", vmJoinArguments(vmTwoArguments(huge, tenth), vmTwoArguments(vmWord(0), vmWord(0)))), Overflow, "overflow")
+  end
+
+  test "vm D5 finite checks, domain checks, and acos/asin intrinsics match IEEE semantics" effects [alloc]
+  do
+    let zero = 0.0
+    let positiveInfinity = 1.0 / zero
+    let nanValue = zero / zero
+
+    let finite64 = expectSuccessValue(vmRuntime("$float.check_finite_64", vmOneArgument(VmFloat(42.5, BytecodeFloat64, None))))
+    assert(vmFloatValue(finite64) == 42.5)
+    expectDirectTrap(vmRuntime("$float.check_finite_64", vmOneArgument(VmFloat(positiveInfinity, BytecodeFloat64, None))), Overflow, "overflow")
+    expectDirectTrap(vmRuntime("$float.check_finite_64", vmOneArgument(VmFloat(nanValue, BytecodeFloat64, None))), Overflow, "overflow")
+
+    let finite32 = expectSuccessValue(vmRuntime("$float.check_finite_32", vmOneArgument(VmFloat(-3.25, BytecodeFloat32, None))))
+    assert(vmFloatValue(finite32) == -3.25)
+    expectDirectTrap(vmRuntime("$float.check_finite_32", vmOneArgument(VmFloat(-positiveInfinity, BytecodeFloat32, None))), Overflow, "overflow")
+    expectDirectTrap(vmRuntime("$float.check_finite_32", vmOneArgument(VmFloat(nanValue, BytecodeFloat32, None))), Overflow, "overflow")
+
+    assertVmSuccess(vmRuntime("$float.domain_check", vmTwoArguments(VmBool(true), vmWord(3))))
+    expectDirectTrap(vmRuntime("$float.domain_check", vmTwoArguments(VmBool(false), vmWord(3))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$float.domain_check", vmTwoArguments(VmBool(false), vmWord(4))), Contract, "contract")
+
+    let acosOne = vmFloatValue(expectSuccessValue(vmRuntime("$math.f64_acos", vmOneArgument(VmFloat(1.0, BytecodeFloat64, None)))))
+    let acosZero = vmFloatValue(expectSuccessValue(vmRuntime("$math.f64_acos", vmOneArgument(VmFloat(0.0, BytecodeFloat64, None)))))
+    let asinZero = vmFloatValue(expectSuccessValue(vmRuntime("$math.f64_asin", vmOneArgument(VmFloat(0.0, BytecodeFloat64, None)))))
+    let asinOne = vmFloatValue(expectSuccessValue(vmRuntime("$math.f64_asin", vmOneArgument(VmFloat(1.0, BytecodeFloat64, None)))))
+    let acosF32 = vmFloatValue(expectSuccessValue(vmRuntime("$math.f32_acos", vmOneArgument(VmFloat(1.0, BytecodeFloat32, None)))))
+    let asinF32 = vmFloatValue(expectSuccessValue(vmRuntime("$math.f32_asin", vmOneArgument(VmFloat(0.0, BytecodeFloat32, None)))))
+    assert(acosOne == 0.0 and asinZero == 0.0 and acosF32 == 0.0 and asinF32 == 0.0)
+    assert(f64Abs(acosZero - 1.5707963267948966) < 1.0e-12)
+    assert(f64Abs(asinOne - 1.5707963267948966) < 1.0e-12)
+  end
+
+  test "vm D18 near, round/floor/ceil_to_int, approx_f64, and exact_f64 hit exact boundaries" effects [alloc]
+  do
+    let zero = 0.0
+    let positiveInfinity = 1.0 / zero
+    let nanValue = zero / zero
+
+    -- `$math.near`
+    assert(vmTruth(expectSuccessValue(vmRuntime("$math.near", vmJoinArguments(vmTwoArguments(VmFloat(-0.0, BytecodeFloat64, None), VmFloat(0.0, BytecodeFloat64, None)), vmTwoArguments(VmFloat(0.0, BytecodeFloat64, None), VmFloat(0.0, BytecodeFloat64, None)))))))
+    assert(vmTruth(expectSuccessValue(vmRuntime("$math.near", vmJoinArguments(vmTwoArguments(VmFloat(1.0e308, BytecodeFloat64, None), VmFloat(-1.0e308, BytecodeFloat64, None)), vmTwoArguments(VmFloat(0.0, BytecodeFloat64, None), VmFloat(2.0, BytecodeFloat64, None)))))))
+    assert(not vmTruth(expectSuccessValue(vmRuntime("$math.near", vmJoinArguments(vmTwoArguments(VmFloat(1.0e308, BytecodeFloat64, None), VmFloat(-1.0e308, BytecodeFloat64, None)), vmTwoArguments(VmFloat(0.0, BytecodeFloat64, None), VmFloat(1.5, BytecodeFloat64, None)))))))
+    assert(not vmTruth(expectSuccessValue(vmRuntime("$math.near", vmJoinArguments(vmTwoArguments(VmFloat(nanValue, BytecodeFloat64, None), VmFloat(nanValue, BytecodeFloat64, None)), vmTwoArguments(VmFloat(1.0, BytecodeFloat64, None), VmFloat(1.0, BytecodeFloat64, None)))))))
+    assert(not vmTruth(expectSuccessValue(vmRuntime("$math.near", vmJoinArguments(vmTwoArguments(VmFloat(positiveInfinity, BytecodeFloat64, None), VmFloat(positiveInfinity, BytecodeFloat64, None)), vmTwoArguments(VmFloat(1.0, BytecodeFloat64, None), VmFloat(1.0, BytecodeFloat64, None)))))))
+
+    -- `$math.round_to_int` / `floor_to_int` / `ceil_to_int`
+    let belowHalf = float64FromBits(4602678819172646911 as UInt64)
+    assertEq(vmSignedWord(expectSuccessValue(vmRuntime("$math.round_to_int", vmOneArgument(VmFloat(belowHalf, BytecodeFloat64, None))))), 0)
+    assertEq(vmSignedWord(expectSuccessValue(vmRuntime("$math.round_to_int", vmOneArgument(VmFloat(0.5, BytecodeFloat64, None))))), 1)
+    assertEq(vmSignedWord(expectSuccessValue(vmRuntime("$math.round_to_int", vmOneArgument(VmFloat(-0.5, BytecodeFloat64, None))))), -1)
+    assertEq(vmSignedWord(expectSuccessValue(vmRuntime("$math.floor_to_int", vmOneArgument(VmFloat(-1.2, BytecodeFloat64, None))))), -2)
+    assertEq(vmSignedWord(expectSuccessValue(vmRuntime("$math.ceil_to_int", vmOneArgument(VmFloat(1.2, BytecodeFloat64, None))))), 2)
+    assertEq(vmSignedWord(expectSuccessValue(vmRuntime("$math.floor_to_int", vmOneArgument(VmFloat(-9223372036854775808.0, BytecodeFloat64, None))))), -9223372036854775807 - 1)
+    expectDirectTrap(vmRuntime("$math.round_to_int", vmOneArgument(VmFloat(9223372036854775808.0, BytecodeFloat64, None))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$math.floor_to_int", vmOneArgument(VmFloat(9223372036854775808.0, BytecodeFloat64, None))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$math.ceil_to_int", vmOneArgument(VmFloat(9223372036854775808.0, BytecodeFloat64, None))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$math.round_to_int", vmOneArgument(VmFloat(nanValue, BytecodeFloat64, None))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$math.round_to_int", vmOneArgument(VmFloat(positiveInfinity, BytecodeFloat64, None))), Cast, "cast")
+
+    -- `$math.approx_f64` and `$math.exact_f64`
+    assert(vmFloatValue(expectSuccessValue(vmRuntime("$math.approx_f64", vmOneArgument(vmWord(9007199254740993))))) == 9007199254740992.0)
+    assert(vmFloatValue(expectSuccessValue(vmRuntime("$math.exact_f64", vmOneArgument(vmWord(9007199254740992))))) == 9007199254740992.0)
+    assert(vmFloatValue(expectSuccessValue(vmRuntime("$math.exact_f64", vmOneArgument(vmWord(-9007199254740992))))) == -9007199254740992.0)
+    expectDirectTrap(vmRuntime("$math.exact_f64", vmOneArgument(vmWord(9007199254740993))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$math.exact_f64", vmOneArgument(vmWord(-9007199254740993))), Cast, "cast")
+  end
+
+  test "vm D20 morton 3D and float sort keys match kernels::bitmath and trap on non-finite keys" effects [alloc]
+  do
+    let encoded = expectSuccessValue(vmRuntime("$math.morton_encode_3d", vmThreeArguments(VmInteger(123456 as UInt128, BytecodeUInt32), VmInteger(654321 as UInt128, BytecodeUInt32), VmInteger(2097151 as UInt128, BytecodeUInt32))))
+    let expectedCode = mortonEncodeTriple(MortonTriple(first: 123456 as UInt32, second: 654321 as UInt32, third: 2097151 as UInt32))
+    assertEq(vmBits(encoded) as UInt64, expectedCode)
+    let decoded = expectSuccessValue(vmRuntime("$math.morton_decode_3d", vmOneArgument(encoded)))
+    match decoded
+      case VmRecord(name, fields)
+        assertEq(name, "Morton3D")
+        assertEq(vmBits(listGet(fields, 0)) as UInt32, 123456 as UInt32)
+        assertEq(vmBits(listGet(fields, 1)) as UInt32, 654321 as UInt32)
+        assertEq(vmBits(listGet(fields, 2)) as UInt32, 2097151 as UInt32)
+      else
+        assert(false)
+    end
+
+    let negZeroKey64 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_64", vmOneArgument(vmFloatFromBits64(9223372036854775808 as UInt64))))) as UInt64
+    let positiveZeroKey64 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_64", vmOneArgument(vmFloatFromBits64(0 as UInt64))))) as UInt64
+    assertEq(negZeroKey64, positiveZeroKey64)
+    let negOneKey64 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_64", vmOneArgument(VmFloat(-1.0, BytecodeFloat64, None))))) as UInt64
+    let positiveOneKey64 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_64", vmOneArgument(VmFloat(1.0, BytecodeFloat64, None))))) as UInt64
+    assert(negOneKey64 < positiveZeroKey64 and positiveZeroKey64 < positiveOneKey64)
+    let roundTripped64 = expectSuccessValue(vmRuntime("$math.float_from_sort_key_64", vmOneArgument(VmInteger(negOneKey64 as UInt128, BytecodeUInt64))))
+    assert(vmFloatValue(roundTripped64) == -1.0)
+    -- +Inf key (`0xFFF0_0000_0000_0000`) and NaN key (`0xFFF8_0000_0000_0000`) trap Cast (3)
+    expectDirectTrap(vmRuntime("$math.float_from_sort_key_64", vmOneArgument(VmInteger(18442240474082181120 as UInt128, BytecodeUInt64))), Cast, "cast")
+    expectDirectTrap(vmRuntime("$math.float_from_sort_key_64", vmOneArgument(VmInteger(18444492273895866368 as UInt128, BytecodeUInt64))), Cast, "cast")
+
+    let negZeroKey32 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_32", vmOneArgument(vmFloatFromBits32(2147483648 as UInt32))))) as UInt32
+    let positiveZeroKey32 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_32", vmOneArgument(vmFloatFromBits32(0 as UInt32))))) as UInt32
+    assertEq(negZeroKey32, positiveZeroKey32)
+    let positiveOneKey32 = vmBits(expectSuccessValue(vmRuntime("$math.float_sort_key_32", vmOneArgument(VmFloat(1.0, BytecodeFloat32, None))))) as UInt32
+    let roundTripped32 = expectSuccessValue(vmRuntime("$math.float_from_sort_key_32", vmOneArgument(VmInteger(positiveOneKey32 as UInt128, BytecodeUInt32))))
+    assert(vmFloatValue(roundTripped32) == 1.0)
+    -- +Inf key32 (`0xFF80_0000` = `4286578688`) traps Cast (3)
+    expectDirectTrap(vmRuntime("$math.float_from_sort_key_32", vmOneArgument(VmInteger(4286578688 as UInt128, BytecodeUInt32))), Cast, "cast")
+  end
+end

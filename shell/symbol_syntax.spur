@@ -1,6 +1,10 @@
 namespace shell::symbol_syntax
   use frontend::flat::ast
 
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
   use frontend::flat::spans
 
   use frontend::flat::tags
@@ -55,7 +59,7 @@ namespace shell::symbol_syntax
     let fibers = "s/l l/n -/l ls/l "
     let phaseOne = "n/- -/l s/nn "
     let phaseTwo = "s/nn l/- n/n n/l n/nll n/n l/- n/n "
-    let phaseThree = "l/- n/- s/nl s/n"
+    let phaseThree = "l/- n/- s/nl s/n s/n s/n n/n l/v"
     let pairs = words(declarations + types + statements + values + patterns + fibers + phaseOne + phaseTwo + phaseThree)
     var forms: List<String> = listNew()
     for pair in 0..listLength(pairs)
@@ -158,16 +162,25 @@ namespace shell::symbol_syntax
     if kind == kindScalarType()
       absorbWord(edit walk.digest, row.first)
     else if kind == kindParameterType()
-      absorbSymbol(edit walk, row.first)
-    else if kind == kindNamedType()
-      if row.first > 0
-        let declared = listGet(walk.index.types.declared, row.first)
-        noteDeclaration(edit walk, declared.declaration)
-        absorbPath(edit walk, declared.path)
+      if row.head & 32 != 0
+        absorbWord(edit walk.digest, row.first)
       else
-        absorbPath(edit walk, -row.first)
+        absorbSymbol(edit walk, row.first)
       end
-      absorbTypes(edit walk, TypeItems(row.second, 0))
+    else if kind == kindNamedType()
+      if row.head & 16 != 0
+        absorbWord(edit walk.digest, row.first)
+        absorbType(edit walk, row.second)
+      else
+        if row.first > 0
+          let declared = listGet(walk.index.types.declared, row.first)
+          noteDeclaration(edit walk, declared.declaration)
+          absorbPath(edit walk, declared.path)
+        else
+          absorbPath(edit walk, -row.first)
+        end
+        absorbTypes(edit walk, TypeItems(row.second, 0))
+      end
     else if kind == kindFunctionType()
       absorbTypes(edit walk, TypeItems(row.first, 2))
       absorbType(edit walk, row.second)
@@ -221,9 +234,16 @@ namespace shell::symbol_syntax
     absorbTarget(edit walk, node, target)
     let valueType = listGet(walk.bodies.nodeTypes, id) as Int
     absorbInferred(edit walk, valueType)
-    let leftForm = listGet(walk.forms, nodeTag(node) * 2)
+    let tag = nodeTag(node)
+    let leftForm = listGet(walk.forms, tag * 2)
     absorbLinks(edit walk, LinkSite(node, leftOf(node)), leftForm)
-    let rightForm = listGet(walk.forms, nodeTag(node) * 2 + 1)
+    let rightForm = if tag == tagUnit() and hasFlag(node, flagUnitAffine())
+      "ns"
+    else if tag == tagUnitDimensionExpression() and nodeExtra(node) == unitDimensionPower()
+      "v"
+    else
+      listGet(walk.forms, tag * 2 + 1)
+    end
     absorbLinks(edit walk, LinkSite(node, rightOf(node)), rightForm)
   end
 
@@ -271,7 +291,12 @@ namespace shell::symbol_syntax
     for position in 0..count
       let child = childAt(walk.index.tree, list, position)
       if isSymbols
-        absorbSymbol(edit walk, child)
+        if child < 0
+          absorbWord(edit walk.digest, -2)
+          absorbSymbol(edit walk, -child)
+        else
+          absorbSymbol(edit walk, child)
+        end
       else
         absorbNode(edit walk, child)
       end
@@ -308,6 +333,43 @@ namespace shell::symbol_syntax
         end
       end
     end
+    assert(walk.digest.first != 0 or walk.digest.second != 0)
+  end
+
+  test "shell symbol_syntax walks Batch D tags 80..83, flagUnitAffine, negative type parameters, and type bits" effects [alloc]
+  do
+    let source = "unit Kilograms: Float64\nunit Meters: Float64\nunit Seconds: Float64\naffine unit Celsius: Float64 delta DeltaCelsius\nunit Newtons = Kilograms * Meters / Seconds^2\nunit Hertz = 1 / Seconds\nrecord Matrix<rows: Int, cols: Int>\n  cells: Array<Float32, rows * cols>\nend\nfunction inRange<limit: Int>(value: Int, upper: Int) returns Bool\ndo\n  return 0 <= value < upper <= limit\nend\n"
+    var parsed = newParser()
+    let syntax = parseFile(edit parsed, source, 0)
+    assertEq(listLength(parsed.diagnostics), 0)
+    let syntheticTypeNode = addNode(edit parsed.tree, headAt(tagTypeName(), 0), linked(0, 1))
+    let syntheticParameterNode = addNode(edit parsed.tree, headAt(tagIntegerGenericParameter(), 0), linked(1, syntheticTypeNode))
+    var program = checkFlatSource("function seed() returns Int\ndo\n  return 0\nend\n")
+    program.index.tree = parsed.tree
+    program.index.types.names = parsed.lexer.names
+    program.index.types.paths = parsed.paths
+    program.index.wides = parsed.lexer.wides
+    var zeroTargets: List<Int32> = listNew()
+    var zeroTypes: List<Int32> = listNew()
+    for _ in 0..parsed.tree.nodeCount
+      listPush(edit zeroTargets, 0)
+      listPush(edit zeroTypes, 0)
+    end
+    program.bodies = BodyCheckOutput(zeroTypes, zeroTargets, 0)
+    let integerParameterType = internType(edit program.index.types, TypeRow(kindParameterType() | 16, 1, 0))
+    let integerConstantType = internType(edit program.index.types, TypeRow(kindParameterType() | 32, 999999, 0))
+    let dimensionType = internType(edit program.index.types, TypeRow(kindNamedType() | 16, 42, 0))
+    let symbolicArrayType = internType(edit program.index.types, TypeRow(kindArrayType() | 16, 0, 77))
+    var walk = newSyntaxWalk(edit program)
+    enterSymbol(edit walk, 1, source)
+    for index in 0..childListLength(parsed.tree, syntax.items)
+      absorbNode(edit walk, childAt(parsed.tree, syntax.items, index))
+    end
+    absorbNode(edit walk, syntheticParameterNode)
+    absorbType(edit walk, integerParameterType)
+    absorbType(edit walk, integerConstantType)
+    absorbType(edit walk, dimensionType)
+    absorbType(edit walk, symbolicArrayType)
     assert(walk.digest.first != 0 or walk.digest.second != 0)
   end
 end

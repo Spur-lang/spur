@@ -1,0 +1,331 @@
+namespace backends::text::c11
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::text::common
+
+  use backends::text::builder
+
+  function isC11MathIntrinsic(symbol: String) returns Bool
+  do
+    if symbol == "$float.check_finite_32" or symbol == "$float.check_finite_64" or symbol == "$float.domain_check"
+      return true
+    end
+    if symbol == "$math.f32_acos" or symbol == "$math.f64_acos" or symbol == "$math.f32_asin" or symbol == "$math.f64_asin"
+      return true
+    end
+    if symbol == "$math.near" or symbol == "$math.round_to_int" or symbol == "$math.floor_to_int" or symbol == "$math.ceil_to_int"
+      return true
+    end
+    if symbol == "$math.approx_f64" or symbol == "$math.exact_f64"
+      return true
+    end
+    if symbol == "$math.morton_encode_3d" or symbol == "$math.morton_decode_3d"
+      return true
+    end
+    return symbol == "$math.float_sort_key_64" or symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_sort_key_32" or symbol == "$math.float_from_sort_key_32"
+  end
+
+  private function c11CheckFiniteHelper(edit builder: SourceBuilder, single: Bool) returns String effects [alloc]
+  do
+    let name = if single
+      "spur_check_finite_f32"
+    else
+      "spur_check_finite_f64"
+    end
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if single
+        line(edit builder, "uint32_t bits; memcpy(&bits, &value, sizeof bits);")
+        trapWhen(edit builder, "(bits & UINT32_C(2139095040)) == UINT32_C(2139095040)", 1)
+        line(edit builder, "return value;")
+        finishHelper(edit builder, body, helperSignature(HelperShape("float", name, "float value")))
+      else
+        line(edit builder, "uint64_t bits; memcpy(&bits, &value, sizeof bits);")
+        trapWhen(edit builder, "(bits & UINT64_C(9218868437227405312)) == UINT64_C(9218868437227405312)", 1)
+        line(edit builder, "return value;")
+        finishHelper(edit builder, body, helperSignature(HelperShape("double", name, "double value")))
+      end
+    end
+    return name
+  end
+
+  private function c11DomainCheckHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    let name = "spur_domain_check"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      openBrace(edit builder.output, "if (!condition)")
+      if faultFlagModeActive(builder)
+        line(edit builder, "spur_set_fault(code);")
+      else
+        line(edit builder, "spur_trap(code);")
+      end
+      closeBrace(edit builder.output, "")
+      line(edit builder, "return 0;")
+      finishHelper(edit builder, body, helperSignature(HelperShape("int64_t", name, "bool condition, int64_t code")))
+    end
+    return name
+  end
+
+  private function c11RoundToIntegerHelper(edit builder: SourceBuilder, operation: String) returns String effects [alloc]
+  do
+    let _ = claimName(edit builder.defined, "math")
+    let name = "spur_" + operation + "_to_int"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "double rounded = " + operation + "(value);")
+      trapWhen(edit builder, "!(rounded >= -0x1p63 && rounded < 0x1p63)", 3)
+      line(edit builder, "return (int64_t)rounded;")
+      finishHelper(edit builder, body, helperSignature(HelperShape("int64_t", name, "double value")))
+    end
+    return name
+  end
+
+  private function c11ExactFloat64Helper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    let name = "spur_exact_f64"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      trapWhen(edit builder, "value < INT64_C(-9007199254740992) || value > INT64_C(9007199254740992)", 3)
+      line(edit builder, "return (double)value;")
+      finishHelper(edit builder, body, helperSignature(HelperShape("double", name, "int64_t value")))
+    end
+    return name
+  end
+
+  private function c11NearHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    let _ = claimName(edit builder.defined, "math")
+    let name = "spur_math_near"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "uint64_t left_bits, right_bits, abs_bits, rel_bits;")
+      line(edit builder, "memcpy(&left_bits, &left, sizeof left_bits);")
+      line(edit builder, "memcpy(&right_bits, &right, sizeof right_bits);")
+      line(edit builder, "memcpy(&abs_bits, &abs_tol, sizeof abs_bits);")
+      line(edit builder, "memcpy(&rel_bits, &rel_tol, sizeof rel_bits);")
+      line(edit builder, "const uint64_t exp_mask = UINT64_C(9218868437227405312);")
+      openBrace(edit builder.output, "if ((left_bits & exp_mask) == exp_mask || (right_bits & exp_mask) == exp_mask || (abs_bits & exp_mask) == exp_mask || (rel_bits & exp_mask) == exp_mask)")
+      line(edit builder, "return false;")
+      closeBrace(edit builder.output, "")
+      openBrace(edit builder.output, "if (abs_tol < 0.0 || rel_tol < 0.0)")
+      line(edit builder, "return false;")
+      closeBrace(edit builder.output, "")
+      openBrace(edit builder.output, "if (left == right)")
+      line(edit builder, "return true;")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "double abs_left = fabs(left);")
+      line(edit builder, "double abs_right = fabs(right);")
+      line(edit builder, "double scale = abs_left >= abs_right ? abs_left : abs_right;")
+      openBrace(edit builder.output, "if (scale > 1.0e300)")
+      line(edit builder, "double half_diff = fabs(left * 0.5 - right * 0.5);")
+      line(edit builder, "double half_abs = abs_tol * 0.5;")
+      line(edit builder, "double half_rel = rel_tol * (scale * 0.5);")
+      line(edit builder, "double threshold = half_abs >= half_rel ? half_abs : half_rel;")
+      line(edit builder, "return half_diff <= threshold;")
+      closeBrace(edit builder.output, "")
+      line(edit builder, "double diff = fabs(left - right);")
+      line(edit builder, "double rel_bound = rel_tol * scale;")
+      line(edit builder, "double threshold = abs_tol >= rel_bound ? abs_tol : rel_bound;")
+      line(edit builder, "return diff <= threshold;")
+      finishHelper(edit builder, body, helperSignature(HelperShape("bool", name, "double left, double right, double abs_tol, double rel_tol")))
+    end
+    return name
+  end
+
+  private function c11PartByTwoHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    let name = "spur_part_by_two_21"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "uint64_t bits = value & UINT64_C(2097151);")
+      line(edit builder, "bits = (bits | (bits << 32)) & UINT64_C(8725724278095871);")
+      line(edit builder, "bits = (bits | (bits << 16)) & UINT64_C(8725728556220671);")
+      line(edit builder, "bits = (bits | (bits << 8)) & UINT64_C(1157144660301377551);")
+      line(edit builder, "bits = (bits | (bits << 4)) & UINT64_C(1207822528635744451);")
+      line(edit builder, "return (bits | (bits << 2)) & UINT64_C(1317624576693539401);")
+      finishHelper(edit builder, body, helperSignature(HelperShape("uint64_t", name, "uint64_t value")))
+    end
+    return name
+  end
+
+  private function c11CompactByTwoHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    let name = "spur_compact_by_two_21"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "uint64_t bits = code & UINT64_C(1317624576693539401);")
+      line(edit builder, "bits = (bits ^ (bits >> 2)) & UINT64_C(1207822528635744451);")
+      line(edit builder, "bits = (bits ^ (bits >> 4)) & UINT64_C(1157144660301377551);")
+      line(edit builder, "bits = (bits ^ (bits >> 8)) & UINT64_C(8725728556220671);")
+      line(edit builder, "bits = (bits ^ (bits >> 16)) & UINT64_C(8725724278095871);")
+      line(edit builder, "return (uint32_t)((bits ^ (bits >> 32)) & UINT64_C(2097151));")
+      finishHelper(edit builder, body, helperSignature(HelperShape("uint32_t", name, "uint64_t code")))
+    end
+    return name
+  end
+
+  private function c11MortonEncodeHelper(edit builder: SourceBuilder) returns String effects [alloc]
+  do
+    let part = c11PartByTwoHelper(edit builder)
+    let name = "spur_morton_encode_3d"
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      line(edit builder, "return " + part + "(first) | (" + part + "(second) << 1) | (" + part + "(third) << 2);")
+      finishHelper(edit builder, body, helperSignature(HelperShape("uint64_t", name, "uint64_t first, uint64_t second, uint64_t third")))
+    end
+    return name
+  end
+
+  private function c11MortonDecodeHelper(edit builder: SourceBuilder, resultType: MirType) returns String effects [alloc]
+  do
+    let compact = c11CompactByTwoHelper(edit builder)
+    let spelling = cType(edit builder, resultType)
+    let name = "spur_morton_decode_3d_" + typeKey(resultType)
+    if claimName(edit builder.defined, name)
+      var names = [fieldName("x"), fieldName("y"), fieldName("z")]
+      var fieldTypes = ["uint32_t", "uint32_t", "uint32_t"]
+      match plainType(resultType)
+        case MirTypeRecord(recordName)
+          match indexedName(builder.records, recordName)
+            case Some(declaration)
+              var cursor = declaration.fields
+              var index = 0
+              while index < 3
+                match cursor
+                  case MirCons(head, tail)
+                    let field = unbox(head)
+                    arraySet(edit names, index, fieldName(field.name))
+                    arraySet(edit fieldTypes, index, cType(edit builder, field.valueType))
+                    cursor = unbox(tail)
+                    index = index + 1
+                  case MirNil
+                    break
+                end
+              end
+            case None
+          end
+        else
+      end
+      let body = beginHelper(edit builder)
+      let firstField = "." + arrayGet(names, 0) + " = (" + arrayGet(fieldTypes, 0) + ")" + compact + "(code)"
+      let secondField = "." + arrayGet(names, 1) + " = (" + arrayGet(fieldTypes, 1) + ")" + compact + "(code >> 1)"
+      let thirdField = "." + arrayGet(names, 2) + " = (" + arrayGet(fieldTypes, 2) + ")" + compact + "(code >> 2)"
+      line(edit builder, "return (" + spelling + "){" + firstField + ", " + secondField + ", " + thirdField + "};")
+      finishHelper(edit builder, body, helperSignature(HelperShape(spelling, name, "uint64_t code")))
+    end
+    return name
+  end
+
+  private function c11FloatSortKeyHelper(edit builder: SourceBuilder, single: Bool, inverse: Bool) returns String effects [alloc]
+  do
+    let name = if single
+      if inverse
+        "spur_float_from_sort_key_32"
+      else
+        "spur_float_sort_key_32"
+      end
+    else if inverse
+      "spur_float_from_sort_key_64"
+    else
+      "spur_float_sort_key_64"
+    end
+    if claimName(edit builder.defined, name)
+      let body = beginHelper(edit builder)
+      if single and not inverse
+        line(edit builder, "uint32_t bits; memcpy(&bits, &value, sizeof bits);")
+        openBrace(edit builder.output, "if (bits == UINT32_C(2147483648))")
+        line(edit builder, "return UINT32_C(2147483648);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return (bits & UINT32_C(2147483648)) != 0u ? ~bits : (bits ^ UINT32_C(2147483648));")
+        finishHelper(edit builder, body, helperSignature(HelperShape("uint32_t", name, "float value")))
+      else if single and inverse
+        line(edit builder, "uint32_t bits = (key & UINT32_C(2147483648)) != 0u ? (key ^ UINT32_C(2147483648)) : ~key;")
+        trapWhen(edit builder, "(bits & UINT32_C(2139095040)) == UINT32_C(2139095040)", 3)
+        line(edit builder, "float output; memcpy(&output, &bits, sizeof output); return output;")
+        finishHelper(edit builder, body, helperSignature(HelperShape("float", name, "uint32_t key")))
+      else if not inverse
+        line(edit builder, "uint64_t bits; memcpy(&bits, &value, sizeof bits);")
+        openBrace(edit builder.output, "if (bits == UINT64_C(9223372036854775808))")
+        line(edit builder, "return UINT64_C(9223372036854775808);")
+        closeBrace(edit builder.output, "")
+        line(edit builder, "return (bits & UINT64_C(9223372036854775808)) != 0u ? ~bits : (bits ^ UINT64_C(9223372036854775808));")
+        finishHelper(edit builder, body, helperSignature(HelperShape("uint64_t", name, "double value")))
+      else
+        line(edit builder, "uint64_t bits = (key & UINT64_C(9223372036854775808)) != 0u ? (key ^ UINT64_C(9223372036854775808)) : ~key;")
+        trapWhen(edit builder, "(bits & UINT64_C(9218868437227405312)) == UINT64_C(9218868437227405312)", 3)
+        line(edit builder, "double output; memcpy(&output, &bits, sizeof output); return output;")
+        finishHelper(edit builder, body, helperSignature(HelperShape("double", name, "uint64_t key")))
+      end
+    end
+    return name
+  end
+
+  record C11MathRequest
+    symbol: String
+    resultType: MirType
+  end
+
+  function c11MathIntrinsicValue(
+    edit builder: SourceBuilder,
+    request: C11MathRequest,
+    operands: MirSeq<MirExpression>
+  ) returns PendingValue
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    let resultType = request.resultType
+    let values = borrowedOperands(edit builder, operands)
+    if symbol == "$float.check_finite_32"
+      return invocation(c11CheckFiniteHelper(edit builder, true), values, EffectTraps)
+    else if symbol == "$float.check_finite_64"
+      return invocation(c11CheckFiniteHelper(edit builder, false), values, EffectTraps)
+    else if symbol == "$float.domain_check"
+      return invocation(c11DomainCheckHelper(edit builder), values, EffectTraps)
+    else if symbol == "$math.f32_acos"
+      let _ = claimName(edit builder.defined, "math")
+      return invocation("acosf", values, EffectNone)
+    else if symbol == "$math.f64_acos"
+      let _ = claimName(edit builder.defined, "math")
+      return invocation("acos", values, EffectNone)
+    else if symbol == "$math.f32_asin"
+      let _ = claimName(edit builder.defined, "math")
+      return invocation("asinf", values, EffectNone)
+    else if symbol == "$math.f64_asin"
+      let _ = claimName(edit builder.defined, "math")
+      return invocation("asin", values, EffectNone)
+    else if symbol == "$math.near"
+      return invocation(c11NearHelper(edit builder), values, EffectNone)
+    else if symbol == "$math.round_to_int"
+      return invocation(c11RoundToIntegerHelper(edit builder, "round"), values, EffectTraps)
+    else if symbol == "$math.floor_to_int"
+      return invocation(c11RoundToIntegerHelper(edit builder, "floor"), values, EffectTraps)
+    else if symbol == "$math.ceil_to_int"
+      return invocation(c11RoundToIntegerHelper(edit builder, "ceil"), values, EffectTraps)
+    else if symbol == "$math.approx_f64"
+      if listLength(values) == 1
+        let operand = listGet(values, 0)
+        return PendingValue(TextOperand("(double)" + groupedText(operand.operand, BindsPrefix), BindsPrefix), operand.effect)
+      end
+    else if symbol == "$math.exact_f64"
+      return invocation(c11ExactFloat64Helper(edit builder), values, EffectTraps)
+    else if symbol == "$math.morton_encode_3d"
+      return invocation(c11MortonEncodeHelper(edit builder), values, EffectNone)
+    else if symbol == "$math.morton_decode_3d"
+      return invocation(c11MortonDecodeHelper(edit builder, resultType), values, EffectNone)
+    else if symbol == "$math.float_sort_key_64"
+      return invocation(c11FloatSortKeyHelper(edit builder, false, false), values, EffectNone)
+    else if symbol == "$math.float_from_sort_key_64"
+      return invocation(c11FloatSortKeyHelper(edit builder, false, true), values, EffectTraps)
+    else if symbol == "$math.float_sort_key_32"
+      return invocation(c11FloatSortKeyHelper(edit builder, true, false), values, EffectNone)
+    else if symbol == "$math.float_from_sort_key_32"
+      return invocation(c11FloatSortKeyHelper(edit builder, true, true), values, EffectTraps)
+    end
+    return pendingAtom(rejectSource(edit builder, "unsupported math intrinsic " + symbol), EffectNone)
+  end
+end

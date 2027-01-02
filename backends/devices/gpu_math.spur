@@ -256,6 +256,80 @@ namespace backends::devices::gpu_math
     end
   end
 
+  private function gpuFloatBitsCast(language: DeviceLanguage, valueText: String, toBits: Bool) returns String effects [alloc]
+  do
+    if language == LanguageWgsl
+      if toBits
+        return "bitcast<u32>(" + valueText + ")"
+      end
+      return "bitcast<f32>(" + valueText + ")"
+    end
+    if toBits
+      return "floatBitsToUint(" + valueText + ")"
+    end
+    return "uintBitsToFloat(" + valueText + ")"
+  end
+
+  private function gpuMathOrFloatRuntime(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
+  do
+    match value.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        match fixedOperands(arguments)
+          case OneOperand(first)
+            let operandText = deviceExpression(edit writer, first)
+            if symbol == "$math.f32_acos"
+              return "acos(" + operandText + ")"
+            else if symbol == "$math.f32_asin"
+              return "asin(" + operandText + ")"
+            else if symbol == "$float.check_finite_32"
+              let held = hoistText(edit writer, DeviceValue(MirTypeFloat32, operandText))
+              let bits = gpuFloatBitsCast(writer.language, held, true)
+              faultWhen(edit writer, "(" + bits + " & 0x7F800000u) == 0x7F800000u", 1)
+              return held
+            else if symbol == "$math.float_sort_key_32"
+              let bitsExpression = gpuFloatBitsCast(writer.language, operandText, true)
+              let bits = hoistText(edit writer, DeviceValue(MirTypeInteger(MirUInt32), bitsExpression))
+              let normalizedExpression = if writer.language == LanguageWgsl
+                "select(" + bits + ", 0u, " + bits + " == 0x80000000u)"
+              else
+                "(" + bits + " == 0x80000000u ? 0u : " + bits + ")"
+              end
+              let normalized = hoistText(edit writer, DeviceValue(MirTypeInteger(MirUInt32), normalizedExpression))
+              if writer.language == LanguageWgsl
+                return "select((" + normalized + " ^ 0x80000000u), (~" + normalized + "), (" + normalized + " & 0x80000000u) != 0u)"
+              end
+              return "(((" + normalized + " & 0x80000000u) != 0u) ? (~" + normalized + ") : (" + normalized + " ^ 0x80000000u))"
+            else if symbol == "$math.float_from_sort_key_32"
+              let key = hoistText(edit writer, DeviceValue(MirTypeInteger(MirUInt32), operandText))
+              let rawBitsExpression = if writer.language == LanguageWgsl
+                "select((~" + key + "), (" + key + " ^ 0x80000000u), (" + key + " & 0x80000000u) != 0u)"
+              else
+                "(((" + key + " & 0x80000000u) != 0u) ? (" + key + " ^ 0x80000000u) : (~" + key + "))"
+              end
+              let rawBits = hoistText(edit writer, DeviceValue(MirTypeInteger(MirUInt32), rawBitsExpression))
+              faultWhen(edit writer, "(" + rawBits + " & 0x7F800000u) == 0x7F800000u", 3)
+              return gpuFloatBitsCast(writer.language, rawBits, false)
+            end
+          case TwoOperands(first, second)
+            if symbol == "$float.domain_check"
+              let conditionText = deviceExpression(edit writer, first)
+              let trapCode = match second.kind
+                case MirExpressionInteger(codeNumber)
+                  codeNumber as Int
+                else
+                  4
+              end
+              faultWhen(edit writer, "!(" + conditionText + ")", trapCode)
+              return "0"
+            end
+          else
+        end
+        return deviceFailure(edit writer, "math intrinsic " + symbol)
+      else
+        return deviceFailure(edit writer, "math intrinsic expression")
+    end
+  end
+
   function gpuCustomRuntime(edit writer: DeviceWriter, value: MirExpression) returns String effects [alloc]
   do
     match value.kind
@@ -265,6 +339,9 @@ namespace backends::devices::gpu_math
         end
         if startsWith(symbol, "$gpu.")
           return backends::devices::gpu_intrinsics::gpuIntrinsicExpression(edit writer, value)
+        end
+        if startsWith(symbol, "$float.") or startsWith(symbol, "$math.")
+          return gpuMathOrFloatRuntime(edit writer, value)
         end
         return deviceFailure(edit writer, "runtime builtin " + symbol)
       else

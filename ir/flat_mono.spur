@@ -120,6 +120,14 @@ namespace ir::flat_mono
       appendPreview(edit preview, scalarName(row.first))
       return
     end
+    if kind == kindParameterType() or kind == kindNamedType()
+      match ir::flat_mono_integer_generics::specialTypePreviewText(row)
+        case Some(specialText)
+          appendPreview(edit preview, specialText)
+          return
+        case None
+      end
+    end
     if kind == kindParameterType()
       appendPreview(edit preview, frontend::flat::interner::symbolText(types.names, row.first))
       return
@@ -276,7 +284,6 @@ namespace ir::flat_mono
     state.pending = MirCons(own(instance), own(state.pending))
   end
 
-  -- Asks for the function of a declaration, or its instance for `bindings`, and gives its name.
   function requestFunction(edit state: FlatState, declaration: Int, bindings: TypeBindings) returns String effects [alloc]
   do
     let path = flatDeclaration(edit state, declaration)
@@ -298,15 +305,9 @@ namespace ir::flat_mono
     var parts: List<String> = listNew()
     for position in 0..childListLength(state.index.tree, typeParameters)
       let symbol = childAt(state.index.tree, typeParameters, position)
-      let bound = boundType(bindings, symbol)
-      if bound >= 0 and ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, bound)
-        recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(declaration, bound))
+      let key = ir::flat_mono_integer_generics::monomorphizationParameterKey(edit state, ir::flat_mono_integer_generics::MonomorphizationParameterRequest(declaration, symbol, bindings))
+      if hasMonomorphizationLimitError(state)
         return path
-      end
-      let key = if bound < 0
-        flatSymbol(edit state, symbol)
-      else
-        typeKey(edit state, bound)
       end
       listPush(edit parts, key)
     end
@@ -326,8 +327,7 @@ namespace ir::flat_mono
     return name
   end
 
-  -- Returns true when any root-level declaration in `index` already claims `candidate`.
-  private function hasDeclaredSymbolName(index: FlatIndex, candidate: String) returns Bool effects [alloc]
+  function hasDeclaredSymbolName(index: FlatIndex, candidate: String) returns Bool effects [alloc]
   do
     for position in 1..listLength(index.declarations)
       let row = listGet(index.declarations, position)
@@ -341,8 +341,6 @@ namespace ir::flat_mono
     return false
   end
 
-  -- What the type parameters of the callee stand for in the call `id`: the written types first, then
-  -- what the result and the arguments say. `arguments` are the values, a receiver included.
   function callBindings(edit state: FlatState, id: Int, arguments: List<Int>) returns TypeBindings effects [alloc]
   do
     var bindings = emptyBindings()
@@ -355,7 +353,8 @@ namespace ir::flat_mono
     for position in 0..min(wanted, nodeExtra(node))
       let written = childAt(state.index.tree, rightOf(node), position)
       let given = nodeType(edit state, written)
-      bindType(edit bindings, childAt(state.index.tree, row.typeParameters, position), given)
+      let parameterSymbol = frontend::flat_check::integer_generics::typeParameterSymbol(state.index.tree, childAt(state.index.tree, row.typeParameters, position))
+      bindType(edit bindings, parameterSymbol, given)
     end
     if nodeExtra(node) == 0
       let calleeNode = flatNode(state, leftOf(node))
@@ -364,7 +363,8 @@ namespace ir::flat_mono
         for position in 0..min(wanted, childListLength(state.index.tree, explicit))
           let written = childAt(state.index.tree, explicit, position)
           let given = nodeType(edit state, written)
-          bindType(edit bindings, childAt(state.index.tree, row.typeParameters, position), given)
+          let parameterSymbol = frontend::flat_check::integer_generics::typeParameterSymbol(state.index.tree, childAt(state.index.tree, row.typeParameters, position))
+          bindType(edit bindings, parameterSymbol, given)
         end
       end
     end
@@ -379,6 +379,7 @@ namespace ir::flat_mono
       let declared = listGet(state.index.parameters, row.firstMember + position).valueType
       bindMatching(state.index, edit bindings, TypePair(declared, actual))
     end
+    frontend::flat_check::integer_generics::materializeIntegerBindings(edit state.index.types, edit bindings)
     return bindings
   end
 
@@ -397,8 +398,10 @@ namespace ir::flat_mono
     for position in 0..min(wanted, givenCount)
       let written = childAt(state.index.tree, typeArguments, position)
       let given = nodeType(edit state, written)
-      bindType(edit bindings, childAt(state.index.tree, row.typeParameters, position), given)
+      let parameterSymbol = frontend::flat_check::integer_generics::typeParameterSymbol(state.index.tree, childAt(state.index.tree, row.typeParameters, position))
+      bindType(edit bindings, parameterSymbol, given)
     end
+    frontend::flat_check::integer_generics::materializeIntegerBindings(edit state.index.types, edit bindings)
     return bindings
   end
 

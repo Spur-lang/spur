@@ -1,0 +1,294 @@
+namespace backends::vm::math_intrinsics
+  use backends::vm::value
+
+  use backends::vm::integer
+
+  use backends::vm::scalar
+
+  use backends::vm::float_bits_ops
+
+  use kernels::bitmath
+
+  use types::bc
+
+  use types::span
+
+  function isVmMathIntrinsic(symbol: String) returns Bool
+  do
+    if symbol == "$float.check_finite_32" or symbol == "$float.check_finite_64" or symbol == "$float.domain_check"
+      return true
+    end
+    if symbol == "$math.f32_acos" or symbol == "$math.f64_acos" or symbol == "$math.f32_asin" or symbol == "$math.f64_asin"
+      return true
+    end
+    if symbol == "$math.near" or symbol == "$math.round_to_int" or symbol == "$math.floor_to_int" or symbol == "$math.ceil_to_int"
+      return true
+    end
+    if symbol == "$math.approx_f64" or symbol == "$math.exact_f64"
+      return true
+    end
+    if symbol == "$math.morton_encode_3d" or symbol == "$math.morton_decode_3d"
+      return true
+    end
+    return symbol == "$math.float_sort_key_64" or symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_sort_key_32" or symbol == "$math.float_from_sort_key_32"
+  end
+
+  private function vmTrapCodeFromInteger(code: Int) returns TrapCode
+  do
+    if code == 1
+      return Overflow
+    end
+    if code == 2
+      return DivZero
+    end
+    if code == 3
+      return Cast
+    end
+    if code == 5
+      return Bounds
+    end
+    if code == 6
+      return Assert
+    end
+    return Contract
+  end
+
+  private function vmIsFinite64(number: Float64) returns Bool
+  do
+    let zero = 0.0
+    return number == number and f64Abs(number) < 1.0 / zero
+  end
+
+  private function vmAcos64(value: Float64) returns Float64
+  do
+    if value != value or value < -1.0 or value > 1.0
+      let zero = 0.0
+      return zero / zero
+    end
+    if value == 1.0
+      return 0.0
+    end
+    let radical = f64Sqrt((1.0 - value) * (1.0 + value))
+    return f64Atan2(radical, value)
+  end
+
+  private function vmAsin64(value: Float64) returns Float64
+  do
+    if value != value or value < -1.0 or value > 1.0
+      let zero = 0.0
+      return zero / zero
+    end
+    if value == 0.0
+      return value
+    end
+    let magnitude = f64Abs(value)
+    let radical = f64Sqrt((1.0 - magnitude) * (1.0 + magnitude))
+    return f64Atan2(value, radical)
+  end
+
+  private function vmRoundHalfAway(value: Float64) returns Float64
+  do
+    if value != value or f64Abs(value) >= 4503599627370496.0
+      return value
+    end
+    let whole = f64Trunc(value)
+    let fraction = value - whole
+    if fraction >= 0.5
+      return whole + 1.0
+    end
+    if fraction <= -0.5
+      return whole - 1.0
+    end
+    return whole
+  end
+
+  private function vmRoundedFloatToInt64(rounded: Float64) returns VmResult
+  do
+    if not (rounded >= -9223372036854775808.0 and rounded < 9223372036854775808.0)
+      return vmFault(Cast)
+    end
+    return vmFloatInteger(rounded, BytecodeInt64)
+  end
+
+  private function vmNear(arguments: List<VmValue>) returns VmResult
+  do
+    if listLength(arguments) != 4
+      return vmFault(Contract)
+    end
+    let left = vmFloatValue(listGet(arguments, 0))
+    let right = vmFloatValue(listGet(arguments, 1))
+    let absTol = vmFloatValue(listGet(arguments, 2))
+    let relTol = vmFloatValue(listGet(arguments, 3))
+    if not vmIsFinite64(left) or not vmIsFinite64(right) or not vmIsFinite64(absTol) or not vmIsFinite64(relTol)
+      return VmSuccess(VmBool(false))
+    end
+    if absTol < 0.0 or relTol < 0.0
+      return VmSuccess(VmBool(false))
+    end
+    if left == right
+      return VmSuccess(VmBool(true))
+    end
+    let absLeft = f64Abs(left)
+    let absRight = f64Abs(right)
+    let scale = if absLeft >= absRight
+      absLeft
+    else
+      absRight
+    end
+    if scale > 1.0e300
+      let halfDiff = f64Abs(left * 0.5 - right * 0.5)
+      let halfAbs = absTol * 0.5
+      let halfRel = relTol * (scale * 0.5)
+      let threshold = if halfAbs >= halfRel
+        halfAbs
+      else
+        halfRel
+      end
+      return VmSuccess(VmBool(halfDiff <= threshold))
+    end
+    let diff = f64Abs(left - right)
+    let relBound = relTol * scale
+    let threshold = if absTol >= relBound
+      absTol
+    else
+      relBound
+    end
+    return VmSuccess(VmBool(diff <= threshold))
+  end
+
+  private function vmCheckFinite(value: VmValue, single: Bool) returns VmResult
+  do
+    if single
+      return match vmExtractFloat32Bits(value)
+        case Some(bits)
+          if bits & 2139095040 as UInt32 == 2139095040 as UInt32
+            vmFault(Overflow)
+          else
+            VmSuccess(value)
+          end
+        case None
+          vmFault(Contract)
+      end
+    end
+    return match vmExtractFloat64Bits(value)
+      case Some(bits)
+        if bits & 9218868437227405312 as UInt64 == 9218868437227405312 as UInt64
+          vmFault(Overflow)
+        else
+          VmSuccess(value)
+        end
+      case None
+        vmFault(Contract)
+    end
+  end
+
+  private function vmMortonDecode(codeValue: VmValue) returns VmResult effects [alloc]
+  do
+    let code = (vmBits(codeValue) & 18446744073709551615) as UInt64
+    let triple = mortonDecodeTriple(code)
+    var fields: List<VmValue> = listNew()
+    listPush(edit fields, VmInteger(triple.first as UInt128, BytecodeUInt32))
+    listPush(edit fields, VmInteger(triple.second as UInt128, BytecodeUInt32))
+    listPush(edit fields, VmInteger(triple.third as UInt128, BytecodeUInt32))
+    return VmSuccess(VmRecord("Morton3D", fields))
+  end
+
+  private function vmSortKeyOperation(symbol: String, first: VmValue) returns VmResult
+  do
+    if symbol == "$math.float_sort_key_64"
+      return match vmExtractFloat64Bits(first)
+        case Some(bits)
+          VmSuccess(VmInteger(float64BitsToSortKey(bits) as UInt128, BytecodeUInt64))
+        case None
+          vmFault(Contract)
+      end
+    end
+    if symbol == "$math.float_from_sort_key_64"
+      let key = (vmBits(first) & 18446744073709551615) as UInt64
+      let bits = sortKeyToFloat64Bits(key)
+      if bits & 9218868437227405312 as UInt64 == 9218868437227405312 as UInt64
+        return vmFault(Cast)
+      end
+      return VmSuccess(vmFloatFromBits64(bits))
+    end
+    if symbol == "$math.float_sort_key_32"
+      return match vmExtractFloat32Bits(first)
+        case Some(bits)
+          VmSuccess(VmInteger(float32BitsToSortKey(bits) as UInt128, BytecodeUInt32))
+        case None
+          vmFault(Contract)
+      end
+    end
+    let key = (vmBits(first) & 4294967295) as UInt32
+    let bits = sortKeyToFloat32Bits(key)
+    if bits & 2139095040 as UInt32 == 2139095040 as UInt32
+      return vmFault(Cast)
+    end
+    return VmSuccess(vmFloatFromBits32(bits))
+  end
+
+  function vmMathIntrinsic(symbol: String, arguments: List<VmValue>) returns VmResult effects [alloc]
+  do
+    let count = listLength(arguments)
+    if symbol == "$math.near"
+      return vmNear(arguments)
+    end
+    if symbol == "$float.domain_check"
+      if count != 2
+        return vmFault(Contract)
+      end
+      if not vmTruth(listGet(arguments, 0))
+        return vmFault(vmTrapCodeFromInteger(vmIndex(listGet(arguments, 1))))
+      end
+      return VmSuccess(VmUnit)
+    end
+    if symbol == "$math.morton_encode_3d"
+      if count != 3
+        return vmFault(Contract)
+      end
+      let first = (vmBits(listGet(arguments, 0)) & 4294967295) as UInt32
+      let second = (vmBits(listGet(arguments, 1)) & 4294967295) as UInt32
+      let third = (vmBits(listGet(arguments, 2)) & 4294967295) as UInt32
+      let encoded = mortonEncodeTriple(MortonTriple(first: first, second: second, third: third))
+      return VmSuccess(VmInteger(encoded as UInt128, BytecodeUInt64))
+    end
+    if count != 1
+      return vmFault(Contract)
+    end
+    let first = listGet(arguments, 0)
+    if symbol == "$float.check_finite_32"
+      return vmCheckFinite(first, true)
+    else if symbol == "$float.check_finite_64"
+      return vmCheckFinite(first, false)
+    else if symbol == "$math.f32_acos"
+      return vmFloatResult(vmAcos64(vmFloatValue(first) as Float32 as Float64), BytecodeFloat32)
+    else if symbol == "$math.f64_acos"
+      return vmFloatResult(vmAcos64(vmFloatValue(first)), BytecodeFloat64)
+    else if symbol == "$math.f32_asin"
+      return vmFloatResult(vmAsin64(vmFloatValue(first) as Float32 as Float64), BytecodeFloat32)
+    else if symbol == "$math.f64_asin"
+      return vmFloatResult(vmAsin64(vmFloatValue(first)), BytecodeFloat64)
+    else if symbol == "$math.round_to_int"
+      return vmRoundedFloatToInt64(vmRoundHalfAway(vmFloatValue(first)))
+    else if symbol == "$math.floor_to_int"
+      return vmRoundedFloatToInt64(f64Floor(vmFloatValue(first)))
+    else if symbol == "$math.ceil_to_int"
+      return vmRoundedFloatToInt64(f64Ceil(vmFloatValue(first)))
+    else if symbol == "$math.approx_f64"
+      let magnitude = vmToFloat(vmMagnitude(first), BytecodeFloat64)
+      if vmNegative(first)
+        return vmFloatResult(-magnitude, BytecodeFloat64)
+      end
+      return vmFloatResult(magnitude, BytecodeFloat64)
+    else if symbol == "$math.exact_f64"
+      let signed = vmSignedWord(first)
+      if signed < -9007199254740992 or signed > 9007199254740992
+        return vmFault(Cast)
+      end
+      return vmFloatResult(signed as Float64, BytecodeFloat64)
+    else if symbol == "$math.morton_decode_3d"
+      return vmMortonDecode(first)
+    end
+    return vmSortKeyOperation(symbol, first)
+  end
+end

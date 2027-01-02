@@ -1,0 +1,352 @@
+namespace ir::flat_builtins_math
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::tags
+
+  use frontend::flat_check::types
+
+  use ir::flat_builtins
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_mono_integer_generics
+
+  use ir::flat_state
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  -- Locked Batch D scalar IDs for `FiniteFloat32` and `FiniteFloat64`.
+  function typeFiniteFloat32Constant() returns Int
+  do
+    return 23
+  end
+
+  function typeFiniteFloat64Constant() returns Int
+  do
+    return 24
+  end
+
+  -- Exact `2^53` integer bound for lossless `exactFloat64` conversion.
+  function exactFloat64Limit() returns Int128
+  do
+    return 9007199254740992
+  end
+
+  -- Whether `typeId` is directly `FiniteFloat32` or `FiniteFloat64` (excluding plain floats
+  -- and erased Level 3 dimensional types so those pay zero arithmetic overhead).
+  function isDirectFiniteFloatType(table: TypeTable, typeId: Int) returns Bool
+  do
+    if typeId <= 0 or typeId >= listLength(table.rows)
+      return false
+    end
+    let row = typeAt(table, canonicalOf(table, typeId))
+    return rowKind(row) == frontend::flat_check::type_kinds::kindScalarType() and (row.first == typeFiniteFloat32Constant() or row.first == typeFiniteFloat64Constant())
+  end
+
+  -- Whether `typeId` is `FiniteFloat32`/`FiniteFloat64`, looking through dimensional wrappers.
+  function isFiniteFloatType(table: TypeTable, typeId: Int) returns Bool
+  do
+    if isDirectFiniteFloatType(table, typeId)
+      return true
+    end
+    if typeId <= 0 or typeId >= listLength(table.rows)
+      return false
+    end
+    let row = typeAt(table, canonicalOf(table, typeId))
+    if isDimensionTypeRow(row)
+      return isFiniteFloatType(table, row.second)
+    end
+    return false
+  end
+
+  function finiteCheckSymbolForType(valueType: MirType) returns String
+  do
+    if valueType == MirTypeFloat32
+      return floatCheckFinite32Symbol()
+    end
+    if valueType == MirTypeFloat64
+      return floatCheckFinite64Symbol()
+    end
+    return ""
+  end
+
+  function isMathBuiltinIntrinsic(name: String) returns Bool
+  do
+    return mathIntrinsicSymbol(name) != ""
+  end
+
+  function lowerMathBuiltin(call: MemoryBuiltinCall) returns Option<MirExpression> effects [alloc]
+  do
+    let symbol = mathIntrinsicSymbol(call.name)
+    if symbol == ""
+      return None
+    end
+    return Some(MirExpression(MirExpressionRuntime(symbol, call.operands, isMathIntrinsicChecked(symbol)), call.output))
+  end
+
+  record MathCallGuardRequest
+    name: String
+    nodeId: Int
+    argumentNodes: List<Int>
+    operands: MirSeq<MirExpression>
+    output: MirType
+  end
+
+  record FiniteResultWrapRequest
+    name: String
+    nodeId: Int
+    value: MirExpression
+  end
+
+  private record DomainTrapInput
+    nodeId: Int
+    trapCondition: MirExpression
+    origin: String
+  end
+
+  private record DomainGuardInput
+    operand: MirExpression
+    domainKind: String
+    nodeId: Int
+  end
+
+  private function emitDomainTrap(edit state: FlatState, trap: DomainTrapInput) effects [alloc]
+  do
+    let span = if trap.nodeId > 0
+      flatSpan(edit state, trap.nodeId)
+    else
+      dummySpan()
+    end
+    listPush(edit state.sites, TrapSite(state.instance.name, span, Contract, trap.origin))
+    emitFlat(edit state, MirTrapIf(trap.trapCondition, Contract, trap.origin))
+  end
+
+  private function emitExactFloat64Guard(edit state: FlatState, operand: MirExpression, nodeId: Int) effects [alloc]
+  do
+    let limit = exactFloat64Limit()
+    let origin = floatDomainOrigin("exact_f64", nodeId)
+    match operand.valueType
+      case MirTypeInteger(width)
+        if width == MirInt64 or width == MirInt128
+          let lowerBound = MirExpression(MirExpressionInteger(0 - limit), operand.valueType)
+          let upperBound = MirExpression(MirExpressionInteger(limit), operand.valueType)
+          let tooSmall = MirExpression(MirExpressionBinary(MirOperatorLess, own(operand), own(lowerBound)), MirTypeBool)
+          let tooLarge = MirExpression(MirExpressionBinary(MirOperatorGreater, own(operand), own(upperBound)), MirTypeBool)
+          let outOfRange = MirExpression(MirExpressionBinary(MirOperatorOr, own(tooSmall), own(tooLarge)), MirTypeBool)
+          emitDomainTrap(edit state, DomainTrapInput(nodeId, outOfRange, origin))
+        else if width == MirUInt64 or width == MirUInt128
+          let upperBound = MirExpression(MirExpressionInteger(limit), operand.valueType)
+          let tooLarge = MirExpression(MirExpressionBinary(MirOperatorGreater, own(operand), own(upperBound)), MirTypeBool)
+          emitDomainTrap(edit state, DomainTrapInput(nodeId, tooLarge, origin))
+        end
+      else
+    end
+  end
+
+  private function emitFloatToIntegerGuard(edit state: FlatState, guard: DomainGuardInput) effects [alloc]
+  do
+    if guard.operand.valueType != MirTypeFloat32 and guard.operand.valueType != MirTypeFloat64
+      return
+    end
+    let lowerBound = MirExpression(MirExpressionFloat(-9223372036854775808.0), guard.operand.valueType)
+    let upperBound = MirExpression(MirExpressionFloat(9223372036854774784.0), guard.operand.valueType)
+    let aboveLower = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(guard.operand), own(lowerBound)), MirTypeBool)
+    let belowUpper = MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(guard.operand), own(upperBound)), MirTypeBool)
+    let inRange = MirExpression(MirExpressionBinary(MirOperatorAnd, own(aboveLower), own(belowUpper)), MirTypeBool)
+    let origin = floatDomainOrigin(guard.domainKind, guard.nodeId)
+    emitDomainTrap(edit state, DomainTrapInput(guard.nodeId, negativeCondition(inRange), origin))
+  end
+
+  private function emitFloatUnaryDomainGuard(edit state: FlatState, guard: DomainGuardInput) effects [alloc]
+  do
+    let floatType = guard.operand.valueType
+    if floatType != MirTypeFloat32 and floatType != MirTypeFloat64
+      return
+    end
+    let origin = floatDomainOrigin(guard.domainKind, guard.nodeId)
+    if guard.domainKind == "sqrt"
+      let zeroFloat = MirExpression(MirExpressionFloat(0.0), floatType)
+      let valid = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(guard.operand), own(zeroFloat)), MirTypeBool)
+      emitDomainTrap(edit state, DomainTrapInput(guard.nodeId, negativeCondition(valid), origin))
+      return
+    end
+    if guard.domainKind == "ln"
+      let zeroFloat = MirExpression(MirExpressionFloat(0.0), floatType)
+      let valid = MirExpression(MirExpressionBinary(MirOperatorGreater, own(guard.operand), own(zeroFloat)), MirTypeBool)
+      emitDomainTrap(edit state, DomainTrapInput(guard.nodeId, negativeCondition(valid), origin))
+      return
+    end
+    let minusOne = MirExpression(MirExpressionFloat(-1.0), floatType)
+    let plusOne = MirExpression(MirExpressionFloat(1.0), floatType)
+    let aboveLower = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(guard.operand), own(minusOne)), MirTypeBool)
+    let belowUpper = MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(guard.operand), own(plusOne)), MirTypeBool)
+    let valid = MirExpression(MirExpressionBinary(MirOperatorAnd, own(aboveLower), own(belowUpper)), MirTypeBool)
+    emitDomainTrap(edit state, DomainTrapInput(guard.nodeId, negativeCondition(valid), origin))
+  end
+
+  -- Emits prover-elidable domain `MirTrapIf` checks before math builtins when applicable.
+  function emitMathCallDomainChecks(edit state: FlatState, request: MathCallGuardRequest) effects [alloc]
+  do
+    let operand = argumentAt(request.operands, 0)
+    if request.name == "exactFloat64"
+      emitExactFloat64Guard(edit state, operand, request.nodeId)
+      return
+    end
+    if request.name == "roundToInt"
+      emitFloatToIntegerGuard(edit state, DomainGuardInput(operand, "round_to_int", request.nodeId))
+      return
+    end
+    if request.name == "floorToInt"
+      emitFloatToIntegerGuard(edit state, DomainGuardInput(operand, "floor_to_int", request.nodeId))
+      return
+    end
+    if request.name == "ceilToInt"
+      emitFloatToIntegerGuard(edit state, DomainGuardInput(operand, "ceil_to_int", request.nodeId))
+      return
+    end
+    let domainKind = if request.name == "f32Sqrt" or request.name == "f64Sqrt"
+      "sqrt"
+    else if request.name == "f32Ln" or request.name == "f64Ln"
+      "ln"
+    else if request.name == "f32Acos" or request.name == "f64Acos"
+      "acos"
+    else if request.name == "f32Asin" or request.name == "f64Asin"
+      "asin"
+    else
+      ""
+    end
+    if domainKind == ""
+      return
+    end
+    let resultTypeId = if request.nodeId > 0
+      nodeType(edit state, request.nodeId)
+    else
+      0
+    end
+    let inputTypeId = if listLength(request.argumentNodes) > 0
+      nodeType(edit state, listGet(request.argumentNodes, 0))
+    else
+      0
+    end
+    let resultIsFinite = resultTypeId > 0 and isFiniteFloatType(state.index.types, resultTypeId)
+    let inputIsFinite = inputTypeId > 0 and isFiniteFloatType(state.index.types, inputTypeId)
+    if resultIsFinite or inputIsFinite
+      emitFloatUnaryDomainGuard(edit state, DomainGuardInput(operand, domainKind, request.nodeId))
+    end
+  end
+
+  -- Wraps a lowered float expression in `$float.check_finite_32/64` when its checked result
+  -- type is `FiniteFloat32` or `FiniteFloat64`.
+  function wrapFiniteFloatCheck(edit state: FlatState, value: MirExpression) returns MirExpression effects [alloc]
+  do
+    let checkSymbol = finiteCheckSymbolForType(value.valueType)
+    if checkSymbol == ""
+      return value
+    end
+    let saved = savedValue(edit state, value)
+    return MirExpression(MirExpressionRuntime(checkSymbol, MirCons(own(saved), own(MirNil)), true), value.valueType)
+  end
+
+  -- Finishes a math call by emitting a finiteness check when its result is `FiniteFloat32`/`FiniteFloat64`.
+  function finishFiniteMathResult(edit state: FlatState, request: FiniteResultWrapRequest) returns MirExpression
+    effects [alloc]
+  do
+    if request.name == "finiteFloat32" or request.name == "finiteFloat64" or request.name == "exactFloat64"
+      return request.value
+    end
+    if request.nodeId <= 0
+      return request.value
+    end
+    let resultTypeId = nodeType(edit state, request.nodeId)
+    if not isFiniteFloatType(state.index.types, resultTypeId)
+      return request.value
+    end
+    return wrapFiniteFloatCheck(edit state, request.value)
+  end
+
+  -- Emits `divisor != 0.0` with an explicit `"float_domain:div_zero"` origin for finite-float `/`.
+  function emitFiniteDivisionGuard(edit state: FlatState, divisor: MirExpression, nodeId: Int) effects [alloc]
+  do
+    let floatType = divisor.valueType
+    if floatType != MirTypeFloat32 and floatType != MirTypeFloat64
+      return
+    end
+    let zeroFloat = MirExpression(MirExpressionFloat(0.0), floatType)
+    let isZero = MirExpression(MirExpressionBinary(MirOperatorEqual, own(divisor), own(zeroFloat)), MirTypeBool)
+    let origin = floatDomainOrigin("div_zero", nodeId)
+    emitDomainTrap(edit state, DomainTrapInput(nodeId, isZero, origin))
+  end
+
+  private function nearArgumentSlot(name: String) returns Int
+  do
+    if name == "left"
+      return 0
+    end
+    if name == "right"
+      return 1
+    end
+    if name == "abs"
+      return 2
+    end
+    if name == "rel"
+      return 3
+    end
+    return -1
+  end
+
+  -- Lowers `near(left, right, [abs], [rel])` with positional/named arguments and exact defaults
+  -- (`abs = 1.0e-12`, `rel = 1.0e-9`) evaluated strictly left-to-right.
+  function lowerNearCall(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let list = rightOf(node)
+    let start = nodeExtra(node)
+    var slots: List<MirExpression> = listNew()
+    var filled: List<Bool> = listNew()
+    for _ in 0..4
+      listPush(edit slots, MirExpression(MirExpressionFloat(0.0), MirTypeFloat64))
+      listPush(edit filled, false)
+    end
+    var positional = 0
+    for position in start..childListLength(state.index.tree, list)
+      let rawArgument = childAt(state.index.tree, list, position)
+      let argumentNode = flatNode(state, rawArgument)
+      var targetSlot = positional
+      var valueNode = rawArgument
+      if nodeTag(argumentNode) == tagArgument()
+        valueNode = leftOf(argumentNode)
+        if rightOf(argumentNode) != 0
+          targetSlot = nearArgumentSlot(flatSymbol(edit state, rightOf(argumentNode)))
+        else
+          positional = positional + 1
+        end
+      else
+        positional = positional + 1
+      end
+      let evaluated = lowerValue(edit state, valueNode)
+      let lowered = savedValue(edit state, evaluated)
+      if targetSlot >= 0 and targetSlot < 4
+        listSet(edit slots, targetSlot, lowered)
+        listSet(edit filled, targetSlot, true)
+      end
+    end
+    if not listGet(filled, 2)
+      listSet(edit slots, 2, MirExpression(MirExpressionFloat(1.0e-12), MirTypeFloat64))
+    end
+    if not listGet(filled, 3)
+      listSet(edit slots, 3, MirExpression(MirExpressionFloat(1.0e-9), MirTypeFloat64))
+    end
+    let operands = MirCons(own(listGet(slots, 0)), own(MirCons(own(listGet(slots, 1)), own(MirCons(own(listGet(slots, 2)), own(MirCons(own(listGet(slots, 3)), own(MirNil))))))))
+    return MirExpression(MirExpressionRuntime("$math.near", operands, false), MirTypeBool)
+  end
+end

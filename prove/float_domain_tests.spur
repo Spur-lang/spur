@@ -1,0 +1,312 @@
+namespace prove::float_domain_tests
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use kernels::effect
+
+  use ir::elide_apply
+
+  use ir::fir_lower
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use prove::atoms
+
+  use prove::driver
+
+  use prove::elision
+
+  use prove::float_domain
+
+  use prove::gpu_elision
+
+  use prove::gpu_elision_types
+
+  use prove::terms
+
+  use prove::tier0_intervals
+
+  use prove::types
+
+  private function exactFloat64RangeTrap(parameterName: String, origin: String) returns MirStatement effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let local = MirExpression(MirExpressionLocal(parameterName), word)
+    let lower = MirExpression(MirExpressionInteger(-9007199254740992), word)
+    let upper = MirExpression(MirExpressionInteger(9007199254740992), word)
+    let tooSmall = MirExpression(MirExpressionBinary(MirOperatorLess, own(local), own(lower)), MirTypeBool)
+    let tooLarge = MirExpression(MirExpressionBinary(MirOperatorGreater, own(local), own(upper)), MirTypeBool)
+    let outOfRange = MirExpression(MirExpressionBinary(MirOperatorOr, own(tooSmall), own(tooLarge)), MirTypeBool)
+    return MirTrapIf(outOfRange, Contract, origin)
+  end
+
+  private function integerBoundsRequiresClause(
+    parameterName: String,
+    lowerValue: Int128,
+    upperValue: Int128
+  ) returns PredicateBody
+    effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let local = MirExpression(MirExpressionLocal(parameterName), word)
+    let lower = MirExpression(MirExpressionInteger(lowerValue), word)
+    let upper = MirExpression(MirExpressionInteger(upperValue), word)
+    let above = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(local), own(lower)), MirTypeBool)
+    let below = MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(local), own(upper)), MirTypeBool)
+    let inRange = MirExpression(MirExpressionBinary(MirOperatorAnd, own(above), own(below)), MirTypeBool)
+    let body: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(inRange))), own(MirNil))
+    return PredicateBody(false, body, dummySpan(), "requires")
+  end
+
+  private function floatBoundsRequiresClause(
+    parameterName: String,
+    lowerValue: Float64,
+    upperValue: Float64
+  ) returns PredicateBody
+    effects [alloc]
+  do
+    let local = MirExpression(MirExpressionLocal(parameterName), MirTypeFloat64)
+    let lower = MirExpression(MirExpressionFloat(lowerValue), MirTypeFloat64)
+    let upper = MirExpression(MirExpressionFloat(upperValue), MirTypeFloat64)
+    let above = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(local), own(lower)), MirTypeBool)
+    let below = MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(local), own(upper)), MirTypeBool)
+    let inRange = MirExpression(MirExpressionBinary(MirOperatorAnd, own(above), own(below)), MirTypeBool)
+    let body: MirSeq<MirStatement> = MirCons(own(MirReturn(Some(inRange))), own(MirNil))
+    return PredicateBody(false, body, dummySpan(), "requires")
+  end
+
+  private function buildExactFloat64Program(functionName: String, withValidRequires: Bool) returns LoweredProgram effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let parameter = MirParameter("count", word, MirModeRead)
+    let trap = exactFloat64RangeTrap("count", "float_domain:exact_f64:10")
+    let callArguments: MirSeq<MirExpression> = MirCons(own(MirExpression(MirExpressionLocal("count"), word)), own(MirNil))
+    let converted = MirExpression(MirExpressionRuntime(mathExactFloat64Symbol(), callArguments, true), MirTypeFloat64)
+    let body: MirSeq<MirStatement> = MirCons(own(trap), own(MirCons(own(MirReturn(Some(converted))), own(MirNil))))
+    let routine = MirFunction(
+      name: functionName,
+      parameters: MirCons(own(parameter), own(MirNil)),
+      returnType: MirTypeFloat64,
+      effectMask: effectNone(),
+      body: body,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(routine), own(MirNil)), listNew())
+    let predicates: MirSeq<PredicateBody> = if withValidRequires
+      MirCons(own(integerBoundsRequiresClause("count", -9007199254740992, 9007199254740992)), own(MirNil))
+    else
+      MirNil
+    end
+    let contracts: MirSeq<ProofInput> = MirCons(own(ProofInput(functionName, predicates, false, false)), own(MirNil))
+    return LoweredProgram(moduleValue, contracts, listNew())
+  end
+
+  private function countRemainingContractTraps(moduleValue: MirModule) returns Int effects [alloc]
+  do
+    return contractTrapCount(moduleValue)
+  end
+
+  test "tier0_intervals float domain helpers preserve IEEE-754 order and exact bounds" effects [alloc]
+  do
+    assertEq(exactFloat64IntegerLimit(), 9007199254740992)
+    assert(orderedFloat64Key(-2.0) < orderedFloat64Key(-1.0))
+    assert(orderedFloat64Key(-1.0) < orderedFloat64Key(-0.5))
+    assert(orderedFloat64Key(-0.5) < orderedFloat64Key(0.0))
+    assertEq(orderedFloat64Key(-0.0), orderedFloat64Key(0.0))
+    assert(orderedFloat64Key(0.0) < orderedFloat64Key(0.5))
+    assert(orderedFloat64Key(0.5) < orderedFloat64Key(1.0))
+    assert(orderedFloat64Key(1.0) < orderedFloat64Key(2.0))
+
+    let exactValid = intervalFromBounds(knownBound(-9007199254740992), knownBound(9007199254740992))
+    let exactTooWide = intervalFromBounds(knownBound(-9007199254740993), knownBound(9007199254740992))
+    assert(intervalFitsExactFloat64(exactValid))
+    assert(not intervalFitsExactFloat64(exactTooWide))
+
+    let safeFloatRange = intervalFromBounds(knownBound(orderedFloat64Key(-1000.0) as Int128), knownBound(orderedFloat64Key(1000.0) as Int128))
+    let unsafeFloatRange = intervalFromBounds(knownBound(orderedFloat64Key(-100000000000000000000.0) as Int128), knownBound(orderedFloat64Key(1000.0) as Int128))
+    assert(intervalFitsFloatToInt64(safeFloatRange))
+    assert(not intervalFitsFloatToInt64(unsafeFloatRange))
+    assert(intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(-0.5) as Int128), knownBound(orderedFloat64Key(0.5) as Int128)), "acos"))
+    assert(not intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(-1.5) as Int128), knownBound(orderedFloat64Key(0.5) as Int128)), "acos"))
+    assert(intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(0.25) as Int128), knownBound(orderedFloat64Key(4.0) as Int128)), "ln"))
+    assert(not intervalSatisfiesFloatDomain(intervalFromBounds(knownBound(orderedFloat64Key(0.0) as Int128), knownBound(orderedFloat64Key(4.0) as Int128)), "ln"))
+  end
+
+  test "proved exactFloat64 discharges in Tier 0 and elides trap while unproved exactFloat64 retains trap" effects [alloc]
+  do
+    let provedProgram = buildExactFloat64Program("sample::toExactProved", true)
+    let preparedProved = prepareFloatDomainLowered(provedProgram)
+    let firProved = lowerFirModule(preparedProved.module, preparedProved.contracts)
+    assertEq(listLength(firProved.errors), 0)
+    let provedReport = proveTier0Module(firProved.module)
+    assertEq(listLength(provedReport.facts), 1)
+    assertEq(listGet(provedReport.facts, 0).trust, TrustTier0)
+    let provedFacts = elisionFacts(ElisionInputs(firProved.module, provedReport, provedProgram.module), "test-secret")
+    let elidedProved = applyElision(provedProgram.module, provedFacts)
+    assertEq(countRemainingContractTraps(provedProgram.module), 1)
+    assertEq(countRemainingContractTraps(elidedProved), 0)
+
+    let unprovedProgram = buildExactFloat64Program("sample::toExactUnproved", false)
+    let preparedUnproved = prepareFloatDomainLowered(unprovedProgram)
+    let firUnproved = lowerFirModule(preparedUnproved.module, preparedUnproved.contracts)
+    assertEq(listLength(firUnproved.errors), 0)
+    let unprovedReport = proveTier0Module(firUnproved.module)
+    assertEq(listLength(unprovedReport.facts), 0)
+    let unprovedFacts = elisionFacts(ElisionInputs(firUnproved.module, unprovedReport, unprovedProgram.module), "test-secret")
+    let elidedUnproved = applyElision(unprovedProgram.module, unprovedFacts)
+    assertEq(countRemainingContractTraps(elidedUnproved), 1)
+  end
+
+  test "floorToInt and f64Acos float domain traps discharge in Tier 0 and elide only when proved" effects [alloc]
+  do
+    let floatParameter = MirParameter("sample", MirTypeFloat64, MirModeRead)
+    let sampleLocal = MirExpression(MirExpressionLocal("sample"), MirTypeFloat64)
+
+    let floorLower = MirExpression(MirExpressionFloat(-9223372036854775808.0), MirTypeFloat64)
+    let floorUpper = MirExpression(MirExpressionFloat(9223372036854774784.0), MirTypeFloat64)
+    let floorValid = MirExpression(MirExpressionBinary(MirOperatorAnd, own(MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(sampleLocal), own(floorLower)), MirTypeBool)), own(MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(sampleLocal), own(floorUpper)), MirTypeBool))), MirTypeBool)
+    let floorTrap = MirTrapIf(negativeCondition(floorValid), Contract, "float_domain:floor_to_int:21")
+    let floorCall = MirExpression(MirExpressionRuntime(mathFloorToIntegerSymbol(), MirCons(own(sampleLocal), own(MirNil)), true), MirTypeInteger(MirInt64))
+    let floorRoutine = MirFunction(
+      name: "sample::safeFloor",
+      parameters: MirCons(own(floatParameter), own(MirNil)),
+      returnType: MirTypeInteger(MirInt64),
+      effectMask: effectNone(),
+      body: MirCons(own(floorTrap), own(MirCons(own(MirReturn(Some(floorCall))), own(MirNil)))),
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let floorModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(floorRoutine), own(MirNil)), listNew())
+    let floorContracts: MirSeq<ProofInput> = MirCons(own(ProofInput("sample::safeFloor", MirCons(own(floatBoundsRequiresClause("sample", -1000.0, 1000.0)), own(MirNil)), false, false)), own(MirNil))
+    let floorPrepared = prepareFloatDomainLowered(LoweredProgram(floorModule, floorContracts, listNew()))
+    let floorFir = lowerFirModule(floorPrepared.module, floorPrepared.contracts)
+    assertEq(listLength(floorFir.errors), 0)
+    let floorReport = proveTier0Module(floorFir.module)
+    assertEq(listLength(floorReport.facts), 1)
+    let floorElided = applyElision(floorModule, elisionFacts(ElisionInputs(floorFir.module, floorReport, floorModule), "test-secret"))
+    assertEq(countRemainingContractTraps(floorElided), 0)
+
+    let acosLower = MirExpression(MirExpressionFloat(-1.0), MirTypeFloat64)
+    let acosUpper = MirExpression(MirExpressionFloat(1.0), MirTypeFloat64)
+    let acosValid = MirExpression(MirExpressionBinary(MirOperatorAnd, own(MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(sampleLocal), own(acosLower)), MirTypeBool)), own(MirExpression(MirExpressionBinary(MirOperatorLessEqual, own(sampleLocal), own(acosUpper)), MirTypeBool))), MirTypeBool)
+    let acosTrap = MirTrapIf(negativeCondition(acosValid), Contract, "float_domain:acos:31")
+    let acosCall = MirExpression(MirExpressionRuntime("$math.f64_acos", MirCons(own(sampleLocal), own(MirNil)), false), MirTypeFloat64)
+    let acosRoutine = MirFunction(
+      name: "sample::safeAcos",
+      parameters: MirCons(own(floatParameter), own(MirNil)),
+      returnType: MirTypeFloat64,
+      effectMask: effectNone(),
+      body: MirCons(own(acosTrap), own(MirCons(own(MirReturn(Some(acosCall))), own(MirNil)))),
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let acosModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(acosRoutine), own(MirNil)), listNew())
+    let acosGoodContracts: MirSeq<ProofInput> = MirCons(own(ProofInput("sample::safeAcos", MirCons(own(floatBoundsRequiresClause("sample", -0.5, 0.5)), own(MirNil)), false, false)), own(MirNil))
+    let acosGoodPrepared = prepareFloatDomainLowered(LoweredProgram(acosModule, acosGoodContracts, listNew()))
+    let acosGoodFir = lowerFirModule(acosGoodPrepared.module, acosGoodPrepared.contracts)
+    let acosGoodReport = proveTier0Module(acosGoodFir.module)
+    assertEq(listLength(acosGoodReport.facts), 1)
+    let acosGoodElided = applyElision(acosModule, elisionFacts(ElisionInputs(acosGoodFir.module, acosGoodReport, acosModule), "test-secret"))
+    assertEq(countRemainingContractTraps(acosGoodElided), 0)
+
+    let acosBadContracts: MirSeq<ProofInput> = MirCons(own(ProofInput("sample::safeAcos", MirCons(own(floatBoundsRequiresClause("sample", -2.0, 0.5)), own(MirNil)), false, false)), own(MirNil))
+    let acosBadPrepared = prepareFloatDomainLowered(LoweredProgram(acosModule, acosBadContracts, listNew()))
+    let acosBadFir = lowerFirModule(acosBadPrepared.module, acosBadPrepared.contracts)
+    let acosBadReport = proveTier0Module(acosBadFir.module)
+    assertEq(listLength(acosBadReport.facts), 0)
+    let acosBadElided = applyElision(acosModule, elisionFacts(ElisionInputs(acosBadFir.module, acosBadReport, acosModule), "test-secret"))
+    assertEq(countRemainingContractTraps(acosBadElided), 1)
+  end
+
+  test "GPU float domain elision elides guarded traps and preserves unguarded traps" effects [alloc]
+  do
+    let sampleLocal = MirExpression(MirExpressionLocal("value"), MirTypeFloat32)
+    let zeroFloat = MirExpression(MirExpressionFloat(0.0), MirTypeFloat32)
+    let nonNegative = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(sampleLocal), own(zeroFloat)), MirTypeBool)
+    let guardedTrap = MirTrapIf(negativeCondition(nonNegative), Contract, "float_domain:sqrt:41")
+    let unguardedTrap = MirTrapIf(negativeCondition(nonNegative), Contract, "float_domain:sqrt:42")
+    let guardedBranch = MirIf(nonNegative, MirCons(own(guardedTrap), own(MirNil)), MirNil)
+    let body: MirSeq<MirStatement> = MirCons(own(guardedBranch), own(MirCons(own(unguardedTrap), own(MirCons(own(MirReturn(None)), own(MirNil))))))
+    let shader = MirFunction(
+      name: "gpu::mixedSqrt",
+      parameters: MirCons(own(MirParameter("value", MirTypeFloat32, MirModeRead)), own(MirNil)),
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: body,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let moduleValue = MirModule(MirNil, MirNil, MirNil, MirCons(own(shader), own(MirNil)), listNew())
+    assertEq(countRemainingContractTraps(moduleValue), 2)
+    let emptyReport = GpuBoundsReport(listNew(), 0, 0, 0)
+    let facts = gpuBoundsElisionFacts(emptyReport, moduleValue)
+    let elided = applyElision(moduleValue, facts)
+    assertEq(countRemainingContractTraps(elided), 1)
+  end
+
+  test "float.domain_check lowers into SiteContract with stable origin and mixed proved/unproved elides only proved" effects [alloc]
+  do
+    let word = MirTypeInteger(MirInt64)
+    let valueLocal = MirExpression(MirExpressionLocal("value"), word)
+    let positive = MirExpression(MirExpressionBinary(MirOperatorGreaterEqual, own(valueLocal), own(MirExpression(MirExpressionInteger(0), word))), MirTypeBool)
+    let originLiteral = MirExpression(MirExpressionString("float_domain:custom_marker:7"), MirTypeString)
+    let domainCall = MirExpression(MirExpressionRuntime(floatDomainCheckSymbol(), MirCons(own(positive), own(MirCons(own(originLiteral), own(MirNil)))), true), MirTypeUnit)
+    let checkBody: MirSeq<MirStatement> = MirCons(own(MirExpressionStatement(domainCall)), own(MirCons(own(MirReturn(None)), own(MirNil))))
+    let markerRoutine = MirFunction(
+      name: "sample::domainMarker",
+      parameters: MirCons(own(MirParameter("value", word, MirModeRead)), own(MirNil)),
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: checkBody,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let markerModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(markerRoutine), own(MirNil)), listNew())
+    let markerFir = lowerFirModule(markerModule, MirNil)
+    assertEq(listLength(markerFir.errors), 0)
+    match markerFir.module.functions
+      case FirCons(head, _)
+        match unbox(head).sites
+          case FirCons(siteHead, _)
+            let site = unbox(siteHead)
+            assertEq(site.kind, SiteContract)
+            assertEq(site.origin, "float_domain:custom_marker:7")
+          case FirNil
+            assert(false)
+        end
+      case FirNil
+        assert(false)
+    end
+
+    let mixedParameters: MirSeq<MirParameter> = MirCons(own(MirParameter("small", word, MirModeRead)), own(MirCons(own(MirParameter("wild", word, MirModeRead)), own(MirNil))))
+    let provedTrap = exactFloat64RangeTrap("small", "float_domain:exact_f64:51")
+    let unprovedTrap = exactFloat64RangeTrap("wild", "float_domain:exact_f64:52")
+    let mixedBody: MirSeq<MirStatement> = MirCons(own(provedTrap), own(MirCons(own(unprovedTrap), own(MirCons(own(MirReturn(None)), own(MirNil))))))
+    let mixedRoutine = MirFunction(
+      name: "sample::mixedExact",
+      parameters: mixedParameters,
+      returnType: MirTypeUnit,
+      effectMask: effectNone(),
+      body: mixedBody,
+      span: Some(dummySpan()),
+      origin: mirOriginUser(),
+    )
+    let mixedModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(mixedRoutine), own(MirNil)), listNew())
+    let mixedRequires = integerBoundsRequiresClause("small", -100, 100)
+    let mixedContracts: MirSeq<ProofInput> = MirCons(own(ProofInput("sample::mixedExact", MirCons(own(mixedRequires), own(MirNil)), false, false)), own(MirNil))
+    let mixedPrepared = prepareFloatDomainLowered(LoweredProgram(mixedModule, mixedContracts, listNew()))
+    let mixedFir = lowerFirModule(mixedPrepared.module, mixedPrepared.contracts)
+    assertEq(listLength(mixedFir.errors), 0)
+    let mixedReport = proveTier0Module(mixedFir.module)
+    assertEq(listLength(mixedReport.facts), 1)
+    let mixedElided = applyElision(mixedModule, elisionFacts(ElisionInputs(mixedFir.module, mixedReport, mixedModule), "test-secret"))
+    assertEq(countRemainingContractTraps(mixedModule), 2)
+    assertEq(countRemainingContractTraps(mixedElided), 1)
+  end
+end

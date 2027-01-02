@@ -1,0 +1,71 @@
+namespace backends::wasm::decimal_division
+  use backends::wasm::library
+
+  -- Exact `UInt128` streaming decimal division with explicit target scale and rounding mode.
+  -- Uses page-0 scratch `64992..65023` (division) and `65264..65455` (128-bit slots),
+  -- zeroing ALL scratch bytes before every return and before every trap.
+  function decimalDivisionRoutines(edit library: RoutineLibrary) effects [alloc]
+  do
+    routine(edit library, "decimal_div_clear", "")
+    line(edit library, "(call decimal_zero_range 64992 65024)")
+    line(edit library, "(call decimal_zero_range 65264 65456)")
+
+    routine(edit library, "decimal_slot_add_low", "slot:i value:l ; low:l")
+    line(edit library, "(set low (i64.add (i64.load 16 slot) value))")
+    line(edit library, "(i64.store 16 slot low)")
+    line(edit library, "(if (i64.lt_u low value) (i64.store 24 slot (i64.add (i64.load 24 slot) 1L)))")
+
+    -- Modes: 0 = RoundTrunc, 1 = RoundHalfEven, 2 = RoundHalfAway.
+    -- Traps: Cast (3) on bad scale/mode, DivZero (2) on zero divisor, Overflow (1) on >= 10^34.
+    routine(edit library, "decimal_div_round", "leftLow:l leftHigh:l rightLow:l rightHigh:l scale:l mode:l > l l ; leftMagHigh:l rightMagHigh:l shift:l negative:i order:i sticky:i digit:l resLow:l resHigh:l")
+    line(edit library, "(trapif (i32.or (i64.gt_u scale 28L) (i64.gt_u mode 2L)) 3)")
+    line(edit library, "(set rightMagHigh (i64.and rightHigh 0x0001ffffffffffffL))")
+    line(edit library, "(trapif (i64.eqz (i64.or rightLow rightMagHigh)) 2)")
+    line(edit library, "(set leftMagHigh (i64.and leftHigh 0x0001ffffffffffffL))")
+    line(edit library, "(if (i64.eqz (i64.or leftLow leftMagHigh)) (return 0L (i64.shl scale 56L)))")
+    line(edit library, "(set shift (i64.sub (i64.add scale (i64.and (i64.shr_u rightHigh 56L) 127L)) (i64.and (i64.shr_u leftHigh 56L) 127L)))")
+    line(edit library, "(set negative (i32.xor (i64.lt_s leftHigh 0L) (i64.lt_s rightHigh 0L)))")
+    line(edit library, "(call decimal_div_clear)")
+    line(edit library, "(call decimal_slot_set 65264 leftLow leftMagHigh)")
+    line(edit library, "(call decimal_slot_set 65296 rightLow rightMagHigh)")
+    line(edit library, "(call divide_words 65264 65296)")
+    line(edit library, "(call decimal_slot_set 65328 (i64.load 64992 0) (i64.load 65000 0))")
+    line(edit library, "(call decimal_slot_set 65264 (i64.load 65008 0) (i64.load 65016 0))")
+    line(edit library, "(if (i64.ge_s shift 0L)")
+    line(edit library, "(call decimal_slot_set 65392 4089650035136921600L 54210108624275L)")
+    line(edit library, "(while (i64.gt_s shift 0L)")
+    line(edit library, "(if (i32.ge_s (call wide_order 65328 65392 0L) 0) (call decimal_div_clear) (call trap 1))")
+    line(edit library, "(call decimal_slot_times 65264 10L)")
+    line(edit library, "(call divide_words 65264 65296)")
+    line(edit library, "(call decimal_slot_times 65328 10L)")
+    line(edit library, "(call decimal_slot_add_low 65328 (i64.load 64992 0))")
+    line(edit library, "(call decimal_slot_set 65264 (i64.load 65008 0) (i64.load 65016 0))")
+    line(edit library, "(set shift (i64.sub shift 1L)))")
+    line(edit library, "(if (i32.and (i64.ne mode 0L) (i64.ne (i64.or (i64.load 16 65264) (i64.load 24 65264)) 0L))")
+    line(edit library, "(call decimal_slot_sub 65360 65296 65264)")
+    line(edit library, "(set order (call wide_order 65264 65360 0L))")
+    line(edit library, "(if (i32.or (i32.gt_s order 0) (i32.and (i32.eqz order) (i32.or (i64.eq mode 2L) (i64.ne (i64.and (i64.load 16 65328) 1L) 0L)))) (call decimal_slot_add_one 65328)))")
+    line(edit library, "(else")
+    line(edit library, "(set sticky (i64.ne (i64.or (i64.load 16 65264) (i64.load 24 65264)) 0L))")
+    line(edit library, "(set shift (i64.sub 0L shift))")
+    line(edit library, "(while (i64.gt_s shift 1L)")
+    line(edit library, "(call divide_small (i64.load 16 65328) (i64.load 24 65328) 10L)")
+    line(edit library, "(if (i64.ne (i64.load 65008 0) 0L) (set sticky 1))")
+    line(edit library, "(call decimal_slot_set 65328 (i64.load 64992 0) (i64.load 65000 0))")
+    line(edit library, "(set shift (i64.sub shift 1L)))")
+    line(edit library, "(call divide_small (i64.load 16 65328) (i64.load 24 65328) 10L)")
+    line(edit library, "(set digit (i64.load 65008 0))")
+    line(edit library, "(call decimal_slot_set 65328 (i64.load 64992 0) (i64.load 65000 0))")
+    line(edit library, "(if (i64.ne mode 0L)")
+    line(edit library, "(if (i32.or (i64.gt_u digit 5L) (i32.and (i64.eq digit 5L) (i32.or sticky (i32.or (i64.eq mode 2L) (i64.ne (i64.and (i64.load 16 65328) 1L) 0L))))) (call decimal_slot_add_one 65328)))))")
+    line(edit library, "(call decimal_slot_set 65392 4003012203950112768L 542101086242752L)")
+    line(edit library, "(if (i32.ge_s (call wide_order 65328 65392 0L) 0) (call decimal_div_clear) (call trap 1))")
+    line(edit library, "(set resLow (i64.load 16 65328))")
+    line(edit library, "(set resHigh (i64.load 24 65328))")
+    line(edit library, "(call decimal_div_clear)")
+    line(edit library, "(if (i64.eqz (i64.or resLow resHigh)) (return 0L (i64.shl scale 56L)))")
+    line(edit library, "(set resHigh (i64.or resHigh (i64.shl scale 56L)))")
+    line(edit library, "(if negative (set resHigh (i64.or resHigh 0x8000000000000000L)))")
+    line(edit library, "resLow resHigh")
+  end
+end

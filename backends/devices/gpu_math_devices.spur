@@ -1,0 +1,338 @@
+namespace backends::devices::gpu_math_devices
+  use types::mir
+
+  use types::span
+
+  use ir::mir_util
+
+  use backends::devices::gpu_trap_emit
+
+  use backends::devices::msl_expr
+
+  use backends::devices::msl_types
+
+  use backends::devices::spirv_bindings
+
+  use backends::devices::spirv_encode
+
+  use backends::devices::spirv_intrinsics
+
+  use backends::devices::spirv_raw
+
+  use backends::devices::spirv_types
+
+  use util::text
+
+  -- Batch D PR #1 GPU math/float intrinsics for Apple MSL 3.1 and SPIR-V 1.6:
+  -- `$float.check_finite_32`, `$float.domain_check`, `$math.f32_acos`, `$math.f32_asin`,
+  -- `$math.float_sort_key_32`, `$math.float_from_sort_key_32`, `$math.morton_encode_3d`,
+  -- and `$math.morton_decode_3d`.
+
+  private function trapCodeFromNumber(code: Int) returns TrapCode
+  do
+    if code == 1
+      return Overflow
+    else if code == 2
+      return DivZero
+    else if code == 3
+      return Cast
+    else if code == 5
+      return Bounds
+    else if code == 6
+      return Assert
+    end
+    return Contract
+  end
+
+  private function mslEmitPartByTwo(edit writer: MslWriter, operandText: String, stamp: String) returns String effects [alloc]
+  do
+    let name = "spur_part_" + stamp
+    mslLine(edit writer, "ulong " + name + " = static_cast<ulong>(" + operandText + ") & 2097151ul;")
+    mslLine(edit writer, name + " = (" + name + " | (" + name + " << 32ul)) & 8725724278095871ul;")
+    mslLine(edit writer, name + " = (" + name + " | (" + name + " << 16ul)) & 8725728556220671ul;")
+    mslLine(edit writer, name + " = (" + name + " | (" + name + " << 8ul)) & 1157144660301377551ul;")
+    mslLine(edit writer, name + " = (" + name + " | (" + name + " << 4ul)) & 1207822528635744451ul;")
+    mslLine(edit writer, name + " = (" + name + " | (" + name + " << 2ul)) & 1317624576693539401ul;")
+    return name
+  end
+
+  private function mslEmitCompactByTwo(edit writer: MslWriter, codeExpression: String, stamp: String) returns String
+    effects [alloc]
+  do
+    let name = "spur_compact_" + stamp
+    mslLine(edit writer, "ulong " + name + " = (" + codeExpression + ") & 1317624576693539401ul;")
+    mslLine(edit writer, name + " = (" + name + " ^ (" + name + " >> 2ul)) & 1207822528635744451ul;")
+    mslLine(edit writer, name + " = (" + name + " ^ (" + name + " >> 4ul)) & 1157144660301377551ul;")
+    mslLine(edit writer, name + " = (" + name + " ^ (" + name + " >> 8ul)) & 8725728556220671ul;")
+    mslLine(edit writer, name + " = (" + name + " ^ (" + name + " >> 16ul)) & 8725724278095871ul;")
+    mslLine(edit writer, name + " = (" + name + " ^ (" + name + " >> 32ul)) & 2097151ul;")
+    return "static_cast<uint>(" + name + ")"
+  end
+
+  function mslEmitMathOrFloat(edit writer: MslWriter, expression: MirExpression) returns String effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        let stamp = integerText(listLength(writer.bodyLines))
+        match fixedOperands(arguments)
+          case OneOperand(first)
+            let operandText = mslEmitExpression(edit writer, first)
+            if symbol == "$math.f32_acos"
+              return "acos(" + operandText + ")"
+            else if symbol == "$math.f32_asin"
+              return "asin(" + operandText + ")"
+            else if symbol == "$float.check_finite_32"
+              let held = "spur_fin_" + stamp
+              writer.usesFault = true
+              mslLine(edit writer, "float " + held + " = " + operandText + ";")
+              mslLine(edit writer, mslTrapStatement("(as_type<uint>(" + held + ") & 0x7F800000u) == 0x7F800000u", Overflow))
+              return held
+            else if symbol == "$math.float_sort_key_32"
+              let bits = "spur_fbits_" + stamp
+              let normalized = "spur_fnorm_" + stamp
+              mslLine(edit writer, "uint " + bits + " = as_type<uint>(" + operandText + ");")
+              mslLine(edit writer, "uint " + normalized + " = (" + bits + " == 0x80000000u) ? 0u : " + bits + ";")
+              return "(((" + normalized + " & 0x80000000u) != 0u) ? (~" + normalized + ") : (" + normalized + " ^ 0x80000000u))"
+            else if symbol == "$math.float_from_sort_key_32"
+              let key = "spur_fkey_" + stamp
+              let raw = "spur_fraw_" + stamp
+              writer.usesFault = true
+              mslLine(edit writer, "uint " + key + " = " + operandText + ";")
+              mslLine(edit writer, "uint " + raw + " = ((" + key + " & 0x80000000u) != 0u) ? (" + key + " ^ 0x80000000u) : (~" + key + ");")
+              mslLine(edit writer, mslTrapStatement("(" + raw + " & 0x7F800000u) == 0x7F800000u", Cast))
+              return "as_type<float>(" + raw + ")"
+            else if symbol == "$math.morton_decode_3d"
+              let codeName = "spur_morton_" + stamp
+              mslLine(edit writer, "ulong " + codeName + " = static_cast<ulong>(" + operandText + ");")
+              let xCoord = mslEmitCompactByTwo(edit writer, codeName, stamp + "_x")
+              let yCoord = mslEmitCompactByTwo(edit writer, codeName + " >> 1ul", stamp + "_y")
+              let zCoord = mslEmitCompactByTwo(edit writer, codeName + " >> 2ul", stamp + "_z")
+              let resultType = mslTypeText(edit writer, expression.valueType)
+              return resultType + "{ .x = " + xCoord + ", .y = " + yCoord + ", .z = " + zCoord + " }"
+            end
+          case TwoOperands(first, second)
+            if symbol == "$float.domain_check"
+              let conditionText = mslEmitExpression(edit writer, first)
+              let trapCode = match second.kind
+                case MirExpressionInteger(codeNumber)
+                  trapCodeFromNumber(codeNumber as Int)
+                else
+                  Contract
+              end
+              writer.usesFault = true
+              mslLine(edit writer, mslTrapStatement("!(" + conditionText + ")", trapCode))
+              return ""
+            end
+          case ThreeOperands(first, second, third)
+            if symbol == "$math.morton_encode_3d"
+              let firstText = mslEmitExpression(edit writer, first)
+              let secondText = mslEmitExpression(edit writer, second)
+              let thirdText = mslEmitExpression(edit writer, third)
+              let firstPart = mslEmitPartByTwo(edit writer, firstText, stamp + "_x")
+              let secondPart = mslEmitPartByTwo(edit writer, secondText, stamp + "_y")
+              let thirdPart = mslEmitPartByTwo(edit writer, thirdText, stamp + "_z")
+              return "(" + firstPart + " | (" + secondPart + " << 1ul) | (" + thirdPart + " << 2ul))"
+            end
+          else
+        end
+        return mslFail(edit writer, "unsupported MSL math intrinsic " + symbol)
+      else
+        return mslFail(edit writer, "invalid MSL math intrinsic")
+    end
+  end
+
+  private function spirvBinary(edit emitter: SpirvEmitter, opcode: UInt32, triple: SpirvBinaryTriple) returns UInt32
+    effects [alloc]
+  do
+    let resultId = spirvNextId(edit emitter)
+    spirvAppendBinary(edit emitter.sections.functions, opcode, SpirvBinaryTriple(triple.resultTypeId, resultId, triple.leftId, triple.rightId))
+    return resultId
+  end
+
+  private function spirvBitcast(edit emitter: SpirvEmitter, targetType: UInt32, operandId: UInt32) returns UInt32 effects [alloc]
+  do
+    let resultId = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 124, SpirvTernaryOperands(targetType, resultId, operandId))
+    return resultId
+  end
+
+  private function spirvSelect(edit emitter: SpirvEmitter, resultType: UInt32, operandsIn: SpirvTernaryOperands) returns UInt32
+    effects [alloc]
+  do
+    let resultId = spirvNextId(edit emitter)
+    var operands: List<UInt32> = listNew()
+    listPush(edit operands, resultType)
+    listPush(edit operands, resultId)
+    listPush(edit operands, operandsIn.firstId)
+    listPush(edit operands, operandsIn.secondId)
+    listPush(edit operands, operandsIn.thirdId)
+    spirvAppendInstruction(edit emitter.sections.functions, 169, operands)
+    return resultId
+  end
+
+  private function spirvPartByTwo21(edit emitter: SpirvEmitter, operandId: UInt32) returns UInt32 effects [alloc]
+  do
+    let u64Type = spirvTypeInteger(edit emitter, 64, 0)
+    let widened = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 113, SpirvTernaryOperands(u64Type, widened, operandId))
+    let initialMask = spirvConstantInt64(edit emitter, 2097151, true)
+    var bits = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u64Type, 0, widened, initialMask))
+    let shifts: Array<Int128, 5> = [32, 16, 8, 4, 2]
+    let masks: Array<Int128, 5> = [8725724278095871, 8725728556220671, 1157144660301377551, 1207822528635744451, 1317624576693539401]
+    for index in 0..5
+      let shiftId = spirvConstantInt64(edit emitter, arrayGet(shifts, index), true)
+      let maskId = spirvConstantInt64(edit emitter, arrayGet(masks, index), true)
+      let shifted = spirvBinary(edit emitter, 196, SpirvBinaryTriple(u64Type, 0, bits, shiftId))
+      let joined = spirvBinary(edit emitter, 197, SpirvBinaryTriple(u64Type, 0, bits, shifted))
+      bits = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u64Type, 0, joined, maskId))
+    end
+    return bits
+  end
+
+  private function spirvCompactByTwo21(edit emitter: SpirvEmitter, codeId: UInt32) returns UInt32 effects [alloc]
+  do
+    let u64Type = spirvTypeInteger(edit emitter, 64, 0)
+    let u32Type = spirvTypeInteger(edit emitter, 32, 0)
+    let initialMask = spirvConstantInt64(edit emitter, 1317624576693539401, true)
+    var bits = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u64Type, 0, codeId, initialMask))
+    let shifts: Array<Int128, 5> = [2, 4, 8, 16, 32]
+    let masks: Array<Int128, 5> = [1207822528635744451, 1157144660301377551, 8725728556220671, 8725724278095871, 2097151]
+    for index in 0..5
+      let shiftId = spirvConstantInt64(edit emitter, arrayGet(shifts, index), true)
+      let maskId = spirvConstantInt64(edit emitter, arrayGet(masks, index), true)
+      let shifted = spirvBinary(edit emitter, 194, SpirvBinaryTriple(u64Type, 0, bits, shiftId))
+      let mixed = spirvBinary(edit emitter, 198, SpirvBinaryTriple(u64Type, 0, bits, shifted))
+      bits = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u64Type, 0, mixed, maskId))
+    end
+    let narrowed = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 113, SpirvTernaryOperands(u32Type, narrowed, bits))
+    return narrowed
+  end
+
+  private function spirvEmitFloatSortKey32(edit emitter: SpirvEmitter, operandId: UInt32, inverse: Bool) returns UInt32
+    effects [alloc]
+  do
+    let u32Type = spirvTypeInteger(edit emitter, 32, 0)
+    let f32Type = spirvTypeFloat(edit emitter, 32)
+    let boolType = spirvTypeBool(edit emitter)
+    let signBit = spirvConstantUInt32(edit emitter, 2147483648)
+    let zero = spirvConstantUInt32(edit emitter, 0)
+    if not inverse
+      let rawBits = spirvBitcast(edit emitter, u32Type, operandId)
+      let isNegZero = spirvBinary(edit emitter, 170, SpirvBinaryTriple(boolType, 0, rawBits, signBit))
+      let normalized = spirvSelect(edit emitter, u32Type, SpirvTernaryOperands(isNegZero, zero, rawBits))
+      let masked = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u32Type, 0, normalized, signBit))
+      let isNegative = spirvBinary(edit emitter, 171, SpirvBinaryTriple(boolType, 0, masked, zero))
+      let inverted = spirvNextId(edit emitter)
+      spirvAppendThree(edit emitter.sections.functions, 200, SpirvTernaryOperands(u32Type, inverted, normalized))
+      let flippedSign = spirvBinary(edit emitter, 198, SpirvBinaryTriple(u32Type, 0, normalized, signBit))
+      return spirvSelect(edit emitter, u32Type, SpirvTernaryOperands(isNegative, inverted, flippedSign))
+    end
+    let masked = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u32Type, 0, operandId, signBit))
+    let signSet = spirvBinary(edit emitter, 171, SpirvBinaryTriple(boolType, 0, masked, zero))
+    let flippedSign = spirvBinary(edit emitter, 198, SpirvBinaryTriple(u32Type, 0, operandId, signBit))
+    let inverted = spirvNextId(edit emitter)
+    spirvAppendThree(edit emitter.sections.functions, 200, SpirvTernaryOperands(u32Type, inverted, operandId))
+    let rawBits = spirvSelect(edit emitter, u32Type, SpirvTernaryOperands(signSet, flippedSign, inverted))
+    let expMask = spirvConstantUInt32(edit emitter, 2139095040)
+    let exponent = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u32Type, 0, rawBits, expMask))
+    let nonFinite = spirvBinary(edit emitter, 170, SpirvBinaryTriple(boolType, 0, exponent, expMask))
+    spirvEmitTrapCheck(edit emitter, nonFinite, Cast)
+    return spirvBitcast(edit emitter, f32Type, rawBits)
+  end
+
+  function spirvEmitMathOrFloat(
+    edit emitter: SpirvEmitter,
+    expression: MirExpression,
+    operandIds: List<UInt32>
+  ) returns UInt32
+    effects [alloc]
+  do
+    match expression.kind
+      case MirExpressionRuntime(symbol, arguments, _)
+        if (symbol == "$math.f32_acos" or symbol == "$math.f32_asin") and listLength(operandIds) == 1
+          let glslCode: UInt32 = if symbol == "$math.f32_acos"
+            16
+          else
+            15
+          end
+          let resultType = spirvMirType(edit emitter, expression.valueType)
+          let resultId = spirvNextId(edit emitter)
+          var operands: List<UInt32> = listNew()
+          listPush(edit operands, resultType)
+          listPush(edit operands, resultId)
+          listPush(edit operands, emitter.glslExtendedId)
+          listPush(edit operands, glslCode)
+          listPush(edit operands, listGet(operandIds, 0))
+          spirvAppendInstruction(edit emitter.sections.functions, 12, operands)
+          return resultId
+        end
+        if symbol == "$float.check_finite_32" and listLength(operandIds) == 1
+          let u32Type = spirvTypeInteger(edit emitter, 32, 0)
+          let boolType = spirvTypeBool(edit emitter)
+          let expMask = spirvConstantUInt32(edit emitter, 2139095040)
+          let bits = spirvBitcast(edit emitter, u32Type, listGet(operandIds, 0))
+          let exponent = spirvBinary(edit emitter, 199, SpirvBinaryTriple(u32Type, 0, bits, expMask))
+          let nonFinite = spirvBinary(edit emitter, 170, SpirvBinaryTriple(boolType, 0, exponent, expMask))
+          spirvEmitTrapCheck(edit emitter, nonFinite, Overflow)
+          return listGet(operandIds, 0)
+        end
+        if symbol == "$float.domain_check" and listLength(operandIds) == 2
+          let boolType = spirvTypeBool(edit emitter)
+          let failedId = spirvNextId(edit emitter)
+          spirvAppendThree(edit emitter.sections.functions, 168, SpirvTernaryOperands(boolType, failedId, listGet(operandIds, 0)))
+          let trapCode = match fixedOperands(arguments)
+            case TwoOperands(_, second)
+              match second.kind
+                case MirExpressionInteger(codeNumber)
+                  trapCodeFromNumber(codeNumber as Int)
+                else
+                  Contract
+              end
+            else
+              Contract
+          end
+          spirvEmitTrapCheck(edit emitter, failedId, trapCode)
+          return 0
+        end
+        if symbol == "$math.float_sort_key_32" and listLength(operandIds) == 1
+          return spirvEmitFloatSortKey32(edit emitter, listGet(operandIds, 0), false)
+        end
+        if symbol == "$math.float_from_sort_key_32" and listLength(operandIds) == 1
+          return spirvEmitFloatSortKey32(edit emitter, listGet(operandIds, 0), true)
+        end
+        if symbol == "$math.morton_encode_3d" and listLength(operandIds) == 3
+          let u64Type = spirvTypeInteger(edit emitter, 64, 0)
+          let firstLane = spirvPartByTwo21(edit emitter, listGet(operandIds, 0))
+          let secondBase = spirvPartByTwo21(edit emitter, listGet(operandIds, 1))
+          let thirdBase = spirvPartByTwo21(edit emitter, listGet(operandIds, 2))
+          let shiftOne = spirvConstantInt64(edit emitter, 1, true)
+          let shiftTwo = spirvConstantInt64(edit emitter, 2, true)
+          let secondLane = spirvBinary(edit emitter, 196, SpirvBinaryTriple(u64Type, 0, secondBase, shiftOne))
+          let thirdLane = spirvBinary(edit emitter, 196, SpirvBinaryTriple(u64Type, 0, thirdBase, shiftTwo))
+          let partial = spirvBinary(edit emitter, 197, SpirvBinaryTriple(u64Type, 0, firstLane, secondLane))
+          return spirvBinary(edit emitter, 197, SpirvBinaryTriple(u64Type, 0, partial, thirdLane))
+        end
+        if symbol == "$math.morton_decode_3d" and listLength(operandIds) == 1
+          let u64Type = spirvTypeInteger(edit emitter, 64, 0)
+          let codeId = listGet(operandIds, 0)
+          let xId = spirvCompactByTwo21(edit emitter, codeId)
+          let shiftOne = spirvConstantInt64(edit emitter, 1, true)
+          let shiftTwo = spirvConstantInt64(edit emitter, 2, true)
+          let shiftedOne = spirvBinary(edit emitter, 194, SpirvBinaryTriple(u64Type, 0, codeId, shiftOne))
+          let yId = spirvCompactByTwo21(edit emitter, shiftedOne)
+          let shiftedTwo = spirvBinary(edit emitter, 194, SpirvBinaryTriple(u64Type, 0, codeId, shiftTwo))
+          let zId = spirvCompactByTwo21(edit emitter, shiftedTwo)
+          var members: List<UInt32> = listNew()
+          listPush(edit members, xId)
+          listPush(edit members, yId)
+          listPush(edit members, zId)
+          let resultType = spirvMirType(edit emitter, expression.valueType)
+          return spirvCompositeConstruct(edit emitter, resultType, members)
+        end
+        return spirvFail(edit emitter, "unsupported SPIR-V math intrinsic " + symbol)
+      else
+        return spirvFail(edit emitter, "invalid SPIR-V math intrinsic")
+    end
+  end
+end

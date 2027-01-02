@@ -1,0 +1,354 @@
+namespace backends::llvm::math_intrinsics
+  use types::mir
+
+  use util::text
+
+  use ir::mir_util
+
+  use backends::llvm::abi
+
+  use backends::llvm::builder
+
+  use backends::llvm::conversion
+
+  use backends::llvm::calls
+
+  use backends::llvm::emit_expr
+
+  function isMathOrFloatIntrinsic(symbol: String) returns Bool
+  do
+    if symbol == "$float.check_finite_32" or symbol == "$float.check_finite_64" or symbol == "$float.domain_check"
+      return true
+    end
+    if symbol == "$math.f32_acos" or symbol == "$math.f64_acos" or symbol == "$math.f32_asin" or symbol == "$math.f64_asin"
+      return true
+    end
+    if symbol == "$math.near" or symbol == "$math.round_to_int" or symbol == "$math.floor_to_int" or symbol == "$math.ceil_to_int"
+      return true
+    end
+    if symbol == "$math.approx_f64" or symbol == "$math.exact_f64"
+      return true
+    end
+    if symbol == "$math.morton_encode_3d" or symbol == "$math.morton_decode_3d"
+      return true
+    end
+    return symbol == "$math.float_sort_key_64" or symbol == "$math.float_from_sort_key_64" or symbol == "$math.float_sort_key_32" or symbol == "$math.float_from_sort_key_32"
+  end
+
+  private function emitCheckFinite(edit builder: LlvmBuilder, value: LlvmValue, single: Bool) returns String effects [alloc]
+  do
+    if single
+      let bits = registerValue(edit builder, "bitcast float " + value.operand + " to i32")
+      let exponent = registerValue(edit builder, "and i32 " + bits + ", 2139095040")
+      let nonFinite = registerValue(edit builder, "icmp eq i32 " + exponent + ", 2139095040")
+      trapWhen(edit builder, nonFinite, 1)
+      return value.operand
+    end
+    let bits = registerValue(edit builder, "bitcast double " + value.operand + " to i64")
+    let exponent = registerValue(edit builder, "and i64 " + bits + ", 9218868437227405312")
+    let nonFinite = registerValue(edit builder, "icmp eq i64 " + exponent + ", 9218868437227405312")
+    trapWhen(edit builder, nonFinite, 1)
+    return value.operand
+  end
+
+  private function emitDomainCheck(edit builder: LlvmBuilder, condition: MirExpression, trapCode: MirExpression) returns String
+    effects [alloc]
+  do
+    let conditionValue = expressionValue(edit builder, condition)
+    let failed = registerValue(edit builder, "xor i1 " + conditionValue.operand + ", true")
+    match trapCode.kind
+      case MirExpressionInteger(codeNumber)
+        trapWhen(edit builder, failed, codeNumber as Int)
+        return ""
+      else
+    end
+    let codeValue = expressionValue(edit builder, trapCode)
+    let codeWord = integerResize(edit builder, codeValue, MirTypeInteger(MirInt64))
+    let fault = freshName(edit builder)
+    let resume = freshName(edit builder)
+    finishBlock(edit builder, "br i1 " + failed + ", label %" + fault + ", label %" + resume)
+    openBlock(edit builder, fault)
+    backends::llvm::storage::scrubSecretSlots(edit builder)
+    instruction(edit builder, "call i64 @spur_runtime_set_trap(i64 " + codeWord + ")")
+    zeroReturn(edit builder)
+    openBlock(edit builder, resume)
+    return ""
+  end
+
+  private function emitRoundToInteger(edit builder: LlvmBuilder, intrinsic: String, operand: LlvmValue) returns String
+    effects [alloc]
+  do
+    let rounded = emitInvocation(edit builder, "double", intrinsic + "(double " + operand.operand + ")")
+    let below = registerValue(edit builder, "fcmp ult double " + rounded + ", 0xC3E0000000000000")
+    let above = registerValue(edit builder, "fcmp uge double " + rounded + ", 0x43E0000000000000")
+    let outOfRange = registerValue(edit builder, "or i1 " + below + ", " + above)
+    trapWhen(edit builder, outOfRange, 3)
+    return registerValue(edit builder, "fptosi double " + rounded + " to i64")
+  end
+
+  private function emitExactFloat64(edit builder: LlvmBuilder, operand: LlvmValue) returns String effects [alloc]
+  do
+    let word = integerResize(edit builder, operand, MirTypeInteger(MirInt64))
+    let below = registerValue(edit builder, "icmp slt i64 " + word + ", -9007199254740992")
+    let above = registerValue(edit builder, "icmp sgt i64 " + word + ", 9007199254740992")
+    let outOfRange = registerValue(edit builder, "or i1 " + below + ", " + above)
+    trapWhen(edit builder, outOfRange, 3)
+    return registerValue(edit builder, "sitofp i64 " + word + " to double")
+  end
+
+  private function emitIsFiniteFlag64(edit builder: LlvmBuilder, operand: String) returns String effects [alloc]
+  do
+    let bits = registerValue(edit builder, "bitcast double " + operand + " to i64")
+    let exponent = registerValue(edit builder, "and i64 " + bits + ", 9218868437227405312")
+    return registerValue(edit builder, "icmp ne i64 " + exponent + ", 9218868437227405312")
+  end
+
+  private function emitNear(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match arguments
+      case MirCons(first, tailOne)
+        match unbox(tailOne)
+          case MirCons(second, tailTwo)
+            match unbox(tailTwo)
+              case MirCons(third, tailThree)
+                match unbox(tailThree)
+                  case MirCons(fourth, rest)
+                    match unbox(rest)
+                      case MirNil
+                        let left = expressionValue(edit builder, unbox(first)).operand
+                        let right = expressionValue(edit builder, unbox(second)).operand
+                        let absTol = expressionValue(edit builder, unbox(third)).operand
+                        let relTol = expressionValue(edit builder, unbox(fourth)).operand
+                        let finLeft = emitIsFiniteFlag64(edit builder, left)
+                        let finRight = emitIsFiniteFlag64(edit builder, right)
+                        let finAbs = emitIsFiniteFlag64(edit builder, absTol)
+                        let finRel = emitIsFiniteFlag64(edit builder, relTol)
+                        let finBoth = registerValue(edit builder, "and i1 " + finLeft + ", " + finRight)
+                        let finTols = registerValue(edit builder, "and i1 " + finAbs + ", " + finRel)
+                        let allFinite = registerValue(edit builder, "and i1 " + finBoth + ", " + finTols)
+                        let nonNegAbs = registerValue(edit builder, "fcmp oge double " + absTol + ", 0.0")
+                        let nonNegRel = registerValue(edit builder, "fcmp oge double " + relTol + ", 0.0")
+                        let validTols = registerValue(edit builder, "and i1 " + nonNegAbs + ", " + nonNegRel)
+                        let validInputs = registerValue(edit builder, "and i1 " + allFinite + ", " + validTols)
+                        let equal = registerValue(edit builder, "fcmp oeq double " + left + ", " + right)
+                        let absLeft = emitInvocation(edit builder, "double", "llvm.fabs.f64(double " + left + ")")
+                        let absRight = emitInvocation(edit builder, "double", "llvm.fabs.f64(double " + right + ")")
+                        let leftLarger = registerValue(edit builder, "fcmp oge double " + absLeft + ", " + absRight)
+                        let scale = registerValue(edit builder, "select i1 " + leftLarger + ", double " + absLeft + ", double " + absRight)
+                        let huge = registerValue(edit builder, "fcmp ogt double " + scale + ", 0x7E37E43C8800759C")
+                        let halfLeft = registerValue(edit builder, "fmul double " + left + ", 0.5")
+                        let halfRight = registerValue(edit builder, "fmul double " + right + ", 0.5")
+                        let scaledLeft = registerValue(edit builder, "select i1 " + huge + ", double " + halfLeft + ", double " + left)
+                        let scaledRight = registerValue(edit builder, "select i1 " + huge + ", double " + halfRight + ", double " + right)
+                        let halfScale = registerValue(edit builder, "fmul double " + scale + ", 0.5")
+                        let scaledMagnitude = registerValue(edit builder, "select i1 " + huge + ", double " + halfScale + ", double " + scale)
+                        let halfAbs = registerValue(edit builder, "fmul double " + absTol + ", 0.5")
+                        let scaledAbs = registerValue(edit builder, "select i1 " + huge + ", double " + halfAbs + ", double " + absTol)
+                        let delta = registerValue(edit builder, "fsub double " + scaledLeft + ", " + scaledRight)
+                        let distance = emitInvocation(edit builder, "double", "llvm.fabs.f64(double " + delta + ")")
+                        let relBound = registerValue(edit builder, "fmul double " + relTol + ", " + scaledMagnitude)
+                        let absWins = registerValue(edit builder, "fcmp oge double " + scaledAbs + ", " + relBound)
+                        let threshold = registerValue(edit builder, "select i1 " + absWins + ", double " + scaledAbs + ", double " + relBound)
+                        let withinTol = registerValue(edit builder, "fcmp ole double " + distance + ", " + threshold)
+                        let matches = registerValue(edit builder, "or i1 " + equal + ", " + withinTol)
+                        return registerValue(edit builder, "and i1 " + validInputs + ", " + matches)
+                      else
+                    end
+                  else
+                end
+              else
+            end
+          else
+        end
+      else
+    end
+    return llvmError(edit builder, "invalid arguments for $math.near")
+  end
+
+  private function emitPartByTwo21(edit builder: LlvmBuilder, value: LlvmValue) returns String effects [alloc]
+  do
+    let wide = integerResize(edit builder, value, MirTypeInteger(MirUInt64))
+    var bits = registerValue(edit builder, "and i64 " + wide + ", 2097151")
+    let shift32 = registerValue(edit builder, "shl i64 " + bits + ", 32")
+    let join32 = registerValue(edit builder, "or i64 " + bits + ", " + shift32)
+    bits = registerValue(edit builder, "and i64 " + join32 + ", 8725724278095871")
+    let shift16 = registerValue(edit builder, "shl i64 " + bits + ", 16")
+    let join16 = registerValue(edit builder, "or i64 " + bits + ", " + shift16)
+    bits = registerValue(edit builder, "and i64 " + join16 + ", 8725728556220671")
+    let shift8 = registerValue(edit builder, "shl i64 " + bits + ", 8")
+    let join8 = registerValue(edit builder, "or i64 " + bits + ", " + shift8)
+    bits = registerValue(edit builder, "and i64 " + join8 + ", 1157144660301377551")
+    let shift4 = registerValue(edit builder, "shl i64 " + bits + ", 4")
+    let join4 = registerValue(edit builder, "or i64 " + bits + ", " + shift4)
+    bits = registerValue(edit builder, "and i64 " + join4 + ", 1207822528635744451")
+    let shift2 = registerValue(edit builder, "shl i64 " + bits + ", 2")
+    let join2 = registerValue(edit builder, "or i64 " + bits + ", " + shift2)
+    return registerValue(edit builder, "and i64 " + join2 + ", 1317624576693539401")
+  end
+
+  private function emitCompactByTwo21(edit builder: LlvmBuilder, code: String) returns String effects [alloc]
+  do
+    var bits = registerValue(edit builder, "and i64 " + code + ", 1317624576693539401")
+    let shift2 = registerValue(edit builder, "lshr i64 " + bits + ", 2")
+    let join2 = registerValue(edit builder, "xor i64 " + bits + ", " + shift2)
+    bits = registerValue(edit builder, "and i64 " + join2 + ", 1207822528635744451")
+    let shift4 = registerValue(edit builder, "lshr i64 " + bits + ", 4")
+    let join4 = registerValue(edit builder, "xor i64 " + bits + ", " + shift4)
+    bits = registerValue(edit builder, "and i64 " + join4 + ", 1157144660301377551")
+    let shift8 = registerValue(edit builder, "lshr i64 " + bits + ", 8")
+    let join8 = registerValue(edit builder, "xor i64 " + bits + ", " + shift8)
+    bits = registerValue(edit builder, "and i64 " + join8 + ", 8725728556220671")
+    let shift16 = registerValue(edit builder, "lshr i64 " + bits + ", 16")
+    let join16 = registerValue(edit builder, "xor i64 " + bits + ", " + shift16)
+    bits = registerValue(edit builder, "and i64 " + join16 + ", 8725724278095871")
+    let shift32 = registerValue(edit builder, "lshr i64 " + bits + ", 32")
+    let join32 = registerValue(edit builder, "xor i64 " + bits + ", " + shift32)
+    return registerValue(edit builder, "and i64 " + join32 + ", 2097151")
+  end
+
+  private function emitMortonDecode(edit builder: LlvmBuilder, codeValue: LlvmValue, target: MirType) returns String
+    effects [alloc]
+  do
+    let code = integerResize(edit builder, codeValue, MirTypeInteger(MirUInt64))
+    let firstCoord = emitCompactByTwo21(edit builder, code)
+    let shiftedOne = registerValue(edit builder, "lshr i64 " + code + ", 1")
+    let secondCoord = emitCompactByTwo21(edit builder, shiftedOne)
+    let shiftedTwo = registerValue(edit builder, "lshr i64 " + code + ", 2")
+    let thirdCoord = emitCompactByTwo21(edit builder, shiftedTwo)
+    let coordinates = [firstCoord, secondCoord, thirdCoord]
+    let spelling = llvmTypeForModule(builder.module, target)
+    let fields = llvmRecordFields(builder.module, target)
+    var result = "zeroinitializer"
+    var cursor = fields
+    var index = 0
+    while index < 3
+      let fieldType = match cursor
+        case MirCons(head, tail)
+          cursor = unbox(tail)
+          unbox(head).valueType
+        case MirNil
+          MirTypeInteger(MirUInt32)
+      end
+      let resized = integerResize(edit builder, LlvmValue(MirTypeInteger(MirUInt64), arrayGet(coordinates, index)), fieldType)
+      let fieldSpelling = llvmTypeForModule(builder.module, fieldType)
+      result = registerValue(edit builder, "insertvalue " + spelling + " " + result + ", " + fieldSpelling + " " + resized + ", " + integerText(index))
+      index = index + 1
+    end
+    return result
+  end
+
+  private function emitFloatSortKey(edit builder: LlvmBuilder, operand: LlvmValue, single: Bool) returns String effects [alloc]
+  do
+    if single
+      let raw = registerValue(edit builder, "bitcast float " + operand.operand + " to i32")
+      let negZero = registerValue(edit builder, "icmp eq i32 " + raw + ", -2147483648")
+      let normalized = registerValue(edit builder, "select i1 " + negZero + ", i32 0, i32 " + raw)
+      let isNeg = registerValue(edit builder, "icmp slt i32 " + normalized + ", 0")
+      let flippedAll = registerValue(edit builder, "xor i32 " + normalized + ", -1")
+      let flippedSign = registerValue(edit builder, "xor i32 " + normalized + ", -2147483648")
+      return registerValue(edit builder, "select i1 " + isNeg + ", i32 " + flippedAll + ", i32 " + flippedSign)
+    end
+    let raw = registerValue(edit builder, "bitcast double " + operand.operand + " to i64")
+    let negZero = registerValue(edit builder, "icmp eq i64 " + raw + ", -9223372036854775808")
+    let normalized = registerValue(edit builder, "select i1 " + negZero + ", i64 0, i64 " + raw)
+    let isNeg = registerValue(edit builder, "icmp slt i64 " + normalized + ", 0")
+    let flippedAll = registerValue(edit builder, "xor i64 " + normalized + ", -1")
+    let flippedSign = registerValue(edit builder, "xor i64 " + normalized + ", -9223372036854775808")
+    return registerValue(edit builder, "select i1 " + isNeg + ", i64 " + flippedAll + ", i64 " + flippedSign)
+  end
+
+  private function emitFloatFromSortKey(edit builder: LlvmBuilder, operand: LlvmValue, single: Bool) returns String
+    effects [alloc]
+  do
+    if single
+      let key = integerResize(edit builder, operand, MirTypeInteger(MirUInt32))
+      let signSet = registerValue(edit builder, "icmp slt i32 " + key + ", 0")
+      let flippedSign = registerValue(edit builder, "xor i32 " + key + ", -2147483648")
+      let flippedAll = registerValue(edit builder, "xor i32 " + key + ", -1")
+      let bits = registerValue(edit builder, "select i1 " + signSet + ", i32 " + flippedSign + ", i32 " + flippedAll)
+      let exponent = registerValue(edit builder, "and i32 " + bits + ", 2139095040")
+      let nonFinite = registerValue(edit builder, "icmp eq i32 " + exponent + ", 2139095040")
+      trapWhen(edit builder, nonFinite, 3)
+      return registerValue(edit builder, "bitcast i32 " + bits + " to float")
+    end
+    let key = integerResize(edit builder, operand, MirTypeInteger(MirUInt64))
+    let signSet = registerValue(edit builder, "icmp slt i64 " + key + ", 0")
+    let flippedSign = registerValue(edit builder, "xor i64 " + key + ", -9223372036854775808")
+    let flippedAll = registerValue(edit builder, "xor i64 " + key + ", -1")
+    let bits = registerValue(edit builder, "select i1 " + signSet + ", i64 " + flippedSign + ", i64 " + flippedAll)
+    let exponent = registerValue(edit builder, "and i64 " + bits + ", 9218868437227405312")
+    let nonFinite = registerValue(edit builder, "icmp eq i64 " + exponent + ", 9218868437227405312")
+    trapWhen(edit builder, nonFinite, 3)
+    return registerValue(edit builder, "bitcast i64 " + bits + " to double")
+  end
+
+  function emitMathOrFloatIntrinsic(
+    edit builder: LlvmBuilder,
+    request: RuntimeCall,
+    arguments: MirSeq<MirExpression>
+  ) returns String
+    effects [alloc]
+  do
+    let symbol = request.symbol
+    if symbol == "$math.near"
+      return emitNear(edit builder, arguments)
+    end
+    match fixedOperands(arguments)
+      case OneOperand(first)
+        let value = expressionValue(edit builder, first)
+        if symbol == "$float.check_finite_32"
+          return emitCheckFinite(edit builder, value, true)
+        else if symbol == "$float.check_finite_64"
+          return emitCheckFinite(edit builder, value, false)
+        else if symbol == "$math.f32_acos"
+          return emitInvocation(edit builder, "float", "acosf(float " + value.operand + ")")
+        else if symbol == "$math.f64_acos"
+          return emitInvocation(edit builder, "double", "acos(double " + value.operand + ")")
+        else if symbol == "$math.f32_asin"
+          return emitInvocation(edit builder, "float", "asinf(float " + value.operand + ")")
+        else if symbol == "$math.f64_asin"
+          return emitInvocation(edit builder, "double", "asin(double " + value.operand + ")")
+        else if symbol == "$math.round_to_int"
+          return emitRoundToInteger(edit builder, "llvm.round.f64", value)
+        else if symbol == "$math.floor_to_int"
+          return emitRoundToInteger(edit builder, "llvm.floor.f64", value)
+        else if symbol == "$math.ceil_to_int"
+          return emitRoundToInteger(edit builder, "llvm.ceil.f64", value)
+        else if symbol == "$math.approx_f64"
+          return numericCast(edit builder, value, MirTypeFloat64)
+        else if symbol == "$math.exact_f64"
+          return emitExactFloat64(edit builder, value)
+        else if symbol == "$math.morton_decode_3d"
+          return emitMortonDecode(edit builder, value, request.target)
+        else if symbol == "$math.float_sort_key_64"
+          return emitFloatSortKey(edit builder, value, false)
+        else if symbol == "$math.float_from_sort_key_64"
+          return emitFloatFromSortKey(edit builder, value, false)
+        else if symbol == "$math.float_sort_key_32"
+          return emitFloatSortKey(edit builder, value, true)
+        else if symbol == "$math.float_from_sort_key_32"
+          return emitFloatFromSortKey(edit builder, value, true)
+        end
+      case TwoOperands(first, second)
+        if symbol == "$float.domain_check"
+          return emitDomainCheck(edit builder, first, second)
+        end
+      case ThreeOperands(first, second, third)
+        if symbol == "$math.morton_encode_3d"
+          let firstValue = expressionValue(edit builder, first)
+          let secondValue = expressionValue(edit builder, second)
+          let thirdValue = expressionValue(edit builder, third)
+          let firstLane = emitPartByTwo21(edit builder, firstValue)
+          let secondBase = emitPartByTwo21(edit builder, secondValue)
+          let thirdBase = emitPartByTwo21(edit builder, thirdValue)
+          let secondLane = registerValue(edit builder, "shl i64 " + secondBase + ", 1")
+          let thirdLane = registerValue(edit builder, "shl i64 " + thirdBase + ", 2")
+          let partial = registerValue(edit builder, "or i64 " + firstLane + ", " + secondLane)
+          let combined = registerValue(edit builder, "or i64 " + partial + ", " + thirdLane)
+          return integerResize(edit builder, LlvmValue(MirTypeInteger(MirUInt64), combined), request.target)
+        end
+      else
+    end
+    return llvmError(edit builder, "unsupported math intrinsic: " + symbol)
+  end
+end

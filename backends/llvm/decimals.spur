@@ -245,6 +245,58 @@ namespace backends::llvm::decimals
     return fromWord(edit builder, word, target)
   end
 
+  private function extractRoundModeWord(edit builder: LlvmBuilder, modeValue: LlvmValue) returns String effects [alloc]
+  do
+    return match unwrapSecret(modeValue.valueType)
+      case MirTypeChoice(_)
+        registerValue(edit builder, "extractvalue " + typed(modeValue) + ", 0")
+      else
+        integerResize(edit builder, modeValue, MirTypeInteger(MirInt64))
+    end
+  end
+
+  private function emitDecimalDivRound(edit builder: LlvmBuilder, arguments: MirSeq<MirExpression>) returns String effects [alloc]
+  do
+    match arguments
+      case MirCons(first, tailOne)
+        match unbox(tailOne)
+          case MirCons(second, tailTwo)
+            match unbox(tailTwo)
+              case MirCons(third, tailThree)
+                match unbox(tailThree)
+                  case MirCons(fourth, rest)
+                    match unbox(rest)
+                      case MirNil
+                        let leftValue = expressionValue(edit builder, unbox(first))
+                        let rightValue = expressionValue(edit builder, unbox(second))
+                        let scaleValue = expressionValue(edit builder, unbox(third))
+                        let modeValue = expressionValue(edit builder, unbox(fourth))
+                        let scaleWord = integerResize(edit builder, scaleValue, MirTypeInteger(MirInt64))
+                        let modeWord = extractRoundModeWord(edit builder, modeValue)
+                        let badScale = registerValue(edit builder, "icmp ugt i64 " + scaleWord + ", 28")
+                        let badMode = registerValue(edit builder, "icmp ugt i64 " + modeWord + ", 2")
+                        let invalidArguments = registerValue(edit builder, "or i1 " + badScale + ", " + badMode)
+                        trapWhen(edit builder, invalidArguments, 3)
+                        let rightMagnitude = registerValue(edit builder, "and i128 " + rightValue.operand + ", 10384593717069655257060992658440191")
+                        let divisorZero = registerValue(edit builder, "icmp eq i128 " + rightMagnitude + ", 0")
+                        trapWhen(edit builder, divisorZero, 2)
+                        let leftWords = splitDecimalWords(edit builder, leftValue.operand)
+                        let rightWords = splitDecimalWords(edit builder, rightValue.operand)
+                        let prefix = "spur_runtime_dec_div_round(i64 " + leftWords.lowWord + ", i64 " + leftWords.highWord + ", i64 " + rightWords.lowWord + ", i64 " + rightWords.highWord + ", i64 " + scaleWord + ", i64 " + modeWord + ", "
+                        return callOutSlotDecimal(edit builder, prefix, 1)
+                      else
+                    end
+                  else
+                end
+              else
+            end
+          else
+        end
+      else
+    end
+    return llvmError(edit builder, "invalid arguments for spur_runtime_dec_div_round")
+  end
+
   function emitDecimalRuntime(
     edit builder: LlvmBuilder,
     request: DecimalRuntimeCall,
@@ -254,6 +306,9 @@ namespace backends::llvm::decimals
   do
     let symbol = request.symbol
     let target = request.target
+    if symbol == "spur_runtime_dec_div_round"
+      return emitDecimalDivRound(edit builder, arguments)
+    end
     match fixedOperands(arguments)
       case OneOperand(first)
         let value = expressionValue(edit builder, first)

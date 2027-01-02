@@ -1,0 +1,132 @@
+namespace ir::flat_chained_compare
+  use types::mir
+
+  use frontend::flat::ast
+
+  use ir::flat_emit
+
+  use ir::flat_expressions
+
+  use ir::flat_operators
+
+  use ir::flat_state
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  use ir::mono_derive
+
+  -- Locked Batch D AST tag for chained comparisons (`a < b < c`).
+  function tagChainedCompareConstant() returns Int
+  do
+    return 83
+  end
+
+  private record ChainedCompareStep
+    operandsList: Int
+    packedOperators: Int
+    operatorCount: Int
+    resultSlot: String
+    position: Int
+    previousValue: MirExpression
+  end
+
+  private function chainComparisonOperator(code: Int) returns MirBinaryOperator
+  do
+    if code == 1
+      return MirOperatorEqual
+    end
+    if code == 2
+      return MirOperatorNotEqual
+    end
+    if code == 3
+      return MirOperatorLessEqual
+    end
+    if code == 4
+      return MirOperatorGreaterEqual
+    end
+    if code == 5
+      return MirOperatorLess
+    end
+    return MirOperatorGreater
+  end
+
+  private function compareSinglePair(edit state: FlatState, code: Int, pair: StructuralPair) returns MirExpression effects [alloc]
+  do
+    let operator = chainComparisonOperator(code)
+    if not structuralType(pair.left.valueType)
+      return MirExpression(MirExpressionBinary(operator, own(pair.left), own(pair.right)), MirTypeBool)
+    end
+    if operator == MirOperatorEqual or operator == MirOperatorNotEqual
+      let equal = structuralResult(edit state, Equality, pair)
+      if operator == MirOperatorNotEqual
+        return negativeCondition(equal)
+      end
+      return equal
+    end
+    let order = structuralResult(edit state, Ordering, pair)
+    return comparison(operator, StructuralPair(order, derivedConstant(0)))
+  end
+
+  -- Lowers the remaining comparisons in `e0 op0 e1 op1 e2 ...` with single-evaluation temporaries
+  -- for every middle operand and a short-circuit `MirIf` chain (identical in ProofMir and ExecutableMir).
+  private function lowerChainTail(edit state: FlatState, step: ChainedCompareStep) effects [alloc]
+  do
+    let nextNode = childAt(state.index.tree, step.operandsList, step.position + 1)
+    let nextRaw = lowerValue(edit state, nextNode)
+    let hasMore = step.position + 1 < step.operatorCount
+    let nextValue = if hasMore
+      savedValue(edit state, nextRaw)
+    else
+      nextRaw
+    end
+    let code = step.packedOperators >> (step.position * 3 & 63) & 7
+    let comparisonResult = compareSinglePair(edit state, code, StructuralPair(step.previousValue, nextValue))
+    if not hasMore
+      emitFlat(edit state, MirAssign(PlaceLocal(step.resultSlot, MirTypeBool), comparisonResult))
+      return
+    end
+    let savedReverse = state.reverse
+    state.reverse = MirNil
+    let nextStep = ChainedCompareStep(
+      operandsList: step.operandsList,
+      packedOperators: step.packedOperators,
+      operatorCount: step.operatorCount,
+      resultSlot: step.resultSlot,
+      position: step.position + 1,
+      previousValue: nextValue,
+    )
+    lowerChainTail(edit state, nextStep)
+    let nestedBody = orderedMir(state.reverse)
+    state.reverse = savedReverse
+    emitFlat(edit state, MirIf(comparisonResult, nestedBody, MirNil))
+  end
+
+  function lowerChainedCompare(edit state: FlatState, id: Int) returns MirExpression effects [alloc]
+  do
+    let node = flatNode(state, id)
+    let operandsList = leftOf(node)
+    let packedOperators = rightOf(node)
+    let operatorCount = nodeExtra(node)
+    let operandCount = childListLength(state.index.tree, operandsList)
+    if operandCount < 2 or operatorCount != operandCount - 1
+      return flatFailure(edit state, "malformed chained comparison")
+    end
+    let resultSlot = freshName(edit state, "chain")
+    emitFlat(edit state, MirLet(resultSlot, MirTypeBool, MirExpression(MirExpressionBool(false), MirTypeBool)))
+    let firstNode = childAt(state.index.tree, operandsList, 0)
+    let firstRaw = lowerValue(edit state, firstNode)
+    let firstSaved = savedValue(edit state, firstRaw)
+    let initialStep = ChainedCompareStep(
+      operandsList: operandsList,
+      packedOperators: packedOperators,
+      operatorCount: operatorCount,
+      resultSlot: resultSlot,
+      position: 0,
+      previousValue: firstSaved,
+    )
+    lowerChainTail(edit state, initialStep)
+    return localValue(resultSlot, MirTypeBool)
+  end
+end

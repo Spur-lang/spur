@@ -1,0 +1,441 @@
+namespace ir::flat_unit_convert
+  use types::mir
+
+  use util::text
+
+  use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::math_type_store
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_text
+
+  use frontend::flat_check::types
+
+  use ir::flat_builtins_math
+
+  use ir::flat_emit
+
+  use ir::flat_mono_integer_generics
+
+  use ir::flat_state
+
+  use ir::mir_operations
+
+  -- Exact rational scaling + affine offset descriptor for `convertUnit<Target>(value)`.
+  -- Value transforms as: `((value + preOffset) * scaleNumerator / scaleDenominator) + postOffset`.
+  record UnitConversionFactor
+    found: Bool
+    scaleNumerator: Float64
+    scaleDenominator: Float64
+    preOffset: Float64
+    postOffset: Float64
+  end
+
+  record UnitConvertRequest
+    nodeId: Int
+    argumentNodes: List<Int>
+    operands: MirSeq<MirExpression>
+    output: MirType
+  end
+
+  private record UnitScaleEntry
+    group: Int
+    toBaseNumerator: Float64
+    toBaseDenominator: Float64
+    toBaseOffset: Float64
+  end
+
+  private function piConstant() returns Float64
+  do
+    return 3.141592653589793
+  end
+
+  private function identityFactor() returns UnitConversionFactor
+  do
+    return UnitConversionFactor(true, 1.0, 1.0, 0.0, 0.0)
+  end
+
+  private function missingFactor() returns UnitConversionFactor
+  do
+    return UnitConversionFactor(false, 1.0, 1.0, 0.0, 0.0)
+  end
+
+  private function trailingSegment(fullName: String) returns String effects [alloc]
+  do
+    let segments = splitText(fullName, "::")
+    let count = listLength(segments)
+    if count == 0
+      return fullName
+    end
+    return listGet(segments, count - 1)
+  end
+
+  private function unitTypeSimpleName(table: TypeTable, typeId: Int) returns String effects [alloc]
+  do
+    if typeId <= 0 or typeId >= listLength(table.rows)
+      return ""
+    end
+    let canonical = canonicalOf(table, typeId)
+    let row = typeAt(table, canonical)
+    if rowKind(row) != kindNamedType()
+      return ""
+    end
+    if isDimensionTypeRow(row)
+      if row.first > 0 and row.first < listLength(table.declared)
+        return trailingSegment(pathName(table, listGet(table.declared, row.first).path, "::"))
+      end
+      return ""
+    end
+    let declared = declaredOf(table, canonical)
+    if declared.kind == declaredUnit() or declared.kind == declaredAlias()
+      return trailingSegment(pathName(table, declared.path, "::"))
+    end
+    return ""
+  end
+
+  private function unitDeclaredOrdinal(table: TypeTable, typeId: Int) returns Int
+  do
+    if typeId <= 0 or typeId >= listLength(table.rows)
+      return 0
+    end
+    let canonical = canonicalOf(table, typeId)
+    let row = typeAt(table, canonical)
+    if rowKind(row) != kindNamedType() or isDimensionTypeRow(row)
+      return 0
+    end
+    let declared = declaredOf(table, canonical)
+    if declared.kind != declaredUnit()
+      return 0
+    end
+    return row.first
+  end
+
+  private function conversionFactorFromRule(rule: UnitConversionRule) returns UnitConversionFactor
+  do
+    var scaleNumerator = rule.scaleNumerator as Float64
+    var scaleDenominator = rule.scaleDenominator as Float64
+    if rule.piExponent > 0
+      for _ in 0..rule.piExponent
+        scaleNumerator = scaleNumerator * piConstant()
+      end
+    else if rule.piExponent < 0
+      for _ in 0..0 - rule.piExponent
+        scaleDenominator = scaleDenominator * piConstant()
+      end
+    end
+    var preOffset = 0.0
+    var postOffset = 0.0
+    if rule.offsetNumerator != 0 and rule.offsetDenominator != 0
+      let preDivisor = rule.offsetDenominator * rule.scaleNumerator
+      let preDividend = rule.offsetNumerator * rule.scaleDenominator
+      if rule.piExponent == 0 and rule.scaleDenominator != 1 and preDivisor != 0 and preDividend % preDivisor == 0
+        preOffset = (preDividend / preDivisor) as Float64
+      else
+        postOffset = rule.offsetNumerator as Float64 / rule.offsetDenominator as Float64
+      end
+    end
+    return UnitConversionFactor(true, scaleNumerator, scaleDenominator, preOffset, postOffset)
+  end
+
+  -- Queries W2's single-source-of-truth `table.mathTypes` conversion rules (custom + built-in).
+  function lookupTableUnitConversion(
+    state: FlatState,
+    sourceTypeId: Int,
+    targetTypeId: Int
+  ) returns Option<UnitConversionFactor>
+    effects [alloc]
+  do
+    if state.file < 0 or sourceTypeId <= 0 or targetTypeId <= 0
+      return None
+    end
+    let table = state.index.types
+    let sourceOrdinal = unitDeclaredOrdinal(table, sourceTypeId)
+    let targetOrdinal = unitDeclaredOrdinal(table, targetTypeId)
+    if sourceOrdinal == 0 or targetOrdinal == 0
+      return None
+    end
+    return match lookupUnitConversion(table.mathTypes, sourceOrdinal, targetOrdinal)
+      case Some(rule)
+        Some(conversionFactorFromRule(rule))
+      case None
+        None
+    end
+  end
+
+  private function lookupLengthOrMassUnit(name: String) returns UnitScaleEntry
+  do
+    if name == "Meters"
+      return UnitScaleEntry(1, 1.0, 1.0, 0.0)
+    end
+    if name == "Kilometers"
+      return UnitScaleEntry(1, 1000.0, 1.0, 0.0)
+    end
+    if name == "Centimeters"
+      return UnitScaleEntry(1, 1.0, 100.0, 0.0)
+    end
+    if name == "Millimeters"
+      return UnitScaleEntry(1, 1.0, 1000.0, 0.0)
+    end
+    if name == "Micrometers"
+      return UnitScaleEntry(1, 1.0, 1000000.0, 0.0)
+    end
+    if name == "Nanometers"
+      return UnitScaleEntry(1, 1.0, 1000000000.0, 0.0)
+    end
+    if name == "Inches"
+      return UnitScaleEntry(1, 254.0, 10000.0, 0.0)
+    end
+    if name == "Feet"
+      return UnitScaleEntry(1, 3048.0, 10000.0, 0.0)
+    end
+    if name == "Yards"
+      return UnitScaleEntry(1, 9144.0, 10000.0, 0.0)
+    end
+    if name == "Miles"
+      return UnitScaleEntry(1, 1609344.0, 1000.0, 0.0)
+    end
+    if name == "NauticalMiles"
+      return UnitScaleEntry(1, 1852.0, 1.0, 0.0)
+    end
+    if name == "Kilograms"
+      return UnitScaleEntry(2, 1.0, 1.0, 0.0)
+    end
+    if name == "Grams"
+      return UnitScaleEntry(2, 1.0, 1000.0, 0.0)
+    end
+    if name == "Milligrams"
+      return UnitScaleEntry(2, 1.0, 1000000.0, 0.0)
+    end
+    if name == "MetricTons"
+      return UnitScaleEntry(2, 1000.0, 1.0, 0.0)
+    end
+    if name == "Pounds"
+      return UnitScaleEntry(2, 45359237.0, 100000000.0, 0.0)
+    end
+    if name == "Ounces"
+      return UnitScaleEntry(2, 45359237.0, 1600000000.0, 0.0)
+    end
+    return UnitScaleEntry(0, 1.0, 1.0, 0.0)
+  end
+
+  private function lookupTimeOrAngleUnit(name: String) returns UnitScaleEntry
+  do
+    if name == "Seconds"
+      return UnitScaleEntry(3, 1.0, 1.0, 0.0)
+    end
+    if name == "Milliseconds"
+      return UnitScaleEntry(3, 1.0, 1000.0, 0.0)
+    end
+    if name == "Microseconds"
+      return UnitScaleEntry(3, 1.0, 1000000.0, 0.0)
+    end
+    if name == "Nanoseconds"
+      return UnitScaleEntry(3, 1.0, 1000000000.0, 0.0)
+    end
+    if name == "Minutes"
+      return UnitScaleEntry(3, 60.0, 1.0, 0.0)
+    end
+    if name == "Hours"
+      return UnitScaleEntry(3, 3600.0, 1.0, 0.0)
+    end
+    if name == "Days"
+      return UnitScaleEntry(3, 86400.0, 1.0, 0.0)
+    end
+    if name == "Radians"
+      return UnitScaleEntry(4, 1.0, 1.0, 0.0)
+    end
+    if name == "Degrees"
+      return UnitScaleEntry(4, piConstant(), 180.0, 0.0)
+    end
+    if name == "Turns"
+      return UnitScaleEntry(4, 2.0 * piConstant(), 1.0, 0.0)
+    end
+    if name == "Arcminutes"
+      return UnitScaleEntry(4, piConstant(), 10800.0, 0.0)
+    end
+    if name == "Arcseconds"
+      return UnitScaleEntry(4, piConstant(), 648000.0, 0.0)
+    end
+    return UnitScaleEntry(0, 1.0, 1.0, 0.0)
+  end
+
+  private function lookupTemperatureConversion(sourceName: String, targetName: String) returns UnitConversionFactor
+  do
+    if sourceName == "Celsius" and targetName == "Kelvin"
+      return UnitConversionFactor(true, 1.0, 1.0, 0.0, 273.15)
+    end
+    if sourceName == "Kelvin" and targetName == "Celsius"
+      return UnitConversionFactor(true, 1.0, 1.0, 0.0, -273.15)
+    end
+    if sourceName == "Celsius" and targetName == "Fahrenheit"
+      return UnitConversionFactor(true, 9.0, 5.0, 0.0, 32.0)
+    end
+    if sourceName == "Fahrenheit" and targetName == "Celsius"
+      return UnitConversionFactor(true, 5.0, 9.0, -32.0, 0.0)
+    end
+    if sourceName == "Fahrenheit" and targetName == "Kelvin"
+      return UnitConversionFactor(true, 5.0, 9.0, -32.0, 273.15)
+    end
+    if sourceName == "Kelvin" and targetName == "Fahrenheit"
+      return UnitConversionFactor(true, 9.0, 5.0, -273.15, 32.0)
+    end
+    if (sourceName == "DeltaCelsius" or sourceName == "DeltaKelvin") and (targetName == "DeltaCelsius" or targetName == "DeltaKelvin")
+      return identityFactor()
+    end
+    if (sourceName == "DeltaCelsius" or sourceName == "DeltaKelvin") and targetName == "DeltaFahrenheit"
+      return UnitConversionFactor(true, 9.0, 5.0, 0.0, 0.0)
+    end
+    if sourceName == "DeltaFahrenheit" and (targetName == "DeltaCelsius" or targetName == "DeltaKelvin")
+      return UnitConversionFactor(true, 5.0, 9.0, 0.0, 0.0)
+    end
+    return missingFactor()
+  end
+
+  private function lookupExactDegreeConversion(sourceName: String, targetName: String) returns UnitConversionFactor
+  do
+    if sourceName == "Degrees" and targetName == "Turns"
+      return UnitConversionFactor(true, 1.0, 360.0, 0.0, 0.0)
+    end
+    if sourceName == "Turns" and targetName == "Degrees"
+      return UnitConversionFactor(true, 360.0, 1.0, 0.0, 0.0)
+    end
+    if sourceName == "Degrees" and targetName == "Arcminutes"
+      return UnitConversionFactor(true, 60.0, 1.0, 0.0, 0.0)
+    end
+    if sourceName == "Arcminutes" and targetName == "Degrees"
+      return UnitConversionFactor(true, 1.0, 60.0, 0.0, 0.0)
+    end
+    if sourceName == "Degrees" and targetName == "Arcseconds"
+      return UnitConversionFactor(true, 3600.0, 1.0, 0.0, 0.0)
+    end
+    if sourceName == "Arcseconds" and targetName == "Degrees"
+      return UnitConversionFactor(true, 1.0, 3600.0, 0.0, 0.0)
+    end
+    return missingFactor()
+  end
+
+  -- Built-in SI, imperial, angular, time, mass, and affine temperature conversion ratios.
+  function builtinUnitConversion(sourceName: String, targetName: String) returns UnitConversionFactor
+  do
+    if sourceName == "" or targetName == "" or sourceName == targetName
+      return identityFactor()
+    end
+    let temperature = lookupTemperatureConversion(sourceName, targetName)
+    if temperature.found
+      return temperature
+    end
+    let exactAngle = lookupExactDegreeConversion(sourceName, targetName)
+    if exactAngle.found
+      return exactAngle
+    end
+    var sourceEntry = lookupLengthOrMassUnit(sourceName)
+    if sourceEntry.group == 0
+      sourceEntry = lookupTimeOrAngleUnit(sourceName)
+    end
+    var targetEntry = lookupLengthOrMassUnit(targetName)
+    if targetEntry.group == 0
+      targetEntry = lookupTimeOrAngleUnit(targetName)
+    end
+    if sourceEntry.group != 0 and sourceEntry.group == targetEntry.group
+      let numerator = sourceEntry.toBaseNumerator * targetEntry.toBaseDenominator
+      let denominator = sourceEntry.toBaseDenominator * targetEntry.toBaseNumerator
+      return UnitConversionFactor(true, numerator, denominator, 0.0, 0.0)
+    end
+    return missingFactor()
+  end
+
+  -- Emits inline single-rounded rational `mul`/`div`/`add` + affine offset MIR for `factor`.
+  function applyUnitConversionFactor(
+    edit state: FlatState,
+    operand: MirExpression,
+    factor: UnitConversionFactor
+  ) returns MirExpression
+    effects [alloc]
+  do
+    let valueType = operand.valueType
+    var current = operand
+    if valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+      if factor.preOffset != 0.0
+        let shift = MirExpression(MirExpressionFloat(factor.preOffset), valueType)
+        current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorAdd, own(current), own(shift)), valueType))
+      end
+      if factor.scaleNumerator != factor.scaleDenominator
+        if factor.scaleDenominator == 1.0
+          let scale = MirExpression(MirExpressionFloat(factor.scaleNumerator), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(scale)), valueType)
+        else if factor.scaleNumerator == 1.0
+          let divisor = MirExpression(MirExpressionFloat(factor.scaleDenominator), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorDivide, own(current), own(divisor)), valueType)
+        else
+          let combinedRatio = factor.scaleNumerator / factor.scaleDenominator
+          let scale = MirExpression(MirExpressionFloat(combinedRatio), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(scale)), valueType)
+        end
+      end
+      if factor.postOffset != 0.0
+        let savedScaled = savedValue(edit state, current)
+        let offset = MirExpression(MirExpressionFloat(factor.postOffset), valueType)
+        current = MirExpression(MirExpressionBinary(MirOperatorAdd, own(savedScaled), own(offset)), valueType)
+      end
+      return current
+    end
+    match valueType
+      case MirTypeInteger(_)
+        if factor.preOffset != 0.0
+          let shift = MirExpression(MirExpressionInteger(factor.preOffset as Int64 as Int128), valueType)
+          current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorAdd, own(current), own(shift)), valueType))
+        end
+        if factor.scaleNumerator != factor.scaleDenominator
+          if factor.scaleNumerator != 1.0
+            let multiplier = MirExpression(MirExpressionInteger(factor.scaleNumerator as Int64 as Int128), valueType)
+            current = savedValue(edit state, MirExpression(MirExpressionBinary(MirOperatorMultiply, own(current), own(multiplier)), valueType))
+          end
+          if factor.scaleDenominator != 1.0
+            let divisor = MirExpression(MirExpressionInteger(factor.scaleDenominator as Int64 as Int128), valueType)
+            current = MirExpression(MirExpressionBinary(MirOperatorDivide, own(current), own(divisor)), valueType)
+          end
+        end
+        if factor.postOffset != 0.0
+          let savedScaled = savedValue(edit state, current)
+          let offset = MirExpression(MirExpressionInteger(factor.postOffset as Int64 as Int128), valueType)
+          current = MirExpression(MirExpressionBinary(MirOperatorAdd, own(savedScaled), own(offset)), valueType)
+        end
+      else
+    end
+    return current
+  end
+
+  function lowerConvertUnit(edit state: FlatState, request: UnitConvertRequest) returns MirExpression effects [alloc]
+  do
+    let operand = argumentAt(request.operands, 0)
+    let sourceTypeId = if listLength(request.argumentNodes) > 0
+      nodeType(edit state, listGet(request.argumentNodes, 0))
+    else
+      0
+    end
+    let targetTypeId = nodeType(edit state, request.nodeId)
+    let factor = match lookupTableUnitConversion(state, sourceTypeId, targetTypeId)
+      case Some(tableFactor)
+        tableFactor
+      case None
+        let sourceName = unitTypeSimpleName(state.index.types, sourceTypeId)
+        let targetName = unitTypeSimpleName(state.index.types, targetTypeId)
+        let builtinFactor = builtinUnitConversion(sourceName, targetName)
+        if builtinFactor.found
+          builtinFactor
+        else
+          identityFactor()
+        end
+    end
+    var converted = applyUnitConversionFactor(edit state, operand, factor)
+    if converted.valueType != request.output
+      converted = MirExpression(MirExpressionCast(own(converted)), request.output)
+    end
+    if isFiniteFloatType(state.index.types, targetTypeId)
+      return wrapFiniteFloatCheck(edit state, converted)
+    end
+    return converted
+  end
+end

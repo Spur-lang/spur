@@ -1,0 +1,242 @@
+namespace kernels::decimal_division
+  -- ROLE: Verified exact UInt128 streaming decimal division with explicit scale and rounding mode.
+  -- Mirrors `spur_runtime_dec_div_round` across all 5 compiler backends with zero heap allocation.
+  use kernels::decimal
+
+  record PackedDecimal
+    lowWord: UInt64
+    highWord: UInt64
+  end
+
+  record QuotientState
+    quotient: UInt128
+    remainder: UInt128
+    divisor: UInt128
+  end
+
+  record DropRoundingState
+    quotient: UInt128
+    droppedDigit: UInt128
+    sticky: Bool
+  end
+
+  record DivisionRequest
+    left: PackedDecimal
+    right: PackedDecimal
+    targetScale: Int
+    mode: RoundMode
+  end
+
+  record DivisionOutcome
+    isValid: Bool
+    error: DecimalError
+    value: PackedDecimal
+  end
+
+  function decimalMagnitudeLimit() returns UInt128
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    return 10000000000000000000000000000000000 as UInt128
+  end
+
+  function decimalMagnitudeStepLimit() returns UInt128
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    return 1000000000000000000000000000000000 as UInt128
+  end
+
+  function unpackMagnitude(packed: PackedDecimal) returns UInt128
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let magHigh = packed.highWord & 562949953421311 as UInt64
+    return magHigh as UInt128 << 64 as UInt32 | packed.lowWord as UInt128
+  end
+
+  function unpackScale(packed: PackedDecimal) returns Int
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    return (packed.highWord >> 56 as UInt32 & 127 as UInt64) as Int
+  end
+
+  function unpackNegative(packed: PackedDecimal) returns Bool
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    return unpackMagnitude(packed) != 0 as UInt128 and packed.highWord >= 9223372036854775808 as UInt64
+  end
+
+  function packDecimal(magnitude: UInt128, targetScale: Int, negative: Bool) returns PackedDecimal
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    let lowWord = (magnitude & 18446744073709551615 as UInt128) as UInt64
+    var highWord = (magnitude >> 64 as UInt32) as UInt64 | targetScale as UInt64 << 56 as UInt32
+    if negative and magnitude != 0 as UInt128
+      highWord = highWord | 9223372036854775808 as UInt64
+    end
+    return PackedDecimal(lowWord: lowWord, highWord: highWord)
+  end
+
+  -- Rounds `(quotient, remainder / divisor)` using safe `remainder` vs `divisor - remainder` comparison.
+  function roundQuotient(state: QuotientState, mode: RoundMode) returns UInt128
+    requires state.divisor > 0 as UInt128 and state.remainder < state.divisor
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    if mode == RoundTrunc or state.remainder == 0 as UInt128
+      return state.quotient
+    end
+    let complement = state.divisor - state.remainder
+    if state.remainder > complement
+      return state.quotient + 1 as UInt128
+    end
+    if state.remainder == complement
+      if mode == RoundHalfAway or state.quotient & 1 as UInt128 != 0 as UInt128
+        return state.quotient + 1 as UInt128
+      end
+    end
+    return state.quotient
+  end
+
+  function roundDroppedDigit(state: DropRoundingState, mode: RoundMode) returns UInt128
+    requires state.droppedDigit < 10 as UInt128
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    if mode == RoundTrunc or state.droppedDigit < 5 as UInt128
+      return state.quotient
+    end
+    if state.droppedDigit > 5 as UInt128 or state.sticky
+      return state.quotient + 1 as UInt128
+    end
+    if mode == RoundHalfAway or state.quotient & 1 as UInt128 != 0 as UInt128
+      return state.quotient + 1 as UInt128
+    end
+    return state.quotient
+  end
+
+  private function failedDivision(failure: DecimalError) returns DivisionOutcome
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    return DivisionOutcome(isValid: false, error: failure, value: PackedDecimal(lowWord: 0 as UInt64, highWord: 0 as UInt64))
+  end
+
+  -- Exact `UInt128` streaming division with zero wide limbs and exact scale preservation.
+  function decimalDivRound(request: DivisionRequest) returns DivisionOutcome
+    guarantees alloc = 0, rc = 0, deterministic
+  do
+    if not scaleValid(request.targetScale)
+      return failedDivision(ErrorBadScale)
+    end
+    let divisor = unpackMagnitude(request.right)
+    if divisor == 0 as UInt128
+      return failedDivision(ErrorDivideByZero)
+    end
+    let dividend = unpackMagnitude(request.left)
+    if dividend == 0 as UInt128
+      return DivisionOutcome(isValid: true, error: DecimalValid, value: packDecimal(0 as UInt128, request.targetScale, false))
+    end
+    let leftScale = unpackScale(request.left)
+    let rightScale = unpackScale(request.right)
+    let shift = request.targetScale + rightScale - leftScale
+    var quotient = dividend / divisor
+    var remainder = dividend % divisor
+    if shift >= 0
+      var remaining = shift
+      while remaining > 0
+        if quotient >= decimalMagnitudeStepLimit()
+          return failedDivision(ErrorOverflow)
+        end
+        remainder = remainder * 10 as UInt128
+        let digit = remainder / divisor
+        remainder = remainder % divisor
+        quotient = quotient * 10 as UInt128 + digit
+        remaining = remaining - 1
+      end
+      quotient = roundQuotient(QuotientState(quotient: quotient, remainder: remainder, divisor: divisor), request.mode)
+    else
+      var sticky = remainder != 0 as UInt128
+      var dropCount = 0 - shift
+      while dropCount > 1
+        if quotient % 10 as UInt128 != 0 as UInt128
+          sticky = true
+        end
+        quotient = quotient / 10 as UInt128
+        dropCount = dropCount - 1
+      end
+      let droppedDigit = quotient % 10 as UInt128
+      quotient = quotient / 10 as UInt128
+      quotient = roundDroppedDigit(DropRoundingState(quotient: quotient, droppedDigit: droppedDigit, sticky: sticky), request.mode)
+    end
+    if quotient >= decimalMagnitudeLimit()
+      return failedDivision(ErrorOverflow)
+    end
+    let resultNegative = unpackNegative(request.left) != unpackNegative(request.right) and quotient != 0 as UInt128
+    return DivisionOutcome(isValid: true, error: DecimalValid, value: packDecimal(quotient, request.targetScale, resultNegative))
+  end
+
+  law roundQuotientHalfEvenTiesToEven(quotient: UInt64)
+    requires quotient <= 1000000000 as UInt64
+    let rounded = roundQuotient(QuotientState(quotient: quotient as UInt128, remainder: 1 as UInt128, divisor: 2 as UInt128), RoundHalfEven)
+    ensures rounded % 2 as UInt128 == 0 as UInt128
+  end
+
+  law roundQuotientTruncMonotone(quotient: UInt64, remainder: UInt64)
+    requires quotient <= 1000000000 as UInt64
+    requires remainder < 10 as UInt64
+    let truncated = roundQuotient(QuotientState(quotient: quotient as UInt128, remainder: remainder as UInt128, divisor: 10 as UInt128), RoundTrunc)
+    ensures truncated == quotient as UInt128
+  end
+
+  test "decimalDivRound handles all 3 modes, scale preservation, negative shift, zero, and traps" effects none
+  do
+    let onePointZero = packDecimal(100 as UInt128, 2, false)
+    let twoPointZero = packDecimal(200 as UInt128, 2, false)
+    let half = decimalDivRound(DivisionRequest(left: onePointZero, right: twoPointZero, targetScale: 2, mode: RoundHalfEven))
+    assert(half.isValid and unpackMagnitude(half.value) == 50 as UInt128 and unpackScale(half.value) == 2 and not unpackNegative(half.value))
+
+    let three = packDecimal(3 as UInt128, 0, false)
+    let one = packDecimal(1 as UInt128, 0, false)
+    let two = packDecimal(2 as UInt128, 0, false)
+    let five = packDecimal(5 as UInt128, 0, false)
+
+    -- Ties at 0.5, 1.5, 2.5
+    let tieZeroEven = decimalDivRound(DivisionRequest(left: one, right: two, targetScale: 0, mode: RoundHalfEven))
+    let tieZeroAway = decimalDivRound(DivisionRequest(left: one, right: two, targetScale: 0, mode: RoundHalfAway))
+    let tieZeroTrunc = decimalDivRound(DivisionRequest(left: one, right: two, targetScale: 0, mode: RoundTrunc))
+    assert(tieZeroEven.isValid and unpackMagnitude(tieZeroEven.value) == 0 as UInt128)
+    assert(tieZeroAway.isValid and unpackMagnitude(tieZeroAway.value) == 1 as UInt128)
+    assert(tieZeroTrunc.isValid and unpackMagnitude(tieZeroTrunc.value) == 0 as UInt128)
+
+    let tieOneEven = decimalDivRound(DivisionRequest(left: three, right: two, targetScale: 0, mode: RoundHalfEven))
+    let tieTwoEven = decimalDivRound(DivisionRequest(left: five, right: two, targetScale: 0, mode: RoundHalfEven))
+    let tieTwoAway = decimalDivRound(DivisionRequest(left: five, right: two, targetScale: 0, mode: RoundHalfAway))
+    assert(tieOneEven.isValid and unpackMagnitude(tieOneEven.value) == 2 as UInt128)
+    assert(tieTwoEven.isValid and unpackMagnitude(tieTwoEven.value) == 2 as UInt128)
+    assert(tieTwoAway.isValid and unpackMagnitude(tieTwoAway.value) == 3 as UInt128)
+
+    -- Negative shift (`leftScale = 4`, `rightScale = 0`, `targetScale = 1` -> `shift = -3`)
+    let scaledLeft = packDecimal(25001 as UInt128, 4, false)
+    let negShiftEven = decimalDivRound(DivisionRequest(left: scaledLeft, right: one, targetScale: 1, mode: RoundHalfEven))
+    assert(negShiftEven.isValid and unpackMagnitude(negShiftEven.value) == 25 as UInt128 and unpackScale(negShiftEven.value) == 1)
+
+    let exactHalfDrop = packDecimal(25500 as UInt128, 4, false)
+    let exactHalfEven = decimalDivRound(DivisionRequest(left: exactHalfDrop, right: one, targetScale: 1, mode: RoundHalfEven))
+    assert(exactHalfEven.isValid and unpackMagnitude(exactHalfEven.value) == 26 as UInt128)
+
+    let stickyHalfDrop = packDecimal(24501 as UInt128, 4, false)
+    let stickyHalfEven = decimalDivRound(DivisionRequest(left: stickyHalfDrop, right: one, targetScale: 1, mode: RoundHalfEven))
+    assert(stickyHalfEven.isValid and unpackMagnitude(stickyHalfEven.value) == 25 as UInt128)
+
+    -- Zero result preserves requested scale and clears negative sign bit
+    let negOne = packDecimal(1 as UInt128, 0, true)
+    let thousand = packDecimal(1000 as UInt128, 0, false)
+    let underflowZero = decimalDivRound(DivisionRequest(left: negOne, right: thousand, targetScale: 2, mode: RoundTrunc))
+    assert(underflowZero.isValid and unpackMagnitude(underflowZero.value) == 0 as UInt128 and unpackScale(underflowZero.value) == 2 and underflowZero.value.highWord == 2 as UInt64 << 56 as UInt32)
+
+    -- Traps: bad scale, div zero, overflow
+    let zero = packDecimal(0 as UInt128, 0, false)
+    assert(decimalDivRound(DivisionRequest(left: one, right: zero, targetScale: 29, mode: RoundTrunc)).error == ErrorBadScale)
+    assert(decimalDivRound(DivisionRequest(left: one, right: zero, targetScale: -1, mode: RoundTrunc)).error == ErrorBadScale)
+    assert(decimalDivRound(DivisionRequest(left: one, right: zero, targetScale: 2, mode: RoundTrunc)).error == ErrorDivideByZero)
+    let huge = packDecimal(9999999999999999999999999999999999 as UInt128, 0, false)
+    let tiny = packDecimal(1 as UInt128, 1, false)
+    assert(decimalDivRound(DivisionRequest(left: huge, right: tiny, targetScale: 0, mode: RoundTrunc)).error == ErrorOverflow)
+  end
+end

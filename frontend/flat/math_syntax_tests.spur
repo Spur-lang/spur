@@ -1,0 +1,195 @@
+namespace frontend::flat::math_syntax_tests
+  use types::diag
+
+  use util::text
+
+  use frontend::flat::ast
+
+  use frontend::flat::interner
+
+  use frontend::flat::merge
+
+  use frontend::flat::parse_declarations
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::fmt::format
+
+  private function parseDiagnostics(source: String) returns List<Diagnostic> effects [alloc]
+  do
+    var parser = newParser()
+    let _ = parseFile(edit parser, source, 0)
+    return parser.diagnostics
+  end
+
+  private function formatRoundTrip(source: String) returns String effects [alloc]
+  do
+    return match formatSource(source)
+      case FormatSuccess(text)
+        assert(checkFormatted(text))
+        text
+      case FormatFailure(diagnostic)
+        "ERR: " + diagnostic.message
+    end
+  end
+
+  test "D-PR1 parses integer generics, type expressions, and symbolic Array lengths" effects [alloc]
+  do
+    let source = "record Matrix<rows: Int, cols: Int, item>\n  cells: Array<item, rows * cols>\n  padded: Array<Float32, rows + 1>\nend\n\nfunction identity<size: Int>(\n  grid: Matrix<Float32, 3, 4>,\n  slice: Array<Float32, size>,\n  extended: Array<Float32, (size + 1) * 2>\n) returns Matrix<Float32, size, size + 1>\ndo\n  return grid\nend\n"
+    var parser = newParser()
+    let syntax = parseFile(edit parser, source, 0)
+    assertEq(listLength(parser.diagnostics), 0)
+    let recordNode = nodeAt(parser.tree, childAt(parser.tree, syntax.items, 0))
+    assertEq(nodeTag(recordNode), tagRecord())
+    let typeParameters = partOf(parser.tree, rightOf(recordNode), 0)
+    assertEq(childListLength(parser.tree, typeParameters), 3)
+    assert(childAt(parser.tree, typeParameters, 0) < 0)
+    assert(childAt(parser.tree, typeParameters, 1) < 0)
+    assert(childAt(parser.tree, typeParameters, 2) > 0)
+    assertEq(symbolText(parser.lexer.names, -childAt(parser.tree, typeParameters, 0)), "rows")
+    assertEq(symbolText(parser.lexer.names, -childAt(parser.tree, typeParameters, 1)), "cols")
+    assertEq(symbolText(parser.lexer.names, childAt(parser.tree, typeParameters, 2)), "item")
+
+    let fields = partOf(parser.tree, rightOf(recordNode), 1)
+    let firstField = nodeAt(parser.tree, childAt(parser.tree, fields, 0))
+    let arrayTypeNode = nodeAt(parser.tree, rightOf(firstField))
+    assertEq(nodeTag(arrayTypeNode), tagTypeArray())
+    let sizeNode = nodeAt(parser.tree, rightOf(arrayTypeNode))
+    assertEq(nodeTag(sizeNode), tagBinary())
+
+    assertEq(formatRoundTrip(source), source)
+  end
+
+  test "D-PR1 rejects duplicate and non-Int integer generic parameters" effects [alloc]
+  do
+    let duplicateSource = "record Bad<rows: Int, rows>\n  value: Int\nend\n"
+    let duplicateDiagnostics = parseDiagnostics(duplicateSource)
+    assert(listLength(duplicateDiagnostics) > 0)
+    assert(containsText(listGet(duplicateDiagnostics, 0).message, "duplicate type parameter"))
+
+    let wrongKindSource = "record BadKind<rows: Float64>\n  value: Int\nend\n"
+    let wrongKindDiagnostics = parseDiagnostics(wrongKindSource)
+    assert(listLength(wrongKindDiagnostics) > 0)
+    assert(containsText(listGet(wrongKindDiagnostics, 0).message, "must have type `Int`"))
+  end
+
+  test "D-PR1 parses affine units, derived units, unit dimension types, and contextual identifiers" effects [alloc]
+  do
+    let source = "unit Kilograms: Float64\n\nunit Meters: Float64\n\nunit Seconds: Float64\n\naffine unit Celsius: Float64 delta DeltaCelsius\n\nprivate affine unit Kelvin: Float64 delta DeltaKelvin\n\nunit Newtons = Kilograms * Meters / Seconds^2\n\nprivate unit Hertz = 1 / Seconds\n\nunit InverseSquare = Seconds^-2\n\nfunction velocity(distance: Meters, elapsed: Seconds) returns Meters / Seconds\ndo\n  return distance as (Meters / Seconds)\nend\n\nfunction kinetic(speed: (Meters / Seconds)^2, area: Meters^2) returns Kilograms * Meters^2 / Seconds^2\ndo\n  let scaled = 1 as Float64 * 2.0 / 3.0\n  let masked = 7 as Int ^ 3\n  return area as (Kilograms * Meters^2 / Seconds^2)\nend\n"
+    var parser = newParser()
+    let syntax = parseFile(edit parser, source, 0)
+    assertEq(listLength(parser.diagnostics), 0)
+
+    let celsiusNode = nodeAt(parser.tree, childAt(parser.tree, syntax.items, 3))
+    assertEq(nodeTag(celsiusNode), tagUnit())
+    assert(hasFlag(celsiusNode, flagUnitAffine()))
+    assertEq(symbolText(parser.lexer.names, leftOf(celsiusNode)), "Celsius")
+    let deltaSymbol = partOf(parser.tree, rightOf(celsiusNode), 1)
+    assertEq(symbolText(parser.lexer.names, deltaSymbol), "DeltaCelsius")
+
+    let newtonsNode = nodeAt(parser.tree, childAt(parser.tree, syntax.items, 5))
+    assertEq(nodeTag(newtonsNode), tagUnitDerived())
+    let dimensionRoot = nodeAt(parser.tree, rightOf(newtonsNode))
+    assertEq(nodeTag(dimensionRoot), tagUnitDimensionExpression())
+    assertEq(nodeExtra(dimensionRoot), unitDimensionDivide())
+    let denominator = nodeAt(parser.tree, rightOf(dimensionRoot))
+    assertEq(nodeTag(denominator), tagUnitDimensionExpression())
+    assertEq(nodeExtra(denominator), unitDimensionPower())
+    assertEq(rightOf(denominator), 2)
+
+    let inverseNode = nodeAt(parser.tree, childAt(parser.tree, syntax.items, 7))
+    assertEq(nodeTag(inverseNode), tagUnitDerived())
+    let inverseDimension = nodeAt(parser.tree, rightOf(inverseNode))
+    assertEq(nodeTag(inverseDimension), tagUnitDimensionExpression())
+    assertEq(nodeExtra(inverseDimension), unitDimensionPower())
+    assert(hasFlag(inverseDimension, flagNegative()))
+    assertEq(rightOf(inverseDimension), 2)
+
+    assertEq(formatRoundTrip(source), source)
+
+    let contextualSource = "record DeltaPoint\n  affine: Float64\n  delta: Float64\nend\n\nfunction affine(delta: Float64) returns Float64\ndo\n  let affine = delta + 1.0\n  let point = DeltaPoint(affine, delta)\n  return point.affine + point.delta\nend\n"
+    assertEq(listLength(parseDiagnostics(contextualSource)), 0)
+    assertEq(formatRoundTrip(contextualSource), contextualSource)
+  end
+
+  test "D-PR1 parses chained comparisons, keeps single comparisons binary, and rejects chains over 10" effects [alloc]
+  do
+    let source = "function checks(first: Int, middle: Int, upper: Int, bound: Int) returns Bool\ndo\n  let single = first < middle\n  let triple = 0 <= first < upper\n  let mixed = first == middle != upper <= bound >= 0 < 100 > -1\n  let combined = not (0 <= first < upper) and (0 <= first < upper) == true\n  let casted = (first as Int) < middle < upper\n  return single and triple and mixed and combined and casted\nend\n"
+    var parser = newParser()
+    let syntax = parseFile(edit parser, source, 0)
+    assertEq(listLength(parser.diagnostics), 0)
+
+    let functionNode = nodeAt(parser.tree, childAt(parser.tree, syntax.items, 0))
+    let body = partOf(parser.tree, rightOf(functionNode), 4)
+    let firstLet = nodeAt(parser.tree, childAt(parser.tree, body, 0))
+    assertEq(nodeTag(nodeAt(parser.tree, rightOf(firstLet))), tagBinary())
+
+    let secondLet = nodeAt(parser.tree, childAt(parser.tree, body, 1))
+    let tripleNode = nodeAt(parser.tree, rightOf(secondLet))
+    assertEq(nodeTag(tripleNode), tagChainedCompare())
+    assertEq(nodeExtra(tripleNode), 2)
+    assertEq(childListLength(parser.tree, leftOf(tripleNode)), 3)
+    assertEq(rightOf(tripleNode) & 7, 3)
+    assertEq(rightOf(tripleNode) >> 3 & 7, 5)
+
+    let thirdLet = nodeAt(parser.tree, childAt(parser.tree, body, 2))
+    let mixedNode = nodeAt(parser.tree, rightOf(thirdLet))
+    assertEq(nodeTag(mixedNode), tagChainedCompare())
+    assertEq(nodeExtra(mixedNode), 6)
+    assertEq(rightOf(mixedNode) & 7, 1)
+    assertEq(rightOf(mixedNode) >> 3 & 7, 2)
+    assertEq(rightOf(mixedNode) >> 6 & 7, 3)
+    assertEq(rightOf(mixedNode) >> 9 & 7, 4)
+    assertEq(rightOf(mixedNode) >> 12 & 7, 5)
+    assertEq(rightOf(mixedNode) >> 15 & 7, 6)
+
+    assertEq(formatRoundTrip(source), source)
+
+    let tenOperators = "function okTen(value: Int) returns Bool\ndo\n  return 0 < 1 < 2 < 3 < 4 < 5 < 6 < 7 < 8 < 9 < value\nend\n"
+    assertEq(listLength(parseDiagnostics(tenOperators)), 0)
+    assertEq(formatRoundTrip(tenOperators), tenOperators)
+
+    let elevenOperators = "function tooMany(value: Int) returns Bool\ndo\n  return 0 < 1 < 2 < 3 < 4 < 5 < 6 < 7 < 8 < 9 < 10 < value\nend\n"
+    let tooManyDiagnostics = parseDiagnostics(elevenOperators)
+    assert(listLength(tooManyDiagnostics) > 0)
+    assert(containsText(listGet(tooManyDiagnostics, 0).message, "at most 10 operators"))
+  end
+
+  test "D-PR1 AST merge relocates tags 80..83, flagUnitAffine, and negative integer generic symbols" effects [alloc]
+  do
+    var lead = newParser()
+    let _ = parseFile(edit lead, "unit Lead: Int\n", 0)
+    var second = newParser()
+    let secondSource = "affine unit Celsius: Float64 delta DeltaCelsius\nunit Newtons = Kilograms * Meters / Seconds^2\nrecord Grid<rows: Int, cols: Int>\n  cells: Array<Float32, rows * cols>\nend\nfunction bounded(value: Int) returns Bool\ndo\n  return 0 <= value < 10\nend\n"
+    let secondSyntax = parseFile(edit second, secondSource, 1)
+    assertEq(listLength(second.diagnostics), 0)
+
+    let symbols = joinNames(edit lead.lexer.names, second.lexer.names)
+    let paths = joinPaths(edit lead.paths, second.paths, symbols)
+    let distance = TreeDistance(lead.tree.nodeCount - 1, lead.tree.childCount - 1)
+    let relocation = Relocation(second.tree, second.files, symbols, paths, kindDistances(distance), 0)
+    let moved = movedTree(relocation)
+
+    let movedAffine = nodeAt(moved, childAt(moved, secondSyntax.items, 0) - distance.node)
+    assertEq(nodeTag(movedAffine), tagUnit())
+    assert(hasFlag(movedAffine, flagUnitAffine()))
+    let movedDelta = partOf(moved, rightOf(movedAffine) - distance.child, 1)
+    assertEq(symbolText(lead.lexer.names, movedDelta), "DeltaCelsius")
+
+    let movedDerived = nodeAt(moved, childAt(moved, secondSyntax.items, 1) - distance.node)
+    assertEq(nodeTag(movedDerived), tagUnitDerived())
+    let movedDivide = nodeAt(moved, rightOf(movedDerived) - distance.node)
+    assertEq(nodeTag(movedDivide), tagUnitDimensionExpression())
+    let movedPower = nodeAt(moved, rightOf(movedDivide) - distance.node)
+    assertEq(nodeTag(movedPower), tagUnitDimensionExpression())
+    assertEq(nodeExtra(movedPower), unitDimensionPower())
+    assertEq(rightOf(movedPower), 2)
+
+    let movedGrid = nodeAt(moved, childAt(moved, secondSyntax.items, 2) - distance.node)
+    let movedParameters = partOf(moved, rightOf(movedGrid) - distance.child, 0) - distance.child
+    assert(childAt(moved, movedParameters, 0) < 0)
+    assertEq(symbolText(lead.lexer.names, -childAt(moved, movedParameters, 0)), "rows")
+  end
+end

@@ -1,0 +1,95 @@
+namespace frontend::flat::parse_chained_compare
+  use frontend::flat::ast
+
+  use frontend::flat::parse_expressions
+
+  use frontend::flat::parse_failures
+
+  use frontend::flat::parse_messages
+
+  use frontend::flat::parser
+
+  use frontend::flat::tags
+
+  use frontend::flat::tokens
+
+  -- Comparison operator code (`1..6`) for 3-bit packing inside `tagChainedCompare`.
+  function comparisonOperatorCode(kind: Int) returns Int
+  do
+    if kind == kindEqualEqual()
+      return 1
+    end
+    if kind == kindNotEqual()
+      return 2
+    end
+    if kind == kindLessEqual()
+      return 3
+    end
+    if kind == kindGreaterEqual()
+      return 4
+    end
+    if kind == kindLess()
+      return 5
+    end
+    return 6
+  end
+
+  -- Parses a comparison expression starting behind `firstOperand`, at a power-4 comparison operator.
+  -- A single comparison stays `tagBinary`; two or more chained comparisons become `tagChainedCompare`.
+  function parseComparison(edit parser: FlatParser, firstOperand: Int, stopAtTypeClose: Bool) returns Int effects [alloc]
+  do
+    let firstHeight = parser.height
+    let firstOperator = parser.current
+    let firstKind = tokenKind(firstOperator)
+    step(edit parser)
+    if not enterDepth(edit parser)
+      return firstOperand
+    end
+    skipNewlines(edit parser)
+    let secondOperand = parseAbove(edit parser, PrecedenceLimit(5, stopAtTypeClose))
+    leaveDepth(edit parser)
+    var tallest = max(firstHeight, parser.height)
+    let nextPower = operatorPower(edit parser, stopAtTypeClose)
+    if nextPower != 4
+      let height = wrappingAdd(tallest, 1)
+      parser.height = height
+      if wrappingAdd(parser.depth, height) > maximumDepth()
+        failOperatorHeight(edit parser, nextPower != 0)
+      end
+      return addNode(edit parser.tree, headAt(tagBinary(), tokenOffset(firstOperator)) | firstKind << 8, linked(firstOperand, secondOperand))
+    end
+    let mark = parser.pendingCount
+    holdChild(edit parser, firstOperand)
+    holdChild(edit parser, secondOperand)
+    var packed = comparisonOperatorCode(firstKind)
+    var count = 1
+    while operatorPower(edit parser, stopAtTypeClose) == 4
+      let nextOperator = parser.current
+      let nextKind = tokenKind(nextOperator)
+      if count >= 10
+        failWord(edit parser, nextOperator, "chained comparison supports at most 10 operators; split the chain with `and`")
+        break
+      end
+      step(edit parser)
+      if not enterDepth(edit parser)
+        break
+      end
+      skipNewlines(edit parser)
+      let operand = parseAbove(edit parser, PrecedenceLimit(5, stopAtTypeClose))
+      leaveDepth(edit parser)
+      tallest = max(tallest, parser.height)
+      packed = packed | comparisonOperatorCode(nextKind) << count * 3
+      count = count + 1
+      holdChild(edit parser, operand)
+    end
+    let height = wrappingAdd(tallest, 1)
+    parser.height = height
+    if wrappingAdd(parser.depth, height) > maximumDepth()
+      let hasOperator = operatorPower(edit parser, stopAtTypeClose) != 0
+      failOperatorHeight(edit parser, hasOperator)
+    end
+    let operands = closeList(edit parser, mark)
+    let head = headAt(tagChainedCompare(), tokenOffset(firstOperator)) | (count & 65535) << 16
+    return addNode(edit parser.tree, head, linked(operands, packed))
+  end
+end

@@ -1,0 +1,441 @@
+namespace prove::float_domain
+  use types::fir
+
+  use types::mir
+
+  use types::span
+
+  use util::text
+
+  use ir::lower_request
+
+  use ir::mir_operations
+
+  use ir::mir_util
+
+  use prove::tier0_intervals
+
+  use prove::types
+
+  function isFloatDomainOrigin(origin: String) returns Bool
+  do
+    return ir::mir_operations::isFloatDomainOrigin(origin)
+  end
+
+  private function factIsCertifiedForSite(facts: List<ProvedFact>, siteId: UInt32) returns Bool
+  do
+    for index in 0..listLength(facts)
+      let fact = listGet(facts, index)
+      if fact.site == siteId and (fact.trust == TrustTier0 or fact.trust == TrustKernel)
+        return true
+      end
+    end
+    return false
+  end
+
+  -- Counts certified `SiteContract` obligations matching `origin`; fails closed to 0 if any match is unproved.
+  function certifiedFloatDomainSiteCount(
+    facts: List<ProvedFact>,
+    sites: FirSeq<ObligationSite>,
+    origin: String
+  ) returns Int
+    effects [alloc]
+  do
+    if not isFloatDomainOrigin(origin)
+      return 0
+    end
+    var total = 0
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return total
+        case FirCons(head, tail)
+          let site = unbox(head)
+          if site.kind == SiteContract and site.origin == origin
+            if not factIsCertifiedForSite(facts, site.id)
+              return 0
+            end
+            total = total + 1
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  -- Verifies every non-`float_domain:` proof-only site is certified before eliding a body float-domain trap.
+  function nonFloatDomainProofOnlyCertified(facts: List<ProvedFact>, sites: FirSeq<ObligationSite>) returns Bool
+    effects [alloc]
+  do
+    var cursor = sites
+    while true
+      match cursor
+        case FirNil
+          return true
+        case FirCons(head, tail)
+          let site = unbox(head)
+          let isProofOnly = site.kind == SiteRequires or site.kind == SiteRuntime or site.kind == SiteContract and not isFloatDomainOrigin(site.origin)
+          if isProofOnly and not factIsCertifiedForSite(facts, site.id)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return true
+  end
+
+  private function isScalarFloat(valueType: MirType) returns Bool
+  do
+    return valueType == MirTypeFloat32 or valueType == MirTypeFloat64
+  end
+
+  private function hasNestedFloatType(valueType: MirType) returns Bool effects [alloc]
+  do
+    return match valueType
+      case MirTypeArray(element, _)
+        isScalarFloat(unbox(element)) or hasNestedFloatType(unbox(element))
+      case MirTypeSlice(element)
+        isScalarFloat(unbox(element)) or hasNestedFloatType(unbox(element))
+      case MirTypeOwn(inner)
+        isScalarFloat(unbox(inner)) or hasNestedFloatType(unbox(inner))
+      case MirTypeSecret(inner)
+        isScalarFloat(unbox(inner)) or hasNestedFloatType(unbox(inner))
+      case MirTypeContainer(_, arguments)
+        match arguments
+          case MirCons(head, _)
+            isScalarFloat(unbox(head)) or hasNestedFloatType(unbox(head))
+          case MirNil
+            false
+        end
+      else
+        false
+    end
+  end
+
+  private function expressionHasFloatDomainCheck(expression: MirExpression) returns Bool effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, _, _)
+        symbol == floatDomainCheckSymbol() or symbol == mathExactFloat64Symbol() or symbol == mathRoundToIntegerSymbol() or symbol == mathFloorToIntegerSymbol() or symbol == mathCeilToIntegerSymbol() or symbol == floatCheckFinite32Symbol() or symbol == floatCheckFinite64Symbol()
+      case MirExpressionUnary(_, operand)
+        expressionHasFloatDomainCheck(unbox(operand))
+      case MirExpressionBinary(_, left, right)
+        expressionHasFloatDomainCheck(unbox(left)) or expressionHasFloatDomainCheck(unbox(right))
+      case MirExpressionCast(operand)
+        expressionHasFloatDomainCheck(unbox(operand))
+      else
+        false
+    end
+  end
+
+  private function statementsHaveFloatDomainCheck(body: MirSeq<MirStatement>) returns Bool effects [alloc]
+  do
+    var cursor = body
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          let found = match unbox(head)
+            case MirTrapIf(_, code, origin)
+              code == Contract and isFloatDomainOrigin(origin)
+            case MirLet(_, _, value)
+              expressionHasFloatDomainCheck(value)
+            case MirAssign(_, value)
+              expressionHasFloatDomainCheck(value)
+            case MirExpressionStatement(value)
+              expressionHasFloatDomainCheck(value)
+            case MirReturn(Some(value))
+              expressionHasFloatDomainCheck(value)
+            case MirIf(condition, thenBody, elseBody)
+              expressionHasFloatDomainCheck(condition) or statementsHaveFloatDomainCheck(thenBody) or statementsHaveFloatDomainCheck(elseBody)
+            case MirWhile(condition, inner)
+              expressionHasFloatDomainCheck(condition) or statementsHaveFloatDomainCheck(inner)
+            case MirForRange(_, _, lower, upper, inner)
+              expressionHasFloatDomainCheck(lower) or expressionHasFloatDomainCheck(upper) or statementsHaveFloatDomainCheck(inner)
+            case MirMatch(scrutinee, arms)
+              var armFound = expressionHasFloatDomainCheck(scrutinee)
+              var armCursor = arms
+              while not armFound
+                match armCursor
+                  case MirNil
+                    break
+                  case MirCons(armHead, armTail)
+                    armFound = statementsHaveFloatDomainCheck(unbox(armHead).body)
+                    armCursor = unbox(armTail)
+                end
+              end
+              armFound
+            else
+              false
+          end
+          if found
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  function functionHasFloatDomainCheck(routine: MirFunction) returns Bool effects [alloc]
+  do
+    if hasNestedFloatType(routine.returnType)
+      return false
+    end
+    var cursor = routine.parameters
+    while true
+      match cursor
+        case MirNil
+          return statementsHaveFloatDomainCheck(routine.body)
+        case MirCons(head, tail)
+          if hasNestedFloatType(unbox(head).valueType)
+            return false
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function rewriteScalarFloatType(valueType: MirType) returns MirType effects [alloc]
+  do
+    return if isScalarFloat(valueType)
+      MirTypeInteger(MirInt64)
+    else
+      valueType
+    end
+  end
+
+  private function isComparisonOperator(operator: MirBinaryOperator) returns Bool
+  do
+    return operator == MirOperatorEqual or operator == MirOperatorNotEqual or operator == MirOperatorLess or operator == MirOperatorLessEqual or operator == MirOperatorGreater or operator == MirOperatorGreaterEqual
+  end
+
+  private function rewritePlace(place: MirPlace) returns MirPlace effects [alloc]
+  do
+    return match place
+      case PlaceLocal(name, valueType)
+        PlaceLocal(name, rewriteScalarFloatType(valueType))
+      case PlaceField(base, field, valueType)
+        PlaceField(own(rewritePlace(unbox(base))), field, rewriteScalarFloatType(valueType))
+    end
+  end
+
+  private function rewriteExpressions(items: MirSeq<MirExpression>) returns MirSeq<MirExpression> effects [alloc]
+  do
+    var cursor = items
+    var reverse: MirSeq<MirExpression> = MirNil
+    while true
+      match cursor
+        case MirNil
+          return orderedMir(reverse)
+        case MirCons(head, tail)
+          reverse = MirCons(own(rewriteExpression(unbox(head))), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return MirNil
+  end
+
+  private function rewriteCallExpression(callee: String, arguments: MirSeq<MirArgument>, output: MirType) returns MirExpression
+    effects [alloc]
+  do
+    var hasFloat = isScalarFloat(output)
+    var cursor = arguments
+    var rewritten: MirSeq<MirArgument> = MirNil
+    var valuesOnly: MirSeq<MirExpression> = MirNil
+    while true
+      match cursor
+        case MirNil
+          if hasFloat
+            return MirExpression(MirExpressionRuntime("$float.opaque_call", orderedMir(valuesOnly), false), rewriteScalarFloatType(output))
+          end
+          return MirExpression(MirExpressionCall(callee, orderedMir(rewritten)), output)
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirArgumentValue(value)
+              hasFloat = hasFloat or isScalarFloat(value.valueType)
+              let updated = rewriteExpression(value)
+              rewritten = MirCons(own(MirArgumentValue(updated)), own(rewritten))
+              valuesOnly = MirCons(own(updated), own(valuesOnly))
+            case MirArgumentPlace(place)
+              hasFloat = hasFloat or isScalarFloat(placeType(place))
+              rewritten = MirCons(own(MirArgumentPlace(rewritePlace(place))), own(rewritten))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return MirExpression(MirExpressionZero, rewriteScalarFloatType(output))
+  end
+
+  private function rewriteExpression(expression: MirExpression) returns MirExpression effects [alloc]
+  do
+    let output = rewriteScalarFloatType(expression.valueType)
+    return match expression.kind
+      case MirExpressionFloat(number)
+        if isFiniteFloat64Value(number)
+          MirExpression(MirExpressionInteger(orderedFloat64Key(number) as Int128), MirTypeInteger(MirInt64))
+        else
+          MirExpression(MirExpressionRuntime("$float.arith_nonfinite", MirNil, false), MirTypeInteger(MirInt64))
+        end
+      case MirExpressionUnary(operator, operand)
+        let rewritten = rewriteExpression(unbox(operand))
+        if isScalarFloat(unbox(operand).valueType) or isScalarFloat(expression.valueType)
+          MirExpression(MirExpressionRuntime("$float.neg", MirCons(own(rewritten), own(MirNil)), false), output)
+        else
+          MirExpression(MirExpressionUnary(operator, own(rewritten)), output)
+        end
+      case MirExpressionBinary(operator, left, right)
+        let leftNew = rewriteExpression(unbox(left))
+        let rightNew = rewriteExpression(unbox(right))
+        if isScalarFloat(unbox(left).valueType) or isScalarFloat(unbox(right).valueType) or isScalarFloat(expression.valueType)
+          if isComparisonOperator(operator)
+            MirExpression(MirExpressionBinary(operator, own(leftNew), own(rightNew)), MirTypeBool)
+          else
+            MirExpression(MirExpressionRuntime("$float.arith_binary", MirCons(own(leftNew), own(MirCons(own(rightNew), own(MirNil)))), false), output)
+          end
+        else
+          MirExpression(MirExpressionBinary(operator, own(leftNew), own(rightNew)), output)
+        end
+      case MirExpressionCast(operand)
+        let rewritten = rewriteExpression(unbox(operand))
+        if isScalarFloat(unbox(operand).valueType) or isScalarFloat(expression.valueType)
+          MirExpression(MirExpressionRuntime("$float.cast", MirCons(own(rewritten), own(MirNil)), false), output)
+        else
+          MirExpression(MirExpressionCast(own(rewritten)), output)
+        end
+      case MirExpressionFloatMath(_, arguments)
+        MirExpression(MirExpressionRuntime("$float.math_op", rewriteExpressions(arguments), false), output)
+      case MirExpressionRuntime(symbol, arguments, checked)
+        MirExpression(MirExpressionRuntime(symbol, rewriteExpressions(arguments), checked), output)
+      case MirExpressionCall(callee, arguments)
+        rewriteCallExpression(callee, arguments, expression.valueType)
+      case MirExpressionField(base, field)
+        MirExpression(MirExpressionField(own(rewriteExpression(unbox(base))), field), output)
+      case MirExpressionArrayGet(array, index)
+        MirExpression(MirExpressionArrayGet(own(rewriteExpression(unbox(array))), own(rewriteExpression(unbox(index)))), output)
+      case MirExpressionArrayLiteral(elements)
+        MirExpression(MirExpressionArrayLiteral(rewriteExpressions(elements)), output)
+      else
+        MirExpression(expression.kind, output)
+    end
+  end
+
+  private function rewriteStatements(body: MirSeq<MirStatement>) returns MirSeq<MirStatement> effects [alloc]
+  do
+    var cursor = body
+    var reverse: MirSeq<MirStatement> = MirNil
+    while true
+      match cursor
+        case MirNil
+          return orderedMir(reverse)
+        case MirCons(head, tail)
+          let updated = match unbox(head)
+            case MirLet(name, valueType, value)
+              MirLet(name, rewriteScalarFloatType(valueType), rewriteExpression(value))
+            case MirAssign(place, value)
+              MirAssign(rewritePlace(place), rewriteExpression(value))
+            case MirArraySet(place, index, value)
+              MirArraySet(rewritePlace(place), rewriteExpression(index), rewriteExpression(value))
+            case MirIf(condition, thenBody, elseBody)
+              MirIf(rewriteExpression(condition), rewriteStatements(thenBody), rewriteStatements(elseBody))
+            case MirWhile(condition, inner)
+              MirWhile(rewriteExpression(condition), rewriteStatements(inner))
+            case MirForRange(loopVariable, valueType, rangeStart, rangeEnd, inner)
+              MirForRange(loopVariable, rewriteScalarFloatType(valueType), rewriteExpression(rangeStart), rewriteExpression(rangeEnd), rewriteStatements(inner))
+            case MirMatch(scrutinee, arms)
+              MirMatch(rewriteExpression(scrutinee), arms)
+            case MirReturn(Some(value))
+              MirReturn(Some(rewriteExpression(value)))
+            case MirExpressionStatement(value)
+              MirExpressionStatement(rewriteExpression(value))
+            case MirTrapIf(condition, code, origin)
+              MirTrapIf(rewriteExpression(condition), code, origin)
+            else
+              unbox(head)
+          end
+          reverse = MirCons(own(updated), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    return MirNil
+  end
+
+  private function rewriteRoutine(routine: MirFunction) returns MirFunction effects [alloc]
+  do
+    var cursor = routine.parameters
+    var parameters: MirSeq<MirParameter> = MirNil
+    while true
+      match cursor
+        case MirNil
+          return MirFunction(routine.name, orderedMir(parameters), rewriteScalarFloatType(routine.returnType), routine.effectMask, rewriteStatements(routine.body), routine.span, routine.origin)
+        case MirCons(head, tail)
+          let parameter = unbox(head)
+          parameters = MirCons(own(MirParameter(parameter.name, rewriteScalarFloatType(parameter.valueType), parameter.mode)), own(parameters))
+          cursor = unbox(tail)
+      end
+    end
+    return routine
+  end
+
+  -- Transforms ONLY proof-MIR functions carrying explicit `"float_domain:"` checks so Tier 0
+  -- discharges `exactFloat64`, `floorToInt`/`ceilToInt`/`roundToInt`, and finite-float domain
+  -- checks via exact order-isomorphic IEEE-754 keys; all other functions stay untouched.
+  function prepareFloatDomainLowered(lowered: LoweredProgram) returns LoweredProgram effects [alloc]
+  do
+    var rewrittenNames: List<String> = listNew()
+    var functions: MirSeq<MirFunction> = MirNil
+    var cursor = lowered.module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if functionHasFloatDomainCheck(routine)
+            listPush(edit rewrittenNames, routine.name)
+            functions = MirCons(own(rewriteRoutine(routine)), own(functions))
+          else
+            functions = MirCons(head, own(functions))
+          end
+          cursor = unbox(tail)
+      end
+    end
+    if listLength(rewrittenNames) == 0
+      return lowered
+    end
+    var contracts: MirSeq<ProofInput> = MirNil
+    var contractCursor = lowered.contracts
+    while true
+      match contractCursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let input = unbox(head)
+          var updated = input
+          if listHas(rewrittenNames, input.name)
+            var predicateCursor = input.predicates
+            var predicates: MirSeq<PredicateBody> = MirNil
+            while true
+              match predicateCursor
+                case MirNil
+                  break
+                case MirCons(predicateHead, predicateTail)
+                  let predicate = unbox(predicateHead)
+                  predicates = MirCons(own(PredicateBody(predicate.isPromise, rewriteStatements(predicate.body), predicate.span, predicate.origin)), own(predicates))
+                  predicateCursor = unbox(predicateTail)
+              end
+            end
+            updated = ProofInput(input.name, orderedMir(predicates), input.hasOverrides, input.isMonomorphized)
+          end
+          contracts = MirCons(own(updated), own(contracts))
+          contractCursor = unbox(tail)
+      end
+    end
+    var updatedModule = lowered.module
+    updatedModule.functions = orderedMir(functions)
+    return LoweredProgram(updatedModule, orderedMir(contracts), lowered.errors)
+  end
+end

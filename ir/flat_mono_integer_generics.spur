@@ -1,0 +1,116 @@
+namespace ir::flat_mono_integer_generics
+  use util::text
+
+  use frontend::flat_check::type_kinds
+
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::types
+
+  use ir::flat_emit
+
+  use ir::flat_mono
+
+  use ir::flat_state
+
+  use ir::flat_types
+
+  -- Locked Batch D `TypeRow.head` discriminator bits.
+  function dimensionTypeBit() returns Int
+  do
+    return 16
+  end
+
+  function integerGenericConstantBit() returns Int
+  do
+    return 32
+  end
+
+  function isDimensionTypeRow(row: TypeRow) returns Bool
+  do
+    return rowKind(row) == kindNamedType() and row.head & dimensionTypeBit() != 0
+  end
+
+  function isIntegerGenericConstantRow(row: TypeRow) returns Bool
+  do
+    return rowKind(row) == kindParameterType() and row.head & integerGenericConstantBit() != 0
+  end
+
+  private function magnitudeText(value: Int) returns String effects [alloc]
+  do
+    if value >= 0
+      return integerText(value)
+    end
+    let shifted: Int = -(value + 1)
+    let magnitude: UInt128 = shifted as UInt128 + 1 as UInt128
+    return unsignedText(magnitude)
+  end
+
+  -- Canonical mangling key for an integer generic constant (`_I<val>` or `_IN<abs>`).
+  function integerGenericConstantKey(value: Int) returns String effects [alloc]
+  do
+    if value < 0
+      return "_IN" + magnitudeText(value)
+    end
+    return "_I" + integerText(value)
+  end
+
+  -- Canonical mangling key for a Level 3 dimensional type row (`row.second` is the scalar base).
+  function dimensionTypeKey(edit state: FlatState, row: TypeRow) returns String effects [alloc]
+  do
+    let dimensionPart = if row.first < 0
+      "_DN" + magnitudeText(row.first)
+    else
+      "_D" + integerText(row.first)
+    end
+    return dimensionPart + "_B" + typeKey(edit state, row.second)
+  end
+
+  -- Safe bounded display text for integer-generic constants and dimensional types in diagnostics.
+  function specialTypePreviewText(row: TypeRow) returns Option<String> effects [alloc]
+  do
+    if isIntegerGenericConstantRow(row)
+      return Some(integerText(row.first))
+    end
+    if isDimensionTypeRow(row)
+      return Some("Dim#" + integerText(row.first))
+    end
+    return None
+  end
+
+  record MonomorphizationParameterRequest
+    declaration: Int
+    symbol: Int
+    bindings: TypeBindings
+  end
+
+  -- Resolves one type or integer-generic parameter key for `ir::flat_mono::requestFunction`,
+  -- supporting both `intGenericConstBit` bindings and negative/node integer-parameter symbols.
+  function monomorphizationParameterKey(edit state: FlatState, request: MonomorphizationParameterRequest) returns String
+    effects [alloc]
+  do
+    var bound = boundType(request.bindings, request.symbol)
+    let decodedSymbol = frontend::flat_check::integer_generics::typeParameterSymbol(state.index.tree, request.symbol)
+    if bound < 0
+      bound = boundType(request.bindings, decodedSymbol)
+    end
+    if bound >= 0
+      if frontend::flat_check::integer_generics::isIntegerBinding(bound)
+        return integerGenericConstantKey(frontend::flat_check::integer_generics::decodeIntegerBinding(bound))
+      end
+      if ir::flat_layouts::exceedsMonomorphizationTypeLimit(state.index.types, bound)
+        recordMonomorphizationLimitError(edit state, MonomorphizationTrigger(request.declaration, bound))
+        return ""
+      end
+      return typeKey(edit state, bound)
+    end
+    if request.symbol < 0
+      let positiveSymbol = 0 - request.symbol
+      if positiveSymbol > 0 and positiveSymbol < listLength(state.index.types.names.rows)
+        return "_P" + flatSymbol(edit state, positiveSymbol)
+      end
+      return "_IP" + integerText(positiveSymbol)
+    end
+    return flatSymbol(edit state, decodedSymbol)
+  end
+end
