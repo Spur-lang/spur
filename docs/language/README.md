@@ -66,7 +66,7 @@ Read straight through or jump directly to any chapter. Every chapter pairs plain
 ## Companion Deep-Dives & Spec Layer
 
 - **Vision & Deep-Dives:**
-  - [Math-Native Systems Paradigm (`MATH_POWERHOUSE.md`)](./MATH_POWERHOUSE.md) — Verified math receipts today + 17-capability roadmap (Units of Measure, autodiff, verified numerical stability, PGA, exact geometry).
+  - [Math-Native Systems Paradigm (`MATH_POWERHOUSE.md`)](./MATH_POWERHOUSE.md) — Verified math receipts today + 21-superpower roadmap (Units of Measure, autodiff, deterministic transcendentals, conserved financial math, PGA, exact geometry, branchless drop-in kernels).
   - [Whole-System Certification & Sovereign Codegen Blueprint (`CERTIFICATION_VISION.md`)](./CERTIFICATION_VISION.md) — Verified trust receipts today + open-source roadmap for whole-system proofs, frozen `Core MIR`, and Lean-4-proved native codegen (`spur-cert/`).
 - **AI & Formal Specifications:**
   - [SPUR AI Reference Spec (`SPUR_AI_SPEC.md`)](../SPUR_AI_SPEC.md) — Single-page EBNF grammar, quick cards, Top 15 pitfalls, and JSON diagnostic loop.

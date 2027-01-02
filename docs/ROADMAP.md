@@ -2,7 +2,7 @@
 
 > **Current Status:** Stage 0 (`spur0` in [`Spur-lang/spur-bootstrap`](https://github.com/Spur-lang/spur-bootstrap)) is retired to cold-bootstrap duty. Stage 1 (`spur3`, `0.x`) self-hosts to a byte-identical fixed point (`sha256(spur3) == sha256(spur4)`) on a **pure-Spur core runtime** (`runtime/spur/`: allocator, CoW, fibers, epoll/kqueue/IOCP reactor) paired with **audited Rust crypto/TLS & hosted FFI shims** (`runtime/stdlib_ffi/`, being reduced to crypto/TLS-only). Waves 0–6, post-bootstrap milestones (`D1`–`D16`), **Phase 0 Central Seams**, **Wave 1 (all 7 lanes)**, **Wave 2 (all 4 lanes)**, and **Architecture Policies, Brand & Governance** are shipped and verified.
 >
-> **Companion Docs:** [`TENETS.md`](./TENETS.md) (4-question feature gate) · [`ZONES.md`](./ZONES.md) (architectural zones & sealed visibility) · [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md) (per-backend capability matrix) · [`FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) · [`GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md) · [`AUDIT_GUIDE.md`](./AUDIT_GUIDE.md)
+> **Companion Docs:** [`TENETS.md`](./TENETS.md) (4-question feature gate) · [`ZONES.md`](./ZONES.md) (architectural zones & sealed visibility) · [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md) (per-backend capability matrix) · [`MATH_POWERHOUSE.md`](./language/MATH_POWERHOUSE.md) (21-superpower Math-Native Systems roadmap) · [`CERTIFICATION_VISION.md`](./language/CERTIFICATION_VISION.md) (whole-system verification & `spur-cert/` blueprint) · [`FEATURE_COMPLETE_PLAN.md`](./FEATURE_COMPLETE_PLAN.md) · [`GPU_ARCHITECTURE_PLAN.md`](./GPU_ARCHITECTURE_PLAN.md) · [`AUDIT_GUIDE.md`](./AUDIT_GUIDE.md)
 
 ---
 
@@ -14,7 +14,7 @@
   - Migrate remaining hosted durable FS and IPC/process shims from Rust into pure Spur under `runtime/spur/` (`stdlib/os`, `stdlib/time`, and `stdlib/log` are already migrated) so `runtime/stdlib_ffi/` carries only audited cryptography and TLS.
 - [ ] **Extended collections (`Set<T>`, `Queue<T>`, `Pool<T>`) on C11 `--heap`** *(residual D1)*
   - Add `Set<T>`, `Queue<T>`, and `Pool<T>` lowering on hosted/heap C11 (Native LLVM, VM, and WASM ship full `Set`/`Queue`/`Pool`/`Own<T>`/`Secret<Own<T>>`; `List`, `Map<String, V>`, and `Bytes` ship across all executable backends — see [`BACKEND_MATRIX.md`](./BACKEND_MATRIX.md)).
-- [ ] **Const-generic `Simd<T, N>` vector syntax** *(residual D9)*
+- [ ] **Const-generic `Simd<T, N>` vector syntax** *(residual D9; depends on Wave D0 integer generic parameters — see [`MATH_POWERHOUSE.md`](./language/MATH_POWERHOUSE.md) & [`CERTIFICATION_VISION.md`](./language/CERTIFICATION_VISION.md))*
   - Add parameterized const-generic `Simd<T, N>` syntax beyond fixed `SimdVec*` types (40 pure-kernel Lean 4 SIMD-vs-scalar `BitVec` equivalence proofs are already shipped under Wave 2).
 - [ ] **Post-regalloc machine-code `Secret<T>` spill verification** *(residual D5)*
   - Verify machine-code stack spill slots for `Secret<T>` after register allocation, extending existing LLVM IR volatile `@llvm.memset` scrubbing on normal, overwrite, and trap cleanup paths.
@@ -53,7 +53,7 @@
 - [x] **`B1` + `EpochWake` — Signed Refcounts & Lock-Free Wait Primitive:** 2-state signed reference counts (`+rc` thread-local / `-rc` atomic shared via `O(Δ)` `mark_shared`; Lean-proved `kernels/signed_count.spur`, 220 theorems / 0 `sorry`; Quint 7/7 planted negative bugs) plus lock-free generational slot-table `EpochWake` (`stdlib/concurrent/epoch_wake.spur`, ASan/UBSan/TSan verified).
 - [x] **`D1` + Full WASM Parity & C11 `--heap`:** WASM `pub`/private function demotion, static `rodata` folding (excluding `Secret` values), `--wasm-memory-pages <1..=1024>`, full WASM `Set`/`Queue`/`Pool`/`Own<T>`/`Secret<Own<T>>`, and opt-in `spur emit c --heap` (`spur_cow_rt.h`) preserving zero-`malloc` freestanding C11 by default.
 - [x] **Prover, Formal Extraction, Property-Test & CLI Parity:** `--solver bitwuzla|cross`, `--jobs`, `--timeout-ms`; `spur emit lean --prove[=kernel|native] --allow-unproved` with `decreases` and mutual recursion SCCs; `spur emit quint --module --int-domain` (including `--mbt`); `spur test --prop-cases`/`--prop-seed`/`--exhaustive-limit`/`--no-prop-cache` + `.spur-cache/regressions/`; `spur bench [--proofs]`; repeatable `--link` and `--entry`; pure-data `package.spur` + `spur.lock` (`docs/PACKAGES.md`).
-- [x] **`E2` + `C1` — SSE, PQ Peer Cert Chains, Math & Hardware Types:** Server-side SSE (`stdlib/http/sse.spur`), post-quantum peer certificate chain validation (now in [`Spur-lang/spur-packages`](https://github.com/Spur-lang/spur-packages) as `spur::tls_pq`), `UInt256`/`Hash256`/`Complex`, plus core hardware types `Char`, `Mmio<T>` (`load/store volatile`), and typed `flags`.
+- [x] **`E2` + `C1` — SSE, PQ Peer Cert Chains, Math & Hardware Types:** Server-side SSE (`stdlib/http/sse.spur`), post-quantum peer certificate chain validation (now in [`Spur-lang/spur-packages`](https://github.com/Spur-lang/spur-packages) as `spur::tls_pq`), `UInt256`/`Hash256`/`Complex`, plus core hardware types `Char`, `InputRegister<T>` / `must OutputRegister<T>` (`load/store volatile`), and typed `flags`.
 
 ### Wave 2 — All 4 Lanes
 
