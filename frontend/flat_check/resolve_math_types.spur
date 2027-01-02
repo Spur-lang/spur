@@ -39,6 +39,11 @@ namespace frontend::flat_check::resolve_math_types
     let node = nodeAt(index.tree, sizeNode)
     if nodeTag(node) == tagInteger()
       let size = arraySize(index, node)
+      if size <= 0
+        let message = "array length must be a positive constant integer, got `" + integerText(size) + "`"
+        reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
+        return arrayType(edit index.types, element, 1)
+      end
       return arrayType(edit index.types, element, size)
     end
     let expressionId = buildIntegerExpression(edit index, sizeNode, 0)
@@ -47,18 +52,31 @@ namespace frontend::flat_check::resolve_math_types
       reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
       return arrayType(edit index.types, element, 1)
     end
-    let noBindings = emptyBindings()
-    match evaluateIntegerExpression(index.types, expressionId, noBindings)
-      case Some(concreteSize)
-        if concreteSize <= 0
-          let message = "array length must be a positive constant integer, got `" + integerText(concreteSize) + "`"
-          reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
-          return arrayType(edit index.types, element, 1)
-        end
-        return arrayType(edit index.types, element, concreteSize)
-      case None
-        return arrayExpressionType(edit index.types, element, expressionId)
+    let evaluated = evaluateIntegerExpressionChecked(index.types, expressionId, emptyBindings())
+    if evaluated.status == 1
+      if evaluated.value <= 0
+        let message = "array length must be a positive constant integer, got `" + integerText(evaluated.value) + "`"
+        reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
+        return arrayType(edit index.types, element, 1)
+      end
+      if evaluated.value > maximumConcreteArrayLength()
+        let message = "array length `" + integerText(evaluated.value) + "` exceeds maximum supported length " + integerText(maximumConcreteArrayLength())
+        reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
+        return arrayType(edit index.types, element, 1)
+      end
+      return arrayType(edit index.types, element, evaluated.value)
     end
+    if evaluated.status == 2
+      let message = "division by zero in array length expression `" + formatIntegerExpression(index.types, expressionId) + "`"
+      reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
+      return arrayType(edit index.types, element, 1)
+    end
+    if evaluated.status == 3
+      let message = "integer overflow in array length expression `" + formatIntegerExpression(index.types, expressionId) + "`"
+      reportNode(edit index, stageResolution(), Note(sizeNode, message, ""))
+      return arrayType(edit index.types, element, 1)
+    end
+    return arrayExpressionType(edit index.types, element, expressionId)
   end
 
   -- Resolves non-standard type syntax nodes: `tagUnitDimensionExpression`, integer literals,
@@ -80,29 +98,34 @@ namespace frontend::flat_check::resolve_math_types
         reportNode(edit index, stageResolution(), Note(nodeId, message, "use a constant integer literal, `const`, or integer generic parameter"))
         return typeUnknown()
       end
-      let noBindings = emptyBindings()
-      match evaluateIntegerExpression(index.types, expressionId, noBindings)
-        case Some(value)
-          return integerGenericConstantType(edit index.types, value)
-        case None
-          let row = integerExpressionAt(index.types.mathTypes, expressionId)
-          if row.kind == integerExpressionParameter()
-            return integerGenericParameterType(edit index.types, row.left)
-          end
-          let message = "integer generic type argument `" + formatIntegerExpression(index.types, expressionId) + "` must reduce to a constant integer or single parameter"
-          reportNode(edit index, stageResolution(), Note(nodeId, message, ""))
-          return typeUnknown()
+      let evaluated = evaluateIntegerExpressionChecked(index.types, expressionId, emptyBindings())
+      if evaluated.status == 1
+        return integerGenericConstantType(edit index.types, evaluated.value)
       end
+      if evaluated.status == 2
+        let message = "division by zero in integer generic argument `" + formatIntegerExpression(index.types, expressionId) + "`"
+        reportNode(edit index, stageResolution(), Note(nodeId, message, ""))
+        return typeUnknown()
+      end
+      if evaluated.status == 3
+        let message = "integer overflow in integer generic argument `" + formatIntegerExpression(index.types, expressionId) + "`"
+        reportNode(edit index, stageResolution(), Note(nodeId, message, ""))
+        return typeUnknown()
+      end
+      let row = integerExpressionAt(index.types.mathTypes, expressionId)
+      if row.kind == integerExpressionParameter()
+        return integerGenericParameterType(edit index.types, row.left)
+      end
+      let message = "integer generic type argument `" + formatIntegerExpression(index.types, expressionId) + "` must reduce to a constant integer or single parameter"
+      reportNode(edit index, stageResolution(), Note(nodeId, message, ""))
+      return typeUnknown()
     end
     return typeUnknown()
   end
 
-  -- Checks whether a plain identifier in type position is an integer generic parameter or integer `const`.
-  function resolveIntegerParameterOrConst(edit index: FlatIndex, nodeId: Int, name: Int) returns Int effects [alloc]
+  -- Checks whether a plain identifier in type position is an integer `const`.
+  function resolveIntegerConst(edit index: FlatIndex, nodeId: Int) returns Int effects [alloc]
   do
-    if isIntegerGenericParameter(index, name)
-      return integerGenericParameterType(edit index.types, name)
-    end
     let node = nodeAt(index.tree, nodeId)
     let declaration = findConstDeclaration(index, node)
     if declaration != 0
@@ -112,6 +135,15 @@ namespace frontend::flat_check::resolve_math_types
       end
     end
     return 0
+  end
+
+  -- Checks whether a plain identifier in type position is an integer generic parameter or integer `const`.
+  function resolveIntegerParameterOrConst(edit index: FlatIndex, nodeId: Int, name: Int) returns Int effects [alloc]
+  do
+    if isIntegerGenericParameter(index, name)
+      return integerGenericParameterType(edit index.types, name)
+    end
+    return resolveIntegerConst(edit index, nodeId)
   end
 
   -- Lowers an AST node in array-size or integer-type-argument position into an `IntegerExpressionRow` id,

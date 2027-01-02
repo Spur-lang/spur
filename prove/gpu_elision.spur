@@ -208,7 +208,8 @@ namespace prove::gpu_elision
     return false
   end
 
-  private function collectFloatDomainSitesForRoutine(
+  private function collectFloatDomainSitesForRoutineWithIndex(
+    index: Option<FlatIndex>,
     executable: MirModule,
     routineBox: Own<MirFunction>
   ) returns MirSeq<ProvedSite>
@@ -219,7 +220,13 @@ namespace prove::gpu_elision
       return MirNil
     end
     let singleModule = MirModule(executable.records, executable.choices, executable.externs, MirCons(routineBox, own(MirNil)), listNew())
-    let prepared = prove::float_domain::prepareFloatDomainLowered(ir::lower_request::LoweredProgram(singleModule, MirNil, listNew()))
+    let lowered = ir::lower_request::LoweredProgram(singleModule, MirNil, listNew())
+    let prepared = match index
+      case Some(flatIndex)
+        prove::float_domain::prepareFloatDomainForIndex(flatIndex, lowered)
+      case None
+        prove::float_domain::prepareFloatDomainLowered(lowered)
+    end
     let fir = ir::fir_lower::lowerFirModule(prepared.module, prepared.contracts)
     if listLength(fir.errors) > 0
       return MirNil
@@ -238,7 +245,7 @@ namespace prove::gpu_elision
         case MirNil
           break
         case MirCons(head, tail)
-          sites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutine(executable, head)), sites)
+          sites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutineWithIndex(None, executable, head)), sites)
           cursor = unbox(tail)
       end
     end
@@ -259,7 +266,7 @@ namespace prove::gpu_elision
           break
         case MirCons(head, tail)
           if isGpuShaderRoutine(index, unbox(head).name)
-            floatSites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutine(executable, head)), floatSites)
+            floatSites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutineWithIndex(Some(index), executable, head)), floatSites)
           end
           cursor = unbox(tail)
       end
@@ -267,12 +274,8 @@ namespace prove::gpu_elision
     return reverseOnto(orderedMir(boundsSites), orderedMir(floatSites))
   end
 
-  -- Signs proved GPU bounds elision sites into an authenticated `ProvedFactSet` for `ir::elide_apply`.
-  function gpuBoundsElisionFacts(report: GpuBoundsReport, executable: MirModule) returns ProvedFactSet effects [alloc]
+  private function signGpuElisionSites(sites: MirSeq<ProvedSite>) returns ProvedFactSet effects [alloc]
   do
-    let boundsSites = collectGpuBoundsElisionSites(report, executable)
-    let floatSites = collectGpuFloatDomainSites(executable)
-    let sites = reverseOnto(orderedMir(boundsSites), floatSites)
     match sites
       case MirNil
         return noProvedFacts()
@@ -295,12 +298,34 @@ namespace prove::gpu_elision
     return ProvedFactSet(hash, hash, signature, Some(signature), sites)
   end
 
+  -- Signs proved GPU bounds elision sites into an authenticated `ProvedFactSet` for `ir::elide_apply`.
+  function gpuBoundsElisionFacts(report: GpuBoundsReport, executable: MirModule) returns ProvedFactSet effects [alloc]
+  do
+    let boundsSites = collectGpuBoundsElisionSites(report, executable)
+    let floatSites = collectGpuFloatDomainSites(executable)
+    return signGpuElisionSites(reverseOnto(orderedMir(boundsSites), floatSites))
+  end
+
   -- Proves GPU bounds obligations directly on MIR and applies authenticated elision to `executable`.
   function proveGpuBoundsElision(program: CheckedFlatProgram, executable: MirModule) returns GpuElisionResult
     effects [alloc]
   do
     let report = analyzeGpuMirBounds(program.index, executable)
-    let facts = gpuBoundsElisionFacts(report, executable)
+    let boundsSites = collectGpuBoundsElisionSites(report, executable)
+    var floatSites: MirSeq<ProvedSite> = MirNil
+    var cursor = executable.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          if isGpuShaderRoutine(program.index, unbox(head).name)
+            floatSites = reverseOnto(orderedMir(collectFloatDomainSitesForRoutineWithIndex(Some(program.index), executable, head)), floatSites)
+          end
+          cursor = unbox(tail)
+      end
+    end
+    let facts = signGpuElisionSites(reverseOnto(orderedMir(boundsSites), orderedMir(floatSites)))
     let elided = applyElision(executable, facts)
     return GpuElisionResult(report, facts, elided)
   end

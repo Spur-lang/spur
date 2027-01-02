@@ -1,6 +1,10 @@
 namespace ir::guarantees_pipeline_tests
   use diag::render
 
+  use kernels::effect
+
+  use types::mir
+
   use util::text
 
   use backends::caps
@@ -9,7 +13,13 @@ namespace ir::guarantees_pipeline_tests
 
   use ir::elide_apply
 
+  use ir::flat_guarantees
+
   use ir::flat_pipeline
+
+  use ir::guarantees
+
+  use ir::guarantees_prune
 
   use ir::lower_request
 
@@ -229,5 +239,206 @@ namespace ir::guarantees_pipeline_tests
     assertEq(listLength(secretListErrors), 2)
     assert(hasMessageContaining(secretListErrors, "alloc = 0"))
     assert(hasMessageContaining(secretListErrors, "rc = 0"))
+  end
+
+  test "W5 checkProgramGuarantees lowers roots only while catching cross-file, same-namespace, and generic violations" effects [alloc]
+  do
+    var cleanFiles: List<SourceFile> = listNew()
+    listPush(edit cleanFiles, SourceFile("a/unrelated.spur", "namespace unrelated::heavy\n  function allocate(seed: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\nend\n"))
+    listPush(edit cleanFiles, SourceFile("a/leaf.spur", "namespace leaf::pure\n  function compute(value: Int) returns Int\n    guarantees alloc = 0, rc = 0, deterministic\n  do\n    return value + 1\n  end\nend\n"))
+    var cleanChecked = checkFlatSources(cleanFiles, true)
+    assertEq(listLength(cleanChecked.diagnostics), 0)
+    assertEq(listLength(checkProgramGuarantees(edit cleanChecked, capabilitiesFor(TargetLlvm))), 0)
+
+    var crossFiles: List<SourceFile> = listNew()
+    listPush(edit crossFiles, SourceFile("c/sibling.spur", "namespace cross::same\n  function hiddenAlloc(seed: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\nend\n"))
+    listPush(edit crossFiles, SourceFile("c/main.spur", "namespace cross::same\n  function entry(seed: Int) returns Int effects [alloc]\n    guarantees alloc = 0, rc = 0\n  do\n    return hiddenAlloc(seed)\n  end\nend\n"))
+    var crossChecked = checkFlatSources(crossFiles, false)
+    assertEq(listLength(crossChecked.diagnostics), 0)
+    let crossErrors = checkProgramGuarantees(edit crossChecked, capabilitiesFor(TargetLlvm))
+    assert(listLength(crossErrors) >= 2)
+    assert(hasMessageContaining(crossErrors, "cross::same::entry -> cross::same::hiddenAlloc"))
+
+    var genericFiles: List<SourceFile> = listNew()
+    listPush(edit genericFiles, SourceFile("g/def.spur", "namespace generic::def\n  function relay<item>(value: item) returns item\n    guarantees rc = 0\n  do\n    return value\n  end\nend\n"))
+    listPush(edit genericFiles, SourceFile("g/caller.spur", "namespace generic::caller\n  use generic::def\n\n  function run(text: String) returns String\n  do\n    return relay(text)\n  end\nend\n"))
+    var genericChecked = checkFlatSources(genericFiles, true)
+    assertEq(listLength(genericChecked.diagnostics), 0)
+    let genericErrors = checkProgramGuarantees(edit genericChecked, capabilitiesFor(TargetLlvm))
+    assertEq(listLength(genericErrors), 1)
+    assert(hasMessageContaining(genericErrors, "rc = 0"))
+  end
+
+  test "W5 selectGuaranteeClosure minimizes workspace files while preserving use, same-namespace, qualified, root, and generic deps" effects [alloc]
+  do
+    var workspace: List<SourceFile> = listNew()
+    listPush(edit workspace, SourceFile("unrelated/noise.spur", "namespace unrelated::noise\n  -- mentions guarantees in a comment only\n  function noisy() returns Int\n  do\n    return 1\n  end\nend\n"))
+    listPush(edit workspace, SourceFile("app/deep.spur", "namespace app::deep\n  function leaf(value: Int) returns Int\n  do\n    return value + 1\n  end\nend\n"))
+    listPush(edit workspace, SourceFile("app/mid.spur", "namespace app::mid\n  function bridge(value: Int) returns Int\n  do\n    return app::deep::leaf(value)\n  end\nend\n"))
+    listPush(edit workspace, SourceFile("app/sibling.spur", "namespace app::entry\n  use app::mid\n\n  function siblingHelper(value: Int) returns Int\n  do\n    return bridge(value)\n  end\nend\n"))
+    listPush(edit workspace, SourceFile("app/entry.spur", "namespace app::entry\n  function guarded(value: Int) returns Int\n    guarantees alloc = 0, rc = 0, deterministic\n  do\n    return siblingHelper(value)\n  end\nend\n"))
+    listPush(edit workspace, SourceFile("unrelated/other.spur", "namespace unrelated::other\n  function ignored() returns Int\n  do\n    return 2\n  end\nend\n"))
+    let selected = selectGuaranteeClosure(workspace)
+    assertEq(listLength(selected), 4)
+    assertEq(listGet(selected, 0), 1)
+    assertEq(listGet(selected, 1), 2)
+    assertEq(listGet(selected, 2), 3)
+    assertEq(listGet(selected, 3), 4)
+
+    var withRoot = workspace
+    listPush(edit withRoot, SourceFile("top.spur", "function rootHelper(value: Int) returns Int\ndo\n  return value\nend\n"))
+    let selectedWithRoot = selectGuaranteeClosure(withRoot)
+    assertEq(listLength(selectedWithRoot), 5)
+    assertEq(listGet(selectedWithRoot, 4), 6)
+
+    var genericWorkspace: List<SourceFile> = listNew()
+    listPush(edit genericWorkspace, SourceFile("unrelated.spur", "namespace other::code\n  function unused() returns Int\n  do\n    return 0\n  end\nend\n"))
+    listPush(edit genericWorkspace, SourceFile("generic.spur", "namespace generic::code\n  function identity<item>(value: item) returns item\n    guarantees alloc = 0\n  do\n    return value\n  end\nend\n"))
+    assertEq(listLength(selectGuaranteeClosure(genericWorkspace)), 2)
+
+    var commentOnly: List<SourceFile> = listNew()
+    listPush(edit commentOnly, SourceFile("comment.spur", "namespace only::comment\n  -- guarantees alloc = 0\n  function plain() returns Int\n  do\n    return 0\n  end\nend\n"))
+    assertEq(listLength(selectGuaranteeClosure(commentOnly)), 0)
+  end
+
+  private function countModuleFunctions(module: MirModule) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          return total
+        case MirCons(_, tail)
+          total = total + 1
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function moduleContainsFunction(module: MirModule, name: String) returns Bool effects [alloc]
+  do
+    var cursor = module.functions
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if unbox(head).name == name
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function stubFunction(name: String, body: MirSeq<MirStatement>) returns MirFunction effects [alloc]
+  do
+    return MirFunction(name, MirNil, MirTypeUnit, effectNone(), body, None, mirOriginUser())
+  end
+
+  private function singleStatement(statement: MirStatement) returns MirSeq<MirStatement> effects [alloc]
+  do
+    return MirCons(own(statement), own(MirNil))
+  end
+
+  private function callOnlyStatement(callee: String) returns MirStatement effects [alloc]
+  do
+    return MirExpressionStatement(mirExpressionOf(MirExpressionCall(callee, MirNil), MirTypeUnit))
+  end
+
+  private function runtimeOnlyStatement(symbol: String) returns MirStatement effects [alloc]
+  do
+    return MirExpressionStatement(mirExpressionOf(MirExpressionRuntime(symbol, MirNil, false), MirTypeInteger(MirInt64)))
+  end
+
+  private function singleClauseRequirement(functionName: String, kind: GuaranteeKind) returns List<FunctionGuarantee>
+    effects [alloc]
+  do
+    var clauses: List<GuaranteeKind> = listNew()
+    listPush(edit clauses, kind)
+    var requirements: List<FunctionGuarantee> = listNew()
+    listPush(edit requirements, FunctionGuarantee(functionName, clauses))
+    return requirements
+  end
+
+  test "pruneModuleForGuarantees drops unrelated functions while preserving transitive callees, duplicates, and opaque fail-closed checks" effects [alloc]
+  do
+    let integerType = MirTypeInteger(MirInt64)
+    let zero = mirExpressionOf(MirExpressionInteger(0), integerType)
+    let quantifier = mirExpressionOf(MirExpressionQuantifier(true, "index", integerType, own(zero), own(zero), singleStatement(callOnlyStatement("quantifiedLeaf")), own(mirExpressionOf(MirExpressionBool(true), MirTypeBool))), MirTypeBool)
+    let quantifiedLeaf = stubFunction("quantifiedLeaf", MirNil)
+    let leaf = stubFunction("leaf", singleStatement(runtimeOnlyStatement("spur_runtime_list_push")))
+    let middle = stubFunction("middle", MirCons(own(callOnlyStatement("leaf")), own(singleStatement(MirExpressionStatement(quantifier)))))
+    let entry = stubFunction("entry", singleStatement(callOnlyStatement("middle")))
+    let unrelated = stubFunction("unrelated", singleStatement(runtimeOnlyStatement("spur_runtime_list_push")))
+    let functions = MirCons(own(unrelated), own(MirCons(own(entry), own(MirCons(own(middle), own(MirCons(own(leaf), own(MirCons(own(quantifiedLeaf), own(MirNil))))))))))
+    let module = MirModule(MirNil, MirNil, MirNil, functions, listNew())
+
+    let requirements = singleClauseRequirement("entry", GuaranteeAllocationZero)
+    let pruned = pruneModuleForGuarantees(module, requirements)
+    assertEq(countModuleFunctions(pruned), 4)
+    assert(not moduleContainsFunction(pruned, "unrelated"))
+    assert(moduleContainsFunction(pruned, "entry"))
+    assert(moduleContainsFunction(pruned, "middle"))
+    assert(moduleContainsFunction(pruned, "leaf"))
+    assert(moduleContainsFunction(pruned, "quantifiedLeaf"))
+    let transitiveViolations = checkModuleGuarantees(pruned, requirements)
+    assertEq(listLength(transitiveViolations), 1)
+    assertEq(listGet(transitiveViolations, 0).calleePath, "entry -> middle -> leaf")
+
+    let firstAlpha = stubFunction("alpha", MirNil)
+    let secondAlpha = stubFunction("alpha", singleStatement(runtimeOnlyStatement("spur_runtime_list_push")))
+    let firstGamma = stubFunction("gamma", MirNil)
+    let secondGamma = stubFunction("gamma", MirNil)
+    let cleanBeta = stubFunction("beta", MirNil)
+    let duplicateFunctions = MirCons(own(unrelated), own(MirCons(own(firstAlpha), own(MirCons(own(secondAlpha), own(MirCons(own(firstGamma), own(MirCons(own(secondGamma), own(MirCons(own(cleanBeta), own(MirNil))))))))))))
+    let duplicateModule = MirModule(MirNil, MirNil, MirNil, duplicateFunctions, listNew())
+    var duplicateRequirements = singleClauseRequirement("beta", GuaranteeAllocationZero)
+    var gammaClauses: List<GuaranteeKind> = listNew()
+    listPush(edit gammaClauses, GuaranteeAllocationZero)
+    listPush(edit duplicateRequirements, FunctionGuarantee("gamma", gammaClauses))
+    let prunedDuplicate = pruneModuleForGuarantees(duplicateModule, duplicateRequirements)
+    assertEq(countModuleFunctions(prunedDuplicate), 4)
+    assert(not moduleContainsFunction(prunedDuplicate, "unrelated"))
+    var duplicateErrors: List<String> = listNew()
+    enforceModuleGuarantees(GuaranteeCheckInput(duplicateModule, capabilitiesFor(TargetLlvm)), duplicateRequirements, edit duplicateErrors)
+    assertEq(listLength(duplicateErrors), 2)
+    assert(containsText(listGet(duplicateErrors, 0), "contains duplicate function `alpha`"))
+    assert(containsText(listGet(duplicateErrors, 1), "duplicate function definition `gamma`"))
+
+    let externalHelper = stubFunction("helper", singleStatement(callOnlyStatement("opaque_c_extern")))
+    let externalCaller = stubFunction("caller", singleStatement(callOnlyStatement("helper")))
+    let externalModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(unrelated), own(MirCons(own(externalCaller), own(MirCons(own(externalHelper), own(MirNil)))))), listNew())
+    var externalErrors: List<String> = listNew()
+    enforceModuleGuarantees(GuaranteeCheckInput(externalModule, capabilitiesFor(TargetLlvm)), singleClauseRequirement("caller", GuaranteeNoRecursion), edit externalErrors)
+    assertEq(listLength(externalErrors), 1)
+    assert(containsText(listGet(externalErrors, 0), "caller -> helper"))
+    assert(containsText(listGet(externalErrors, 0), "opaque_c_extern"))
+
+    let opaqueHelper = stubFunction("helper", singleStatement(runtimeOnlyStatement("$hw.call_fn_ptr0")))
+    let opaqueModule = MirModule(MirNil, MirNil, MirNil, MirCons(own(unrelated), own(MirCons(own(externalCaller), own(MirCons(own(opaqueHelper), own(MirNil)))))), listNew())
+    var opaqueErrors: List<String> = listNew()
+    enforceModuleGuarantees(GuaranteeCheckInput(opaqueModule, capabilitiesFor(TargetLlvm)), singleClauseRequirement("caller", GuaranteeNoRecursion), edit opaqueErrors)
+    assertEq(listLength(opaqueErrors), 1)
+    assert(containsText(listGet(opaqueErrors, 0), "caller -> helper"))
+    assert(containsText(listGet(opaqueErrors, 0), "$hw.call_fn_ptr0"))
+  end
+
+  test "pruneModuleForGuarantees preserves closure apply and receiver method callees end-to-end" effects [alloc]
+  do
+    let closureSource = "namespace sample::closure_prune\n  function unrelatedNoise(seed: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\n\n  function floatBranch() returns Int\n  do\n    let value: Float64 = 1.0\n    return (value + 2.0) as Int\n  end\n\n  function pureBranch() returns Int\n  do\n    return 2\n  end\n\n  function pick(flag: Bool) returns Fn() returns Int\n  do\n    if flag\n      return floatBranch\n    end\n    return pureBranch\n  end\n\n  function entry(flag: Bool) returns Int\n    guarantees deterministic\n  do\n    let callback = pick(flag)\n    return callback()\n  end\nend\n"
+    let closureErrors = pipelineMessages(closureSource, "")
+    assertEq(listLength(closureErrors), 1)
+    assert(hasMessageContaining(closureErrors, "deterministic"))
+    assert(hasMessageContaining(closureErrors, "floatBranch"))
+
+    let methodSource = "namespace sample::method_prune\n  record Counter\n    seed: Int\n  end\n\n  function unrelatedNoise(seed: Int) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, seed)\n    return listLength(items)\n  end\n\n  function grow(counter: Counter) returns Int effects [alloc]\n  do\n    var items: List<Int> = listNew()\n    listPush(edit items, counter.seed)\n    return listLength(items)\n  end\n\n  function entry(seed: Int) returns Int effects [alloc]\n    guarantees rc = 0\n  do\n    let counter = Counter(seed)\n    return counter.grow()\n  end\nend\n"
+    let methodErrors = pipelineMessages(methodSource, "")
+    assertEq(listLength(methodErrors), 1)
+    assert(hasMessageContaining(methodErrors, "rc = 0"))
+    assert(hasMessageContaining(methodErrors, "sample::method_prune::entry -> sample::method_prune::grow"))
   end
 end

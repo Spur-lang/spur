@@ -36,6 +36,12 @@ namespace frontend::flat_check::unit_dimensions
     failed: Bool
   end
 
+  private record DimensionWalk
+    nodeId: Int
+    depth: Int
+    visiting: List<Int>
+  end
+
   function isDimensionTypeRow(row: TypeRow) returns Bool
   do
     return rowKind(row) == kindNamedType() and row.head & dimensionTypeBit() != 0
@@ -120,6 +126,12 @@ namespace frontend::flat_check::unit_dimensions
   -- (for example, `Newtons` and `Kilograms * Meters / Seconds^2`).
   function isDimensionCompatible(table: TypeTable, left: Int, right: Int) returns Bool
   do
+    if left < scalarTypeCount() or right < scalarTypeCount()
+      return false
+    end
+    if not hasFact(table, left, factHasUnit()) or not hasFact(table, right, factHasUnit())
+      return false
+    end
     if unitIsAffineType(table, left) or unitIsAffineType(table, right)
       return false
     end
@@ -169,14 +181,39 @@ namespace frontend::flat_check::unit_dimensions
     registerUnitMetadata(edit index.types.mathTypes, metadata)
   end
 
+  private function containsDeclaration(visiting: List<Int>, declaration: Int) returns Bool
+  do
+    for index in 0..listLength(visiting)
+      if listGet(visiting, index) == declaration
+        return true
+      end
+    end
+    return false
+  end
+
   function resolveDerivedUnitDeclaration(edit index: FlatIndex, declaration: Int) effects [alloc]
   do
+    resolveDerivedUnitWithVisiting(edit index, declaration, listNew())
+  end
+
+  private function resolveDerivedUnitWithVisiting(edit index: FlatIndex, declaration: Int, visiting: List<Int>) effects [alloc]
+  do
     let row = frontend::flat_check::signatures::signatureRow(index, declaration)
-    if row.declared == 0
+    if row.declared == 0 or hasUnitMetadata(index.types.mathTypes, row.declared)
       return
     end
+    if containsDeclaration(visiting, declaration)
+      let message = "cyclic derived unit declaration `" + pathName(index.types, row.path, "::") + "`"
+      reportNode(edit index, stageResolution(), Note(row.node, message, "break the cycle by defining a base `unit` first"))
+      var failedRow = row
+      failedRow.valueType = typeUnknown()
+      frontend::flat_check::signatures::setSignatureRow(edit index, declaration, failedRow)
+      return
+    end
+    var nextVisiting = visiting
+    listPush(edit nextVisiting, declaration)
     let node = nodeAt(index.tree, row.node)
-    let resolved = evaluateDimensionExpression(edit index, rightOf(node), 0)
+    let resolved = evaluateDimensionExpression(edit index, DimensionWalk(rightOf(node), 0, nextVisiting))
     let baseScalar = if resolved.failed
       typeUnknown()
     else
@@ -195,25 +232,25 @@ namespace frontend::flat_check::unit_dimensions
   -- Resolves a `tagUnitDimensionExpression` appearing in a type position (e.g. `Meters / Seconds`).
   function resolveDimensionTypeNode(edit index: FlatIndex, nodeId: Int) returns Int effects [alloc]
   do
-    let resolved = evaluateDimensionExpression(edit index, nodeId, 0)
+    let resolved = evaluateDimensionExpression(edit index, DimensionWalk(nodeId, 0, listNew()))
     if resolved.failed or resolved.baseScalar == typeUnknown()
       return typeUnknown()
     end
     return typeForDimension(edit index, resolved.dimensionId, resolved.baseScalar)
   end
 
-  private function evaluateDimensionExpression(edit index: FlatIndex, nodeId: Int, depth: Int) returns DimensionResolution
+  private function evaluateDimensionExpression(edit index: FlatIndex, walk: DimensionWalk) returns DimensionResolution
     effects [alloc]
   do
-    if nodeId == 0 or depth > 32
+    if walk.nodeId == 0 or walk.depth > 32
       return DimensionResolution(0, typeUnknown(), true)
     end
-    let node = nodeAt(index.tree, nodeId)
+    let node = nodeAt(index.tree, walk.nodeId)
     let tag = nodeTag(node)
     if tag == tagUnitDimensionExpression()
       let operation = nodeExtra(node)
       if operation == 3
-        let inner = evaluateDimensionExpression(edit index, leftOf(node), depth + 1)
+        let inner = evaluateDimensionExpression(edit index, DimensionWalk(leftOf(node), walk.depth + 1, walk.visiting))
         if inner.failed
           return inner
         end
@@ -227,21 +264,21 @@ namespace frontend::flat_check::unit_dimensions
         return DimensionResolution(powered, inner.baseScalar, false)
       end
       if operation == 2 and leftOf(node) == 0
-        let right = evaluateDimensionExpression(edit index, rightOf(node), depth + 1)
+        let right = evaluateDimensionExpression(edit index, DimensionWalk(rightOf(node), walk.depth + 1, walk.visiting))
         if right.failed
           return right
         end
         let inverted = dimensionPower(edit index.types.mathTypes, right.dimensionId, -1)
         return DimensionResolution(inverted, right.baseScalar, false)
       end
-      let left = evaluateDimensionExpression(edit index, leftOf(node), depth + 1)
-      let right = evaluateDimensionExpression(edit index, rightOf(node), depth + 1)
+      let left = evaluateDimensionExpression(edit index, DimensionWalk(leftOf(node), walk.depth + 1, walk.visiting))
+      let right = evaluateDimensionExpression(edit index, DimensionWalk(rightOf(node), walk.depth + 1, walk.visiting))
       if left.failed or right.failed
         return DimensionResolution(0, typeUnknown(), true)
       end
       if left.baseScalar != right.baseScalar
         let message = "derived unit expression mixes incompatible base types `" + formatType(index.types, left.baseScalar) + "` and `" + formatType(index.types, right.baseScalar) + "`"
-        reportNode(edit index, stageResolution(), Note(nodeId, message, "all units in a derived dimension must share the same numeric base type"))
+        reportNode(edit index, stageResolution(), Note(walk.nodeId, message, "all units in a derived dimension must share the same numeric base type"))
         return DimensionResolution(0, typeUnknown(), true)
       end
       let combined = if operation == 2
@@ -251,10 +288,10 @@ namespace frontend::flat_check::unit_dimensions
       end
       return DimensionResolution(combined, left.baseScalar, false)
     end
-    return evaluateDimensionLeaf(edit index, nodeId, depth)
+    return evaluateDimensionLeaf(edit index, walk.nodeId, walk.visiting)
   end
 
-  private function evaluateDimensionLeaf(edit index: FlatIndex, nodeId: Int, depth: Int) returns DimensionResolution
+  private function evaluateDimensionLeaf(edit index: FlatIndex, nodeId: Int, visiting: List<Int>) returns DimensionResolution
     effects [alloc]
   do
     let typeId = resolveType(edit index, nodeId)
@@ -265,7 +302,7 @@ namespace frontend::flat_check::unit_dimensions
       return DimensionResolution(0, typeUnknown(), true)
     end
     let declaredOrdinal = typeAt(index.types, typeId).first
-    ensureUnitMetadata(edit index, declared.declaration, depth)
+    ensureUnitMetadata(edit index, declared.declaration, visiting)
     let metadata = unitMetadataOf(index.types.mathTypes, declaredOrdinal)
     if metadata.declaredOrdinal == 0
       return DimensionResolution(0, typeUnknown(), true)
@@ -278,7 +315,7 @@ namespace frontend::flat_check::unit_dimensions
     return DimensionResolution(metadata.dimensionId, canonicalScalar(metadata.baseScalar), false)
   end
 
-  private function ensureUnitMetadata(edit index: FlatIndex, declaration: Int, depth: Int) effects [alloc]
+  private function ensureUnitMetadata(edit index: FlatIndex, declaration: Int, visiting: List<Int>) effects [alloc]
   do
     let row = frontend::flat_check::signatures::signatureRow(index, declaration)
     if row.declared == 0 or hasUnitMetadata(index.types.mathTypes, row.declared)
@@ -286,9 +323,7 @@ namespace frontend::flat_check::unit_dimensions
     end
     let node = nodeAt(index.tree, row.node)
     if nodeTag(node) == tagUnitDerived()
-      if depth < 24
-        resolveDerivedUnitDeclaration(edit index, declaration)
-      end
+      resolveDerivedUnitWithVisiting(edit index, declaration, visiting)
       return
     end
     if hasFlag(node, flagUnitAffine())

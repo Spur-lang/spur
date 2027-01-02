@@ -267,8 +267,9 @@ namespace shell::native_entry
   do
     let sourcePlan = planCommandSources(command, listNew())
     let paths = sourcePlan.workspace.sourcePaths
-    var hasKeyword = false
-    for index in 0..listLength(paths)
+    let fileCount = listLength(paths)
+    var scan = newGuaranteeWorkspaceScan()
+    for index in 0..fileCount
       let path = listGet(paths, index)
       let handle = nativeReadFile(asStrSlice(path))
       if handle == 0
@@ -276,41 +277,52 @@ namespace shell::native_entry
         nativeErrorLine(asStrSlice(message))
         return 1
       end
-      if util::text::containsText(nativeText(handle), "guarantees")
-        hasKeyword = true
-        break
-      end
+      recordGuaranteeWorkspaceFile(edit scan, index, nativeText(handle))
     end
-    if not hasKeyword
+    if not scan.hasGeneric and listLength(scan.seedFiles) == 0
       return 0
     end
-    let files = match loadCommandHeaderSources(sourcePlan)
-      case Err(message)
-        nativeErrorLine(asStrSlice(message))
-        return 1
-      case Ok(loaded)
-        loaded
+    var files: List<HeaderSource> = listNew()
+    var origins: List<SourceOrigin> = listNew()
+    if scan.hasGeneric
+      match loadCommandHeaderSources(sourcePlan)
+        case Err(message)
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        case Ok(loaded)
+          files = loaded
+          origins = sourcePlan.workspace.sourceOrigins
+      end
+    else
+      var walker = startGuaranteeClosure(scan, fileCount)
+      var nextFile = nextGuaranteeClosureFile(edit walker)
+      while nextFile >= 0
+        let path = listGet(paths, nextFile)
+        let handle = nativeReadFile(asStrSlice(path))
+        if handle == 0
+          let message = "cannot read " + path
+          nativeErrorLine(asStrSlice(message))
+          return 1
+        end
+        let source = nativeText(handle)
+        listPush(edit files, HeaderSource(listGet(sourcePlan.logicalPaths, nextFile), source, nextFile as UInt32))
+        listPush(edit origins, listGet(sourcePlan.workspace.sourceOrigins, nextFile))
+        expandGuaranteeClosureFile(scan, edit walker, GuaranteeClosureStep(nextFile, source))
+        nextFile = nextGuaranteeClosureFile(edit walker)
+      end
     end
-    var ordered = checkFileGraphWithOrigins(files, sourcePlan.workspace.sourceOrigins, command.strictImports)
+    var ordered = checkFileGraphWithOrigins(files, origins, command.strictImports)
     if listLength(ordered.program.diagnostics) > 0
       printCheckErrors(command, ordered.program.diagnostics)
       return 1
     end
-    if not programHasGuarantees(ordered.program)
-      return 0
-    end
-    let checkTarget = if command.targetName == ""
-      TargetLlvm
-    else
-      unwrapOr(shellTarget(command.targetName), TargetLlvm)
-    end
-    let targetCapabilities = capabilitiesWithOs(emitCapabilities(checkTarget), targetOsFromTriple(command.targetTriple))
+    let targetCapabilities = capabilitiesWithOs(emitCapabilities(unwrapOr(shellTarget(command.targetName), TargetLlvm)), targetOsFromTriple(command.targetTriple))
     let errors = checkProgramGuarantees(edit ordered.program, targetCapabilities)
+    for index in 0..listLength(errors)
+      let rendered = formatGuaranteeErrorLine(ordered.program.index, listGet(errors, index), command.outputJson)
+      nativeErrorLine(asStrSlice(rendered))
+    end
     if listLength(errors) > 0
-      for index in 0..listLength(errors)
-        let rendered = formatGuaranteeErrorLine(ordered.program.index, listGet(errors, index), command.outputJson)
-        nativeErrorLine(asStrSlice(rendered))
-      end
       return 1
     end
     return 0
@@ -432,8 +444,6 @@ namespace shell::native_entry
     listPush(edit state, join)
     return shared
   end
-
-  use util::text_index
 
   use frontend::flat_check::table
 end

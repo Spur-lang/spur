@@ -53,18 +53,76 @@ namespace ir::flat_builtins_math
     return rowKind(row) == frontend::flat_check::type_kinds::kindScalarType() and (row.first == typeFiniteFloat32Constant() or row.first == typeFiniteFloat64Constant())
   end
 
-  -- Whether `typeId` is `FiniteFloat32`/`FiniteFloat64`, looking through dimensional wrappers.
+  -- Whether `typeId` is `FiniteFloat32`/`FiniteFloat64`, peeling declared units and Level 3
+  -- `dimTypeBit` dimensional wrappers.
   function isFiniteFloatType(table: TypeTable, typeId: Int) returns Bool
   do
-    if isDirectFiniteFloatType(table, typeId)
-      return true
+    var current = typeId
+    for _ in 0..32
+      if isDirectFiniteFloatType(table, current)
+        return true
+      end
+      if current <= 0 or current >= listLength(table.rows)
+        return false
+      end
+      let canonical = canonicalOf(table, current)
+      let row = typeAt(table, canonical)
+      if isDimensionTypeRow(row)
+        current = row.second
+      else if rowKind(row) == frontend::flat_check::type_kinds::kindNamedType()
+        let declared = declaredOf(table, canonical)
+        if declared.kind != frontend::flat_check::declared_kinds::declaredUnit()
+          return false
+        end
+        let metadata = frontend::flat_check::math_type_store::unitMetadataOf(table.mathTypes, row.first)
+        if metadata.declaredOrdinal == 0
+          return false
+        end
+        current = metadata.baseScalar
+      else
+        return false
+      end
     end
-    if typeId <= 0 or typeId >= listLength(table.rows)
-      return false
-    end
-    let row = typeAt(table, canonicalOf(table, typeId))
-    if isDimensionTypeRow(row)
-      return isFiniteFloatType(table, row.second)
+    return false
+  end
+
+  -- Whether `typeId` peels through declared units, aliases, or Level 3 `dimTypeBit` wrappers
+  -- to `FiniteFloat32` or `FiniteFloat64`.
+  function isFiniteFloatInState(state: FlatState, typeId: Int) returns Bool
+  do
+    let table = state.index.types
+    var current = typeId
+    for _ in 0..32
+      if isDirectFiniteFloatType(table, current)
+        return true
+      end
+      if current <= 0 or current >= listLength(table.rows)
+        return false
+      end
+      let canonical = canonicalOf(table, current)
+      let row = typeAt(table, canonical)
+      if isDimensionTypeRow(row)
+        current = row.second
+      else if rowKind(row) == frontend::flat_check::type_kinds::kindNamedType()
+        let declared = declaredOf(table, canonical)
+        if declared.kind == frontend::flat_check::declared_kinds::declaredUnit() or declared.kind == frontend::flat_check::declared_kinds::declaredAlias()
+          if declared.declaration > 0 and declared.declaration < listLength(state.index.declarations)
+            current = listGet(state.index.declarations, declared.declaration).valueType
+          else if declared.kind == frontend::flat_check::declared_kinds::declaredUnit()
+            let metadata = frontend::flat_check::math_type_store::unitMetadataOf(table.mathTypes, row.first)
+            if metadata.declaredOrdinal == 0
+              return false
+            end
+            current = metadata.baseScalar
+          else
+            return false
+          end
+        else
+          return false
+        end
+      else
+        return false
+      end
     end
     return false
   end
@@ -238,8 +296,8 @@ namespace ir::flat_builtins_math
     else
       0
     end
-    let resultIsFinite = resultTypeId > 0 and isFiniteFloatType(state.index.types, resultTypeId)
-    let inputIsFinite = inputTypeId > 0 and isFiniteFloatType(state.index.types, inputTypeId)
+    let resultIsFinite = resultTypeId > 0 and isFiniteFloatInState(state, resultTypeId)
+    let inputIsFinite = inputTypeId > 0 and isFiniteFloatInState(state, inputTypeId)
     if resultIsFinite or inputIsFinite
       emitFloatUnaryDomainGuard(edit state, DomainGuardInput(operand, domainKind, request.nodeId))
     end
@@ -253,8 +311,43 @@ namespace ir::flat_builtins_math
     if checkSymbol == ""
       return value
     end
+    match value.kind
+      case MirExpressionRuntime(symbol, _, _)
+        if symbol == checkSymbol
+          return value
+        end
+      else
+    end
     let saved = savedValue(edit state, value)
     return MirExpression(MirExpressionRuntime(checkSymbol, MirCons(own(saved), own(MirNil)), true), value.valueType)
+  end
+
+  function isFiniteFloatScalarValue(number: Float64, output: MirType) returns Bool
+  do
+    if output == MirTypeFloat32
+      return number >= -3.4028234663852886e38 and number <= 3.4028234663852886e38
+    end
+    if output == MirTypeFloat64
+      return number >= -1.7976931348623157e308 and number <= 1.7976931348623157e308
+    end
+    return true
+  end
+
+  function wrapFiniteFloatLiteralIfNeeded(edit state: FlatState, id: Int, literal: MirExpression) returns MirExpression
+    effects [alloc]
+  do
+    let literalType = nodeType(edit state, id)
+    if not isFiniteFloatInState(state, literalType)
+      return literal
+    end
+    match literal.kind
+      case MirExpressionFloat(number)
+        if not isFiniteFloatScalarValue(number, literal.valueType)
+          return wrapFiniteFloatCheck(edit state, literal)
+        end
+      else
+    end
+    return literal
   end
 
   -- Finishes a math call by emitting a finiteness check when its result is `FiniteFloat32`/`FiniteFloat64`.
@@ -268,7 +361,7 @@ namespace ir::flat_builtins_math
       return request.value
     end
     let resultTypeId = nodeType(edit state, request.nodeId)
-    if not isFiniteFloatType(state.index.types, resultTypeId)
+    if not isFiniteFloatInState(state, resultTypeId)
       return request.value
     end
     return wrapFiniteFloatCheck(edit state, request.value)

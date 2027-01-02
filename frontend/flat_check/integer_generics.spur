@@ -49,6 +49,30 @@ namespace frontend::flat_check::integer_generics
     return typeParameterEntry(tree, rawEntry).symbol
   end
 
+  function maximumConcreteArrayLength() returns Int
+  do
+    return 1048576
+  end
+
+  -- `status`: 0 = unbound parameter, 1 = ok (`value`), 2 = division by zero, 3 = overflow.
+  record IntegerExpressionResult
+    status: Int
+    value: Int
+  end
+
+  function hasIntegerGenericParameterInList(tree: SyntaxTree, parameterList: Int) returns Bool
+  do
+    if parameterList == 0
+      return false
+    end
+    for position in 0..childListLength(tree, parameterList)
+      if typeParameterEntry(tree, childAt(tree, parameterList, position)).isInteger
+        return true
+      end
+    end
+    return false
+  end
+
   function isIntegerGenericParameterInList(tree: SyntaxTree, parameterList: Int, symbol: Int) returns Bool
   do
     if parameterList == 0
@@ -183,96 +207,131 @@ namespace frontend::flat_check::integer_generics
     end
   end
 
+  -- Evaluates a symbolic `IntegerExpressionRow` under `bindings`, distinguishing unbound parameters (0),
+  -- concrete value (1), division by zero (2), and signed 64-bit overflow (3).
+  function evaluateIntegerExpressionChecked(
+    table: TypeTable,
+    expressionId: Int,
+    bindings: TypeBindings
+  ) returns IntegerExpressionResult
+  do
+    let row = integerExpressionAt(table.mathTypes, expressionId)
+    if row.kind == integerExpressionConstant()
+      return IntegerExpressionResult(1, row.left)
+    end
+    if row.kind == integerExpressionParameter()
+      return match boundIntegerValue(table, bindings, row.left)
+        case Some(value)
+          IntegerExpressionResult(1, value)
+        case None
+          IntegerExpressionResult(0, 0)
+      end
+    end
+    if row.kind == integerExpressionNegate()
+      let inner = evaluateIntegerExpressionChecked(table, row.left, bindings)
+      if inner.status != 1
+        return inner
+      end
+      if negateFitsI64(inner.value)
+        return IntegerExpressionResult(1, checkedNegateI64(inner.value))
+      end
+      return IntegerExpressionResult(3, 0)
+    end
+    let left = evaluateIntegerExpressionChecked(table, row.left, bindings)
+    let right = evaluateIntegerExpressionChecked(table, row.right, bindings)
+    if left.status >= 2
+      return left
+    end
+    if right.status >= 2
+      return right
+    end
+    if row.kind == integerExpressionDivide() and right.status == 1 and right.value == 0
+      return IntegerExpressionResult(2, 0)
+    end
+    if left.status == 0 or right.status == 0
+      return IntegerExpressionResult(0, 0)
+    end
+    return foldIntegerOperationChecked(row.kind, PairRow(left.value, right.value))
+  end
+
   -- Evaluates a symbolic `IntegerExpressionRow` under `bindings`. Returns `None` if any
   -- referenced integer generic parameter is still unbound or arithmetic fails.
   function evaluateIntegerExpression(table: TypeTable, expressionId: Int, bindings: TypeBindings) returns Option<Int>
   do
-    let row = integerExpressionAt(table.mathTypes, expressionId)
-    if row.kind == integerExpressionConstant()
-      return Some(row.left)
+    let evaluated = evaluateIntegerExpressionChecked(table, expressionId, bindings)
+    if evaluated.status == 1
+      return Some(evaluated.value)
     end
-    if row.kind == integerExpressionParameter()
-      return boundIntegerValue(table, bindings, row.left)
-    end
-    if row.kind == integerExpressionNegate()
-      match evaluateIntegerExpression(table, row.left, bindings)
-        case Some(operand)
-          if negateFitsI64(operand)
-            return Some(checkedNegateI64(operand))
-          end
-          return None
-        case None
-          return None
-      end
-    end
-    match evaluateIntegerExpression(table, row.left, bindings)
-      case Some(leftValue)
-        match evaluateIntegerExpression(table, row.right, bindings)
-          case Some(rightValue)
-            return foldIntegerOperation(row.kind, PairRow(leftValue, rightValue))
-          case None
-            return None
-        end
-      case None
-        return None
-    end
+    return None
   end
 
-  private function foldIntegerOperation(kind: Int, operands: PairRow) returns Option<Int>
+  private function foldIntegerOperationChecked(kind: Int, operands: PairRow) returns IntegerExpressionResult
   do
     let leftValue = operands.first
     let rightValue = operands.second
     if kind == integerExpressionAdd()
       if addFitsI64(leftValue, rightValue)
-        return Some(checkedAddI64(leftValue, rightValue))
+        return IntegerExpressionResult(1, checkedAddI64(leftValue, rightValue))
       end
-      return None
+      return IntegerExpressionResult(3, 0)
     end
     if kind == integerExpressionSubtract()
       if subtractFitsI64(leftValue, rightValue)
-        return Some(checkedSubtractI64(leftValue, rightValue))
+        return IntegerExpressionResult(1, checkedSubtractI64(leftValue, rightValue))
       end
-      return None
+      return IntegerExpressionResult(3, 0)
     end
     if kind == integerExpressionMultiply()
       let product = leftValue as Int128 * rightValue as Int128
       let lowest = (-9223372036854775807 - 1) as Int128
       let highest = 9223372036854775807 as Int128
       if product >= lowest and product <= highest
-        return Some(product as Int)
+        return IntegerExpressionResult(1, product as Int)
       end
-      return None
+      return IntegerExpressionResult(3, 0)
     end
     if kind == integerExpressionDivide()
-      if rightValue != 0 and divideFitsI64(leftValue, rightValue)
-        return Some(checkedDivideI64(leftValue, rightValue))
+      if rightValue == 0
+        return IntegerExpressionResult(2, 0)
       end
-      return None
+      if divideFitsI64(leftValue, rightValue)
+        return IntegerExpressionResult(1, checkedDivideI64(leftValue, rightValue))
+      end
+      return IntegerExpressionResult(3, 0)
+    end
+    return IntegerExpressionResult(0, 0)
+  end
+
+  private function foldIntegerOperation(kind: Int, operands: PairRow) returns Option<Int>
+  do
+    let evaluated = foldIntegerOperationChecked(kind, operands)
+    if evaluated.status == 1
+      return Some(evaluated.value)
     end
     return None
   end
 
   -- Substitutes bound integer generic parameters in an `Array<element, expression>` type.
-  -- Folds to concrete `Array<element, N>` whenever all parameters are bound.
+  -- Folds to concrete `Array<element, N>` only when the result is in `1..=maximumConcreteArrayLength()`.
   function substituteArrayExpression(edit table: TypeTable, arrayParts: PairRow, bindings: TypeBindings) returns Int
     effects [alloc]
   do
     let element = arrayParts.first
     let expressionId = arrayParts.second
-    match evaluateIntegerExpression(table, expressionId, bindings)
-      case Some(concreteSize)
-        if concreteSize > 0
-          return arrayType(edit table, element, concreteSize)
-        end
-        return arrayExpressionType(edit table, element, expressionId)
-      case None
-        let reduced = reduceIntegerExpression(edit table, expressionId, bindings)
-        let reducedRow = integerExpressionAt(table.mathTypes, reduced)
-        if reducedRow.kind == integerExpressionConstant() and reducedRow.left > 0
-          return arrayType(edit table, element, reducedRow.left)
-        end
-        return arrayExpressionType(edit table, element, reduced)
+    let evaluated = evaluateIntegerExpressionChecked(table, expressionId, bindings)
+    if evaluated.status == 1
+      if evaluated.value > 0 and evaluated.value <= maximumConcreteArrayLength()
+        return arrayType(edit table, element, evaluated.value)
+      end
+      let constantId = internIntegerExpression(edit table.mathTypes, IntegerExpressionRow(integerExpressionConstant(), evaluated.value, 0))
+      return arrayExpressionType(edit table, element, constantId)
     end
+    let reduced = reduceIntegerExpression(edit table, expressionId, bindings)
+    let reducedRow = integerExpressionAt(table.mathTypes, reduced)
+    if reducedRow.kind == integerExpressionConstant() and reducedRow.left > 0 and reducedRow.left <= maximumConcreteArrayLength()
+      return arrayType(edit table, element, reducedRow.left)
+    end
+    return arrayExpressionType(edit table, element, reduced)
   end
 
   private function reduceIntegerExpression(edit table: TypeTable, expressionId: Int, bindings: TypeBindings) returns Int

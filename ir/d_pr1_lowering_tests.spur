@@ -27,7 +27,11 @@ namespace ir::d_pr1_lowering_tests
 
   use frontend::flat_check::types
 
+  use ir::check_lower
+
   use ir::flat_builtins
+
+  use ir::check_lower
 
   use ir::flat_builtins_math
 
@@ -65,34 +69,7 @@ namespace ir::d_pr1_lowering_tests
     assertEq(listLength(checked.diagnostics), 0)
     let index = checked.index
     let layouts = FlatLayouts(listNew(), listNew(), listNew(), listNew(), false, LayoutIndex(MirNameEmpty, MirNameEmpty), MirNil, MirNil)
-    return FlatState(
-      index: index,
-      facts: checked.bodies,
-      request: LowerRequest(listNew(), capabilitiesFor(TargetLlvm), mode),
-      output: emptyLowered(),
-      layouts: layouts,
-      texts: FlatTexts(listNew(), listNew(), listNew()),
-      requested: zeroSlots(listLength(index.declarations)),
-      seen: emptyLowerNames(),
-      pending: MirNil,
-      families: listNew(),
-      guarantees: listNew(),
-      checkedGenerics: listNew(),
-      scanner: frontend::flat_check::safety_state::newWalk(index, checked.bodies.nodeTypes, checked.bodies.nodeTargets),
-      ignored: 0,
-      instance: FlatInstance("sample::entry", 0, 0, listNew(), emptyBindings(), false),
-      file: 0,
-      scope: FlatScope(MirNil, MirNil, MirNil, 0, 0, None),
-      serial: 0,
-      closureCount: 0,
-      reverse: MirNil,
-      sites: listNew(),
-      captures: MirNil,
-      postconditions: MirNil,
-      postconditionSites: listNew(),
-      returnType: typeBool(),
-      isFailing: false,
-    )
+    return FlatState(index, checked.bodies, LowerRequest(listNew(), capabilitiesFor(TargetLlvm), mode), emptyLowered(), layouts, FlatTexts(listNew(), listNew(), listNew()), zeroSlots(listLength(index.declarations)), emptyLowerNames(), MirNil, listNew(), listNew(), listNew(), frontend::flat_check::safety_state::newWalk(index, checked.bodies.nodeTypes, checked.bodies.nodeTargets), 0, FlatInstance("sample::entry", 0, 0, listNew(), emptyBindings(), false), 0, FlatScope(MirNil, MirNil, MirNil, 0, 0, None), 0, 0, MirNil, listNew(), MirNil, MirNil, listNew(), typeBool(), false)
   end
 
   private function appendChildList(edit tree: SyntaxTree, items: List<Int>) returns Int effects [alloc]
@@ -338,5 +315,124 @@ namespace ir::d_pr1_lowering_tests
     assertEq(fahrenheitToCelsius.preOffset, -32.0)
     assertEq(fahrenheitToCelsius.scaleNumerator, 5.0)
     assertEq(fahrenheitToCelsius.scaleDenominator, 9.0)
+
+    let decimalInput = MirExpression(MirExpressionLocal("kilometers"), MirTypeDecimal)
+    let decimalScaled = applyUnitConversionFactor(edit state, decimalInput, kilometersToMeters)
+    match decimalScaled.kind
+      case MirExpressionBinary(operator, _, right)
+        assertEq(operator, MirOperatorMultiply)
+        assertEq(unbox(right).kind, MirExpressionDecimalLiteral("1000"))
+      else
+        assert(false)
+    end
+    let decimalTemp = applyUnitConversionFactor(edit state, decimalInput, fahrenheitToCelsius)
+    match decimalTemp.kind
+      case MirExpressionRuntime(symbol, _, checked)
+        assertEq(symbol, "spur_runtime_dec_div_round")
+        assert(checked)
+      else
+        assert(false)
+    end
+    let degreesToRadians = builtinUnitConversion("Degrees", "Radians")
+    let beforeErrors = listLength(state.output.errors)
+    let _ = applyUnitConversionFactor(edit state, MirExpression(MirExpressionLocal("angle"), MirTypeInteger(MirInt64)), degreesToRadians)
+    assertEq(listLength(state.output.errors), beforeErrors + 1)
+  end
+
+  private function countRuntimeSymbolInExpression(expression: MirExpression, wanted: String) returns Int effects [alloc]
+  do
+    return match expression.kind
+      case MirExpressionRuntime(symbol, operands, _)
+        var total = if symbol == wanted
+          1
+        else
+          0
+        end
+        var cursor = operands
+        while true
+          match cursor
+            case MirNil
+              break
+            case MirCons(head, tail)
+              total = total + countRuntimeSymbolInExpression(unbox(head), wanted)
+              cursor = unbox(tail)
+          end
+        end
+        total
+      case MirExpressionBinary(_, left, right)
+        countRuntimeSymbolInExpression(unbox(left), wanted) + countRuntimeSymbolInExpression(unbox(right), wanted)
+      case MirExpressionCast(operand)
+        countRuntimeSymbolInExpression(unbox(operand), wanted)
+      else
+        0
+    end
+  end
+
+  private function countRuntimeSymbolInStatements(statements: MirSeq<MirStatement>, wanted: String) returns Int effects [alloc]
+  do
+    var total = 0
+    var cursor = statements
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          match unbox(head)
+            case MirLet(_, _, value)
+              total = total + countRuntimeSymbolInExpression(value, wanted)
+            case MirReturn(Some(value))
+              total = total + countRuntimeSymbolInExpression(value, wanted)
+            case MirTrapIf(condition, _, _)
+              total = total + countRuntimeSymbolInExpression(condition, wanted)
+            else
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  private function countRuntimeSymbolInModule(module: MirModule, wanted: String) returns Int effects [alloc]
+  do
+    var total = 0
+    var functions = module.functions
+    while true
+      match functions
+        case MirNil
+          break
+        case MirCons(head, tail)
+          total = total + countRuntimeSymbolInStatements(unbox(head).body, wanted)
+          functions = unbox(tail)
+      end
+    end
+    return total
+  end
+
+  test "finite float casts, unit arithmetic, float-to-float cast guards, sort keys, and invalid array lengths" effects [alloc]
+  do
+    assert(isMathIntrinsicChecked("$math.float_from_sort_key_64"))
+    assert(isMathIntrinsicChecked("$math.float_from_sort_key_32"))
+    let source = "unit Length: FiniteFloat64\nfunction castAndAdd(raw: Float64, wide: Float64, single: FiniteFloat32, first: Length, second: Length) returns Float32\ndo\n  let checked64: FiniteFloat64 = raw as FiniteFloat64\n  let checked32: FiniteFloat32 = wide as FiniteFloat32\n  let sumLength: Length = first + second\n  let _ = checked64\n  let _ = checked32\n  let _ = sumLength\n  return single as Float32\nend\n"
+    var checked = checkFlatSource(source)
+    assertEq(listLength(checked.diagnostics), 0)
+    let lowerRequest = LowerRequest(listNew(), capabilitiesFor(TargetLlvm), ExecutableMir)
+    let lowered = lowerFlatCheckedProgram(edit checked, take lowerRequest)
+    assertEq(listLength(lowered.errors), 0)
+    assert(countRuntimeSymbolInModule(lowered.module, "$float.check_finite_64") >= 2)
+    assert(countRuntimeSymbolInModule(lowered.module, "$float.check_finite_32") >= 1)
+    var expandedTarget = capabilitiesFor(TargetLlvm)
+    expandedTarget.hasCheckedOperations = false
+    match lowerCheckedOperations(lowered.module, expandedTarget)
+      case Ok(expandedModule)
+        assertEq(countRuntimeSymbolInModule(expandedModule, rawSpelling(RawCastOutOfRange)), 0)
+      case Err(_)
+        assert(false)
+    end
+    var state = makeTestFlatState("function entry() returns Int\ndo\n  return 0\nend\n", ExecutableMir)
+    let symbolicArray = internType(edit state.index.types, TypeRow(kindArrayType() | 16, typeInteger(), 7))
+    let _ = mirType(edit state, symbolicArray)
+    let zeroArray = internType(edit state.index.types, TypeRow(kindArrayType(), typeInteger(), 0))
+    let _ = mirType(edit state, zeroArray)
+    assertEq(listLength(state.output.errors), 2)
   end
 end
