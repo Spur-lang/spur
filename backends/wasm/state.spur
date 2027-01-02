@@ -20,6 +20,7 @@ namespace backends::wasm::state
     name: String
     kind: ValueKind
     number: Int
+    second: Int
     owned: Bool
     cell: Int
   end
@@ -115,28 +116,47 @@ namespace backends::wasm::state
     operation(edit emitter.code, code)
   end
 
-  -- `name` is a load or store without its value type, such as `load`.
-  function access(edit emitter: Emitter, kind: ValueKind, field: MemoryField) effects [alloc]
+  private function emitMemoryAccess(edit emitter: Emitter, name: String, offset: Int) effects [alloc]
   do
-    let name = kindPrefix(kind) + field.name
     instruction(edit emitter, name)
     operation(edit emitter.code, accessAlignment(name))
-    appendCount(edit emitter.code.octets, field.offset)
-  end
-
-  record MemoryField
-    name: String
-    offset: Int
+    appendCount(edit emitter.code.octets, offset)
   end
 
   function loadAt(edit emitter: Emitter, kind: ValueKind, offset: Int) effects [alloc]
   do
-    access(edit emitter, kind, MemoryField("load", offset))
+    if kind == KindDecimal
+      let address = takeLocal(edit emitter, KindHandle)
+      keepLocal(edit emitter, address)
+      emitMemoryAccess(edit emitter, "i64.load", offset)
+      readLocal(edit emitter, address)
+      emitMemoryAccess(edit emitter, "i64.load", offset + 8)
+      returnLocal(edit emitter, address)
+      return
+    end
+    emitMemoryAccess(edit emitter, kindPrefix(kind) + "load", offset)
   end
 
   function storeAt(edit emitter: Emitter, kind: ValueKind, offset: Int) effects [alloc]
   do
-    access(edit emitter, kind, MemoryField("store", offset))
+    if kind == KindDecimal
+      let highLocal = takeLocal(edit emitter, KindWord)
+      let lowLocal = takeLocal(edit emitter, KindWord)
+      let address = takeLocal(edit emitter, KindHandle)
+      writeLocal(edit emitter, highLocal)
+      writeLocal(edit emitter, lowLocal)
+      keepLocal(edit emitter, address)
+      readLocal(edit emitter, lowLocal)
+      emitMemoryAccess(edit emitter, "i64.store", offset)
+      readLocal(edit emitter, address)
+      readLocal(edit emitter, highLocal)
+      emitMemoryAccess(edit emitter, "i64.store", offset + 8)
+      returnLocal(edit emitter, address)
+      returnLocal(edit emitter, lowLocal)
+      returnLocal(edit emitter, highLocal)
+      return
+    end
+    emitMemoryAccess(edit emitter, kindPrefix(kind) + "store", offset)
   end
 
   function kindPrefix(kind: ValueKind) returns String
@@ -222,6 +242,39 @@ namespace backends::wasm::state
     emitter.slotCount = emitter.slotCount + 1
   end
 
+  function readSlot(edit emitter: Emitter, slot: Slot) effects [alloc]
+  do
+    if slot.kind == KindNone
+      return
+    end
+    readLocal(edit emitter, slot.number)
+    if slot.kind == KindDecimal
+      readLocal(edit emitter, slot.second)
+    end
+  end
+
+  function writeSlot(edit emitter: Emitter, slot: Slot) effects [alloc]
+  do
+    if slot.kind == KindNone
+      return
+    end
+    if slot.kind == KindDecimal
+      writeLocal(edit emitter, slot.second)
+    end
+    writeLocal(edit emitter, slot.number)
+  end
+
+  function dropValue(edit emitter: Emitter, kind: ValueKind) effects [alloc]
+  do
+    if kind == KindNone
+      return
+    end
+    instruction(edit emitter, "drop")
+    if kind == KindDecimal
+      instruction(edit emitter, "drop")
+    end
+  end
+
   function findSlot(edit emitter: Emitter, name: String) returns Slot effects [alloc]
   do
     var index = emitter.slotCount
@@ -233,19 +286,27 @@ namespace backends::wasm::state
       end
     end
     reject(edit emitter, "unknown local " + name)
-    return Slot(name, KindNone, 0, false, -1)
+    return Slot(name, KindNone, 0, -1, false, -1)
   end
 
   -- Give the value on the stack a name. Slots own the handles they hold.
   function bindValue(edit emitter: Emitter, name: String, kind: ValueKind) effects [alloc]
   do
     if kind == KindNone
-      pushSlot(edit emitter, Slot(name, kind, 0, false, -1))
+      pushSlot(edit emitter, Slot(name, kind, 0, -1, false, -1))
+      return
+    end
+    if kind == KindDecimal
+      let lowLocal = takeLocal(edit emitter, KindWord)
+      let highLocal = takeLocal(edit emitter, KindWord)
+      writeLocal(edit emitter, highLocal)
+      writeLocal(edit emitter, lowLocal)
+      pushSlot(edit emitter, Slot(name, kind, lowLocal, highLocal, false, -1))
       return
     end
     let number = takeLocal(edit emitter, kind)
     writeLocal(edit emitter, number)
-    pushSlot(edit emitter, Slot(name, kind, number, kind == KindHandle, -1))
+    pushSlot(edit emitter, Slot(name, kind, number, -1, kind == KindHandle, -1))
   end
 
   -- Leave a fresh handle on the stack and release it after the statement.
@@ -253,7 +314,7 @@ namespace backends::wasm::state
   do
     let number = takeLocal(edit emitter, KindHandle)
     keepLocal(edit emitter, number)
-    pushSlot(edit emitter, Slot("", KindHandle, number, true, -1))
+    pushSlot(edit emitter, Slot("", KindHandle, number, -1, true, -1))
   end
 
   -- Release every handle bound since `floor` and hand edited values back.
@@ -266,7 +327,7 @@ namespace backends::wasm::state
       if slot.cell >= 0
         if slot.kind != KindNone
           readLocal(edit emitter, slot.cell)
-          readLocal(edit emitter, slot.number)
+          readSlot(edit emitter, slot)
           storeAt(edit emitter, slot.kind, 16)
         end
       else if slot.owned
@@ -284,7 +345,10 @@ namespace backends::wasm::state
     while emitter.slotCount > floor
       emitter.slotCount = emitter.slotCount - 1
       let slot = listGet(emitter.slots, emitter.slotCount)
-      if slot.kind != KindNone
+      if slot.kind == KindDecimal
+        returnLocal(edit emitter, slot.second)
+        returnLocal(edit emitter, slot.number)
+      else if slot.kind != KindNone
         returnLocal(edit emitter, slot.number)
       end
     end
@@ -335,6 +399,9 @@ namespace backends::wasm::state
       case KindSingle
         instruction(edit emitter, "i32.reinterpret_f32")
         instruction(edit emitter, "i64.extend_i32_u")
+      case KindDecimal
+        runtimeCall(edit emitter, "decimal_box")
+        instruction(edit emitter, "i64.extend_i32_u")
       else
         instruction(edit emitter, "i64.extend_i32_u")
     end
@@ -352,6 +419,9 @@ namespace backends::wasm::state
       case KindSingle
         instruction(edit emitter, "i32.wrap_i64")
         instruction(edit emitter, "f32.reinterpret_i32")
+      case KindDecimal
+        instruction(edit emitter, "i32.wrap_i64")
+        runtimeCall(edit emitter, "decimal_unbox")
       else
         instruction(edit emitter, "i32.wrap_i64")
     end

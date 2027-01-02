@@ -1,6 +1,8 @@
 namespace backends::wasm::values
   use types::mir
 
+  use ir::decimal_pack
+
   use backends::wasm::encode
 
   use backends::wasm::layout
@@ -55,18 +57,28 @@ namespace backends::wasm::values
     end
   end
 
+  function signedWordBits(word: UInt64) returns Int64
+  do
+    if word > 9223372036854775807 as UInt64
+      return (word - 9223372036854775808 as UInt64) as Int64 - 9223372036854775807 - 1
+    end
+    return word as Int64
+  end
+
   function pushDecimal(edit emitter: Emitter, text: String) effects [alloc]
   do
-    let literal = decimalText(text)
-    if not literal.valid
+    let packed = packDecimalLiteral(text)
+    if not packed.valid
       reject(edit emitter, "decimal literal out of range: " + text)
       return
     end
-    let address = placeWords(edit emitter.data, literal.coefficient, literal.scale)
-    pushFlag(edit emitter, address)
+    pushWord(edit emitter, signedWordBits(packed.lowWord))
+    pushWord(edit emitter, signedWordBits(packed.highWord))
   end
 
   -- The null handle stands for every zero aggregate that fits the zero region.
+  -- Larger arrays (including arrays of heap handles) allocate a fresh zeroed
+  -- block with the element managed map.
   function pushZero(edit emitter: Emitter, valueType: MirType) effects [alloc]
   do
     match valueKind(valueType)
@@ -78,15 +90,22 @@ namespace backends::wasm::values
         pushFloat(edit emitter, 0.0, KindSingle)
       case KindDouble
         pushFloat(edit emitter, 0.0, KindDouble)
+      case KindDecimal
+        pushWord(edit emitter, 0)
+        pushWord(edit emitter, 0)
       else
         match storedType(valueType)
           case MirTypeArray(element, length)
-            if length as Int > nullWords()
-              if managed(unbox(element))
-                reject(edit emitter, "zero value of a large array of heap values")
+            let elementType = unbox(element)
+            let words = length as Int * fieldWords(elementType)
+            if words > nullWords()
+              let managedFlag = if managed(elementType)
+                1
+              else
+                0
               end
-              pushFlag(edit emitter, length as Int * 8)
-              pushFlag(edit emitter, 0)
+              pushFlag(edit emitter, words * 8)
+              pushFlag(edit emitter, managedFlag)
               pushFlag(edit emitter, 0)
               runtimeCall(edit emitter, "allocate")
               return

@@ -173,8 +173,9 @@ namespace prove::quantifiers_prover_tests
     assertEq(joinText(loadedEdit.skipped, "; "), "")
     let editReport = proveLoaded(loadedEdit, defaultProveOptions(""))
     assert(not isAccepted(editReport))
-    let editCounts = reportCounts(editReport)
-    assert(editCounts.unknown >= 1 or editCounts.refuted >= 1)
+    assert(reportCounts(editReport).refuted >= 1)
+    let tier0EditReport = proveTier0Module(loadedEdit.module)
+    assert(not containsText(renderReport(tier0EditReport), "runtime check retained"))
 
     let editPreserved = "namespace demo\n  record Cell\n    count: Int\n    invariant (forall index in 0..4 => index >= 0) and count < 10\n  end\n  function keepCellValid(edit cell: Cell)\n  do\n    cell.count = 5\n  end\nend\n"
     assertProvedAtTier0(editPreserved)
@@ -185,6 +186,7 @@ namespace prove::quantifiers_prover_tests
     assertEq(joinText(loadedPair.skipped, "; "), "")
     let pairReport = proveLoaded(loadedPair, defaultProveOptions(""))
     assert(not isAccepted(pairReport))
+    assert(reportCounts(pairReport).refuted >= 1)
 
     let ghostQuantifierInvariant = "namespace demo\n  record GhostCell\n    count: Int\n    ghost shadow: Int\n    invariant (forall index in 0..4 => shadow >= 0) and count < 10\n  end\n  law unprovedBound(cell: GhostCell)\n    ensures cell.count < 10\n  end\nend\n"
     let loadedGhost = loadProofModule(ghostQuantifierInvariant)
@@ -219,5 +221,38 @@ namespace prove::quantifiers_prover_tests
       case MirFailed(_, _)
         assert(false)
     end
+  end
+
+  test "P0 regression: quantified record invariants refute invalid construction and return while proving valid construction" effects [alloc]
+  do
+    let badConstruct = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\nfunction bump(cell: Cell) returns Int\n  ensures result < 11\ndo\n  return cell.count + 1\nend\nfunction main() returns Int\n  ensures result < 11\ndo\n  return bump(Cell(count: 20))\nend\n"
+    assertNotAcceptedAndRefuted(badConstruct)
+
+    let maximumIntegerConstruct = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\nfunction bump(cell: Cell) returns Int\ndo\n  return cell.count + 1\nend\nfunction main() returns Int\ndo\n  return bump(Cell(count: 9223372036854775807))\nend\n"
+    assertNotAcceptedAndRefuted(maximumIntegerConstruct)
+
+    let goodConstruct = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\nfunction bump(cell: Cell) returns Int\n  ensures result < 11\ndo\n  return cell.count + 1\nend\nfunction main() returns Int\n  ensures result < 11\ndo\n  return bump(Cell(count: 5))\nend\n"
+    assertProvedAtTier0(goodConstruct)
+
+    let badReturn = "record Cell\n  count: Int\n  invariant (forall index in 0..4 => index >= 0) and count < 10\nend\nfunction corruptOnReturn() returns Cell\ndo\n  var cell = Cell(count: 5)\n  cell.count = 20\n  return cell\nend\n"
+    assertNotAcceptedAndRefuted(badReturn)
+    let loadedReturn = loadProofModule(badReturn)
+    let tier0ReturnReport = proveTier0Module(loadedReturn.module)
+    assert(not containsText(renderReport(tier0ReturnReport), "runtime check retained"))
+  end
+
+  test "P2 regression: empty-range exists and forall discharge dead body safety obligations at Tier 0" effects [alloc]
+  do
+    let emptyExistsDiv = "namespace demo\n  law empty()\n    ensures not (exists index in 0..0 => 1 / index == 0)\n  end\nend\n"
+    assertProvedAtTier0(emptyExistsDiv)
+
+    let emptyForallDiv = "namespace demo\n  law emptyAll()\n    ensures forall index in 0..0 => 1 / index == 0\n  end\nend\n"
+    assertProvedAtTier0(emptyForallDiv)
+
+    let symbolicEmptyDiv = "namespace demo\n  law emptySymbolic(limit: Int)\n    requires limit <= 0\n    ensures not (exists index in 0..limit => 1 / index == 0)\n  end\nend\n"
+    assertProvedAtTier0(symbolicEmptyDiv)
+
+    let nonEmptyDiv = "namespace demo\n  law nonEmpty()\n    ensures not (exists index in 0..2 => 1 / index == 0)\n  end\nend\n"
+    assertNotAcceptedAndRefuted(nonEmptyDiv)
   end
 end

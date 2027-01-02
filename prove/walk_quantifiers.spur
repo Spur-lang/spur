@@ -126,6 +126,105 @@ namespace prove::walk_quantifiers
     return instanceHoldsAt(edit walker, symbolicInstance, position)
   end
 
+  private function markDeadExpressionSequence(edit walker: Walker, items: FirSeq<FirExpression>) effects [alloc]
+  do
+    var cursor = items
+    while true
+      match cursor
+        case FirNil
+          return
+        case FirCons(head, tail)
+          markDeadExpressionSites(edit walker, unbox(head))
+          cursor = unbox(tail)
+      end
+    end
+  end
+
+  private function markDeadExpressionSites(edit walker: Walker, expression: FirExpression) effects [alloc]
+  do
+    if not walker.isRecording
+      return
+    end
+    match expression
+      case FirExpressionCheck(site, condition, _, continuation)
+        markDeadSite(edit walker, site)
+        markDeadExpressionSites(edit walker, unbox(condition))
+        markDeadExpressionSites(edit walker, unbox(continuation))
+      case FirExpressionLet(_, value, body)
+        markDeadExpressionSites(edit walker, unbox(value))
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionIfThenElse(condition, thenBranch, elseBranch)
+        markDeadExpressionSites(edit walker, unbox(condition))
+        markDeadExpressionSites(edit walker, unbox(thenBranch))
+        markDeadExpressionSites(edit walker, unbox(elseBranch))
+      case FirExpressionMatch(scrutinee, arms)
+        markDeadExpressionSites(edit walker, unbox(scrutinee))
+        var cursor = arms
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              markDeadExpressionSites(edit walker, unbox(head).body)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionConstructor(_, _, fields)
+        var cursor = fields
+        while true
+          match cursor
+            case FirNil
+              break
+            case FirCons(head, tail)
+              markDeadExpressionSites(edit walker, unbox(head).value)
+              cursor = unbox(tail)
+          end
+        end
+      case FirExpressionField(base, _)
+        markDeadExpressionSites(edit walker, unbox(base))
+      case FirExpressionWith(base, _, value)
+        markDeadExpressionSites(edit walker, unbox(base))
+        markDeadExpressionSites(edit walker, unbox(value))
+      case FirExpressionReturn(value)
+        markDeadExpressionSites(edit walker, unbox(value))
+      case FirExpressionCall(_, items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionRequires(_, _, items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionTuple(items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionArray(items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionPrimitive(_, items)
+        markDeadExpressionSequence(edit walker, items)
+      case FirExpressionForall(_, lower, upper, body)
+        markDeadExpressionSites(edit walker, unbox(lower))
+        markDeadExpressionSites(edit walker, unbox(upper))
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionExists(_, lower, upper, body)
+        markDeadExpressionSites(edit walker, unbox(lower))
+        markDeadExpressionSites(edit walker, unbox(upper))
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionForRange(_, start, finish, invariants, _, _, initialState, body)
+        markDeadExpressionSites(edit walker, unbox(start))
+        markDeadExpressionSites(edit walker, unbox(finish))
+        markDeadExpressionSequence(edit walker, invariants)
+        markDeadExpressionSequence(edit walker, initialState)
+        markDeadExpressionSites(edit walker, unbox(body))
+      case FirExpressionWhile(condition, invariants, _, decreases, body, _, initialState)
+        markDeadExpressionSites(edit walker, unbox(condition))
+        markDeadExpressionSequence(edit walker, invariants)
+        match decreases
+          case Some(measure)
+            markDeadExpressionSites(edit walker, unbox(measure))
+          case None
+        end
+        markDeadExpressionSequence(edit walker, initialState)
+        markDeadExpressionSites(edit walker, unbox(body))
+      else
+    end
+  end
+
   private function decideQuantified(
     edit walker: Walker,
     instance: QuantifierInstance,
@@ -134,6 +233,7 @@ namespace prove::walk_quantifiers
     effects [alloc]
   do
     if decide(edit walker.table, instance.facts, atMost(bounds.upper, bounds.lower)) == DecisionHolds
+      markDeadExpressionSites(edit walker, unbox(instance.quantified.body))
       return Some(instance.quantified.isUniversal)
     end
     let symbolicHolds = checkBodySafety(edit walker, instance, bounds)

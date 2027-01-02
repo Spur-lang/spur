@@ -87,11 +87,12 @@ namespace backends::wasm::emit_edits
     return None
   end
 
-  -- An edited place travels in a one-word box. Its value is moved there and
-  -- back, so the callee owns it and can change it without a copy.
+  -- An edited place travels in a one-word (or two-word for Decimal) box. Its
+  -- value is moved there and back, so the callee owns it and can change it without a copy.
   record EditedPlace
     cell: Int
     holder: Int
+    second: Int
     offset: Int
     kind: ValueKind
   end
@@ -100,6 +101,7 @@ namespace backends::wasm::emit_edits
   do
     let kind = valueKind(placeType(place))
     var holder = -1
+    var second = -1
     var offset = 0
     match place
       case PlaceLocal(name, _)
@@ -108,6 +110,7 @@ namespace backends::wasm::emit_edits
           reject(edit emitter, "edit of the borrowed value " + name)
         end
         holder = slot.number
+        second = slot.second
       case PlaceField(base, field, _)
         offset = selectField(edit emitter, placeType(unbox(base)), field)
         emitPrivate(edit emitter, unbox(base))
@@ -118,15 +121,25 @@ namespace backends::wasm::emit_edits
     if kind == KindHandle
       words = 1
     end
-    let cell = allocateBlock(edit emitter, 8, words)
-    let edited = EditedPlace(cell, holder, offset, kind)
+    let cellSize = if kind == KindDecimal
+      16
+    else
+      8
+    end
+    let cell = allocateBlock(edit emitter, cellSize, words)
+    let edited = EditedPlace(cell, holder, second, offset, kind)
     if kind == KindNone
       return edited
     end
     readLocal(edit emitter, cell)
-    readLocal(edit emitter, holder)
     if offset > 0
+      readLocal(edit emitter, holder)
       loadAt(edit emitter, kind, offset)
+    else
+      readLocal(edit emitter, holder)
+      if kind == KindDecimal
+        readLocal(edit emitter, second)
+      end
     end
     storeAt(edit emitter, kind, 16)
     if kind == KindHandle
@@ -154,6 +167,9 @@ namespace backends::wasm::emit_edits
         storeAt(edit emitter, edited.kind, edited.offset)
         returnLocal(edit emitter, edited.holder)
       else
+        if edited.kind == KindDecimal
+          writeLocal(edit emitter, edited.second)
+        end
         writeLocal(edit emitter, edited.holder)
       end
     end
@@ -195,6 +211,7 @@ namespace backends::wasm::emit_edits
   function emitEditingCall(edit emitter: Emitter, routine: MirFunction, arguments: MirSeq<MirArgument>) effects [alloc]
   do
     var numbers: List<Int> = listNew()
+    var positions: List<Int> = listNew()
     var edits: List<EditedPlace> = listNew()
     var cursor = arguments
     var index = 0
@@ -203,17 +220,26 @@ namespace backends::wasm::emit_edits
         case MirNil
           break
         case MirCons(head, tail)
+          listPush(edit positions, listLength(numbers))
           match unbox(head)
             case MirArgumentValue(value)
               let kind = valueKind(value.valueType)
               emitOwned(edit emitter, value)
               if kind == KindNone
                 listPush(edit numbers, -1)
+              else if kind == KindDecimal
+                let lowLocal = takeLocal(edit emitter, KindWord)
+                let highLocal = takeLocal(edit emitter, KindWord)
+                writeLocal(edit emitter, highLocal)
+                writeLocal(edit emitter, lowLocal)
+                pushSlot(edit emitter, Slot("", kind, lowLocal, highLocal, false, -1))
+                listPush(edit numbers, lowLocal)
+                listPush(edit numbers, highLocal)
               else
                 let number = takeLocal(edit emitter, kind)
                 writeLocal(edit emitter, number)
                 let owned = kind == KindHandle and not takesArgument(routine.parameters, index)
-                pushSlot(edit emitter, Slot("", kind, number, owned, -1))
+                pushSlot(edit emitter, Slot("", kind, number, -1, owned, -1))
                 listPush(edit numbers, number)
               end
             case MirArgumentPlace(_)
@@ -234,7 +260,7 @@ namespace backends::wasm::emit_edits
             case MirArgumentPlace(place)
               let edited = moveOut(edit emitter, place)
               listPush(edit edits, edited)
-              listSet(edit numbers, index, edited.cell)
+              listSet(edit numbers, listGet(positions, index), edited.cell)
             case MirArgumentValue(_)
           end
           index = index + 1

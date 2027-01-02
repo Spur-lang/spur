@@ -7,9 +7,15 @@ namespace ir::flat_invariant_assume
 
   use frontend::flat::ast
 
+  use frontend::flat::interner
+
   use frontend::flat::tags
 
+  use frontend::flat_check::body_driver
+
   use frontend::flat_check::declared_kinds
+
+  use frontend::flat_check::driver
 
   use frontend::flat_check::safety_driver
 
@@ -17,7 +23,13 @@ namespace ir::flat_invariant_assume
 
   use frontend::flat_check::table
 
+  use frontend::flat_check::type_operations
+
+  use frontend::flat_check::type_text
+
   use frontend::flat_check::types
+
+  use backends::caps
 
   use ir::flat_emit
 
@@ -37,6 +49,8 @@ namespace ir::flat_invariant_assume
 
   use ir::mir_util
 
+  use ir::mono_layout
+
   -- Parameter binding whose record invariants are assumed at proof entry.
   record InvariantParameter
     name: String
@@ -50,7 +64,7 @@ namespace ir::flat_invariant_assume
     span: Span
   end
 
-  -- Lowers non-ghost, runtime-checked `invariant` clauses of a record parameter for proof entry.
+  -- Lowers non-ghost `invariant` clauses of a record parameter for proof entry.
   function addRecordInvariantAssumptions(
     edit state: FlatState,
     parameter: InvariantParameter,
@@ -62,11 +76,17 @@ namespace ir::flat_invariant_assume
     if recordType.kind != declaredRecord()
       return
     end
+    let row = listGet(state.index.declarations, recordType.declaration)
+    let savedBindings = state.instance.bindings
+    if row.typeParameters != 0
+      let ownerShape = shapeOf(state.index, parameter.valueType)
+      state.instance.bindings = instanceBindings(state.index.types, ownerShape)
+    end
     let active = proofRecordInvariants(edit state, parameter.valueType, recordType.declaration)
     if listLength(active) == 0
+      state.instance.bindings = savedBindings
       return
     end
-    let row = listGet(state.index.declarations, recordType.declaration)
     let scope = state.scope
     let block = state.reverse
     let file = state.file
@@ -84,6 +104,7 @@ namespace ir::flat_invariant_assume
     state.scope = scope
     state.reverse = block
     state.file = file
+    state.instance.bindings = savedBindings
   end
 
   function appendInvariantPredicates(
@@ -125,5 +146,236 @@ namespace ir::flat_invariant_assume
           cursor = unbox(tail)
       end
     end
+  end
+
+  private function zeroFlagList(count: Int) returns List<Int> effects [alloc]
+  do
+    var flags: List<Int> = listNew()
+    for _ in 0..count
+      listPush(edit flags, 0)
+    end
+    return flags
+  end
+
+  private function isRecordReturnFunction(routine: MirFunction) returns Bool
+  do
+    if containsText(routine.name, "$requires") or containsText(routine.name, "$ensures") or endsWith(routine.name, "$law")
+      return false
+    end
+    return match routine.returnType
+      case MirTypeRecord(_)
+        true
+      else
+        false
+    end
+  end
+
+  function hasRecordReturnFunctions(functions: MirSeq<MirFunction>) returns Bool effects [alloc]
+  do
+    var cursor = functions
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if isRecordReturnFunction(unbox(head))
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function makeProofInvariantState(edit program: CheckedFlatProgram, target: TargetCapabilities) returns FlatState
+    effects [alloc]
+  do
+    let _ = resultSymbol(edit program.index)
+    let index = program.index
+    let layouts = FlatLayouts(listNew(), listNew(), listNew(), listNew(), false, LayoutIndex(MirNameEmpty, MirNameEmpty), MirNil, MirNil)
+    let request = LowerRequest(listNew(), target, ProofMir)
+    return FlatState(
+      index: index,
+      facts: program.bodies,
+      request: request,
+      output: emptyLowered(),
+      layouts: layouts,
+      texts: FlatTexts(listNew(), listNew(), listNew()),
+      requested: zeroFlagList(listLength(index.declarations)),
+      seen: emptyLowerNames(),
+      pending: MirNil,
+      families: listNew(),
+      guarantees: listNew(),
+      checkedGenerics: listNew(),
+      scanner: newWalk(index, program.bodies.nodeTypes, program.bodies.nodeTargets),
+      ignored: findPair(index.types.names, 95, 0),
+      instance: FlatInstance("", 0, 0, listNew(), emptyBindings(), false),
+      file: 0,
+      scope: FlatScope(MirNil, MirNil, MirNil, 0, 0, None),
+      serial: 0,
+      closureCount: 0,
+      reverse: MirNil,
+      sites: listNew(),
+      captures: MirNil,
+      postconditions: MirNil,
+      postconditionSites: listNew(),
+      returnType: 0,
+      isFailing: false,
+    )
+  end
+
+  private function returnTypeForRoutine(state: FlatState, routine: MirFunction) returns Int effects [alloc]
+  do
+    for declaration in 1..state.index.builtins.firstDeclaration
+      let row = listGet(state.index.declarations, declaration)
+      if declarationKind(row) == declaredFunction() and row.path != 0 and childListLength(state.index.tree, row.typeParameters) == 0
+        if pathName(state.index.types, row.path, "::") == routine.name
+          return row.valueType
+        end
+      end
+    end
+    let recordName = match routine.returnType
+      case MirTypeRecord(name)
+        name
+      else
+        ""
+    end
+    if recordName == ""
+      return 0
+    end
+    for declaration in 1..state.index.builtins.firstDeclaration
+      let row = listGet(state.index.declarations, declaration)
+      if declarationKind(row) == declaredRecord() and row.path != 0 and childListLength(state.index.tree, row.typeParameters) == 0
+        if pathName(state.index.types, row.path, "::") == recordName
+          return row.valueType
+        end
+      end
+    end
+    return 0
+  end
+
+  private function lowerReturnInvariantPredicates(edit state: FlatState, routine: MirFunction) returns MirSeq<PredicateBody>
+    effects [alloc]
+  do
+    let returnType = returnTypeForRoutine(state, routine)
+    if returnType <= 0
+      return MirNil
+    end
+    let recordType = declaredOf(state.index.types, shapeOf(state.index, returnType))
+    if recordType.kind != declaredRecord()
+      return MirNil
+    end
+    let row = listGet(state.index.declarations, recordType.declaration)
+    let savedBindings = state.instance.bindings
+    if row.typeParameters != 0
+      let ownerShape = shapeOf(state.index, returnType)
+      state.instance.bindings = instanceBindings(state.index.types, ownerShape)
+    end
+    let active = proofRecordInvariants(edit state, returnType, recordType.declaration)
+    if listLength(active) == 0
+      state.instance.bindings = savedBindings
+      return MirNil
+    end
+    let recordName = flatDeclaration(edit state, recordType.declaration)
+    let origin = "invariant_return:" + recordName
+    let recordFile = listGet(state.index.importScopes.rows, row.scope).file
+    let slots = recordInvariantSlots(edit state, RecordInvariantTarget(returnType, recordType.declaration, "result", "invariant_return"))
+    var predicates: MirSeq<PredicateBody> = MirNil
+    for position in 0..listLength(active)
+      let clause = listGet(active, position)
+      state.file = recordFile
+      state.scope = FlatScope(MirNil, slots, MirNil, 0, 0, None)
+      state.reverse = MirNil
+      let holds = lowerValue(edit state, clause)
+      let span = flatSpan(edit state, clause)
+      emitFlat(edit state, MirReturn(Some(holds)))
+      predicates = MirCons(own(PredicateBody(true, orderedMir(state.reverse), span, origin)), own(predicates))
+    end
+    state.instance.bindings = savedBindings
+    return orderedMir(predicates)
+  end
+
+  private function predicatesHaveOriginPrefix(predicates: MirSeq<PredicateBody>, prefix: String) returns Bool effects [alloc]
+  do
+    var cursor = predicates
+    while true
+      match cursor
+        case MirNil
+          return false
+        case MirCons(head, tail)
+          if startsWith(unbox(head).origin, prefix)
+            return true
+          end
+          cursor = unbox(tail)
+      end
+    end
+    return false
+  end
+
+  private function mergeReturnPredicates(
+    contracts: MirSeq<ProofInput>,
+    routineName: String,
+    added: MirSeq<PredicateBody>
+  ) returns MirSeq<ProofInput>
+    effects [alloc]
+  do
+    var found = false
+    var reverse: MirSeq<ProofInput> = MirNil
+    var cursor = contracts
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          var input = unbox(head)
+          if input.name == routineName
+            found = true
+            if not predicatesHaveOriginPrefix(input.predicates, "invariant_return:")
+              input.predicates = reverseOnto(orderedMir(input.predicates), added)
+            end
+          end
+          reverse = MirCons(own(input), own(reverse))
+          cursor = unbox(tail)
+      end
+    end
+    if not found
+      reverse = MirCons(own(ProofInput(routineName, added, false, false)), own(reverse))
+    end
+    return orderedMir(reverse)
+  end
+
+  -- Appends `invariant_return:<record>` postcondition predicates for every `ProofMir`
+  -- function whose return type is a record with non-ghost invariants.
+  function appendReturnRecordInvariants(
+    edit program: CheckedFlatProgram,
+    target: TargetCapabilities,
+    lowered: LoweredProgram
+  ) returns LoweredProgram
+    effects [alloc]
+  do
+    if not hasRecordReturnFunctions(lowered.module.functions)
+      return lowered
+    end
+    var state = makeProofInvariantState(edit program, target)
+    var updatedContracts = lowered.contracts
+    var cursor = lowered.module.functions
+    while true
+      match cursor
+        case MirNil
+          break
+        case MirCons(head, tail)
+          let routine = unbox(head)
+          if isRecordReturnFunction(routine)
+            state.instance.name = routine.name
+            let added = lowerReturnInvariantPredicates(edit state, routine)
+            if hasItems(added)
+              updatedContracts = mergeReturnPredicates(updatedContracts, routine.name, added)
+            end
+          end
+          cursor = unbox(tail)
+      end
+    end
+    program.index = state.index
+    return LoweredProgram(lowered.module, updatedContracts, lowered.errors)
   end
 end

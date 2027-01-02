@@ -171,6 +171,26 @@ namespace ir::flat_mono
     return text
   end
 
+  private function boundedFilePath(path: String, limit: Int) returns String effects [alloc]
+  do
+    if stringLength(path) <= limit
+      return path
+    end
+    var lastSeparator = -1
+    for position in 0..stringLength(path)
+      let byte = byteAt(path, position)
+      if byte == 47 or byte == 92
+        lastSeparator = position
+      end
+    end
+    let base = if lastSeparator >= 0
+      stringSlice(path, lastSeparator + 1, stringLength(path))
+    else
+      path
+    end
+    return ".../" + truncateDisplayText(base, limit - 7)
+  end
+
   private function monomorphizationLocation(edit state: FlatState, trigger: MonomorphizationTrigger) returns String
     effects [alloc]
   do
@@ -200,36 +220,37 @@ namespace ir::flat_mono
     let span = flatSpan(edit state, nodeId)
     state.file = savedFile
     if fileIndex < listLength(state.index.filePaths) and listGet(state.index.filePaths, fileIndex) != ""
-      return listGet(state.index.filePaths, fileIndex) + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int)
+      let displayPath = boundedFilePath(listGet(state.index.filePaths, fileIndex), 48)
+      return displayPath + ":" + integerText(span.line as Int) + ":" + integerText(span.column as Int)
     end
     return "line " + integerText(span.line as Int) + ":" + integerText(span.column as Int)
   end
 
-  private function monomorphizationContext(edit state: FlatState, trigger: MonomorphizationTrigger) returns String effects [alloc]
+  private function monomorphizationContext(edit state: FlatState, trigger: MonomorphizationTrigger, budget: Int) returns String
+    effects [alloc]
   do
     let targetDeclaration = if trigger.declaration != 0
       trigger.declaration
     else
       state.instance.declaration
     end
-    let targetName = if targetDeclaration != 0
-      truncateDisplayText(flatDeclaration(edit state, targetDeclaration), 80)
+    let nameBudget = min(44, budget - 24)
+    let targetName = if targetDeclaration != 0 and nameBudget >= 4
+      truncateDisplayText(flatDeclaration(edit state, targetDeclaration), nameBudget)
     else
       ""
-    end
-    let typePreview = if trigger.typeId > 0
-      boundedTypeText(state.index.types, trigger.typeId, 80)
-    else
-      ""
-    end
-    if targetName != "" and typePreview != ""
-      return " while instantiating " + targetName + " (" + typePreview + ")"
     end
     if targetName != ""
-      return " while instantiating " + targetName
+      let prefix = " while instantiating " + targetName
+      let typeBudget = min(64, budget - stringLength(prefix) - 6)
+      if trigger.typeId > 0 and typeBudget >= 8
+        return prefix + " (" + boundedTypeText(state.index.types, trigger.typeId, typeBudget) + ")"
+      end
+      return prefix
     end
-    if typePreview != ""
-      return " for type " + typePreview
+    let typeBudget = min(64, budget - 13)
+    if trigger.typeId > 0 and typeBudget >= 8
+      return " for type " + boundedTypeText(state.index.types, trigger.typeId, typeBudget)
     end
     return ""
   end
@@ -240,12 +261,12 @@ namespace ir::flat_mono
       return
     end
     let location = monomorphizationLocation(edit state, trigger)
-    let context = monomorphizationContext(edit state, trigger)
-    let message = if location != ""
-      location + ": " + monomorphizationLimitMessage() + context
+    let header = if location != ""
+      location + ": " + monomorphizationLimitMessage()
     else
-      monomorphizationLimitMessage() + context
+      monomorphizationLimitMessage()
     end
+    let message = header + monomorphizationContext(edit state, trigger, 256 - stringLength(header))
     listPush(edit state.output.errors, message)
   end
 
