@@ -20,6 +20,10 @@ namespace tests::parity::conformance_process
 
   private extern function setpgid(processId: Int32, groupId: Int32) returns Int32 effects [ffi]
 
+  private extern function getpid() returns Int32 effects [ffi]
+
+  private extern function getpgrp() returns Int32 effects [ffi]
+
   private extern function clock_gettime(clockId: Int32, timespecAddress: UInt64) returns Int32 effects [ffi]
 
   private extern function fork() returns Int32 effects [ffi]
@@ -247,7 +251,9 @@ namespace tests::parity::conformance_process
 
   private function executePreparedChild(prepared: PreparedChild) effects [ffi]
   do
-    if setpgid(0 as Int32, 0 as Int32) != 0 as Int32
+    -- On macOS XNU, parent `setpgid(childPid, childPid)` can win the post-fork race and make
+    -- child `setpgid(0, 0)` return EPERM even though the child is already its own group leader.
+    if setpgid(0 as Int32, 0 as Int32) != 0 as Int32 and getpgrp() != getpid()
       _exit(126 as Int32)
     end
     if prepared.workingAddress != 0 as UInt64
@@ -305,6 +311,8 @@ namespace tests::parity::conformance_process
       standardError = "timeout after " + intToString(request.timeoutSeconds) + "s"
     else if not prepared.isValid
       standardError = "failed to allocate child command buffers"
+    else if exitCode != 0 and trimWhitespace(standardOutput) == "" and trimWhitespace(standardError) == ""
+      standardError = "process exited with status " + intToString(exitCode)
     end
     let stdoutUnlink = toCString(stdoutPath)
     let stderrUnlink = toCString(stderrPath)
@@ -355,5 +363,15 @@ namespace tests::parity::conformance_process
       end
     end
     return sortStrings(entries)
+  end
+
+  test "rapid subprocess spawns tolerate concurrent parent and child setpgid" effects [alloc, ffi, hw]
+  do
+    var arguments: List<String> = listNew()
+    listPush(edit arguments, "true")
+    for _ in 0..200
+      let outcome = runCapturedCommand(CommandRequest(arguments, 10, ""))
+      assertEq(outcome.exitCode, 0)
+    end
   end
 end
