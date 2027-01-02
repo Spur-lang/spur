@@ -9,7 +9,7 @@ fn os_fs_spur() -> Option<PathBuf> {
     spur_bin("os_fs cli", Some(("argCount", PROBE)))
 }
 
-const LEAK: &str = "function leakLock(p: String) returns Int effects [io]
+const LEAK: &str = "function leakLock(p: String) returns Int effects [fs]
 do
   match stdlib::fs::lockFile(p, stdlib::fs::LockMode::Exclusive)
     case Ok(lock)
@@ -20,7 +20,7 @@ do
 end
 ";
 
-const RELEASE: &str = "function releaseLock(p: String) returns Int effects [io]
+const RELEASE: &str = "function releaseLock(p: String) returns Int effects [fs]
 do
   match stdlib::fs::lockFile(p, stdlib::fs::LockMode::Exclusive)
     case Ok(lock)
@@ -32,7 +32,7 @@ do
 end
 ";
 
-const DISCARD: &str = "function discardLock(p: String) returns Int effects [io]
+const DISCARD: &str = "function discardLock(p: String) returns Int effects [fs]
 do
   let r = stdlib::fs::tryLockFile(p, stdlib::fs::LockMode::Shared)
   return 0
@@ -56,7 +56,7 @@ fn a_dropped_file_lock_is_a_compile_time_error() {
     }
 }
 
-const DURABLE_OK: &str = "function finish(take s: stdlib::fs::SyncedWrite, edit d: stdlib::fs::Dir) returns Int effects [io]
+const DURABLE_OK: &str = "function finish(take s: stdlib::fs::SyncedWrite, edit d: stdlib::fs::Dir) returns Int effects [fs]
 do
   return match stdlib::fs::commitRename(take s, edit d)
     case Ok(_)
@@ -76,7 +76,7 @@ do
   end
 end
 
-function replace(p: String, edit d: stdlib::fs::Dir) returns Int effects [alloc, io]
+function replace(p: String, edit d: stdlib::fs::Dir) returns Int effects [alloc, fs]
 do
   let r = stdlib::fs::stageWrite(p)
   var s = unwrapStaged(take r)
@@ -89,14 +89,14 @@ do
   end
 end
 
-function closeIt(take f: stdlib::fs::File) returns Int effects [io]
+function closeIt(take f: stdlib::fs::File) returns Int effects [fs]
 do
   ignoreResult(stdlib::fs::close(take f))
   return 1
 end
 ";
 
-const LEAK_FILE: &str = "function leakFile(p: String) returns Int effects [io]
+const LEAK_FILE: &str = "function leakFile(p: String) returns Int effects [fs]
 do
   match stdlib::fs::createFile(p)
     case Ok(f)
@@ -107,7 +107,7 @@ do
 end
 ";
 
-const DROP_STAGED: &str = "function dropStaged(take s: stdlib::fs::StagedWrite) returns Int effects [io]
+const DROP_STAGED: &str = "function dropStaged(take s: stdlib::fs::StagedWrite) returns Int effects [fs]
 do
   return 0
 end

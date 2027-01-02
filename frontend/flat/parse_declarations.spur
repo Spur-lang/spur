@@ -1,4 +1,6 @@
 namespace frontend.flat.parse_declarations
+  use types::diag
+
   use frontend::flat::ast
 
   use frontend::flat::kinds
@@ -8,6 +10,8 @@ namespace frontend.flat.parse_declarations
   use frontend::flat::parse_contracts
 
   use frontend::flat::parse_expressions
+
+  use frontend::flat::parse_failures
 
   use frontend::flat::parse_functions
 
@@ -88,17 +92,55 @@ namespace frontend.flat.parse_declarations
     return closeList(edit parser, mark)
   end
 
-  -- `namespace a.b .. end`; 0 when the name itself is broken.
+  private function failMixedNamespaceSeparator(edit parser: FlatParser) effects [alloc]
+  do
+    let span = currentSpan(edit parser)
+    let error = makeError(2001, span, "cannot mix `.` and `::` in a `namespace` path")
+    pushFailure(edit parser, withHint(error, "use `::` in `namespace` paths: `namespace a::b`"))
+  end
+
+  private function failDottedUse(edit parser: FlatParser) effects [alloc]
+  do
+    let span = currentSpan(edit parser)
+    let error = makeError(2001, span, "`.` is not allowed in `use` paths; use `::` instead")
+    pushFailure(edit parser, withHint(error, "use `::` in `use` paths: `use a::b`"))
+  end
+
+  private function failUnsafeExtern(edit parser: FlatParser) effects [alloc]
+  do
+    let span = currentSpan(edit parser)
+    let message = "write `extern unsafe function` (or `extern \"sym\" unsafe function`) instead of `unsafe extern`"
+    let error = makeError(2001, span, message)
+    pushFailure(edit parser, withHint(error, "in SPUR, `unsafe` always sits immediately before `function`"))
+  end
+
+  -- `namespace a::b .. end` (also temporarily accepts `namespace a.b .. end`); 0 when broken.
   function parseNamespace(edit parser: FlatParser) returns Int effects [alloc]
   do
     let head = headAt(tagNamespace(), tokenOffset(parser.current))
     step(edit parser)
     var path = 0
+    var separatorKind = 0
     var more = true
     while more
       let symbol = requireName(edit parser, "namespace name")
       path = joinPath(edit parser, path, symbol)
-      more = symbol != 0 and eatKind(edit parser, kindDot())
+      if symbol == 0
+        more = false
+      else
+        let nextKind = rawKind(parser.current)
+        if nextKind == kindColonColon() or nextKind == kindDot()
+          if separatorKind == 0
+            separatorKind = nextKind
+          else if separatorKind != nextKind
+            failMixedNamespaceSeparator(edit parser)
+            return 0
+          end
+          step(edit parser)
+        else
+          more = false
+        end
+      end
     end
     -- `hasFailed(parser)` in one condition with an `edit` would copy the parser.
     if parser.failures > 0 or not enterDepth(edit parser)
@@ -138,7 +180,7 @@ namespace frontend.flat.parse_declarations
     return parseDeclaration(edit parser, visibility)
   end
 
-  -- `use a::b [as short]`; dots work too.
+  -- `use a::b [as short]`.
   function parseUse(edit parser: FlatParser) returns Int effects [alloc]
   do
     let head = headAt(tagUse(), tokenOffset(parser.current))
@@ -146,11 +188,15 @@ namespace frontend.flat.parse_declarations
     let first = requireName(edit parser, "namespace path after `use`")
     var path = joinPath(edit parser, 0, first)
     var isQualified = false
-    while not hasFailed(parser) and (rawKind(parser.current) == kindColonColon() or rawKind(parser.current) == kindDot())
+    while not hasFailed(parser) and rawKind(parser.current) == kindColonColon()
       step(edit parser)
       isQualified = true
       let segment = requireName(edit parser, "namespace segment")
       path = joinPath(edit parser, path, segment)
+    end
+    if not hasFailed(parser) and rawKind(parser.current) == kindDot()
+      failDottedUse(edit parser)
+      return 0
     end
     var alias = 0
     if not hasFailed(parser) and eatKind(edit parser, kindAs())
@@ -217,11 +263,11 @@ namespace frontend.flat.parse_declarations
     if isWord(token, wordUnsafe())
       step(edit parser)
       if rawKind(parser.current) == kindExtern()
-        step(edit parser)
-        return parseExternDeclaration(edit parser, head | flagUnsafe())
+        failUnsafeExtern(edit parser)
+        return 0
       end
       if isContextualWord(parser, parser.current, "export")
-        frontend::flat::parse_failures::failAt(edit parser, 2001, "write `export \"...\" unsafe function` instead of `unsafe export`")
+        failAt(edit parser, 2001, "write `export \"...\" unsafe function` instead of `unsafe export`")
         return 0
       end
       return parseFunction(edit parser, head | flagUnsafe())
